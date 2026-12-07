@@ -713,6 +713,29 @@ impl LocalStore {
                     store.delete_folder(id, mode, &self.owner.display_name)?;
                     Ok(json!({ "ok": true }))
                 }
+                ("POST", ["v1", "folders", id, "delete-snapshot"]) => {
+                    // Line YS: the folder delete's undo
+                    // pre-image, read-only — the delete worker
+                    // captures it through this arm immediately
+                    // before the delete arm above runs, and the
+                    // completion drain records it into the
+                    // application history. Local face only: the
+                    // server routes carry no equivalent (its
+                    // deletes are not this client's history).
+                    let mode = match str_field(&body, "mode").as_deref() {
+                        Some("lift") => FolderDeleteMode::Lift,
+                        Some("trash") => FolderDeleteMode::Trash,
+                        other => {
+                            return Err(format!(
+                                "unknown delete mode: {}",
+                                other.unwrap_or_default()
+                            ))
+                        }
+                    };
+                    let store = self.store.lock().unwrap();
+                    let snap = store.snapshot_folder_delete(id, mode)?;
+                    Ok(serde_json::to_value(&snap).map_err(|e| e.to_string())?)
+                }
                 ("POST", ["v1", "folders", id, "color"]) => {
                     let store = self.store.lock().unwrap();
                     store.set_folder_color(id, opt_str_field(&body, "color"))?;

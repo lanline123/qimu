@@ -1514,6 +1514,639 @@ impl Store {
         Ok(())
     }
 
+    // ------------------------------------------------------------
+    // Undo support for the non-page-reference operation classes
+    // (line YS, rebuilding what ruling D4 retired with the old
+    // Undo body): folder create / rename / move / delete and the
+    // trash overlay batch. The client's application history
+    // (page_history.rs) replays records through these primitives;
+    // each one is the mechanical inverse (or guarded re-run) of a
+    // forward operation above, ported from the retired
+    // store_misc/undo.rs and re-checked against the CURRENT
+    // forward operations — `delete_folder`'s product arms in
+    // particular postdate the old snapshot, so the snapshot and
+    // restore here cover them.
+    // ------------------------------------------------------------
+
+    /// Whether the object a trash row names still exists (the
+    /// trash-undo guard: a purged object can never be
+    /// un-deleted, so its batch refuses whole).
+    fn object_exists_on(conn: &rusqlite::Connection, kind: &str, id: &str) -> SResult<bool> {
+        let table = match kind {
+            "unit" => "units",
+            "version" => "versions",
+            "index" => "indexes_tbl",
+            "showroom" => "showroom",
+            other => return Err(format!("unknown trash kind: {other}")),
+        };
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Every folder's tree position within one sidebar scope
+    /// (see FolderPosition).
+    pub fn snapshot_folder_positions(&self, scope: &str) -> SResult<Vec<FolderPosition>> {
+        Ok(self
+            .list_folders_in(scope)?
+            .into_iter()
+            .map(|f| FolderPosition {
+                id: f.id,
+                parent_id: f.parent_id,
+                sort: f.sort,
+            })
+            .collect())
+    }
+
+    /// Guarded restore of a folder-position snapshot (the
+    /// inverse of a folder move): `expect` is the scope's
+    /// post-operation image; a folder whose parent or seat
+    /// moved since refuses the whole restore and writes
+    /// nothing. Folders created or deleted since the snapshot
+    /// are not compared.
+    pub fn restore_folder_positions_checked(
+        &self,
+        rows: &[FolderPosition],
+        expect: &[FolderPosition],
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let mut stmt = tx
+            .prepare("SELECT id, parent_id, sort FROM folders")
+            .map_err(db_err)?;
+        let current = stmt
+            .query_map([], |r| {
+                Ok(FolderPosition {
+                    id: r.get(0)?,
+                    parent_id: r.get(1)?,
+                    sort: r.get(2)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        let cur: std::collections::HashMap<&str, (Option<&str>, i64)> = current
+            .iter()
+            .map(|p| (p.id.as_str(), (p.parent_id.as_deref(), p.sort)))
+            .collect();
+        let mut diverged = 0usize;
+        for e in expect {
+            if let Some(c) = cur.get(e.id.as_str()) {
+                if *c != (e.parent_id.as_deref(), e.sort) {
+                    diverged += 1;
+                }
+            }
+        }
+        if diverged > 0 {
+            return Err(format!(
+                "文件夹位置已发生变化（{diverged} 个文件夹的位置不同），撤销已取消，以免覆盖新的排序"
+            ));
+        }
+        for row in rows {
+            tx.execute(
+                "UPDATE folders SET parent_id=?2, sort=?3 WHERE id=?1",
+                params![row.id, row.parent_id, row.sort],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Whether a folder still holds anything (child folders,
+    /// units or indexes homed in it) — the create-undo guard:
+    /// un-creating a folder that has since gained content would
+    /// have to move that content somewhere, which is a different
+    /// operation than the undo of its creation.
+    pub fn folder_has_contents(&self, id: &str) -> SResult<bool> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id=?1) + (SELECT COUNT(*) FROM units WHERE folder_id=?1) + (SELECT COUNT(*) FROM indexes_tbl WHERE folder_id=?1)",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn snapshot_folder_row(&self, id: &str) -> SResult<Option<FolderRec>> {
+        Ok(self.list_folders()?.into_iter().find(|f| f.id == id))
+    }
+
+    /// Re-insert one folder row verbatim (the redo of a folder
+    /// creation the undo deleted; also the folder-delete
+    /// restore's row arm): the recorded id must still be free
+    /// and the recorded parent must still exist — a collision
+    /// or a dangling parent refuses rather than resurrecting
+    /// the folder into a different tree than the one it was
+    /// created in.
+    pub fn restore_folder_row(&self, f: &FolderRec) -> SResult<()> {
+        let exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE id=?1",
+                params![f.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if exists > 0 {
+            return Err("该文件夹已被重新创建，无法重做新建".into());
+        }
+        if let Some(p) = &f.parent_id {
+            let parent_exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM folders WHERE id=?1",
+                    params![p],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if parent_exists == 0 {
+                return Err("父文件夹已不存在，无法重做新建".into());
+            }
+        }
+        self.conn
+            .execute(
+                "INSERT INTO folders(id, name, parent_id, sort, main_index_id, scope, color, note, origin, dept_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    f.id,
+                    f.name,
+                    f.parent_id,
+                    f.sort,
+                    f.main_index_id,
+                    f.scope,
+                    f.color,
+                    f.note,
+                    f.origin,
+                    f.dept_id
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The pre-image of a `delete_folder` call (see
+    /// FolderDeleteSnapshot), gathered with the same walks
+    /// `delete_folder` performs — read-only, so taking the
+    /// snapshot never disturbs the delete that follows it.
+    pub fn snapshot_folder_delete(
+        &self,
+        id: &str,
+        mode: FolderDeleteMode,
+    ) -> SResult<FolderDeleteSnapshot> {
+        let all = self.list_folders()?;
+        let Some(root) = all.iter().find(|f| f.id == id) else {
+            return Err("文件夹不存在".into());
+        };
+        let root = root.clone();
+        match mode {
+            FolderDeleteMode::Lift => {
+                let lifted_children = all
+                    .iter()
+                    .filter(|f| f.parent_id.as_deref() == Some(id))
+                    .map(|f| f.id.clone())
+                    .collect();
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM units WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_units = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(stmt);
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM indexes_tbl WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_indexes = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(stmt);
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM products WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_products = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(stmt);
+                Ok(FolderDeleteSnapshot {
+                    trash_mode: false,
+                    root,
+                    subtree: Vec::new(),
+                    lifted_children,
+                    lifted_units,
+                    lifted_indexes,
+                    contents: Vec::new(),
+                    lifted_products,
+                    unfiled_products: Vec::new(),
+                })
+            }
+            FolderDeleteMode::Trash => {
+                // The subtree walk, delete_folder's own: this
+                // folder plus every descendant, breadth by
+                // repeated passes over the folder list.
+                let mut subtree_ids: Vec<String> = vec![id.to_string()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for f in &all {
+                        if let Some(p) = f.parent_id.as_deref() {
+                            if subtree_ids.iter().any(|x| x == p)
+                                && !subtree_ids.iter().any(|x| x == &f.id)
+                            {
+                                subtree_ids.push(f.id.clone());
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+                let subtree: Vec<FolderRec> = subtree_ids
+                    .iter()
+                    .skip(1)
+                    .filter_map(|fid| all.iter().find(|f| &f.id == fid).cloned())
+                    .collect();
+                let mut contents: Vec<FolderTrashContent> = Vec::new();
+                let mut index_ids: Vec<String> = Vec::new();
+                for fid in &subtree_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM units WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let units = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (uid, name) in units {
+                        let had = self.trash_find("unit", &uid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "unit".into(),
+                            object_id: uid,
+                            title: name,
+                            had_trash_row: had,
+                        });
+                    }
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM indexes_tbl WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let indexes = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (xid, name) in indexes {
+                        let had = self.trash_find("index", &xid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "index".into(),
+                            object_id: xid.clone(),
+                            title: name,
+                            had_trash_row: had,
+                        });
+                        index_ids.push(xid);
+                    }
+                }
+                // Showroom items homed by their source index,
+                // exactly as delete_folder gathers them.
+                for xid in &index_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, title FROM showroom WHERE source_index_id=?1")
+                        .map_err(db_err)?;
+                    let items = stmt
+                        .query_map(params![xid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (sid, title) in items {
+                        let had = self.trash_find("showroom", &sid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "showroom".into(),
+                            object_id: sid,
+                            title,
+                            had_trash_row: had,
+                        });
+                    }
+                }
+                // Products homed in the subtree are unfiled by
+                // the delete, never trashed: record their homes
+                // so the restore can file them back.
+                let mut unfiled_products: Vec<(String, String)> = Vec::new();
+                for fid in &subtree_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id FROM products WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let products = stmt
+                        .query_map(params![fid], |r| r.get::<_, String>(0))
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for pid in products {
+                        unfiled_products.push((pid, fid.clone()));
+                    }
+                }
+                Ok(FolderDeleteSnapshot {
+                    trash_mode: true,
+                    root,
+                    subtree,
+                    lifted_children: Vec::new(),
+                    lifted_units: Vec::new(),
+                    lifted_indexes: Vec::new(),
+                    contents,
+                    lifted_products: Vec::new(),
+                    unfiled_products,
+                })
+            }
+        }
+    }
+
+    /// Undo a folder delete from its pre-image snapshot: the
+    /// folder rows come back verbatim, then the delete's own
+    /// writes reverse — Lift mode takes its lifted children /
+    /// units / indexes / products back from the parent they
+    /// were lifted to (guarded on each still sitting there),
+    /// Trash mode drops the trash overlay rows the delete
+    /// created (rows that predated the delete stay) and files
+    /// the unfiled products back into the restored subtree.
+    pub fn restore_folder_delete(&self, snap: &FolderDeleteSnapshot) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM folders WHERE id=?1",
+                    params![f.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if exists > 0 {
+                return Err("该文件夹已被重新创建，无法撤回删除".into());
+            }
+        }
+        if snap.trash_mode {
+            for c in &snap.contents {
+                if !Self::object_exists_on(&tx, &c.kind, &c.object_id)? {
+                    return Err(format!(
+                        "「{}」已被彻底删除，无法撤回删除文件夹",
+                        if c.title.is_empty() {
+                            c.object_id.clone()
+                        } else {
+                            c.title.clone()
+                        }
+                    ));
+                }
+            }
+        }
+        for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
+            tx.execute(
+                "INSERT INTO folders(id, name, parent_id, sort, main_index_id, scope, color, note, origin, dept_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    f.id,
+                    f.name,
+                    f.parent_id,
+                    f.sort,
+                    f.main_index_id,
+                    f.scope,
+                    f.color,
+                    f.note,
+                    f.origin,
+                    f.dept_id
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        if snap.trash_mode {
+            for c in &snap.contents {
+                if c.had_trash_row {
+                    continue;
+                }
+                // A row already gone was restored by hand in
+                // the meantime; the DELETE simply finds nothing.
+                tx.execute(
+                    "DELETE FROM trash_items WHERE kind=?1 AND object_id=?2",
+                    params![c.kind, c.object_id],
+                )
+                .map_err(db_err)?;
+            }
+            for (pid, home) in &snap.unfiled_products {
+                tx.execute(
+                    "UPDATE products SET folder_id=?2 WHERE id=?1 AND folder_id IS NULL",
+                    params![pid, home],
+                )
+                .map_err(db_err)?;
+            }
+        } else {
+            let lift_to = snap.root.parent_id.clone();
+            for child in &snap.lifted_children {
+                tx.execute(
+                    "UPDATE folders SET parent_id=?2 WHERE id=?1 AND parent_id IS ?3",
+                    params![child, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            for uid in &snap.lifted_units {
+                tx.execute(
+                    "UPDATE units SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
+                    params![uid, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            for xid in &snap.lifted_indexes {
+                tx.execute(
+                    "UPDATE indexes_tbl SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
+                    params![xid, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            for pid in &snap.lifted_products {
+                tx.execute(
+                    "UPDATE products SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
+                    params![pid, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a folder delete `restore_folder_delete` reversed:
+    /// re-run the delete the snapshot describes — same root,
+    /// same mode — against the CURRENT tree, and return the
+    /// fresh pre-image the delete actually consumed (the
+    /// redo's counter-entry names that one, so an undo of the
+    /// redo restores what the redo really took, including
+    /// anything homed into the folder after the original
+    /// undo). The snapshot is re-taken with
+    /// `snapshot_folder_delete`'s own walk and the delete runs
+    /// through `delete_folder` itself, so the redo can never
+    /// diverge from the forward operation's semantics. The
+    /// root must still exist; a root deleted again by hand in
+    /// the meantime refuses.
+    pub fn redo_folder_delete(
+        &self,
+        snap: &FolderDeleteSnapshot,
+        deleted_by: &str,
+    ) -> SResult<FolderDeleteSnapshot> {
+        if self.snapshot_folder_row(&snap.root.id)?.is_none() {
+            return Err("文件夹已不存在，无法重做删除".into());
+        }
+        let mode = if snap.trash_mode {
+            FolderDeleteMode::Trash
+        } else {
+            FolderDeleteMode::Lift
+        };
+        let fresh = self.snapshot_folder_delete(&snap.root.id, mode)?;
+        self.delete_folder(&snap.root.id, mode, deleted_by)?;
+        Ok(fresh)
+    }
+
+    /// Undo a batch of trash operations (the inverse of the
+    /// deletes that wrote the recorded overlay rows): drop
+    /// exactly those rows. Guards, all before any write: a row
+    /// whose object was purged meanwhile refuses the whole
+    /// batch; an object re-trashed by a later delete refuses
+    /// (that delete owns its state now); an object already
+    /// restored by hand reads as done, not as an error.
+    pub fn undo_trash_restore(&self, rows: &[TrashRec]) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            let by_id: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM trash_items WHERE id=?1",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if by_id > 0 {
+                tx.execute("DELETE FROM trash_items WHERE id=?1", params![row.id])
+                    .map_err(db_err)?;
+                continue;
+            }
+            if !Self::object_exists_on(&tx, &row.kind, &row.object_id)? {
+                return Err(format!(
+                    "「{}」已被彻底删除，无法撤回",
+                    if row.title.is_empty() {
+                        row.object_id.clone()
+                    } else {
+                        row.title.clone()
+                    }
+                ));
+            }
+            let replaced: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM trash_items WHERE kind=?1 AND object_id=?2",
+                    params![row.kind, row.object_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if replaced > 0 {
+                return Err(format!(
+                    "「{}」已被再次移入回收站，无法撤回此前的删除",
+                    if row.title.is_empty() {
+                        row.object_id.clone()
+                    } else {
+                        row.title.clone()
+                    }
+                ));
+            }
+            // Object visible, no row: restored by hand already.
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a batch of trash operations `undo_trash_restore`
+    /// reversed: re-apply the overlay rows for the recorded
+    /// (kind, object) pairs — fresh row ids and a fresh
+    /// deletion time, title / origin / deleted_by carried
+    /// from the rows the undo dropped — and return the new
+    /// rows (the redo's own counter-entry names exactly
+    /// them). Guards, all before any write: every object must
+    /// still exist (a purged object refuses the whole batch
+    /// rather than re-trashing a subset) and no object may
+    /// already sit behind the overlay (a later delete owns
+    /// its state now). The retired implementation also
+    /// refused a version pinned live by a showroom item; that
+    /// guard read the showroom_pins table, dropped with the
+    /// old model — the canonical pin board is a different
+    /// mechanism and `trash_add` itself carries no such guard
+    /// today, so the redo does not invent one.
+    pub fn redo_trash_apply(&self, rows: &[TrashRec]) -> SResult<Vec<TrashRec>> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            let title = if row.title.is_empty() {
+                row.object_id.clone()
+            } else {
+                row.title.clone()
+            };
+            if !Self::object_exists_on(&tx, &row.kind, &row.object_id)? {
+                return Err(format!("「{title}」已被彻底删除，无法重做删除"));
+            }
+            let existing: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM trash_items WHERE kind=?1 AND object_id=?2",
+                    params![row.kind, row.object_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if existing > 0 {
+                return Err(format!(
+                    "「{title}」已被再次移入回收站，无法重做此前的删除"
+                ));
+            }
+        }
+        let mut fresh: Vec<TrashRec> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rec = TrashRec {
+                id: new_id("trs"),
+                kind: row.kind.clone(),
+                object_id: row.object_id.clone(),
+                title: row.title.clone(),
+                origin: row.origin.clone(),
+                deleted_by: row.deleted_by.clone(),
+                deleted_ms: now_ms(),
+            };
+            tx.execute(
+                "INSERT INTO trash_items(id, kind, object_id, title, origin, deleted_by, deleted_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    rec.id,
+                    rec.kind,
+                    rec.object_id,
+                    rec.title,
+                    rec.origin,
+                    rec.deleted_by,
+                    rec.deleted_ms
+                ],
+            )
+            .map_err(db_err)?;
+            fresh.push(rec);
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(fresh)
+    }
+
     pub fn create_group(&self, name: &str) -> SResult<GroupRec> {
         let id = new_id("grp");
         self.conn

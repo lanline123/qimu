@@ -50,6 +50,14 @@ impl App {
                 .map(|x| s(x, "title"))
                 .unwrap_or_default();
             self.org_remove_local(object_id);
+            // Line YS: the removal joins the application
+            // history — a pure shadow record (no trash rows).
+            self.hist_record_local(
+                crate::page_history::RefOpRecord::RemovedDecks {
+                    rows: Vec::new(),
+                    org_ids: vec![object_id.to_string()],
+                },
+            );
             self.say(tr("已从本地移除，服务器原件保留"));
             self.changed(Change::ShowroomLive);
             return true;
@@ -60,7 +68,19 @@ impl App {
             "/v1/trash",
             Some(json!({ "kind": kind, "object_id": trash_id })),
         ) {
-            Ok(_) => {
+            Ok(resp) => {
+                // Line YS: record the delete with the trash
+                // row the route wrote (the response IS the
+                // row), so its undo drops exactly that row.
+                if let Ok(rec) =
+                    serde_json::from_value::<qimu_core::store::TrashRec>(resp)
+                {
+                    self.hist_record_local(
+                        crate::page_history::RefOpRecord::TrashBatch {
+                            rows: vec![rec],
+                        },
+                    );
+                }
                 self.say("已移入回收站，可随时恢复");
                 self.trash.loaded = false;
                 // Phase-1 (design §3.1 point 18): the source
@@ -116,6 +136,9 @@ impl App {
     ) -> (Vec<(DelTarget, String)>, Vec<String>, Vec<String>) {
         let mut failures = Vec::new();
         let mut removed_org: Vec<String> = Vec::new();
+        // Line YS: the trash rows this batch writes, collected
+        // from the route responses for the history record.
+        let mut trash_rows: Vec<qimu_core::store::TrashRec> = Vec::new();
         // Never filled since the publish-side takedown's
         // retirement (line XK); kept as the return's third
         // list so the caller's wording code stands.
@@ -155,14 +178,38 @@ impl App {
                 "/v1/trash",
                 Some(json!({ "kind": t.kind, "object_id": t.id })),
             ) {
-                Ok(_) => {
+                Ok(resp) => {
                     any_ok = true;
+                    if let Ok(rec) =
+                        serde_json::from_value::<qimu_core::store::TrashRec>(resp)
+                    {
+                        trash_rows.push(rec);
+                    }
                 }
                 Err(e) => failures.push((t.clone(), e)),
             }
         }
         if any_ok {
             self.trash.loaded = false;
+        }
+        // Line YS: one history record for the whole batch —
+        // the local trash rows plus, when server decks were
+        // removed locally in the same gesture, their shadow
+        // ids (one entry, one Ctrl+Z, however the batch was
+        // mixed — the retired system's own discipline).
+        if !trash_rows.is_empty() || !removed_org.is_empty() {
+            if removed_org.is_empty() {
+                self.hist_record_local(
+                    crate::page_history::RefOpRecord::TrashBatch { rows: trash_rows },
+                );
+            } else {
+                self.hist_record_local(
+                    crate::page_history::RefOpRecord::RemovedDecks {
+                        rows: trash_rows,
+                        org_ids: removed_org.clone(),
+                    },
+                );
+            }
         }
         (failures, removed_org, published_down)
     }

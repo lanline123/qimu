@@ -1825,7 +1825,29 @@ impl App {
                 "/v1/module-pages/merge",
                 Some(json!({ "winner_id": d.winner, "loser_id": loser })),
             ) {
-                Ok(_) => {
+                Ok(resp) => {
+                    // Line YS: the merge joins the application
+                    // history — the outcome's merge record id
+                    // is the undo's handle.
+                    let merge_id =
+                        s(resp.get("record").unwrap_or(&Value::Null), "id");
+                    if !merge_id.is_empty() {
+                        let moved_refs = resp
+                            .get("record")
+                            .and_then(|r| r.get("reference_ids"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        self.hist_record_local(
+                            crate::page_history::RefOpRecord::PageMerged {
+                                merge_id,
+                                winner_id: d.winner.clone(),
+                                loser_id: loser.clone(),
+                                author: "local".to_string(),
+                                moved_refs,
+                            },
+                        );
+                    }
                     self.thumbs.clear();
                     self.msg = "已合并为同一页".into();
                     self.changed(Change::Units);

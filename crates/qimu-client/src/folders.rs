@@ -258,7 +258,42 @@ impl App {
 /// (generation, folder id, mode, result). See
 /// `App::folder_delete_window` for why the delete runs off the
 /// UI thread at all.
-pub(super) type FolderDeleteEvent = (u64, String, String, Result<Value, String>);
+/// One scope's folder positions as the history records them
+/// (line YS), read from the folder list the client already
+/// holds — the same rows the sidebar tree renders, in list
+/// order.
+fn folder_positions_of(
+    folders: &[Value],
+    scope: &str,
+) -> Vec<qimu_core::store::FolderPosition> {
+    folders
+        .iter()
+        .filter(|f| s(f, "scope") == scope)
+        .map(|f| qimu_core::store::FolderPosition {
+            id: s(f, "id"),
+            parent_id: f
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            sort: f.get("sort").and_then(Value::as_i64).unwrap_or(0),
+        })
+        .collect()
+}
+
+pub(super) type FolderDeleteEvent = (
+    u64,
+    String,
+    String,
+    Result<Value, String>,
+    // Line YS: the delete's undo pre-image (the core
+    // FolderDeleteSnapshot, serialized), captured by the
+    // worker through the delete-snapshot route immediately
+    // before the delete ran; the completion drain records it
+    // into the application history. None when no local
+    // library is open (a server-side delete is not this
+    // client's history) or the capture failed.
+    Option<String>,
+);
 impl App {
     pub(super) fn group_name(&self, id: &str) -> String {
         self.groups
@@ -1538,13 +1573,34 @@ impl App {
         };
         match &edit.target {
             Some(id) => {
+                // Line YS: the rename's history record needs
+                // the pre-image name and the exact language
+                // slot the rename writes, captured before the
+                // call.
+                let old_name = self
+                    .folders
+                    .iter()
+                    .find(|f| s(f, "id") == id.as_str())
+                    .map(|f| s(f, "name"))
+                    .unwrap_or_default();
+                let lang = self.lang_priority_codes().first().cloned();
                 match self.call_work(
                     "POST",
                     &format!("/v1/folders/{id}/rename"),
-                    Some(json!({ "name": name, "lang": self.lang_priority_codes().first().cloned() })),
+                    Some(json!({ "name": name, "lang": lang })),
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();
+                        if old_name != name {
+                            self.hist_record_local(
+                                crate::page_history::RefOpRecord::FolderRenamed {
+                                    id: id.clone(),
+                                    old_name,
+                                    new_name: name.clone(),
+                                    lang,
+                                },
+                            );
+                        }
                         self.reload_folders();
                     }
                     Err(e) => self.msg = format!("重命名失败：{e}"),
@@ -1561,8 +1617,19 @@ impl App {
                         "after_id": edit.after
                     })),
                 ) {
-                    Ok(_) => {
+                    Ok(resp) => {
                         self.msg = "已新建文件夹".into();
+                        // Line YS: record the creation with
+                        // the row the create returned, so the
+                        // undo can delete it and the redo can
+                        // re-insert it verbatim.
+                        if let Ok(folder) =
+                            serde_json::from_value::<qimu_core::store::FolderRec>(resp)
+                        {
+                            self.hist_record_local(
+                                crate::page_history::RefOpRecord::FolderCreated { folder },
+                            );
+                        }
                         self.reload_folders();
                     }
                     Err(e) => self.msg = format!("新建失败：{e}"),
@@ -1579,6 +1646,17 @@ impl App {
         if !self.need_identity_local("移动文件夹") {
             return;
         }
+        // Line YS: a folder move renumbers its whole scope, so
+        // the record is the scope's position image on both
+        // sides of the call, read from the folder list this
+        // face already holds (the same list the tree renders).
+        let scope = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == id)
+            .map(|f| s(f, "scope"))
+            .unwrap_or_default();
+        let positions_before = folder_positions_of(&self.folders, &scope);
         match self.call_work(
             "POST",
             &format!("/v1/folders/{id}/move"),
@@ -1587,6 +1665,15 @@ impl App {
             Ok(_) => {
                 self.msg = "已移动文件夹".into();
                 self.reload_folders();
+                let positions_after = folder_positions_of(&self.folders, &scope);
+                if positions_before != positions_after {
+                    self.hist_record_local(
+                        crate::page_history::RefOpRecord::FolderMoved {
+                            positions: positions_before,
+                            post: positions_after,
+                        },
+                    );
+                }
             }
             Err(e) => self.msg = format!("移动失败：{e}"),
         }
@@ -2249,6 +2336,29 @@ impl App {
                 let path = format!("/v1/folders/{id}/delete");
                 let body = json!({ "mode": mode });
                 std::thread::spawn(move || {
+                    // Line YS: capture the delete's undo
+                    // pre-image first, through the local
+                    // dispatch's read-only snapshot route —
+                    // only with a local library open, since a
+                    // server-side delete is not this client's
+                    // history (and the server has no such
+                    // route). A failed capture simply leaves
+                    // the delete unrecorded; it never blocks
+                    // the delete itself.
+                    let snap = if local.is_some() {
+                        work_call_thread(
+                            &local,
+                            &server,
+                            token.as_deref(),
+                            "POST",
+                            &format!("/v1/folders/{id}/delete-snapshot"),
+                            Some(json!({ "mode": mode })),
+                        )
+                        .ok()
+                        .map(|v| v.to_string())
+                    } else {
+                        None
+                    };
                     let res = work_call_thread(
                         &local,
                         &server,
@@ -2257,7 +2367,7 @@ impl App {
                         &path,
                         Some(body),
                     );
-                    let _ = tx.send((gen, id, mode.to_string(), res));
+                    let _ = tx.send((gen, id, mode.to_string(), res, snap));
                     if let Some(ctx) = &wake {
                         ctx.request_repaint();
                     }

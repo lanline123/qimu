@@ -1290,15 +1290,38 @@ impl App {
                     winner_id,
                     loser_id,
                 } => {
-                    self.call_work(
-                        "POST",
-                        "/v1/module-pages/merge",
-                        Some(json!({
-                            "winner_id": winner_id,
-                            "loser_id": loser_id,
-                        })),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            "/v1/module-pages/merge",
+                            Some(json!({
+                                "winner_id": winner_id,
+                                "loser_id": loser_id,
+                            })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    // Line YS: the merge joins the
+                    // application history — the outcome's
+                    // merge record id is the undo's handle
+                    // (the core unmerge is its inverse).
+                    let merge_id = s(resp.get("record").unwrap_or(&Value::Null), "id");
+                    if !merge_id.is_empty() {
+                        let moved_refs = resp
+                            .get("record")
+                            .and_then(|r| r.get("reference_ids"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        self.hist_record_local(
+                            crate::page_history::RefOpRecord::PageMerged {
+                                merge_id,
+                                winner_id: winner_id.clone(),
+                                loser_id: loser_id.clone(),
+                                author: "local".to_string(),
+                                moved_refs,
+                            },
+                        );
+                    }
                     Ok(Some(tr("已合并页面：被合并页面的引用已全部改指保留页").to_string()))
                 }
                 CanonicalAct::ClipCopyVersions { version_ids } => {
@@ -1342,6 +1365,14 @@ impl App {
                         None,
                     )
                     .map_err(|e| e.to_string())?;
+                    // Line YS: the delete joins the
+                    // application history — its undo is the
+                    // bin restore of the same version.
+                    self.hist_record_local(
+                        crate::page_history::RefOpRecord::VersionsTrashed {
+                            version_ids: vec![version_id.clone()],
+                        },
+                    );
                     // The bin page's freshness is the
                     // standing loaded flag: a version
                     // trashed here invalidates its list.
@@ -2159,31 +2190,85 @@ impl App {
         Ok(format!("{} {target_label}", tr("已移到版本")))
     }
 
-    /// Undo/redo against the app-level page-reference history
-    /// (§9): the replay runs on the local store directly,
-    /// through the history layer's mechanical primitives —
-    /// never through the old session undo stack. Returns the
-    /// recorded summary of what was reverted / re-applied.
+    /// Record a freshly executed store-domain operation into
+    /// the application history (line YS). Store-domain records
+    /// replay on the LOCAL store, so they are only recorded
+    /// while a local library is open — an operation that ran
+    /// against a server in REST-fallback mode belongs to that
+    /// server's library, not to this history. External
+    /// (showroom) records describe client state and are
+    /// recorded directly by their producers.
+    pub(crate) fn hist_record_local(&mut self, rec: crate::page_history::RefOpRecord) {
+        if self.local.is_some() {
+            PAGE_REF_HISTORY.lock().unwrap().record(rec);
+        }
+    }
+
+    /// Undo/redo against the app-level history (§9): the
+    /// replay runs on the local store directly, through the
+    /// history layer's mechanical primitives — never through
+    /// the old session undo stack. Returns the recorded
+    /// summary of what was reverted / re-applied.
+    ///
+    /// Line YS widened the record domain beyond page
+    /// references, and two record shapes do not replay on the
+    /// store alone: EXTERNAL records (showroom seats / filing)
+    /// are client-settings state, applied by
+    /// `apply_external_history` before their stack move is
+    /// committed; a RemovedDecks record additionally carries
+    /// org deck ids whose local shadows this method lifts
+    /// (undo) / re-sets (redo) around the store replay — the
+    /// shadow set is client state too.
     pub(crate) fn page_ref_history_apply(
         &mut self,
         undo: bool,
     ) -> Result<Option<String>, String> {
+        let record = {
+            let history = PAGE_REF_HISTORY.lock().unwrap();
+            if undo {
+                history.peek_undo_record()
+            } else {
+                history.peek_redo_record()
+            }
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        if record.is_external() {
+            self.apply_external_history(&record, undo)?;
+            let mut history = PAGE_REF_HISTORY.lock().unwrap();
+            return Ok(history.commit_external(undo));
+        }
         let Some(local) = self.local.clone() else {
             return Err("本地库未打开".to_string());
         };
-        let mut history = PAGE_REF_HISTORY.lock().unwrap();
-        let summary = if undo {
-            history.peek_undo()
-        } else {
-            history.peek_redo()
+        let org_ids: Vec<String> = match &record {
+            crate::page_history::RefOpRecord::RemovedDecks { org_ids, .. } => {
+                org_ids.clone()
+            }
+            _ => Vec::new(),
         };
-        let mut store = local.store.lock().unwrap();
-        let done = if undo {
-            history.undo(&mut *store)
-        } else {
-            history.redo(&mut *store)
-        }?;
-        Ok(if done { summary } else { None })
+        let summary = record.summary();
+        let done = {
+            let mut history = PAGE_REF_HISTORY.lock().unwrap();
+            let mut store = local.store.lock().unwrap();
+            if undo {
+                history.undo(&mut *store)
+            } else {
+                history.redo(&mut *store)
+            }?
+        };
+        if done && !org_ids.is_empty() {
+            for id in &org_ids {
+                if undo {
+                    self.org_shadow_remove(id);
+                } else {
+                    self.org_shadow_add(id);
+                }
+            }
+            self.changed(Change::ShowroomLive);
+        }
+        Ok(if done { Some(summary) } else { None })
     }
 
     /// The Ctrl+Z / Ctrl+Y path on canonical faces (keys.rs
@@ -2220,29 +2305,38 @@ impl App {
         if let Some(unit_id) = unit_id {
             self.reload_canonical_frame(&unit_id);
         }
+        // Line YS: the widened record domain touches state
+        // beyond the canonical faces — the sidebar folder tree
+        // (folder records) and the bin (trash / version /
+        // module records). Both re-read cheaply and lazily:
+        // the folder list reloads outright, the bin page just
+        // drops its loaded flag and re-reads on next render.
+        self.reload_folders();
+        self.trash.loaded = false;
+        self.changed(Change::Trash);
+        self.changed(Change::Units);
+        self.changed(Change::Indexes);
     }
 
-    /// Whether the face in front is a canonical
-    /// page-reference face (the key dispatch of line W): the
+    /// Whether the face in front takes the application
+    /// history's chords (the key dispatch of line W): the
     /// #31 canonical unit detail, the #30 canonical
     /// module wall, or the #20 canonical index workspace
     /// (line G9 — its entry operations record into the same
     /// history, so the chords belong to the same stack there).
-    /// On these faces Ctrl+Z / Ctrl+Y belong to the
-    /// app-level history; everywhere else the old
-    /// session stacks keep the chords — the two systems
-    /// never mix on one face (§9.5).
+    ///
+    /// Line YS: the history is application-global (§9.5) and,
+    /// since the old session stacks retired with ruling D4,
+    /// no other undo system competes for the chords anywhere
+    /// — while the widened record domain's producers (the
+    /// sidebar folder tree on every page, the showroom walls,
+    /// the bin) sit on faces the old test never named. The
+    /// chords therefore belong to the application history on
+    /// every page; the key handlers' own gates (no widget
+    /// focus, no dialog open) keep them out of text editing
+    /// and modal flows, exactly as before.
     pub(crate) fn page_ref_face_active(&self) -> bool {
-        if self.page == Page::Index {
-            return true;
-        }
-        match self.content.stack.top() {
-            ContentFrame::Unit(st) => {
-                st.canonical.as_ref().is_some_and(|cu| cu.found)
-            }
-            ContentFrame::Wall(_) => true,
-            _ => false,
-        }
+        true
     }
 
     /// Whether the face in front is the canonical #31 unit

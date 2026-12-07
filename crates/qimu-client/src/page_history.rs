@@ -14,6 +14,21 @@
 //! delete / move / slot change), whose records ride the SAME
 //! stacks: there is one application history, not one per face.
 //! Page content edits never enter this history.
+//!
+//! Line YS (user ruling 2026-12-07 14:22, rebuilding what D4
+//! retired with the old Undo body) extends the record domain
+//! to the non-page-reference operation classes: folder create
+//! / rename / move / delete, trash-overlay deletes (including
+//! the local removal of server decks), canonical version and
+//! module deletes into the canonical bin, and manual page
+//! merges. Their replays run through core primitives — the
+//! folder and trash ones live in `store_org.rs`'s undo-support
+//! section, ported from the retired store_misc/undo.rs and
+//! re-checked against the current forward operations. Two
+//! showroom classes (wall seat order, folder filing) are
+//! client-settings state rather than store state: their
+//! records are marked external and the App applies them
+//! itself (see `RefOpRecord::is_external`).
 //! The history is global to the application: switching workspace,
 //! module or version does not clear it (§9.5), and it lives only for
 //! the current session (§9.6) — nothing here is persisted.
@@ -49,7 +64,9 @@
 use qimu_core::module_model::{
     IndexEntrySetRestore, ModuleIndexEntry, Page, PageReferenceSnapshot,
 };
-use qimu_core::store::Store;
+use qimu_core::store::{
+    FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, Store, TrashRec,
+};
 
 /// Capture the accounting snapshot of a live page row (as returned
 /// by `list_module_pages`) for recording or for building a record
@@ -202,6 +219,101 @@ pub enum RefOpRecord {
     /// operation is a single record, like its page-reference
     /// siblings.
     Entries { sets: Vec<IndexEntrySetChange> },
+    /// A folder creation (line YS): the row as created. Undo
+    /// deletes the folder again, guarded on it still being
+    /// empty; redo re-inserts the row verbatim.
+    FolderCreated { folder: FolderRec },
+    /// A folder rename (line YS): undo writes the old name
+    /// back through the same rename channel (same language
+    /// slot) the forward rename used.
+    FolderRenamed {
+        id: String,
+        old_name: String,
+        new_name: String,
+        lang: Option<String>,
+    },
+    /// A sidebar folder drag (line YS): the scope's full
+    /// position image before the move and after it; each
+    /// direction restores one image guarded on the other.
+    FolderMoved {
+        positions: Vec<FolderPosition>,
+        post: Vec<FolderPosition>,
+    },
+    /// A folder delete, either mode (line YS): the core's
+    /// pre-image snapshot, captured before the delete ran.
+    /// `deleted_by` rides along because the redo re-runs the
+    /// delete and its fresh trash rows carry it.
+    FolderDeleted {
+        snap: FolderDeleteSnapshot,
+        deleted_by: String,
+    },
+    /// A batch of soft deletes into the trash overlay (line
+    /// YS): the rows the deletes wrote. Undo drops exactly
+    /// those rows; redo re-applies the overlay with fresh row
+    /// ids, and its counter-record names the fresh rows.
+    TrashBatch { rows: Vec<TrashRec> },
+    /// A delete batch that also removed server decks locally
+    /// (line YS): `rows` replays like TrashBatch; `org_ids`
+    /// names the decks whose local shadow the delete set —
+    /// the App lifts (undo) / re-sets (redo) the shadows
+    /// around the store replay, because the shadow set is
+    /// client state, not store state. `rows` may be empty (a
+    /// pure-removal batch).
+    RemovedDecks {
+        rows: Vec<TrashRec>,
+        org_ids: Vec<String>,
+    },
+    /// A manual page merge (line YS): undo runs the core's
+    /// conflict-aware unmerge for the recorded merge; redo
+    /// re-merges the same pair and its counter-record names
+    /// the NEW merge the redo wrote.
+    PageMerged {
+        merge_id: String,
+        winner_id: String,
+        loser_id: String,
+        author: String,
+        moved_refs: usize,
+    },
+    /// Canonical versions deleted into the canonical bin
+    /// (line YS, the bottom bar's version targets): undo
+    /// restores each version from the bin; redo deletes the
+    /// same set again.
+    VersionsTrashed { version_ids: Vec<String> },
+    /// Whole modules deleted into the canonical bin (line
+    /// YS, line XT-6's module delete — one confirm can carry
+    /// several modules, and the batch is one record): undo
+    /// restores each module with its bin batch; redo deletes
+    /// the same set again.
+    ModuleTrashed { module_ids: Vec<String> },
+    /// A showroom wall seat reorder (line YS, EXTERNAL): the
+    /// merged wall's (`all_wall` = the #10 merged wall) or
+    /// the restored 全部 wall's seat list before and after.
+    /// The lists are client-settings state, so the App applies
+    /// this record itself.
+    ShowroomSeats {
+        all_wall: bool,
+        before: Vec<String>,
+        after: Vec<String>,
+    },
+    /// A showroom folder filing (line YS, EXTERNAL): every
+    /// moved item's (id, previous folder, new folder) in drop
+    /// order, on the channel the filing used. Applied by the
+    /// App through the same setters as the forward drop.
+    ShowroomFiled {
+        channel: FiledChannel,
+        entries: Vec<(String, String, String)>,
+    },
+}
+
+/// The channel a showroom filing record belongs to (line YS):
+/// the plaza assignment (server column first, local map as
+/// fallback), the library assignment map for local decks, or
+/// the inbox assignment map for shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FiledChannel {
+    Plaza,
+    Library,
+    Inbox,
 }
 
 impl RefOpRecord {
@@ -213,7 +325,48 @@ impl RefOpRecord {
             RefOpRecord::Delete { removed } => format!("删除 {} 页", removed.len()),
             RefOpRecord::Reorder { .. } => "调整页面顺序".to_string(),
             RefOpRecord::Entries { sets } => entries_summary(sets),
+            RefOpRecord::FolderCreated { folder } => {
+                format!("新建文件夹「{}」", folder.name)
+            }
+            RefOpRecord::FolderRenamed { .. } => "重命名文件夹".to_string(),
+            RefOpRecord::FolderMoved { .. } => "移动文件夹".to_string(),
+            RefOpRecord::FolderDeleted { snap, .. } => {
+                format!("删除文件夹「{}」", snap.root.name)
+            }
+            RefOpRecord::TrashBatch { rows } => format!("删除 {} 项", rows.len()),
+            RefOpRecord::RemovedDecks { rows, org_ids } => {
+                format!("删除 {} 项", rows.len() + org_ids.len())
+            }
+            RefOpRecord::PageMerged { .. } => "合并页面".to_string(),
+            RefOpRecord::VersionsTrashed { version_ids } => {
+                format!("删除 {} 个版本", version_ids.len())
+            }
+            RefOpRecord::ModuleTrashed { module_ids } => {
+                if module_ids.len() == 1 {
+                    "删除模块".to_string()
+                } else {
+                    format!("删除 {} 个模块", module_ids.len())
+                }
+            }
+            RefOpRecord::ShowroomSeats { .. } => "调整演示顺序".to_string(),
+            RefOpRecord::ShowroomFiled { entries, .. } => {
+                format!("移动 {} 份演示", entries.len())
+            }
         }
+    }
+
+    /// Whether this record's effect lives OUTSIDE the core
+    /// store (line YS's showroom classes: seat lists and
+    /// filing maps are client-settings state). External
+    /// records are applied by the App itself; the store replay
+    /// refuses them, and `PageRefHistory::commit_external`
+    /// moves them between the stacks once the App's effect has
+    /// landed.
+    pub fn is_external(&self) -> bool {
+        matches!(
+            self,
+            RefOpRecord::ShowroomSeats { .. } | RefOpRecord::ShowroomFiled { .. }
+        )
     }
 }
 
@@ -285,9 +438,9 @@ impl PageRefHistory {
         let Some(op) = self.undo_stack.last().cloned() else {
             return Ok(false);
         };
-        apply_inverse(store, &op)?;
+        let counter = apply_inverse(store, &op)?;
         self.undo_stack.pop();
-        self.redo_stack.push(op);
+        self.redo_stack.push(counter.unwrap_or(op));
         Ok(true)
     }
 
@@ -297,10 +450,46 @@ impl PageRefHistory {
         let Some(op) = self.redo_stack.last().cloned() else {
             return Ok(false);
         };
-        apply_forward(store, &op)?;
+        let counter = apply_forward(store, &op)?;
         self.redo_stack.pop();
-        self.undo_stack.push(op);
+        self.undo_stack.push(counter.unwrap_or(op));
         Ok(true)
+    }
+
+    /// The record the next undo would revert (line YS): the
+    /// App peeks before applying so it can route external
+    /// records to its own effect code and ride the org-shadow
+    /// appendage of a RemovedDecks record around the store
+    /// replay.
+    pub fn peek_undo_record(&self) -> Option<RefOpRecord> {
+        self.undo_stack.last().cloned()
+    }
+
+    /// The record the next redo would re-apply (line YS).
+    pub fn peek_redo_record(&self) -> Option<RefOpRecord> {
+        self.redo_stack.last().cloned()
+    }
+
+    /// Move an EXTERNAL record between the stacks after the
+    /// App applied its effect itself (line YS). Returns the
+    /// record's summary, or None when the stack was empty or
+    /// its top is not external (a programming error the caller
+    /// surfaces as a failed undo rather than corrupting the
+    /// stacks).
+    pub fn commit_external(&mut self, undo: bool) -> Option<String> {
+        let (from, to) = if undo {
+            (&mut self.undo_stack, &mut self.redo_stack)
+        } else {
+            (&mut self.redo_stack, &mut self.undo_stack)
+        };
+        let op = from.last().cloned()?;
+        if !op.is_external() {
+            return None;
+        }
+        let summary = op.summary();
+        from.pop();
+        to.push(op);
+        Some(summary)
     }
 }
 
@@ -368,33 +557,154 @@ fn apply_entry_sets(
     Ok(())
 }
 
-fn apply_inverse(store: &mut Store, op: &RefOpRecord) -> Result<(), String> {
+/// Replay one record backwards. Returns the counter-record
+/// the redo stack should carry when it differs from the
+/// record itself (a replay that mints fresh state — a trash
+/// redo's new overlay rows, a page re-merge's new merge
+/// record, a folder re-delete's fresh snapshot); None means
+/// the same record redoes the operation.
+fn apply_inverse(store: &mut Store, op: &RefOpRecord) -> Result<Option<RefOpRecord>, String> {
     match op {
-        RefOpRecord::Copy { created } => delete_refs(store, created),
+        RefOpRecord::Copy { created } => delete_refs(store, created).map(|_| None),
         RefOpRecord::Move { removed, created } => {
             delete_refs(store, created)?;
-            store.restore_module_page_references(removed)
+            store.restore_module_page_references(removed).map(|_| None)
         }
-        RefOpRecord::Delete { removed } => store.restore_module_page_references(removed),
-        RefOpRecord::Reorder { version_id, language, before, .. } => {
-            store.reorder_module_pages(version_id, language, before)
+        RefOpRecord::Delete { removed } => {
+            store.restore_module_page_references(removed).map(|_| None)
         }
-        RefOpRecord::Entries { sets } => apply_entry_sets(store, op, sets, true),
+        RefOpRecord::Reorder { version_id, language, before, .. } => store
+            .reorder_module_pages(version_id, language, before)
+            .map(|_| None),
+        RefOpRecord::Entries { sets } => apply_entry_sets(store, op, sets, true).map(|_| None),
+        // ---- line YS: the non-page-reference classes ----
+        RefOpRecord::FolderCreated { folder } => {
+            // Un-creating a folder that has since gained
+            // content would have to move that content
+            // somewhere — a different operation than this
+            // undo, so it refuses (the retired system's own
+            // guard, kept).
+            if store.folder_has_contents(&folder.id)? {
+                return Err("文件夹已有内容，无法撤销新建".to_string());
+            }
+            store
+                .delete_folder(&folder.id, FolderDeleteMode::Lift, "")
+                .map(|_| None)
+        }
+        RefOpRecord::FolderRenamed { id, old_name, lang, .. } => store
+            .rename_folder(id, old_name, lang.as_deref())
+            .map(|_| None),
+        RefOpRecord::FolderMoved { positions, post } => store
+            .restore_folder_positions_checked(positions, post)
+            .map(|_| None),
+        RefOpRecord::FolderDeleted { snap, .. } => {
+            store.restore_folder_delete(snap).map(|_| None)
+        }
+        RefOpRecord::TrashBatch { rows } => {
+            store.undo_trash_restore(rows).map(|_| None)
+        }
+        RefOpRecord::RemovedDecks { rows, .. } => {
+            // The store half; the App lifts the org shadows
+            // around this replay (see page_ref_history_apply).
+            store.undo_trash_restore(rows).map(|_| None)
+        }
+        RefOpRecord::PageMerged { merge_id, moved_refs, .. } => {
+            let outcome = store.unmerge_module_pages(merge_id)?;
+            // The unmerge is conflict-aware by design (V2
+            // §2.5): references later operations repointed
+            // stay where they are. A merge whose references
+            // ALL moved on has nothing left to undo — that
+            // one refuses instead of reporting a hollow
+            // success.
+            if *moved_refs > 0 && outcome.restored_reference_ids.is_empty() {
+                return Err("合并的页面引用已被后续操作改动，无法撤销合并".to_string());
+            }
+            Ok(None)
+        }
+        RefOpRecord::VersionsTrashed { version_ids } => {
+            for version_id in version_ids {
+                store.restore_module_version(version_id)?;
+            }
+            Ok(None)
+        }
+        RefOpRecord::ModuleTrashed { module_ids } => {
+            for module_id in module_ids {
+                store.restore_module_record(module_id)?;
+            }
+            Ok(None)
+        }
+        RefOpRecord::ShowroomSeats { .. } | RefOpRecord::ShowroomFiled { .. } => {
+            Err("演示墙的历史记录需要在界面层应用".to_string())
+        }
     }
 }
 
-fn apply_forward(store: &mut Store, op: &RefOpRecord) -> Result<(), String> {
+/// Replay one record forwards; the counter-record contract is
+/// [`apply_inverse`]'s.
+fn apply_forward(store: &mut Store, op: &RefOpRecord) -> Result<Option<RefOpRecord>, String> {
     match op {
-        RefOpRecord::Copy { created } => store.restore_module_page_references(created),
+        RefOpRecord::Copy { created } => {
+            store.restore_module_page_references(created).map(|_| None)
+        }
         RefOpRecord::Move { removed, created } => {
             delete_refs(store, removed)?;
-            store.restore_module_page_references(created)
+            store.restore_module_page_references(created).map(|_| None)
         }
-        RefOpRecord::Delete { removed } => delete_refs(store, removed),
-        RefOpRecord::Reorder { version_id, language, after, .. } => {
-            store.reorder_module_pages(version_id, language, after)
+        RefOpRecord::Delete { removed } => delete_refs(store, removed).map(|_| None),
+        RefOpRecord::Reorder { version_id, language, after, .. } => store
+            .reorder_module_pages(version_id, language, after)
+            .map(|_| None),
+        RefOpRecord::Entries { sets } => apply_entry_sets(store, op, sets, false).map(|_| None),
+        // ---- line YS: the non-page-reference classes ----
+        RefOpRecord::FolderCreated { folder } => {
+            store.restore_folder_row(folder).map(|_| None)
         }
-        RefOpRecord::Entries { sets } => apply_entry_sets(store, op, sets, false),
+        RefOpRecord::FolderRenamed { id, new_name, lang, .. } => store
+            .rename_folder(id, new_name, lang.as_deref())
+            .map(|_| None),
+        RefOpRecord::FolderMoved { positions, post } => store
+            .restore_folder_positions_checked(post, positions)
+            .map(|_| None),
+        RefOpRecord::FolderDeleted { snap, deleted_by } => {
+            let fresh = store.redo_folder_delete(snap, deleted_by)?;
+            Ok(Some(RefOpRecord::FolderDeleted {
+                snap: fresh,
+                deleted_by: deleted_by.clone(),
+            }))
+        }
+        RefOpRecord::TrashBatch { rows } => {
+            let fresh = store.redo_trash_apply(rows)?;
+            Ok(Some(RefOpRecord::TrashBatch { rows: fresh }))
+        }
+        RefOpRecord::RemovedDecks { rows, org_ids } => {
+            let fresh = store.redo_trash_apply(rows)?;
+            Ok(Some(RefOpRecord::RemovedDecks {
+                rows: fresh,
+                org_ids: org_ids.clone(),
+            }))
+        }
+        RefOpRecord::PageMerged { winner_id, loser_id, author, .. } => {
+            let outcome = store.merge_module_pages(winner_id, loser_id, author)?;
+            Ok(Some(RefOpRecord::PageMerged {
+                merge_id: outcome.record.id.clone(),
+                winner_id: winner_id.clone(),
+                loser_id: loser_id.clone(),
+                author: author.clone(),
+                moved_refs: outcome.record.reference_ids.len(),
+            }))
+        }
+        RefOpRecord::VersionsTrashed { version_ids } => {
+            store.delete_module_versions(version_ids).map(|_| None)
+        }
+        RefOpRecord::ModuleTrashed { module_ids } => {
+            for module_id in module_ids {
+                store.delete_module_record(module_id)?;
+            }
+            Ok(None)
+        }
+        RefOpRecord::ShowroomSeats { .. } | RefOpRecord::ShowroomFiled { .. } => {
+            Err("演示墙的历史记录需要在界面层应用".to_string())
+        }
     }
 }
 
@@ -878,5 +1188,291 @@ mod tests {
         let now = head_entries(&store, &index_id);
         assert_eq!(now, meanwhile);
         assert_eq!(entry_id_of(&now[0]), meanwhile_id);
+    }
+
+    // --------------------------------------------------------
+    // Non-page-reference records (line YS)
+    // --------------------------------------------------------
+
+    #[test]
+    fn folder_created_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let folder = store.create_folder("新夹", None, "content", None).unwrap();
+        history.record(RefOpRecord::FolderCreated { folder: folder.clone() });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert!(store.snapshot_folder_row(&folder.id).unwrap().is_none());
+        assert!(history.redo(&mut store).unwrap());
+        let back = store.snapshot_folder_row(&folder.id).unwrap().unwrap();
+        assert_eq!(back, folder);
+    }
+
+    #[test]
+    fn folder_created_undo_refuses_a_folder_that_gained_contents() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let folder = store.create_folder("新夹", None, "content", None).unwrap();
+        history.record(RefOpRecord::FolderCreated { folder: folder.clone() });
+        // Content arrives after the creation: un-creating now
+        // would have to re-home it, so the undo refuses and
+        // the record stays.
+        store
+            .create_folder("子夹", Some(&folder.id), "content", None)
+            .unwrap();
+        assert!(history.undo(&mut store).is_err());
+        assert!(history.can_undo());
+        assert!(store.snapshot_folder_row(&folder.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn folder_renamed_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let folder = store.create_folder("旧名", None, "content", None).unwrap();
+        store.rename_folder(&folder.id, "新名", None).unwrap();
+        history.record(RefOpRecord::FolderRenamed {
+            id: folder.id.clone(),
+            old_name: "旧名".to_string(),
+            new_name: "新名".to_string(),
+            lang: None,
+        });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert_eq!(
+            store.snapshot_folder_row(&folder.id).unwrap().unwrap().name,
+            "旧名"
+        );
+        assert!(history.redo(&mut store).unwrap());
+        assert_eq!(
+            store.snapshot_folder_row(&folder.id).unwrap().unwrap().name,
+            "新名"
+        );
+    }
+
+    #[test]
+    fn folder_moved_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let a = store.create_folder("A", None, "content", None).unwrap();
+        let _b = store.create_folder("B", None, "content", None).unwrap();
+        let c = store.create_folder("C", None, "content", None).unwrap();
+        let before = store.snapshot_folder_positions("content").unwrap();
+        store.move_folder(&c.id, Some(&a.id), None).unwrap();
+        let after = store.snapshot_folder_positions("content").unwrap();
+        history.record(RefOpRecord::FolderMoved {
+            positions: before.clone(),
+            post: after.clone(),
+        });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert_eq!(store.snapshot_folder_positions("content").unwrap(), before);
+        assert!(history.redo(&mut store).unwrap());
+        assert_eq!(store.snapshot_folder_positions("content").unwrap(), after);
+    }
+
+    #[test]
+    fn folder_deleted_lift_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let parent = store.create_folder("P", None, "content", None).unwrap();
+        let mid = store
+            .create_folder("M", Some(&parent.id), "content", None)
+            .unwrap();
+        let child = store
+            .create_folder("K", Some(&mid.id), "content", None)
+            .unwrap();
+        let snap = store
+            .snapshot_folder_delete(&mid.id, FolderDeleteMode::Lift)
+            .unwrap();
+        store
+            .delete_folder(&mid.id, FolderDeleteMode::Lift, "tester")
+            .unwrap();
+        history.record(RefOpRecord::FolderDeleted {
+            snap,
+            deleted_by: "tester".to_string(),
+        });
+
+        assert!(history.undo(&mut store).unwrap());
+        let child_back = store.snapshot_folder_row(&child.id).unwrap().unwrap();
+        assert_eq!(child_back.parent_id.as_deref(), Some(mid.id.as_str()));
+        // Redo re-runs the delete (its counter-record carries
+        // the fresh snapshot), and that redo undoes too.
+        assert!(history.redo(&mut store).unwrap());
+        assert!(store.snapshot_folder_row(&mid.id).unwrap().is_none());
+        assert!(history.undo(&mut store).unwrap());
+        assert!(store.snapshot_folder_row(&mid.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn trash_batch_undo_redo_undo_uses_the_fresh_rows() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let unit = store
+            .create_unit("U", None, "g1", "tester", "zh", "")
+            .unwrap();
+        let row = store
+            .trash_add("unit", &unit.id, "U", "页面", "tester")
+            .unwrap();
+        history.record(RefOpRecord::TrashBatch { rows: vec![row] });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert!(store.trash_list().unwrap().is_empty());
+        assert!(history.redo(&mut store).unwrap());
+        let fresh = store.trash_list().unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].object_id, unit.id);
+        // The second undo names the redo's fresh row (the
+        // counter-record), not the original one.
+        assert!(history.undo(&mut store).unwrap());
+        assert!(store.trash_list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn page_merged_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let module_a = store.create_module_record("MA", "").unwrap();
+        let va = store
+            .create_module_version(&module_a.id, VersionKind::Draft, None)
+            .unwrap();
+        let winner = store
+            .append_module_page(&va.id, "zh", "hash-w", "W", "")
+            .unwrap();
+        let module_b = store.create_module_record("MB", "").unwrap();
+        let vb = store
+            .create_module_version(&module_b.id, VersionKind::Draft, None)
+            .unwrap();
+        let loser = store
+            .append_module_page(&vb.id, "zh", "hash-l", "L", "")
+            .unwrap();
+
+        let outcome = store
+            .merge_module_pages(&winner.id, &loser.id, "tester")
+            .unwrap();
+        let moved = outcome.record.reference_ids.len();
+        assert_eq!(moved, 1);
+        assert_eq!(ref_ids(&store, &vb.id), vec![loser.reference_id.clone()]);
+        assert_eq!(
+            store.list_module_pages(&vb.id, "zh").unwrap()[0].id,
+            winner.id
+        );
+        history.record(RefOpRecord::PageMerged {
+            merge_id: outcome.record.id.clone(),
+            winner_id: winner.id.clone(),
+            loser_id: loser.id.clone(),
+            author: "tester".to_string(),
+            moved_refs: moved,
+        });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert_eq!(
+            store.list_module_pages(&vb.id, "zh").unwrap()[0].id,
+            loser.id
+        );
+        // Redo re-merges under a NEW merge record; undoing the
+        // redo works through the counter-record's merge id.
+        assert!(history.redo(&mut store).unwrap());
+        assert_eq!(
+            store.list_module_pages(&vb.id, "zh").unwrap()[0].id,
+            winner.id
+        );
+        assert!(history.undo(&mut store).unwrap());
+        assert_eq!(
+            store.list_module_pages(&vb.id, "zh").unwrap()[0].id,
+            loser.id
+        );
+    }
+
+    #[test]
+    fn versions_trashed_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let module = store.create_module_record("M", "").unwrap();
+        let d1 = store
+            .create_module_version(&module.id, VersionKind::Draft, None)
+            .unwrap();
+        store.append_module_page(&d1.id, "zh", "hash-1", "P1", "").unwrap();
+        let v1 = store
+            .formalize_module_version(&d1.id, qimu_core::semver::Increment::Patch)
+            .unwrap();
+        let d2 = store
+            .create_module_version(&module.id, VersionKind::Draft, None)
+            .unwrap();
+        store.append_module_page(&d2.id, "zh", "hash-2", "P2", "").unwrap();
+        let v2 = store
+            .formalize_module_version(&d2.id, qimu_core::semver::Increment::Patch)
+            .unwrap();
+
+        store.delete_module_versions(&[v1.id.clone()]).unwrap();
+        assert_eq!(store.list_trashed_module_versions(&module.id).unwrap().len(), 1);
+        history.record(RefOpRecord::VersionsTrashed {
+            version_ids: vec![v1.id.clone()],
+        });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert!(store.list_trashed_module_versions(&module.id).unwrap().is_empty());
+        assert!(history.redo(&mut store).unwrap());
+        let trashed = store.list_trashed_module_versions(&module.id).unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].id, v1.id);
+        let _ = v2;
+    }
+
+    #[test]
+    fn module_trashed_undo_redo_round_trip() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let module = store.create_module_record("M", "").unwrap();
+        let d1 = store
+            .create_module_version(&module.id, VersionKind::Draft, None)
+            .unwrap();
+        store.append_module_page(&d1.id, "zh", "hash-1", "P1", "").unwrap();
+        store
+            .formalize_module_version(&d1.id, qimu_core::semver::Increment::Patch)
+            .unwrap();
+
+        store.delete_module_record(&module.id).unwrap();
+        assert_eq!(store.list_trashed_module_records().unwrap().len(), 1);
+        history.record(RefOpRecord::ModuleTrashed {
+            module_ids: vec![module.id.clone()],
+        });
+
+        assert!(history.undo(&mut store).unwrap());
+        assert!(store.list_trashed_module_records().unwrap().is_empty());
+        assert!(store.get_module_record(&module.id).unwrap().is_some());
+        assert!(history.redo(&mut store).unwrap());
+        assert_eq!(store.list_trashed_module_records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn external_records_move_only_through_commit_external() {
+        let (mut store, _root) = test_store();
+        let mut history = PageRefHistory::new();
+        let record = RefOpRecord::ShowroomSeats {
+            all_wall: true,
+            before: vec!["a".to_string(), "b".to_string()],
+            after: vec!["b".to_string(), "a".to_string()],
+        };
+        assert!(record.is_external());
+        history.record(record);
+        // The store replay refuses an external record and the
+        // stacks stay put.
+        assert!(history.undo(&mut store).is_err());
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+        // The App-side commit moves it after applying its own
+        // effect.
+        assert_eq!(
+            history.commit_external(true),
+            Some("调整演示顺序".to_string())
+        );
+        assert!(!history.can_undo());
+        assert!(history.can_redo());
+        assert_eq!(
+            history.commit_external(false),
+            Some("调整演示顺序".to_string())
+        );
+        assert!(history.can_undo());
     }
 }

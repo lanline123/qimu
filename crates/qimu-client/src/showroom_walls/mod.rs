@@ -1343,6 +1343,24 @@ impl App {
                 self.set_plaza_item_folder(id, &folder_id);
             }
         }
+        // Line YS: the filing joins the application history
+        // as an external record (the assignments are
+        // client-settings / server-column state, applied by
+        // the App on undo/redo).
+        crate::page_history::PAGE_REF_HISTORY
+            .lock()
+            .unwrap()
+            .record(crate::page_history::RefOpRecord::ShowroomFiled {
+                channel: if library {
+                    crate::page_history::FiledChannel::Library
+                } else {
+                    crate::page_history::FiledChannel::Plaza
+                },
+                entries: entries
+                    .iter()
+                    .map(|(id, cur)| (id.clone(), cur.clone(), folder_id.clone()))
+                    .collect(),
+            });
         let moved = entries.len();
         let name = s(&folder, "name");
         self.changed(if library {
@@ -1433,6 +1451,17 @@ impl App {
             return;
         }
         let moved = ids.len();
+        // Line YS: the reorder joins the application history
+        // as an external record (the seat list is
+        // client-settings state).
+        crate::page_history::PAGE_REF_HISTORY
+            .lock()
+            .unwrap()
+            .record(crate::page_history::RefOpRecord::ShowroomSeats {
+                all_wall: true,
+                before: order,
+                after: next.clone(),
+            });
         self.set_all_wall_seats(next);
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
@@ -1503,8 +1532,72 @@ impl App {
             return;
         }
         let moved = ids.len();
+        // Line YS: the reorder joins the application history
+        // as an external record, as in deck_order_move — on
+        // this wall's OWN seat list, never the merged wall's.
+        crate::page_history::PAGE_REF_HISTORY
+            .lock()
+            .unwrap()
+            .record(crate::page_history::RefOpRecord::ShowroomSeats {
+                all_wall: false,
+                before: order,
+                after: next.clone(),
+            });
         self.set_uni_seats(next);
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
+    }
+
+    /// Apply an EXTERNAL history record's effect (line YS):
+    /// showroom seat lists and filing maps are
+    /// client-settings / server-column state, so the store
+    /// replay cannot carry them — the App applies them here,
+    /// through the very setters the forward operations used,
+    /// and `page_ref_history_apply` commits the stack move
+    /// only after this returns Ok. The plaza arm rides the
+    /// same org-write lane the forward filing used, so an
+    /// undo of a plaza filing lands exactly where the filing
+    /// itself landed.
+    pub(crate) fn apply_external_history(
+        &mut self,
+        record: &crate::page_history::RefOpRecord,
+        undo: bool,
+    ) -> Result<(), String> {
+        use crate::page_history::{FiledChannel, RefOpRecord};
+        match record {
+            RefOpRecord::ShowroomSeats {
+                all_wall,
+                before,
+                after,
+            } => {
+                let seats = if undo { before } else { after }.clone();
+                if *all_wall {
+                    self.set_all_wall_seats(seats);
+                } else {
+                    self.set_uni_seats(seats);
+                }
+                self.changed(Change::ShowroomLive);
+                Ok(())
+            }
+            RefOpRecord::ShowroomFiled { channel, entries } => {
+                for (id, before, after) in entries {
+                    let target = if undo { before } else { after };
+                    match channel {
+                        FiledChannel::Plaza => {
+                            self.set_plaza_item_folder(id, target)
+                        }
+                        FiledChannel::Library => {
+                            self.set_library_item_folder(id, target)
+                        }
+                        FiledChannel::Inbox => {
+                            self.set_inbox_item_folder(id, target)
+                        }
+                    }
+                }
+                self.changed(Change::ShowroomLive);
+                Ok(())
+            }
+            _ => Err("不是界面层历史记录".to_string()),
+        }
     }
 
     /// The #10 order drag's per-frame housekeeping (user
@@ -1977,6 +2070,18 @@ impl App {
         for (id, _) in &entries {
             self.set_inbox_item_folder(id, &folder_id);
         }
+        // Line YS: the filing joins the application history
+        // as an external record, as in deck_folder_drop.
+        crate::page_history::PAGE_REF_HISTORY
+            .lock()
+            .unwrap()
+            .record(crate::page_history::RefOpRecord::ShowroomFiled {
+                channel: crate::page_history::FiledChannel::Inbox,
+                entries: entries
+                    .iter()
+                    .map(|(id, cur)| (id.clone(), cur.clone(), folder_id.clone()))
+                    .collect(),
+            });
         let moved = entries.len();
         let name = s(&folder, "name");
         self.changed(Change::Inbox);

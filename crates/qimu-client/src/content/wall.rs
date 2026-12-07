@@ -191,6 +191,7 @@ impl App {
             ConfirmOutcome::Confirmed => {
                 self.content.module_delete_confirm = None;
                 let mut ok = 0usize;
+                let mut ok_ids: Vec<String> = Vec::new();
                 let mut failures: Vec<String> = Vec::new();
                 for (id, name, _) in &pending {
                     match self.call_work(
@@ -200,6 +201,7 @@ impl App {
                     ) {
                         Ok(_) => {
                             ok += 1;
+                            ok_ids.push(id.clone());
                             self.content.module_multi.retain(|m| m != id);
                             if self.content.module_selected_id.as_deref()
                                 == Some(id.as_str())
@@ -213,6 +215,14 @@ impl App {
                     }
                 }
                 if ok > 0 {
+                    // Line YS: the batch joins the application
+                    // history as one record — its undo restores
+                    // every module the confirm binned.
+                    self.hist_record_local(
+                        crate::page_history::RefOpRecord::ModuleTrashed {
+                            module_ids: ok_ids,
+                        },
+                    );
                     self.trash.loaded = false;
                     self.changed(Change::Units);
                     self.changed(Change::Trash);

@@ -564,6 +564,17 @@ impl App {
             }
         }
         if !version_succeeded.is_empty() {
+            // Line YS: the batch joins the application
+            // history as one record — its undo restores every
+            // version the batch binned.
+            self.hist_record_local(
+                crate::page_history::RefOpRecord::VersionsTrashed {
+                    version_ids: version_succeeded
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect(),
+                },
+            );
             if let ContentFrame::Unit(st) = self.content.stack.top() {
                 let uid = st.unit_id.clone();
                 let hit = st.canonical.as_ref().is_some_and(|cu| {

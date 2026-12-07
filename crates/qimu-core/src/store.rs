@@ -130,7 +130,7 @@ pub struct DeptRec {
     pub parent_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderRec {
     pub id: String,
     pub name: String,
@@ -1080,7 +1080,7 @@ pub struct PageBindingRec {
 /// filter vocabulary: index | unit | showroom. `origin` is the
 /// human-readable place the object lived (folder / source view),
 /// shown in the trash as 「原位置」.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashRec {
     pub id: String,
     pub kind: String,
@@ -1400,7 +1400,7 @@ pub struct SplitOutRecord {
 /// `sort` seat within its sidebar scope. `move_folder`
 /// renumbers only its own scope, so a scope-wide snapshot of
 /// these triples is the exact inverse image of a folder move.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderPosition {
     pub id: String,
     pub parent_id: Option<String>,
@@ -1413,7 +1413,7 @@ pub struct FolderPosition {
 /// row before the delete — those rows are the object's own
 /// earlier delete, not this one's, and the undo must leave
 /// them in place.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderTrashContent {
     pub kind: String,
     pub object_id: String,
@@ -1429,7 +1429,7 @@ pub struct FolderTrashContent {
 /// folder rows plus the contents the delete trashes (the
 /// contents themselves keep their rows — only the folder rows
 /// and the new trash overlay rows change).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderDeleteSnapshot {
     pub trash_mode: bool,
     pub root: FolderRec,
@@ -1438,6 +1438,21 @@ pub struct FolderDeleteSnapshot {
     pub lifted_units: Vec<String>,
     pub lifted_indexes: Vec<String>,
     pub contents: Vec<FolderTrashContent>,
+    /// Products homed in the deleted folder itself, which
+    /// Lift mode re-homes to the folder's parent alongside
+    /// the units and indexes (line YS: the snapshot mirrors
+    /// the CURRENT `delete_folder`, whose lift arm moves
+    /// products too — the retired undo snapshot predated
+    /// that arm). Always empty in Trash mode.
+    #[serde(default)]
+    pub lifted_products: Vec<String>,
+    /// Products homed anywhere in the subtree, which Trash
+    /// mode unfiles (folder_id NULL — products are never
+    /// trashed with a folder) instead of trashing: (product
+    /// id, its home folder inside the subtree). The restore
+    /// files them back. Always empty in Lift mode.
+    #[serde(default)]
+    pub unfiled_products: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

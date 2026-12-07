@@ -2335,11 +2335,39 @@ impl eframe::App for App {
         // dialog closed the moment the user picked a mode — see
         // folder_delete_window). Applies exactly what the old
         // synchronous path applied on completion.
-        while let Ok((gen, id, mode, res)) = self.folder_del_rx.try_recv() {
+        while let Ok((gen, id, mode, res, snap_json)) = self.folder_del_rx.try_recv() {
             if gen == self.folder_del_gen {
                 self.folder_deleting = None;
                 match res {
                     Ok(_) => {
+                        // Line YS: record the folder delete
+                        // into the application history with the
+                        // pre-image the worker captured before
+                        // the delete ran. The redo re-runs the
+                        // delete under the local owner's name —
+                        // the same deleted_by the forward delete
+                        // recorded on its trash rows.
+                        if let Some(snap_json) = &snap_json {
+                            if let Ok(snap) = serde_json::from_str::<
+                                qimu_core::store::FolderDeleteSnapshot,
+                            >(snap_json)
+                            {
+                                let deleted_by = self
+                                    .local
+                                    .as_ref()
+                                    .map(|l| l.owner.display_name.clone())
+                                    .unwrap_or_default();
+                                crate::page_history::PAGE_REF_HISTORY
+                                    .lock()
+                                    .unwrap()
+                                    .record(
+                                        crate::page_history::RefOpRecord::FolderDeleted {
+                                            snap,
+                                            deleted_by,
+                                        },
+                                    );
+                            }
+                        }
                         self.msg = if mode == "trash" {
                             "已删除文件夹，内容已移到回收站".into()
                         } else {
