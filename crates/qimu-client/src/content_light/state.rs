@@ -432,6 +432,17 @@ impl App {
         if s(version_row, "id") != version_id {
             return false;
         }
+        // A trashed version never opens in the light (line
+        // XT-7, gap G12): the bin's previews are read-only
+        // by construction, and this constructor is the one
+        // door every #105 / #106 landing over a canonical
+        // version passes through — a version in the bin
+        // keeps its data readable through the version
+        // channels, but no light (and so no editor) stands
+        // over it.
+        if version_row.get("trashed_ms").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
         let module_id = s(version_row, "module_id");
         let module_name = s(&detail["module"], "name");
         let number = version_row

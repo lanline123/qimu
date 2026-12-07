@@ -429,6 +429,7 @@ impl App {
                     id.path.push(view.to_string());
                 }
                 Overlay::DeckInfo(_) => id.dialog("425", "演示稿信息"),
+                Overlay::ModuleInfo(_) => id.dialog("426", "模块信息"),
                 Overlay::Confirm(st) => id.dialog("427", &st.title),
             }
         } else if self.pull_dialog.is_some() {

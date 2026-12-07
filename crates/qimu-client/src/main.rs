@@ -392,6 +392,7 @@ enum Overlay {
     Light(LightState),
     Confirm(ConfirmState),
     DeckInfo(DeckInfoState),
+    ModuleInfo(ModuleInfoState),
 }
 
 struct ConfirmState {
@@ -2857,6 +2858,9 @@ impl App {
                 Some(Overlay::DeckInfo(_)) => {
                     self.overlays.pop();
                 }
+                Some(Overlay::ModuleInfo(_)) => {
+                    self.overlays.pop();
+                }
                 None => {}
             }
         }
@@ -2919,6 +2923,7 @@ impl App {
         match ov {
             Overlay::Confirm(c) => self.confirm_ui(ui, c),
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
+            Overlay::ModuleInfo(st) => self.module_info_ui(ui, st),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
             // The content/unit condition is the original
             // gate, verbatim. (A matching index/detail arm

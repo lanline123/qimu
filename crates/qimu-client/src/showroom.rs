@@ -12,9 +12,32 @@ pub(super) struct DeckInfoState {
     pub(super) title: String,
     pub(super) pages: String,
     pub(super) source_index: String,
+    /// The canonical arm's rows (line XT-7, gap G11): the
+    /// entry composition and landed languages of the item's
+    /// presentation object, present only when the item
+    /// resolved through the canonical channel (line VP).
+    pub(super) entries: Option<String>,
+    pub(super) languages: Option<String>,
     pub(super) version: String,
     pub(super) submitter: String,
     pub(super) scope: String,
+}
+
+/// sdInfo's module sibling (line XT-7, gap G11): a read-only
+/// metadata snapshot of one canonical module, computed at
+/// click time from the module's canonical snapshot and
+/// rendered as an overlay in the deck panel's form. The
+/// bottom bar's info seat on the #30 wall and the #31 frame
+/// had no target at all — a module is a local object, so its
+/// facts come from the library's own canonical reads, and a
+/// field the snapshot does not carry arrives as "—".
+pub(super) struct ModuleInfoState {
+    pub(super) name: String,
+    pub(super) folder: String,
+    pub(super) versions: String,
+    pub(super) latest: String,
+    pub(super) languages: String,
+    pub(super) pages: String,
 }
 
 /// Showroom page state (drill retrofit): zone + folder filter
@@ -4497,17 +4520,24 @@ impl App {
                         .color(palette_color(TEXT_MAIN)),
                 );
                 ui.add_space(8.0);
+                let mut rows: Vec<(&str, &String)> = vec![
+                    ("页数", &st.pages),
+                    ("来源索引", &st.source_index),
+                ];
+                if let Some(entries) = &st.entries {
+                    rows.push(("条目", entries));
+                }
+                if let Some(languages) = &st.languages {
+                    rows.push(("语言", languages));
+                }
+                rows.push(("发布版本", &st.version));
+                rows.push(("提交人", &st.submitter));
+                rows.push(("可见范围", &st.scope));
                 egui::Grid::new("deck_info_grid")
                     .num_columns(2)
                     .spacing(egui::vec2(14.0, 5.0))
                     .show(ui, |ui| {
-                        for (label, value) in [
-                            ("页数", &st.pages),
-                            ("来源索引", &st.source_index),
-                            ("发布版本", &st.version),
-                            ("提交人", &st.submitter),
-                            ("可见范围", &st.scope),
-                        ] {
+                        for (label, value) in rows {
                             ui.label(
                                 egui::RichText::new(tr(label))
                                     .size(12.5)
@@ -4594,10 +4624,63 @@ impl App {
     pub(super) fn open_deck_info(&mut self, item: &Value, pages: Option<usize>) {
         let version = self.deck_commit_label(item);
         let submitter = s(item, "submitted_by");
+        // The canonical arm (line XT-7, gap G11): a
+        // canon-anchored item's object is its presentation
+        // (line VP) — resolve it through the one channel
+        // read and let the panel carry the object's own
+        // facts: the real page count (the record carries
+        // none, so a wall-picked deck read "—" here), the
+        // entry composition with each entry's resolved
+        // version, and the landed languages by display
+        // name. A failed resolution keeps the record's own
+        // fields — the channel read IS the brief's named
+        // LocalStore seat for items this library holds and
+        // the server's read for organization ones, in one
+        // wire shape, so both postures land here.
+        let canon = self.canon_item_presentation(item);
+        let (pages, source_index, entries, languages) = match &canon {
+            Some(pres) => {
+                let entries = pres
+                    .entries
+                    .iter()
+                    .map(|e| match &e.version_number {
+                        Some(n) => format!("{} v{n}", e.module_name),
+                        None => e.module_name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let languages = pres
+                    .languages()
+                    .iter()
+                    .map(|code| lang_display_name(code))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                (
+                    pres.page_count().to_string(),
+                    if pres.index_name.is_empty() {
+                        self.deck_source_label(item)
+                    } else {
+                        pres.index_name.clone()
+                    },
+                    Some(entries),
+                    Some(languages),
+                )
+            }
+            None => (
+                pages
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                self.deck_source_label(item),
+                None,
+                None,
+            ),
+        };
         self.overlays.push(Overlay::DeckInfo(DeckInfoState {
             title: s(item, "title"),
-            pages: pages.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
-            source_index: self.deck_source_label(item),
+            pages,
+            source_index,
+            entries,
+            languages,
             version,
             submitter: if submitter.is_empty() {
                 "—".into()
@@ -4606,6 +4689,173 @@ impl App {
             },
             scope: scope_label(&s(item, "scope")),
         }));
+    }
+
+    /// The module panel's facts, computed from a canonical
+    /// snapshot (line XT-7, gap G11). The shown version is
+    /// the snapshot's selected one — on #31 the version the
+    /// user is looking at, on the #30 wall the module's
+    /// default — and its per-language page counts are the
+    /// panel's page row, by language display name.
+    pub(super) fn module_info_state(
+        &self,
+        cu: &crate::content_detail::CanonicalUnit,
+    ) -> ModuleInfoState {
+        let folder_id = s(&cu.module, "folder_id");
+        let folder = if folder_id.is_empty() {
+            tr("未分类").to_string()
+        } else {
+            self.folders
+                .iter()
+                .find(|f| s(f, "id") == folder_id)
+                .map(|f| s(f, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| folder_id.chars().take(8).collect())
+        };
+        let formal = cu.versions.iter().filter(|v| v.is_formal()).count();
+        let draft = cu.versions.len() - formal;
+        let mut versions = format!("正式 {formal} · 草稿 {draft}");
+        if !cu.trashed.is_empty() {
+            versions = format!("{} · 回收站 {}", versions, cu.trashed.len());
+        }
+        // The latest formal is the greatest number among the
+        // ACTIVE formals (handover §15.6, per the deletion
+        // rulings: trashed and consumed numbers never count).
+        let latest = cu
+            .versions
+            .iter()
+            .filter(|v| v.is_formal())
+            .filter_map(|v| {
+                v.number
+                    .as_ref()
+                    .and_then(|n| qimu_core::semver::SemVer::parse(n).ok().map(|sv| (sv, n)))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, n)| format!("v{n}"))
+            .unwrap_or_else(|| "—".into());
+        let mut langs: Vec<String> = Vec::new();
+        for v in &cu.versions {
+            for group in &v.languages {
+                if !langs.contains(&group.language) {
+                    langs.push(group.language.clone());
+                }
+            }
+        }
+        let languages = if langs.is_empty() {
+            "—".into()
+        } else {
+            langs
+                .iter()
+                .map(|code| lang_display_name(code))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let pages = match cu.selected() {
+            Some(v) if !v.page_counts.is_empty() => v
+                .page_counts
+                .iter()
+                .map(|(code, n)| format!("{} {} 页", lang_display_name(code), n))
+                .collect::<Vec<_>>()
+                .join(" · "),
+            _ => "—".into(),
+        };
+        ModuleInfoState {
+            name: s(&cu.module, "name"),
+            folder,
+            versions,
+            latest,
+            languages,
+            pages,
+        }
+    }
+
+    /// Open the module info panel (line XT-7, gap G11). On
+    /// the #31 frame the standing snapshot IS the module's
+    /// read — the panel renders from it in place; anywhere
+    /// else the snapshot is loaded for the click, and a
+    /// module that no longer resolves reports instead of
+    /// opening a hollow panel.
+    pub(super) fn open_module_info(&mut self, module_id: &str) {
+        let from_frame = match self.content.stack.top() {
+            ContentFrame::Unit(st) => st
+                .canonical
+                .as_ref()
+                .filter(|cu| s(&cu.module, "id") == module_id)
+                .map(|cu| self.module_info_state(cu)),
+            _ => None,
+        };
+        if let Some(state) = from_frame {
+            self.overlays.push(Overlay::ModuleInfo(state));
+            return;
+        }
+        match self.load_canonical_snapshot(module_id, None) {
+            Ok(cu) => {
+                let state = self.module_info_state(&cu);
+                self.overlays.push(Overlay::ModuleInfo(state));
+            }
+            Err(e) => self.msg = format!("模块信息读取失败：{e}"),
+        }
+    }
+
+    /// The module panel (line XT-7, gap G11): the deck
+    /// panel's form — a read-only overlay in the same
+    /// shape (centered Window; closes via its X, the close
+    /// button, or Esc, like its sibling).
+    pub(super) fn module_info_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: ModuleInfoState,
+    ) -> Option<Overlay> {
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(tr("模块信息"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(340.0);
+                ui.label(
+                    egui::RichText::new(&st.name)
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(8.0);
+                egui::Grid::new("module_info_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(14.0, 5.0))
+                    .show(ui, |ui| {
+                        for (label, value) in [
+                            ("所在文件夹", &st.folder),
+                            ("版本", &st.versions),
+                            ("最新正式版", &st.latest),
+                            ("语言", &st.languages),
+                            ("呈现页数", &st.pages),
+                        ] {
+                            ui.label(
+                                egui::RichText::new(tr(label))
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.label(
+                                egui::RichText::new(value.as_str())
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if btn_default(ui, tr("关闭")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            return None;
+        }
+        Some(Overlay::ModuleInfo(st))
     }
 }
 

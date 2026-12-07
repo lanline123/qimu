@@ -661,6 +661,47 @@ impl App {
             )),
             _ => plaza_item.clone().map(|it| (it, None)),
         };
+        // The module info seat (line XT-7, gap G11): on the
+        // content faces the bar's current object can be a
+        // canonical module — the #31 frame's module, or the
+        // #30 wall's single selected card — and the info
+        // button opens the module panel for it (the deck
+        // panel's sibling in showroom.rs). While the
+        // build-an-index session stands, its top bar rules
+        // the wall, so the wall seat resolves empty then.
+        let module_info_id: Option<String> = if canon_unit_top {
+            match self.content.stack.top() {
+                ContentFrame::Unit(st) => st
+                    .canonical
+                    .as_ref()
+                    .map(|cu| s(&cu.module, "id"))
+                    .filter(|id| !id.is_empty()),
+                _ => None,
+            }
+        } else if wall_here && !session_open && wall_sel.len() == 1 {
+            Some(wall_sel[0].clone())
+        } else {
+            None
+        };
+        // The canonical cache seat (line XT-7, gap G11): a
+        // canon-anchored item this library does not hold is
+        // cached by LANDING it — line VZ's CanonLand
+        // channel, the same flight the #211 detail
+        // toolbar's 落地 button starts (the two seats share
+        // the one operation; no second landing exists). A
+        // held canon item and every legacy deck keep the
+        // standing offline cache in the click branch below.
+        // Organization reachability gates the seat: offline,
+        // the item cannot land, so the button greys rather
+        // than queueing a flight that cannot start.
+        let canon_cache_item: Option<Value> = info_target
+            .as_ref()
+            .map(|(it, _)| it.clone())
+            .filter(|it| {
+                showroom_is_canon(it)
+                    && !self.showroom_is_local(&s(it, "id"))
+                    && self.org_online()
+            });
         // sdShare target (user ruling 2026-11-30): a page
         // with a current whole object shares the whole when
         // nothing is selected and only the selection when
@@ -1057,15 +1098,49 @@ impl App {
         // Notes over the seats' note parts concatenated —
         // so their predicates read the whole seat list,
         // not just the single seat.
+        // The recycle bin's read-only preview seat (line
+        // XT-7, gap G12): exactly one selected trashed
+        // version seats the five views and the export pair
+        // on that version. Its data reads whole through
+        // the canonical version channels — a trashed
+        // version's reads answer like a live one's; only
+        // its writes are gone — and every landing is a
+        // preview: the notes slot is built with an empty
+        // canonical save base, so its rows render read-only
+        // and a note edit saves nothing, and the Canon
+        // light refuses trashed versions outright, so no
+        // editor door opens over bin content. The bin's
+        // share stays dark by standing ruling (a trashed
+        // object is not shared) — untouched here.
+        let trash_seat: Option<(String, String)> =
+            if self.page == Page::Trash && self.trash.selected.len() == 1 {
+                let version_id =
+                    self.trash.selected.iter().next().unwrap().clone();
+                self.trash
+                    .rows
+                    .iter()
+                    .find(|r| r.version_id == version_id)
+                    .map(|r| {
+                        (
+                            version_id.clone(),
+                            format!("{} · {}", r.module_name, r.version_label()),
+                        )
+                    })
+            } else {
+                None
+            };
         let play_seat = page_view_target.is_some()
             || !wall_seats.is_empty()
-            || index_seat_live;
+            || index_seat_live
+            || trash_seat.is_some();
         let thumb_seat = page_view_target.is_some()
             || !wall_seats.is_empty()
-            || index_seat_live;
+            || index_seat_live
+            || trash_seat.is_some();
         let notes_seat = page_view_target.is_some()
             || !wall_seats.is_empty()
-            || index_seat_live;
+            || index_seat_live
+            || trash_seat.is_some();
         // sdPresent — the show slot's entry (view slots
         // phase 3): Play and Presenter share the one show
         // slot, opened via open_show_view on the page-scoped
@@ -1123,6 +1198,12 @@ impl App {
                 // The index face (line WC): the index plays
                 // as the deck its entries resolve to.
                 self.open_canonical_index_show(index_id, DcMode::Play);
+            } else if let Some((version_id, title)) = &trash_seat {
+                // The bin's preview (line XT-7, gap G12):
+                // the show over the trashed version's own
+                // material channel — the version-show
+                // construction the #31 doors use.
+                self.open_canonical_version_show(title, version_id, DcMode::Play);
             } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Play);
             }
@@ -1159,6 +1240,10 @@ impl App {
                 // The index face (line WC): same channel as
                 // Play above, presenter mode.
                 self.open_canonical_index_show(index_id, DcMode::Presenter);
+            } else if let Some((version_id, title)) = &trash_seat {
+                // The bin's preview (line XT-7, gap G12):
+                // same channel as Play above, presenter mode.
+                self.open_canonical_version_show(title, version_id, DcMode::Presenter);
             } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Presenter);
             }
@@ -1222,6 +1307,13 @@ impl App {
                     );
                     self.install_notes_slot(st);
                 }
+            } else if let Some((version_id, title)) = &trash_seat {
+                // The bin's preview (line XT-7, gap G12):
+                // the notes slot over the trashed version's
+                // pages with an empty canonical save base —
+                // read-only rows, nothing to write back.
+                self.close_light();
+                self.open_trash_notes(version_id, title);
             } else if unit_frame_top {
                 // A content block's notes view is native to
                 // the #101 detail body (the hosted show
@@ -1312,6 +1404,14 @@ impl App {
                 if let Some(target) = self.index_view_target(index_id) {
                     self.open_view(ui, ViewKind::Thumbnails, &target);
                 }
+            } else if let Some((version_id, title)) = &trash_seat {
+                // The bin's preview (line XT-7, gap G12):
+                // the thumbnails slot over the trashed
+                // version's page sequence.
+                self.close_light();
+                if let Some(target) = self.trash_view_target(version_id, title) {
+                    self.open_view(ui, ViewKind::Thumbnails, &target);
+                }
             } else if unit_frame_top {
                 // A content block's thumbnails view is
                 // native to the #101 detail body (same
@@ -1349,13 +1449,22 @@ impl App {
                 page_view_target.is_some()
                     || self.normal_here()
                     || !wall_seats.is_empty()
-                    || index_seat_live,
+                    || index_seat_live
+                    || trash_seat.is_some(),
                 lit == Some(ViewKind::Normal),
                 true,
             )
             .clicked()
         {
-            if !wall_seats.is_empty() || index_seat.is_some() {
+            if let Some((version_id, title)) = &trash_seat {
+                // The bin's preview (line XT-7, gap G12):
+                // the normal slot over the trashed version's
+                // page sequence.
+                self.close_light();
+                if let Some(target) = self.trash_view_target(version_id, title) {
+                    self.open_view(ui, ViewKind::Normal, &target);
+                }
+            } else if !wall_seats.is_empty() || index_seat.is_some() {
                 // The canonical seats (line WC): the normal
                 // slot over the concatenated page target —
                 // the #30 wall's seated modules, or the
@@ -1493,7 +1602,8 @@ impl App {
                 || canon_unit_export.is_some()
                 || canon_unit_export_refs.is_some()
                 || !wall_seats.is_empty()
-                || index_seat_live);
+                || index_seat_live
+                || trash_seat.is_some());
         let export_enabled = self.export_batch.is_none()
             && !single_pdf
             && !single_pptx
@@ -1528,6 +1638,7 @@ impl App {
                 &canon_unit_export_refs,
                 &wall_seats,
                 &index_seat,
+                &trash_seat,
             ) {
                 // A canonical posture claimed the export
                 // (line WC): the Canon light's version, the
@@ -1580,6 +1691,7 @@ impl App {
                 &canon_unit_export_refs,
                 &wall_seats,
                 &index_seat,
+                &trash_seat,
             ) {
                 // A canonical posture claimed the export
                 // (line WC) — see the PDF seat above.
@@ -2069,19 +2181,31 @@ impl App {
         // about-this-deck actions. Availability = a finished
         // deck target exists (open or plaza-selected); the
         // panel itself is App::open_deck_info.
+        let info_label = if info_target.is_none() && module_info_id.is_some() {
+            "模块信息"
+        } else {
+            "演示稿信息"
+        };
         if ChromeIcons
             .tool(
                 ui,
                 ChromeIcon::Info,
-                "演示稿信息",
-                info_target.is_some(),
+                info_label,
+                info_target.is_some() || module_info_id.is_some(),
                 false,
                 true,
             )
             .clicked()
         {
-            let (it, pgs) = info_target.clone().unwrap();
-            self.open_deck_info(&it, pgs);
+            // A finished deck outranks the module seat (the
+            // deck is the whole object of its page); the
+            // module seat stands on the content faces, where
+            // no deck target exists (line XT-7, gap G11).
+            if let Some((it, pgs)) = info_target.clone() {
+                self.open_deck_info(&it, pgs);
+            } else if let Some(module_id) = module_info_id.clone() {
+                self.open_module_info(&module_id);
+            }
         }
         // sdCache — the prototype's sdPull slot (T6 ruling
         // 2026-11-24: the slot is 缓存, not a save-to-library
@@ -2090,11 +2214,26 @@ impl App {
         // cache-entry probe the deck header uses); clicking
         // (re)caches through the deck header's own cache handler.
         if ChromeIcons
-            .tool(ui, ChromeIcon::Cache, "缓存到本地", deck_open, cached, true)
+            .tool(
+                ui,
+                ChromeIcon::Cache,
+                "缓存到本地",
+                deck_open || canon_cache_item.is_some(),
+                cached,
+                true,
+            )
             .clicked()
         {
-            let item = item.clone().unwrap();
-            self.cache_showroom_deck(&item);
+            if let Some(it) = canon_cache_item.clone() {
+                // The CanonLand landing (line VZ, spent by
+                // line XT-7 for gap G11): the presentation
+                // lands into the local library — the
+                // flight's own finish speaks, and the
+                // library refresh follows it.
+                self.land_presentation(&it);
+            } else if let Some(deck_item) = item.clone() {
+                self.cache_showroom_deck(&deck_item);
+            }
         }
         // sdShare (user ruling 2026-11-30): the target is
         // the share_target resolved above — the page's
@@ -2370,6 +2509,88 @@ impl App {
         })
     }
 
+    /// One trashed version's presented pages (line XT-7,
+    /// gap G12): the version pages read — it answers for
+    /// trashed versions exactly like live ones (only the
+    /// writes distinguish them), in the content-language
+    /// preference, resolved along the base-language chain
+    /// by the route.
+    fn trash_version_pages(
+        &mut self,
+        version_id: &str,
+    ) -> Vec<crate::content_detail::CanonicalPage> {
+        let requested = self.pref_lang();
+        let Ok(resp) = self.call_work(
+            "GET",
+            &format!("/v1/module-versions/{version_id}/pages?language={requested}"),
+            None,
+        ) else {
+            return Vec::new();
+        };
+        let (_resolved, _fallback, pages) =
+            crate::content_detail::canonical_pages_from(&resp);
+        pages
+    }
+
+    /// The bin preview's page target (line XT-7, gap G12):
+    /// the trashed version's presented group as one Pages
+    /// target — the sequence slots carry the version id,
+    /// so the views' own canonical channels render them.
+    fn trash_view_target(
+        &mut self,
+        version_id: &str,
+        title: &str,
+    ) -> Option<BarViewTarget> {
+        let pages = self.trash_version_pages(version_id);
+        if pages.is_empty() {
+            return None;
+        }
+        Some(BarViewTarget::Pages {
+            title: title.to_string(),
+            pages: pages
+                .iter()
+                .enumerate()
+                .map(|(slot, p)| ShowroomPage {
+                    version_id: version_id.to_string(),
+                    slot,
+                    note: p.notes_text.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    /// The bin preview's notes landing (line XT-7, gap
+    /// G12): the notes slot over the trashed version's
+    /// pages with an EMPTY canonical save base — the rows
+    /// derive their editability from that base, so they
+    /// render read-only and a note edit has nothing to
+    /// write back through; the version's data stays
+    /// complete and untouched in the bin.
+    fn open_trash_notes(&mut self, version_id: &str, title: &str) {
+        let pages = self.trash_version_pages(version_id);
+        if pages.is_empty() {
+            self.msg = tr("该版本没有页面").to_string();
+            return;
+        }
+        let titles: Vec<String> = pages.iter().map(|p| p.title.clone()).collect();
+        let seq: Vec<ShowroomPage> = pages
+            .iter()
+            .enumerate()
+            .map(|(slot, p)| ShowroomPage {
+                version_id: version_id.to_string(),
+                slot,
+                note: p.notes_text.clone(),
+            })
+            .collect();
+        let st = self.build_canonical_pages_notes(
+            title,
+            &seq,
+            titles,
+            std::collections::HashMap::new(),
+        );
+        self.install_notes_slot(st);
+    }
+
     /// The canonical export seats' claim (line WC): in
     /// page-scoped priority — the Canon light's version,
     /// the canonical #31 frame's active version (whole,
@@ -2392,6 +2613,7 @@ impl App {
         unit_refs: &Option<(String, String, Vec<usize>)>,
         wall: &[(String, String, String)],
         index: &Option<String>,
+        trash: &Option<(String, String)>,
     ) -> bool {
         let job: Option<Result<(Vec<u8>, String), String>> =
             if let Some((version_id, stem)) = light {
@@ -2413,6 +2635,16 @@ impl App {
                 Some(
                     self.canon_version_subset_bytes(version_id, slots)
                         .map(|bytes| (bytes, stem.clone())),
+                )
+            } else if let Some((version_id, title)) = trash {
+                // The bin's preview export (line XT-7, gap
+                // G12): the trashed version's whole material
+                // deck — the material read answers for
+                // trashed versions like live ones, and the
+                // export lands a file, never a write back.
+                Some(
+                    self.canon_version_deck_bytes(version_id)
+                        .map(|bytes| (bytes, title.clone())),
                 )
             } else if wall.len() == 1 {
                 let (_, version_id, name) = &wall[0];
