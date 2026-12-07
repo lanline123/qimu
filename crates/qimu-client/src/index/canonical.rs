@@ -5436,19 +5436,28 @@ impl App {
                         // explicit affordance too (line ZI): hand
                         // cursor + hover tip on the node, and the
                         // button itself is restored on the meta
-                        // row below.
+                        // row below. The node shares the button's
+                        // gate (line ZI2): a source no longer in
+                        // the library is not clickable — no hand
+                        // cursor, no hover tip, no landing.
+                        let src_exists = source
+                            .get("exists")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         if let Some(node_rect) = source_node_rect {
                             let src_id = s(&source, "index_id");
-                            let resp = ui.interact(
-                                node_rect,
-                                ui.id().with(("lineage-source-node", src_id.clone())),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.on_hover_text("打开来源索引").clicked() {
-                                actions.push(CanonicalAction::SelectIndex(src_id));
+                            if src_exists {
+                                let resp = ui.interact(
+                                    node_rect,
+                                    ui.id().with(("lineage-source-node", src_id.clone())),
+                                    egui::Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.on_hover_text("打开来源索引").clicked() {
+                                    actions.push(CanonicalAction::SelectIndex(src_id));
+                                }
                             }
                         }
                         if !source.is_null() {
@@ -5460,10 +5469,9 @@ impl App {
                                 .get("created_ms")
                                 .and_then(Value::as_i64)
                                 .unwrap_or_default();
-                            let src_exists = source
-                                .get("exists")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
+                            // `src_exists` is hoisted above the node
+                            // block (line ZI2) so the node click and
+                            // the explicit button share one gate.
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
