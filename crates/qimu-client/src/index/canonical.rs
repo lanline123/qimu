@@ -5432,17 +5432,22 @@ impl App {
                         // The source node opens the source index
                         // (the old face's 「打开来源索引」 button,
                         // now on the node — the prototype's own
-                        // graph interaction).
+                        // graph interaction). The node is an
+                        // explicit affordance too (line ZI): hand
+                        // cursor + hover tip on the node, and the
+                        // button itself is restored on the meta
+                        // row below.
                         if let Some(node_rect) = source_node_rect {
                             let src_id = s(&source, "index_id");
-                            if ui
-                                .interact(
-                                    node_rect,
-                                    ui.id().with(("lineage-source-node", src_id.clone())),
-                                    egui::Sense::click(),
-                                )
-                                .clicked()
-                            {
+                            let resp = ui.interact(
+                                node_rect,
+                                ui.id().with(("lineage-source-node", src_id.clone())),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.on_hover_text("打开来源索引").clicked() {
                                 actions.push(CanonicalAction::SelectIndex(src_id));
                             }
                         }
@@ -5455,16 +5460,41 @@ impl App {
                                 .get("created_ms")
                                 .and_then(Value::as_i64)
                                 .unwrap_or_default();
+                            let src_exists = source
+                                .get("exists")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
                             ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "来源：{} · {}",
-                                    kind_label,
-                                    fmt_time(created)
-                                ))
-                                .size(12.5)
-                                .color(palette_color(TEXT_WEAK)),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "来源：{} · {}",
+                                        kind_label,
+                                        fmt_time(created)
+                                    ))
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        // The old face's explicit
+                                        // seat, restored (line ZI):
+                                        // same `btn_default` caliber
+                                        // as the derived rows' 「打开」,
+                                        // gated on the source still
+                                        // existing — the same gate the
+                                        // YQ original used.
+                                        if src_exists
+                                            && btn_default(ui, "打开来源索引").clicked()
+                                        {
+                                            actions.push(CanonicalAction::SelectIndex(s(
+                                                &source, "index_id",
+                                            )));
+                                        }
+                                    },
+                                );
+                            });
                         }
                         if !derived.is_empty() {
                             ui.add_space(10.0);
