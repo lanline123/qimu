@@ -116,7 +116,7 @@ impl App {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| tr("拼装").to_string());
         if pdf {
-            self.export_canon_bytes_pdf(bytes, &stem);
+            self.export_canon_bytes_pdf(bytes, &stem, None);
         } else {
             self.export_canon_bytes_pptx(&bytes, &stem);
         }

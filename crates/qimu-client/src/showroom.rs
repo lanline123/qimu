@@ -2955,6 +2955,7 @@ impl App {
                     },
                     ProduceCtx::ShowroomPdfRender {
                         stem,
+                        ledger: None,
                         text_layer: true,
                         form: form.to_string(),
                         page,

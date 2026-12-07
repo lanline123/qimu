@@ -16,6 +16,8 @@
 
 use super::*;
 
+use super::canonical::{canonical_entry_module_id, canonical_policy_is_latest};
+
 impl App {
     /// Open the build session seeded from a template index
     /// (line YW): the template's stored main-head entries
@@ -70,7 +72,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::popup(&ui.ctx().style()))
+            .frame(egui::Frame::popup(ui.style()))
             .show(ui.ctx(), |ui| {
                 ui.set_min_width(380.0);
                 ui.label(egui::RichText::new(tr("从模板新建")).strong());
@@ -146,6 +148,8 @@ pub(super) fn canonical_template_picks(stored_entries: &[Value]) -> Vec<Canonica
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::index::canonical::canonical_create_entries;
 
     /// One stored head entry in the branch read's shape:
     /// the module identity rides in the payload, the slot

@@ -74,6 +74,7 @@ mod view_slots;
 mod widgets;
 mod workspace_controls;
 
+use crate::assemblies::AssemblyPanelState;
 use cache_crypto::{cache_key, decrypt_bytes, encrypt_bytes};
 use content::*;
 use host_capture::{

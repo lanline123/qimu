@@ -27,7 +27,7 @@ mod template;
 /// established habit); `Some(id)` pins that formal version
 /// into a fixed entry. Drafts never appear as a `Some`
 /// choice (fixed-purity, ruling 2026-12-06 00:12).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CanonicalPick {
     pub(super) module_id: String,
     pub(super) version_id: Option<String>,

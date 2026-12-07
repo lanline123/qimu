@@ -290,7 +290,7 @@ fn presentation_shape(store: &Store, index_id: &str) -> (usize, bool, Vec<String
 
 #[test]
 fn frozen_copy_freezes_every_entry_and_leaves_the_source_alone() {
-    let seed = seed("freeze");
+    let mut seed = seed("freeze");
     let index = seed
         .store
         .create_module_index_in_group("待固定索引", "g1", "")
@@ -340,7 +340,7 @@ fn frozen_copy_freezes_every_entry_and_leaves_the_source_alone() {
 
 #[test]
 fn frozen_copy_collapses_latest_duplicating_a_fixed_entry() {
-    let seed = seed("collapse");
+    let mut seed = seed("collapse");
     let index = seed
         .store
         .create_module_index_in_group("同版双条目索引", "g1", "")

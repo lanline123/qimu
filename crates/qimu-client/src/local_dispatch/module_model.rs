@@ -1679,7 +1679,7 @@ pub(super) fn dispatch(
                     .and_then(Value::as_str)
                     .filter(|k| !k.is_empty())
                     .unwrap_or("template");
-                if source_index_id.is_empty() || source_index_id == index_id {
+                if source_index_id.is_empty() || source_index_id == *index_id {
                     Err("模板来源索引无效".into())
                 } else {
                     let store = local.store.lock().unwrap();

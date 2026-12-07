@@ -5164,10 +5164,10 @@ impl App {
                     let title = s(item, "title");
                     let row_resp = egui::Frame::new()
                         .inner_margin(egui::Margin {
-                            left: 10.0,
-                            right: 10.0,
-                            top: 9.0,
-                            bottom: 9.0,
+                            left: 10,
+                            right: 10,
+                            top: 9,
+                            bottom: 9,
                         })
                         .corner_radius(10)
                         .fill(egui::Color32::TRANSPARENT)
@@ -5301,10 +5301,10 @@ impl App {
                     // （.sp 占位），行间距 8。
                     egui::Frame::new()
                         .inner_margin(egui::Margin {
-                            left: 12.0,
-                            right: 12.0,
-                            top: 10.0,
-                            bottom: 10.0,
+                            left: 12,
+                            right: 12,
+                            top: 10,
+                            bottom: 10,
                         })
                         .corner_radius(6)
                         .fill(palette_color(PANEL_BG))
@@ -5414,7 +5414,7 @@ impl App {
                                     accent,
                                     panel,
                                 ));
-                                link_rects.push(ui.allocate_space(egui::vec2(76.0, 14.0)));
+                                link_rects.push(ui.allocate_space(egui::vec2(76.0, 14.0)).1);
                             }
                             let cur_tag = if current_name.is_empty() {
                                 "当前索引".to_string()
@@ -5492,10 +5492,10 @@ impl App {
                                                 ui.allocate_space(egui::vec2(14.0, 0.0));
                                                 egui::Frame::new()
                                                     .inner_margin(egui::Margin {
-                                                        left: 12.0,
-                                                        right: 12.0,
-                                                        top: 8.0,
-                                                        bottom: 8.0,
+                                                        left: 12,
+                                                        right: 12,
+                                                        top: 8,
+                                                        bottom: 8,
                                                     })
                                                     .corner_radius(8)
                                                     .fill(palette_color(HOVER_BG))
@@ -6043,7 +6043,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::popup(&ctx.style()))
+            .frame(egui::Frame::popup(&*ctx.global_style()))
             .show(ctx, |ui| {
                 self.canonical_submission_panel(ui, &mut actions);
             });
