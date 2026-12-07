@@ -105,6 +105,11 @@ pub(super) struct TrashState {
     /// this line above them.
     pub(super) load_note: String,
     pub(super) confirm: Option<CanonTrashConfirm>,
+    /// The empty-the-bin prompt stands open (line ZH):
+    /// a bool, not a row set — the prompt names whatever
+    /// the bin holds when the answer lands, read off the
+    /// rows at that frame.
+    pub(super) empty_confirm: bool,
     /// The module bin's rows (line XT-6, gap G5): whole
     /// modules deleted from the #30 wall, restored and
     /// purged as units through the XT-1 routes.
@@ -151,6 +156,7 @@ impl TrashState {
             load_error: String::new(),
             load_note: String::new(),
             confirm: None,
+            empty_confirm: false,
             module_rows: vec![],
             module_confirm: None,
             module_card_rects: std::collections::HashMap::new(),
@@ -201,6 +207,7 @@ impl App {
             self.trash_list_ui(ui);
             self.trash_confirm_ui(ui);
             self.trash_module_confirm_ui(ui);
+            self.trash_empty_confirm_ui(ui);
         });
     }
 
@@ -326,6 +333,7 @@ impl App {
         let mut toggle: Option<String> = None;
         let mut batch: Option<&'static str> = None;
         let mut retry = false;
+        let mut ask_empty = false;
 
         egui::ScrollArea::vertical()
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
@@ -340,6 +348,18 @@ impl App {
                     tr("项")
                 )));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Empty the bin (line ZH, ruling
+                    // 2026-12-07 14:49): one entry purging
+                    // BOTH sections at once, behind the
+                    // standard confirmation
+                    // (trash_empty_confirm_ui). It stands
+                    // only while the bin holds anything —
+                    // an empty bin has nothing to empty.
+                    if !rows.is_empty() || !module_rows.is_empty() {
+                        if btn_danger(ui, tr("清空回收站")).clicked() {
+                            ask_empty = true;
+                        }
+                    }
                     if btn_default(ui, tr("刷新")).clicked() {
                         retry = true;
                     }
@@ -708,6 +728,9 @@ impl App {
         if retry {
             self.trash.loaded = false;
         }
+        if ask_empty {
+            self.trash.empty_confirm = true;
+        }
         if let Some(c) = ask {
             self.trash.confirm = Some(c);
         }
@@ -903,6 +926,71 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The empty-the-bin confirmation (line ZH, user
+    /// ruling 2026-12-07 14:49): the same standard modal
+    /// as the row prompts (line US's ConfirmSpec), naming
+    /// both sections' counts and the irreversibility
+    /// plainly. The confirmed answer runs every row the
+    /// bin then holds through the standing per-item
+    /// purge faces (trash_canon_purge /
+    /// trash_canon_module_purge) — a composition of the
+    /// existing capabilities, no new deletion semantics
+    /// — and, like every purge, it writes no undo
+    /// history (the purge caliber, line YS: a purge is
+    /// irreversible by design). Each purge marks the bin
+    /// stale, so the page reloads onto the empty state.
+    pub(super) fn trash_empty_confirm_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.trash.empty_confirm {
+            return;
+        }
+        let nv = self.trash.rows.len();
+        let nm = self.trash.module_rows.len();
+        let mut parts: Vec<String> = Vec::new();
+        if nv > 0 {
+            parts.push(format!("{} {} {}", tr("已删版本"), nv, tr("项")));
+        }
+        if nm > 0 {
+            parts.push(format!("{} {} {}", tr("已删模块"), nm, tr("项")));
+        }
+        let title = tr("清空回收站").to_string();
+        let body = format!("{}{}", parts.join("、"), tr("将被永久删除，不可恢复。"));
+        let outcome = crate::modal_kit::confirm(
+            ui.ctx(),
+            egui::Id::new("canon_trash_empty_confirm"),
+            crate::modal_kit::ConfirmSpec::danger(&title, &body, tr("清空回收站")),
+        );
+        match outcome {
+            crate::modal_kit::ConfirmOutcome::Pending => {}
+            crate::modal_kit::ConfirmOutcome::Confirmed => {
+                self.trash.empty_confirm = false;
+                // The rows the bin holds at the answer —
+                // the same snapshot discipline as the
+                // batch purge: row by row through the
+                // standing faces, the count reported when
+                // the landing was many, and the batch
+                // selection cleared (its rows are gone
+                // either way; the load prune is the
+                // backstop).
+                let rows = self.trash.rows.clone();
+                let module_rows = self.trash.module_rows.clone();
+                let total = rows.len() + module_rows.len();
+                for row in &rows {
+                    self.trash_canon_purge(row);
+                }
+                for row in &module_rows {
+                    self.trash_canon_module_purge(row);
+                }
+                self.trash.selected.clear();
+                if total > 1 {
+                    self.msg = format!("{} {} {}", tr("已彻底删除"), total, tr("项"));
+                }
+            }
+            _ => {
+                self.trash.empty_confirm = false;
+            }
         }
     }
 }
