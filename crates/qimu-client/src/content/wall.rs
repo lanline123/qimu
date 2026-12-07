@@ -348,6 +348,49 @@ impl App {
         out
     }
 
+    /// The one module's wall seat with the page count of
+    /// the group it presents (line XT-5, gap G4): the same
+    /// cover read canonical_wall_seat_targets spends — the
+    /// follow-latest resolution in the presentation
+    /// language, else the draft cover — but unfiltered, so
+    /// the caller can gate on the count itself. The count
+    /// is the cover's presented-group page count (the list
+    /// read's own figure: the resolved language's group).
+    /// Returns (version_id, display name, page count).
+    pub(crate) fn canonical_module_seat_presentation(
+        &self,
+        module_id: &str,
+    ) -> Option<(String, String, usize)> {
+        let pref = self.pref_lang();
+        let requested_language = if pref.is_empty() {
+            "zh".to_string()
+        } else {
+            pref
+        };
+        let modules = self
+            .call_work(
+                "GET",
+                &format!("/v1/modules?language={requested_language}"),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let row = modules.iter().find(|m| s(m, "id") == module_id)?;
+        let cover = row
+            .get("latest_resolution")
+            .filter(|r| !s(r, "version_id").is_empty())
+            .or_else(|| {
+                row.get("draft_cover")
+                    .filter(|d| !s(d, "version_id").is_empty())
+            })?;
+        let pages = cover
+            .get("page_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        Some((s(cover, "version_id"), s(row, "name"), pages.max(0) as usize))
+    }
+
     /// Run the module-level merge (line M route) from the
     /// wall: the source module's versions all transfer into
     /// the target as drafts and the source dissolves. No

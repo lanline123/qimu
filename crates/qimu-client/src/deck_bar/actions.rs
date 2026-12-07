@@ -397,6 +397,83 @@ impl App {
             } else {
                 None
             };
+        // The clipboard group's block-building seats
+        // (line XT-5, gaps G1–G4): 逐页成块 / 整组成块
+        // stand on the canonical #31 frame and spend the
+        // ACTIVE version's shown group's references whole
+        // — the face's pages read IS the presentation-
+        // language group (spec §2.2: the shown group is
+        // what the global content-language preference
+        // resolves to for the selected version) — through
+        // the from-refs route (line XT-2), filed at the
+        // module's own seat. 组合为模块 / 解除组合 stand
+        // on the #30 wall's selection and spend the
+        // combine route / the from-refs per-page mode plus
+        // the module trash (lines XT-2 / XT-1). While the
+        // build-an-index session stands, the session's own
+        // top bar rules the wall and the drill face (plan
+        // §0), so every seat below resolves empty then.
+        let session_open = self.build_index.is_some();
+        let unit_group_blocks: Option<(Vec<String>, String, String)> =
+            if canon_unit_top && !session_open {
+                match self.content.stack.top() {
+                    ContentFrame::Unit(st) => st
+                        .canonical
+                        .as_ref()
+                        .filter(|cu| cu.found && !cu.pages.is_empty())
+                        .map(|cu| {
+                            (
+                                cu.pages
+                                    .iter()
+                                    .map(|p| p.reference_id.clone())
+                                    .collect::<Vec<_>>(),
+                                s(&cu.module, "group_id"),
+                                s(&cu.module, "folder_id"),
+                            )
+                        }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        // Why the block pair stands dark on the #31 frame
+        // itself (a frame that never loaded canonically
+        // keeps the plain placeholder instead): the session
+        // owns the face, or the shown group holds no pages.
+        let unit_blocks_dark: Option<&str> =
+            if canon_unit_top && unit_group_blocks.is_none() {
+                match self.content.stack.top() {
+                    ContentFrame::Unit(st) => match &st.canonical {
+                        Some(cu) if cu.found => {
+                            if session_open {
+                                Some("新建索引会话进行中")
+                            } else {
+                                Some("当前版本没有页面")
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let wall_here = self.page == Page::Content
+            && matches!(self.content.stack.top(), ContentFrame::Wall(_));
+        // Ungroup (gap G4): exactly one selected module
+        // whose seat version's presented group holds more
+        // than one page — a one-page module has nothing to
+        // split (the original contract greys it, too).
+        let ungroup_seat: Option<(String, String, String, usize)> =
+            if wall_here && !session_open && wall_sel.len() == 1 {
+                self.canonical_module_seat_presentation(&wall_sel[0])
+                    .filter(|(_, _, pages)| *pages > 1)
+                    .map(|(version_id, name, pages)| {
+                        (wall_sel[0].clone(), version_id, name, pages)
+                    })
+            } else {
+                None
+            };
         // The clipboard group's canonical seats (line
         // XT-3, gap G14): the copy / cut pair mirrors the
         // in-face clipboard operation of the face in
@@ -1597,26 +1674,99 @@ impl App {
         // may stand placeholder but is never deleted), so
         // they render as placeholders in their old seats
         // below and light up when a canonical equivalent
-        // lands. Three have since lit on the content wall
-        // (line UF, gap G-U8: copy / cut / combine-into-
-        // index — see their seats below); the rest still
-        // stand placeholder. What remains live of the group
-        // is 清空选择 and 删除 below.
+        // lands. Copy / cut lit on the content wall (line
+        // UF, gap G-U8; coverage completed by line XT-3,
+        // gap G14) and combine-into-index beside them
+        // (rerouted by line XN-1); the last four — the two
+        // block-builders, combine-into-module and ungroup —
+        // lit with line XT-5 (gaps G1–G4), each on its own
+        // face; off their faces the slots still stand
+        // placeholder. What remains live of the group is
+        // 清空选择 and 删除 below.
         // The bar lays out right-to-left, so the slots are
         // added in reverse of their reading order — read
         // visually (left to right) the group is: 清空选择 ·
         // 删除 · 组合为模块 · 组合为索引 · 解除组合 ·
         // 剪切 · 复制 · 整组成块 · 逐页成块.
-        self.deckbar_placeholder(
-            ui,
-            ChromeIcon::PasteSplit,
-            "逐页成块：剪贴板每页各成一个模块",
-        );
-        self.deckbar_placeholder(
-            ui,
-            ChromeIcon::PasteGroup,
-            "整组成块：剪贴板各页合为一个多页组块",
-        );
+        // 逐页成块 / 整组成块 (line XT-5, gaps G1 / G2):
+        // on the canonical #31 frame the pair spends the
+        // shown (presentation-language) group's references
+        // through the from-refs route — per-page: one new
+        // module per page; as-group: one new module holding
+        // the whole group. The source version is untouched
+        // (the products reference the same page entities)
+        // and the products file at the module's own seat.
+        // On the frame with nothing to build from, the pair
+        // greys with the reason on hover; off the frame the
+        // slots stand placeholder, as they have since
+        // R4-FIX.
+        if let Some((refs, group_id, folder_id)) = &unit_group_blocks {
+            let count = refs.len();
+            if ChromeIcons
+                .tool(
+                    ui,
+                    ChromeIcon::PasteSplit,
+                    &format!("逐页成块：将当前版本的 {count} 页各成一个模块"),
+                    true,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                self.deckbar_blocks_from_refs(
+                    "per_page",
+                    refs.clone(),
+                    group_id.clone(),
+                    folder_id.clone(),
+                );
+            }
+            if ChromeIcons
+                .tool(
+                    ui,
+                    ChromeIcon::PasteGroup,
+                    &format!("整组成块：将当前版本的 {count} 页合为一个模块"),
+                    true,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                self.deckbar_blocks_from_refs(
+                    "group",
+                    refs.clone(),
+                    group_id.clone(),
+                    folder_id.clone(),
+                );
+            }
+        } else if let Some(reason) = unit_blocks_dark {
+            let _ = ChromeIcons.tool(
+                ui,
+                ChromeIcon::PasteSplit,
+                &format!("逐页成块：{reason}"),
+                false,
+                false,
+                true,
+            );
+            let _ = ChromeIcons.tool(
+                ui,
+                ChromeIcon::PasteGroup,
+                &format!("整组成块：{reason}"),
+                false,
+                false,
+                true,
+            );
+        } else {
+            self.deckbar_placeholder(
+                ui,
+                ChromeIcon::PasteSplit,
+                "逐页成块：将当前版本的每页各成一个模块",
+            );
+            self.deckbar_placeholder(
+                ui,
+                ChromeIcon::PasteGroup,
+                "整组成块：将当前版本的各页合为一个模块",
+            );
+        }
         // Copy / cut (line UF, gap G-U8; coverage
         // completed by line XT-3, gap G14): the pair
         // mirrors the in-face clipboard operation of the
@@ -1650,7 +1800,46 @@ impl App {
             self.deckbar_placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
             self.deckbar_placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
         }
-        self.deckbar_placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
+        // 解除组合 (line XT-5, gap G4): on the #30 wall
+        // with exactly one module selected whose seat
+        // version presents more than one page — the split
+        // spends the presented group's references through
+        // the from-refs per-page mode, then the original
+        // module goes to the module trash (line XT-1) with
+        // its other language groups aboard, whole-module
+        // restorable. On the wall without a splittable
+        // selection the slot greys with the reason on
+        // hover; off the wall it stands placeholder.
+        if let Some((module_id, _version_id, name, pages)) = &ungroup_seat {
+            if ChromeIcons
+                .tool(
+                    ui,
+                    ChromeIcon::Split,
+                    &format!(
+                        "解除组合：将「{name}」的 {pages} 页各成一个单页模块，原模块移入回收站"
+                    ),
+                    true,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                self.deckbar_ungroup_module(module_id.clone());
+            }
+        } else if wall_here {
+            let tip = if session_open {
+                "解除组合：新建索引会话进行中"
+            } else if wall_sel.len() > 1 {
+                "解除组合：请选择一个模块"
+            } else if wall_sel.len() == 1 {
+                "解除组合：单页模块不可拆分"
+            } else {
+                "解除组合：将多页模块拆为单页块"
+            };
+            let _ = ChromeIcons.tool(ui, ChromeIcon::Split, tip, false, false, true);
+        } else {
+            self.deckbar_placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
+        }
         // Combine-into-index (line UF, gap G-U8; rerouted by
         // line XN-1): lit on the content wall with modules
         // selected — it opens the build-an-index session in
@@ -1699,11 +1888,43 @@ impl App {
                 "组合为索引：将选中的多个模块组合为一个新索引",
             );
         }
-        self.deckbar_placeholder(
-            ui,
-            ChromeIcon::Combine,
-            "组合为模块：将选中的多个模块组合为一个新模块",
-        );
+        // 组合为模块 (line XT-5, gap G3): on the #30 wall
+        // with at least two modules selected — the combine
+        // route builds ONE new module from the selected
+        // modules' seat versions and keeps every source
+        // whole (the opposite of a merge; never routed
+        // through one). On the wall with fewer picked the
+        // slot greys with the reason on hover; off the wall
+        // it stands placeholder.
+        if wall_here && !session_open && wall_sel.len() >= 2 {
+            let count = wall_sel.len();
+            if ChromeIcons
+                .tool(
+                    ui,
+                    ChromeIcon::Combine,
+                    &format!("组合为模块：将选中的 {count} 个模块组合为一个新模块"),
+                    true,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                self.deckbar_combine_modules(&wall_sel);
+            }
+        } else if wall_here {
+            let tip = if session_open {
+                "组合为模块：新建索引会话进行中"
+            } else {
+                "组合为模块：请选择至少两个模块"
+            };
+            let _ = ChromeIcons.tool(ui, ChromeIcon::Combine, tip, false, false, true);
+        } else {
+            self.deckbar_placeholder(
+                ui,
+                ChromeIcon::Combine,
+                "组合为模块：将选中的多个模块组合为一个新模块",
+            );
+        }
         // sdDel — wired on every page (user ruling 2026-11-25):
         // whatever object the current context has selected is
         // the target — a showroom entry (open deck or plaza
@@ -2294,6 +2515,172 @@ impl App {
         }
     }
 
+    /// Spend the 逐页成块 / 整组成块 seat (line XT-5,
+    /// gaps G1 / G2): the canonical #31 frame's shown-group
+    /// references through the from-refs route (line XT-2)
+    /// — per-page builds one module per page, as-group
+    /// builds one module holding them all. The source
+    /// version is untouched (the new modules reference the
+    /// same page entities); the products file at the
+    /// source module's own seat, named by the route's own
+    /// defaults when the module record carries no filing.
+    fn deckbar_blocks_from_refs(
+        &mut self,
+        mode: &str,
+        reference_ids: Vec<String>,
+        group_id: String,
+        folder_id: String,
+    ) {
+        let per_page = mode == "per_page";
+        let mut body = json!({
+            "reference_ids": reference_ids,
+            "mode": mode,
+        });
+        if !group_id.is_empty() {
+            body["group_id"] = json!(group_id);
+        }
+        if !folder_id.is_empty() {
+            body["folder_id"] = json!(folder_id);
+        }
+        match self.call_work("POST", "/v1/page-ref-ops/from-refs", Some(body)) {
+            Ok(resp) => {
+                let modules = resp
+                    .get("modules")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if per_page {
+                    self.msg = format!("已逐页成块：新建 {} 个模块", modules.len());
+                } else {
+                    let name = modules
+                        .first()
+                        .map(|m| s(&m["module"], "name"))
+                        .unwrap_or_default();
+                    self.msg = format!("已整组成块：新建模块「{name}」");
+                }
+            }
+            Err(e) => {
+                self.msg = if per_page {
+                    format!("逐页成块失败：{e}")
+                } else {
+                    format!("整组成块失败：{e}")
+                };
+            }
+        }
+    }
+
+    /// Spend the 组合为模块 seat (line XT-5, gap G3): the
+    /// combine route over the #30 wall's selection — one
+    /// new module from the sources' seat versions, every
+    /// source kept whole.
+    fn deckbar_combine_modules(&mut self, module_ids: &[String]) {
+        match self.call_work(
+            "POST",
+            "/v1/modules/combine",
+            Some(json!({ "module_ids": module_ids })),
+        ) {
+            Ok(resp) => {
+                let name = resp
+                    .get("module")
+                    .map(|m| s(m, "name"))
+                    .unwrap_or_default();
+                self.msg = format!("已组合为模块「{name}」");
+            }
+            Err(e) => {
+                self.msg = format!("组合为模块失败：{e}");
+            }
+        }
+    }
+
+    /// Spend the 解除组合 seat (line XT-5, gap G4): split
+    /// the selected module's seat version's PRESENTED group
+    /// into one module per page — the from-refs per-page
+    /// mode over that group's references, read through the
+    /// seat snapshot so the group spent is the group the
+    /// wall presents — filed where the module itself is
+    /// filed; then send the original module to the module
+    /// trash (line XT-1), its other language groups riding
+    /// along, whole-module restorable. A failure before
+    /// the trash leaves the original standing; a trash
+    /// failure after the split is reported as exactly that
+    /// (the split products stand, the original stays too).
+    fn deckbar_ungroup_module(&mut self, module_id: String) {
+        let Some((_, version_id, _)) =
+            self.canonical_module_seat_presentation(&module_id)
+        else {
+            self.msg = "解除组合失败：模块读取失败".to_string();
+            return;
+        };
+        let Some(cu) = self.canonical_snapshot_for_seat(&module_id, &version_id)
+        else {
+            self.msg = "解除组合失败：模块读取失败".to_string();
+            return;
+        };
+        let name = s(&cu.module, "name");
+        let reference_ids: Vec<String> = cu
+            .pages
+            .iter()
+            .map(|p| p.reference_id.clone())
+            .collect();
+        if reference_ids.len() <= 1 {
+            self.msg = "解除组合失败：该模块呈现页数不足，不可拆分".to_string();
+            return;
+        }
+        let mut body = json!({
+            "reference_ids": reference_ids,
+            "mode": "per_page",
+        });
+        let group_id = s(&cu.module, "group_id");
+        if !group_id.is_empty() {
+            body["group_id"] = json!(group_id);
+        }
+        let folder_id = s(&cu.module, "folder_id");
+        if !folder_id.is_empty() {
+            body["folder_id"] = json!(folder_id);
+        }
+        let created = match self.call_work(
+            "POST",
+            "/v1/page-ref-ops/from-refs",
+            Some(body),
+        ) {
+            Ok(resp) => resp
+                .get("modules")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0),
+            Err(e) => {
+                self.msg = format!("解除组合失败：{e}");
+                return;
+            }
+        };
+        match self.call_work(
+            "DELETE",
+            &format!("/v1/modules/{module_id}"),
+            None,
+        ) {
+            Ok(_) => {
+                self.content.module_multi.retain(|m| m != &module_id);
+                if self.content.module_selected_id.as_deref()
+                    == Some(module_id.as_str())
+                {
+                    self.content.module_selected_id = None;
+                }
+                // The bin page's freshness is the standing
+                // loaded flag (the version trash's own
+                // invalidation gesture).
+                self.trash.loaded = false;
+                self.msg = format!(
+                    "已解除组合：「{name}」拆为 {created} 个单页模块，原模块已移入回收站"
+                );
+            }
+            Err(e) => {
+                self.msg = format!(
+                    "已拆为 {created} 个单页模块，但原模块「{name}」移入回收站失败：{e}"
+                );
+            }
+        }
+    }
+
     /// Placeholder slot — a bottom-bar slot whose feature is
     /// not built yet. The full-set ruling (2026-11-24) keeps
     /// every slot of the user's picked set: a placeholder renders
@@ -2309,7 +2696,9 @@ impl App {
     /// their handlers retired with the legacy clipboard
     /// domain (phase 6 line R4), and the slots restored as
     /// placeholders by line R4-FIX (user ruling 2026-12-06)
-    /// until canonical equivalents land.
+    /// until canonical equivalents land. All seven have
+    /// since landed theirs (lines UF / XN-1 / XT-3 / XT-5)
+    /// and now stand placeholder only off their own faces.
     fn deckbar_placeholder(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
         let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
