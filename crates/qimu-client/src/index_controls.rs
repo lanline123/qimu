@@ -315,6 +315,22 @@ impl App {
             (None, "")
         };
         let submit_ready = submit_object.is_some();
+        // The local-fix seat's target (line YN, user ruling
+        // 2026-12-07 13:40): the submission seat's INDEX
+        // object, read the same open-first-else-selection
+        // way — and only on the index face, the one face
+        // that read belongs to. Off the face the seat
+        // stands disabled beside 投稿, the way the other
+        // seats stand down off theirs.
+        let fix_target: Option<String> = if on_index {
+            self.index
+                .canonical_selected_id
+                .clone()
+                .or_else(|| self.index.canonical_wall_selected_id.clone())
+        } else {
+            None
+        };
+        let fix_ready = fix_target.is_some();
         // Whole-index language switch (langswitch line B):
         // the legacy detail's probe / view state fed this
         // seat until the face's deletion (line I-2) — the
@@ -384,6 +400,40 @@ impl App {
                     ChromeIcon::Publish,
                     "投稿",
                     submit_reason,
+                    false,
+                    false,
+                    true,
+                )
+            }
+            .clicked();
+            // The local-fix seat (line YN, user ruling
+            // 2026-12-07 13:40): 固定到演示 stands beside
+            // 投稿 as a peer icon — same bar, same form, a
+            // different road. The submission pushes the
+            // index to the organization for review; this
+            // one freezes it into a local presentation in
+            // 「我的」 and never leaves the machine, so no
+            // org gate stands on it. The seat moved here
+            // from the #20.1.1 header pill cluster, where
+            // line YH first landed it.
+            let fix = if switch_switched {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Fix,
+                    "固定到演示",
+                    "语言切换查看中，请先切回原文",
+                    false,
+                    false,
+                    true,
+                )
+            } else if fix_ready || !on_index {
+                icons.tool(ui, ChromeIcon::Fix, "固定到演示", fix_ready, false, true)
+            } else {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Fix,
+                    "固定到演示",
+                    "先打开一个索引",
                     false,
                     false,
                     true,
@@ -627,6 +677,15 @@ impl App {
                         }
                         None => {}
                     }
+                }
+            }
+            if fix {
+                // No gates (line YH's discipline, kept by
+                // line YN): the freeze and the showroom
+                // filing are purely local — the helper is
+                // the canonical face's own, shared verbatim.
+                if let Some(index_id) = &fix_target {
+                    self.fix_index_local_presentation(index_id);
                 }
             }
             // AI translation seat (user ruling 2026-12-04):

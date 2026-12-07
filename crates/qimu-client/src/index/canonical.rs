@@ -1073,13 +1073,6 @@ enum CanonicalAction {
     ConfirmSubmission,
     /// Close the submission dialog without submitting.
     CancelSubmission,
-    /// Fix the named index down as a local presentation
-    /// (line YH — the local-fix road, a separate button from
-    /// 投稿 by the user's ruling): freeze every entry at
-    /// its current resolution into a fresh local index and
-    /// file it in the local showroom (「我的」). Purely
-    /// local — no gates, no server call.
-    FixLocalPresentation(String),
     /// Open one index-level management dialog (rename /
     /// note / move folder / delete, line DF4 gap G4) for the
     /// named index, snapshotting its stored fields.
@@ -2263,22 +2256,14 @@ impl App {
                             if canonical_pill_button(ui, "条目图墙", on_work) {
                                 actions.push(CanonicalAction::OpenWorkFace);
                             }
-                            // The local-fix seat (line YH, user
-                            // ruling 2026-12-07 13:20): a pill
-                            // of its own at the cluster's left
-                            // end — deliberately NOT the 投稿
-                            // seat and not inside 管理, since
-                            // the two roads never cross: this
-                            // one freezes the index at its
-                            // current resolution into a local
-                            // presentation in 「我的」, with no
-                            // organization and no review. Purely
-                            // local, so no gate stands on it.
-                            if canonical_pill_button(ui, "固定到演示", false) {
-                                actions.push(CanonicalAction::FixLocalPresentation(
-                                    index_id.clone(),
-                                ));
-                            }
+                            // The local-fix seat does NOT
+                            // stand in this cluster any more
+                            // (line YN, user ruling 2026-12-07
+                            // 13:40): 固定到演示 is a toolbar
+                            // icon beside 投稿 now — see the
+                            // seat in index_controls.rs and
+                            // `fix_index_local_presentation`
+                            // below.
                         });
                     });
                 });
@@ -4774,6 +4759,42 @@ impl App {
         out
     }
 
+    /// Fix the named index down as a local presentation
+    /// (line YH — the local-fix road, a separate button from
+    /// 投稿 by the user's ruling): freeze every entry at
+    /// its current resolution into a fresh local index and
+    /// file it in the local showroom (「我的」). Purely
+    /// local — no gates, no server call. The seat is the
+    /// toolbar icon beside 投稿 (line YN, user ruling
+    /// 2026-12-07 13:40); it calls this helper directly,
+    /// so no CanonicalAction carries the road any more.
+    pub(crate) fn fix_index_local_presentation(&mut self, index_id: &str) {
+        // Purely local, no org gates — the freeze and the
+        // showroom filing both run against the local
+        // library in-process, and the receipt names where
+        // the product stands (the VZ copy seat's wording
+        // discipline).
+        match self
+            .local
+            .as_ref()
+            .map(|l| l.fix_index_as_local_presentation(index_id))
+        {
+            Some(Ok(row)) => {
+                self.refresh_local();
+                self.msg = format!(
+                    "已固定为本机演示「{}」，在演示厅「我的」· 本地演示",
+                    s(&row, "title")
+                );
+            }
+            Some(Err(e)) => {
+                self.msg = format!("固定失败：{e}");
+            }
+            None => {
+                self.msg = "固定失败：本地库未打开".to_string();
+            }
+        }
+    }
+
     fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
@@ -5418,33 +5439,6 @@ impl App {
                 }
                 CanonicalAction::CancelSubmission => {
                     self.index.canonical_submission = None;
-                }
-                CanonicalAction::FixLocalPresentation(index_id) => {
-                    // The local-fix road (line YH): purely
-                    // local, no org gates — the freeze and
-                    // the showroom filing both run against
-                    // the local library in-process, and the
-                    // receipt names where the product stands
-                    // (the VZ copy seat's wording discipline).
-                    match self
-                        .local
-                        .as_ref()
-                        .map(|l| l.fix_index_as_local_presentation(&index_id))
-                    {
-                        Some(Ok(row)) => {
-                            self.refresh_local();
-                            self.msg = format!(
-                                "已固定为本机演示「{}」，在演示厅「我的」· 本地演示",
-                                s(&row, "title")
-                            );
-                        }
-                        Some(Err(e)) => {
-                            self.msg = format!("固定失败：{e}");
-                        }
-                        None => {
-                            self.msg = "固定失败：本地库未打开".to_string();
-                        }
-                    }
                 }
                 CanonicalAction::Paste => {
                     self.canonical_service_paste();
