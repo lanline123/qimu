@@ -1020,6 +1020,7 @@ impl App {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.importing = None;
+                self.canonical_import_insert_abandon();
                 self.msg = format!("读取 PPT 失败：{error}");
                 return;
             }
@@ -1483,6 +1484,7 @@ impl App {
             Some("confirm") => self.confirm_module_import_plan(prompt),
             Some(_) => {
                 self.importing = None;
+                self.canonical_import_insert_abandon();
                 self.msg = "已取消导入（尚未写入任何内容）".into();
             }
             None => {
@@ -1534,6 +1536,7 @@ impl App {
             Some("open") => {
                 self.module_dup_prompt = None;
                 self.importing = None;
+                self.canonical_import_insert_abandon();
                 // Land on the canonical index face with the
                 // matched index selected (SelectIndex's reset
                 // set, applied inline: this is a jump, not a
@@ -1575,6 +1578,7 @@ impl App {
                         }
                         None => {
                             self.importing = None;
+                            self.canonical_import_insert_abandon();
                             self.msg = "导入计划无效，导入已取消".into();
                         }
                     }
@@ -1645,6 +1649,7 @@ impl App {
             Some("cancel") => {
                 self.module_dup_prompt = None;
                 self.importing = None;
+                self.canonical_import_insert_abandon();
                 self.msg = "已取消导入（页面已在库中，未做任何改动）".into();
             }
             _ => {}

@@ -33,6 +33,21 @@ pub(super) struct CanonicalPick {
     pub(super) version_id: Option<String>,
 }
 
+/// The ticket a seam-side 「插入 PPT 文件」 leaves behind
+/// (line ZA): the index and the seam anchor captured at
+/// click time. The click starts the standing PPT import
+/// (which lands new modules); when the import's terminal
+/// beat lands, the drain reads this ticket and runs the
+/// standing insertion (ConfirmPick) with the landed
+/// modules at this seam. The ticket is the whole new
+/// state — import and insertion stay the two standing
+/// capabilities; this is only their hand-off.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalImportInsert {
+    pub(super) index_id: String,
+    pub(super) anchor: crate::page_ref_state::SeamAnchor,
+}
+
 /// The template a build session was seeded from (line
 /// YW): the existing index whose entry structure the
 /// session's picks were copied from. The session's finish
@@ -447,6 +462,15 @@ pub(super) struct IndexState {
     /// several picks — one per version slot (ruling
     /// 2026-12-06 03:26).
     pub(super) canonical_pick_selection: Vec<CanonicalPick>,
+    /// The seam import-insert ticket (line ZA), held
+    /// while a PPT import started from an insertion seam
+    /// is still running: the import drain consumes it on
+    /// the import's terminal beat, and every abandon path
+    /// (the plan / duplicate prompts' exits, a branch or
+    /// language rebuild, a connection switch) clears it,
+    /// so a later import's terminal beat can never fire a
+    /// stale insertion.
+    pub(super) canonical_import_insert: Option<CanonicalImportInsert>,
     /// Entry ID whose module-replacement picker is open.
     pub(super) canonical_replace_for: Option<String>,
     /// Entry ID whose version-change picker is open.
@@ -541,6 +565,7 @@ impl Default for IndexState {
             canonical_compare_picks: Vec::new(),
             canonical_pick_open: false,
             canonical_pick_selection: Vec::new(),
+            canonical_import_insert: None,
             canonical_replace_for: None,
             canonical_version_for: None,
             canonical_folder: None,
@@ -583,6 +608,13 @@ impl IndexState {
     pub(super) fn clear_canonical_pick_session(&mut self) {
         self.canonical_pick_open = false;
         self.canonical_pick_selection.clear();
+        // The seam import-insert ticket (line ZA) names a
+        // seam of the display set the rebuild retires —
+        // the language spec's 全量重建 clears insertion
+        // seams wholesale, so the ticket retires with the
+        // pick sessions; the import itself runs on and
+        // its own receipt still lands.
+        self.canonical_import_insert = None;
         self.canonical_replace_for = None;
         self.canonical_version_for = None;
         self.canonical_index_manage = None;
@@ -629,6 +661,11 @@ impl IndexState {
         self.canonical_replace_for = None;
         self.canonical_version_for = None;
         self.canonical_branch_create = None;
+        // The seam import-insert ticket (line ZA) names a
+        // seam of the branch it was armed on — it may not
+        // ride the switch either, on this function's own
+        // stated ground.
+        self.canonical_import_insert = None;
         // The merge face (line YU) names the branch it
         // was opened on — its plan and rulings may not
         // ride a branch switch either.

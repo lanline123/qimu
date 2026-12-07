@@ -1423,6 +1423,10 @@ impl App {
             self.importing = None;
             self.import_open_units.clear();
             self.import_gen += 1;
+            // A seam import-insert ticket (line ZA) names
+            // the killed import: it retires with it, so no
+            // later terminal beat can fire its insertion.
+            self.canonical_import_insert_abandon();
         }
         // Showroom navigation: back to the wall, no stale
         // selection of the previous account's items.

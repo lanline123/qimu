@@ -160,6 +160,80 @@ pub(super) fn canonical_pick_block_reason(
     }
 }
 
+/// What the import drain does with a seam import-insert
+/// ticket (line ZA), decided purely: the landed modules
+/// become follow-latest picks in landed order — the
+/// insert panel's own default strategy (ruling
+/// 2026-12-06 03:26) — when the ticket's index is still
+/// the open one and the insert panel is free; nothing at
+/// all when no ticket's import landed modules; and the
+/// honest not-inserted outcome when the user has moved
+/// on (another index open, or the insert panel in use),
+/// in which case the modules simply stand in the library.
+pub(super) enum CanonicalImportInsertPlan {
+    Nothing,
+    InsertHere(Vec<CanonicalPick>),
+    NotInserted,
+}
+
+pub(super) fn canonical_import_insert_plan(
+    ticket: &CanonicalImportInsert,
+    open_index: Option<&str>,
+    landed_modules: &[String],
+    pick_open: bool,
+) -> CanonicalImportInsertPlan {
+    if landed_modules.is_empty() {
+        return CanonicalImportInsertPlan::Nothing;
+    }
+    if pick_open || open_index != Some(ticket.index_id.as_str()) {
+        return CanonicalImportInsertPlan::NotInserted;
+    }
+    CanonicalImportInsertPlan::InsertHere(
+        landed_modules
+            .iter()
+            .map(|module_id| CanonicalPick {
+                module_id: module_id.clone(),
+                version_id: None,
+            })
+            .collect(),
+    )
+}
+
+/// How the seam insertion half of the import-insert
+/// composition ended (line ZA), for the receipt: the
+/// entries landed (carrying ConfirmPick's own note when
+/// it set one — the skipped-picks wording; the bare
+/// commit's 已提交 is not a note), or they did not land,
+/// carrying the reason the receipt names (the insertion's
+/// own failure wording, or why it never ran).
+pub(super) enum CanonicalImportInsertOutcome {
+    Inserted(Option<String>),
+    NotInserted(String),
+}
+
+/// The seam import-insert receipt (line ZA), composed
+/// over the import's own completion wording so the two
+/// halves of the composition read as one report. The
+/// not-inserted form always names where the new modules
+/// stand — the import half is never rolled back by the
+/// insertion half's outcome.
+pub(super) fn canonical_import_insert_receipt(
+    import_msg: &str,
+    outcome: &CanonicalImportInsertOutcome,
+) -> String {
+    match outcome {
+        CanonicalImportInsertOutcome::Inserted(Some(note)) => {
+            format!("{import_msg}；{note}")
+        }
+        CanonicalImportInsertOutcome::Inserted(None) => {
+            format!("{import_msg}；已插入到当前索引")
+        }
+        CanonicalImportInsertOutcome::NotInserted(reason) => {
+            format!("{import_msg}；未插入（{reason}），新模块已在 #30 中，可从页面库插入")
+        }
+    }
+}
+
 /// Parse-and-patch an entry payload's embedded version ID (line
 /// O's invariant: patch the payload, never rebuild it, so the
 /// entry ID and every other field survive verbatim).
@@ -1152,6 +1226,14 @@ enum CanonicalAction {
     CutEntry(String),
     Paste,
     OpenPick,
+    /// The seam strip's 插入 PPT 文件 (line ZA): pick a
+    /// PPT file, run it through the standing import funnel
+    /// (which lands new modules), and insert the landed
+    /// modules at this seam when the import's terminal
+    /// beat lands — a composition of the two standing
+    /// capabilities (the import funnel + ConfirmPick),
+    /// with no road of its own.
+    ImportPptAtSeam,
     TogglePickModule(String),
     TogglePickVersion {
         module_id: String,
@@ -3505,13 +3587,13 @@ impl App {
         // the choice row — the original's activated-strip
         // form, its seats mapped to the canonical actions
         // （从页面库选 = the module picker, 粘贴剪贴板页到此位
-        // = the paste at this target, 取消 = clear target);
-        // the original's 插入 PPT 文件 seat has no canonical
-        // counterpart on this face (import lands through
-        // the #30 / wall funnels) and is not revived. While
-        // the picker stands open the strip stays in its lit
-        // plain form — the panel above the list is the
-        // choice surface then.
+        // = the paste at this target, 插入 PPT 文件 = the
+        // standing import funnel landing its new modules at
+        // this seam — a composition of the two standing
+        // capabilities, line ZA, 取消 = clear target).
+        // While the picker stands open the strip stays in
+        // its lit plain form — the panel above the list is
+        // the choice surface then.
         if active && !self.index.canonical_pick_open {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -3519,6 +3601,9 @@ impl App {
                     ui.label("插入条目：");
                     if ui.button("从页面库选").clicked() {
                         actions.push(CanonicalAction::OpenPick);
+                    }
+                    if ui.button("插入 PPT 文件").clicked() {
+                        actions.push(CanonicalAction::ImportPptAtSeam);
                     }
                     if ui.button("粘贴剪贴板页到此位").clicked() {
                         actions.push(CanonicalAction::Paste);
@@ -6089,6 +6174,77 @@ impl App {
         }
     }
 
+    /// The import drain's seam import-insert hand-off
+    /// (line ZA): an import started from an insertion seam
+    /// (the ImportPptAtSeam arm) has landed — run the
+    /// composition's second half. The standing insertion
+    /// (ConfirmPick, through the same apply path the face
+    /// itself spends) runs with the landed modules as
+    /// follow-latest picks at the ticket's captured seam;
+    /// every other outcome composes the honest receipt
+    /// over the import's own wording. Called only from
+    /// the import drain's success beat; the failure beat
+    /// and every prompt exit call the abandon below.
+    pub(crate) fn canonical_import_insert_finish(
+        &mut self,
+        import_msg: &str,
+        landed_modules: &[String],
+    ) {
+        let Some(ticket) = self.index.canonical_import_insert.take() else {
+            return;
+        };
+        let plan = canonical_import_insert_plan(
+            &ticket,
+            self.index.canonical_selected_id.as_deref(),
+            landed_modules,
+            self.index.canonical_pick_open,
+        );
+        let outcome = match plan {
+            CanonicalImportInsertPlan::Nothing => return,
+            CanonicalImportInsertPlan::NotInserted => {
+                let reason = if self.index.canonical_pick_open {
+                    "插入面板正在使用中"
+                } else {
+                    "你已离开原索引"
+                };
+                CanonicalImportInsertOutcome::NotInserted(reason.to_string())
+            }
+            CanonicalImportInsertPlan::InsertHere(picks) => {
+                // The captured seam is the insertion
+                // position (spec SS3.5's lifecycle, spent
+                // by the standing insertion itself): claim
+                // it back, seed the picks, and let
+                // ConfirmPick judge slots, landing language
+                // and the commit exactly as a panel confirm
+                // does. It clears the pick selection only on
+                // success — that clearing is the success
+                // signal here.
+                self.page_ref.target.activate_seam(ticket.anchor.clone());
+                self.index.canonical_pick_selection = picks;
+                self.canonical_apply_actions(vec![CanonicalAction::ConfirmPick], &[], &[]);
+                if self.index.canonical_pick_selection.is_empty() {
+                    let note = (self.msg != "已提交").then(|| self.msg.clone());
+                    CanonicalImportInsertOutcome::Inserted(note)
+                } else {
+                    let reason = self.msg.clone();
+                    self.index.canonical_pick_selection.clear();
+                    CanonicalImportInsertOutcome::NotInserted(reason)
+                }
+            }
+        };
+        self.msg = canonical_import_insert_receipt(import_msg, &outcome);
+    }
+
+    /// Drop a seam import-insert ticket without inserting
+    /// (line ZA): the import ended without a success beat
+    /// (its failure beat, a plan / duplicate prompt exit,
+    /// a connection switch), so its landed modules — if
+    /// any — simply stand in the library and the import's
+    /// own receipt is the whole report.
+    pub(crate) fn canonical_import_insert_abandon(&mut self) {
+        self.index.canonical_import_insert = None;
+    }
+
     fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
@@ -6765,6 +6921,62 @@ impl App {
                         if !skipped.is_empty() {
                             self.msg = format!("已插入 {inserted} 条，跳过 {} 条", skipped.len());
                         }
+                    }
+                }
+                CanonicalAction::ImportPptAtSeam => {
+                    // Line ZA, the composition's first half:
+                    // capture the seam this strip stands on
+                    // and the open index as a ticket, then
+                    // start the standing import funnel in
+                    // exactly the form the index side's own
+                    // picker entry runs it (folder-less
+                    // modules, the deck's own plan, per-page
+                    // off — the #20 caliber of
+                    // act_import_ppt_for_index / the #20
+                    // wall drop). The import's terminal beat
+                    // reads the ticket and runs the standing
+                    // insertion; nothing here imports or
+                    // inserts by itself.
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else {
+                        continue;
+                    };
+                    let anchor = match self.page_ref.target.current() {
+                        crate::page_ref_state::ActivationTarget::Seam(anchor)
+                            if anchor.list == self.canonical_list_id() =>
+                        {
+                            anchor.clone()
+                        }
+                        _ => {
+                            self.msg = "插入失败：没有激活的插入缝".to_string();
+                            continue;
+                        }
+                    };
+                    if !self.need_identity_local("导入 PPT") {
+                        continue;
+                    }
+                    if self.importing.is_some() {
+                        self.msg = "正在导入，请稍候…".to_string();
+                        continue;
+                    }
+                    let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PowerPoint", &["pptx"])
+                        .pick_file()
+                    else {
+                        continue;
+                    };
+                    self.index.canonical_import_insert =
+                        Some(CanonicalImportInsert { index_id, anchor });
+                    self.import_ppt_path_scoped(path, None, None, None, false);
+                    // A synchronous start failure (an
+                    // unreadable file, no local library)
+                    // never reaches a terminal beat: the
+                    // funnel already said so, and the ticket
+                    // must not outlive the import it names.
+                    if self.importing.is_none()
+                        && self.module_import_plan_prompt.is_none()
+                        && self.module_dup_prompt.is_none()
+                    {
+                        self.index.canonical_import_insert = None;
                     }
                 }
                 CanonicalAction::ReplaceWith {
@@ -8558,5 +8770,128 @@ mod tests {
         assert!(st.canonical_filter.is_none());
         assert!(st.canonical_scroll.is_none());
         assert!(st.canonical_index_folders.is_empty());
+    }
+
+    fn import_insert_ticket() -> CanonicalImportInsert {
+        CanonicalImportInsert {
+            index_id: "idx-1".to_string(),
+            anchor: crate::page_ref_state::SeamAnchor {
+                list: canonical_list_id_for("idx-1", "main"),
+                before: Some("e1".to_string()),
+                after: Some("e2".to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn import_insert_plan_inserts_landed_modules_in_order_as_latest_picks() {
+        // Line ZA: the composition's order is import first,
+        // insertion second — the drain's plan turns the
+        // landed modules into follow-latest picks in the
+        // import's own landed order (the panel's default
+        // strategy), to be spent by the standing insertion
+        // at the ticket's seam.
+        let ticket = import_insert_ticket();
+        let landed = vec!["m2".to_string(), "m1".to_string()];
+        match canonical_import_insert_plan(&ticket, Some("idx-1"), &landed, false) {
+            CanonicalImportInsertPlan::InsertHere(picks) => {
+                assert_eq!(
+                    picks,
+                    vec![
+                        CanonicalPick {
+                            module_id: "m2".to_string(),
+                            version_id: None
+                        },
+                        CanonicalPick {
+                            module_id: "m1".to_string(),
+                            version_id: None
+                        },
+                    ]
+                );
+            }
+            _ => panic!("expected InsertHere"),
+        }
+    }
+
+    #[test]
+    fn import_insert_plan_refuses_when_the_user_moved_on() {
+        // Line ZA: the ticket's index is no longer the open
+        // one (or the insert panel is in use) — the modules
+        // stand in the library and nothing is inserted.
+        let ticket = import_insert_ticket();
+        let landed = vec!["m1".to_string()];
+        assert!(matches!(
+            canonical_import_insert_plan(&ticket, Some("idx-2"), &landed, false),
+            CanonicalImportInsertPlan::NotInserted
+        ));
+        assert!(matches!(
+            canonical_import_insert_plan(&ticket, None, &landed, false),
+            CanonicalImportInsertPlan::NotInserted
+        ));
+        assert!(matches!(
+            canonical_import_insert_plan(&ticket, Some("idx-1"), &landed, true),
+            CanonicalImportInsertPlan::NotInserted
+        ));
+        // And an import that landed nothing inserts
+        // nothing, whatever the face shows.
+        assert!(matches!(
+            canonical_import_insert_plan(&ticket, Some("idx-1"), &[], false),
+            CanonicalImportInsertPlan::Nothing
+        ));
+    }
+
+    #[test]
+    fn import_insert_receipts_report_both_halves() {
+        // Line ZA: the two failure receipts — the import
+        // half never rolls back, so the receipt keeps the
+        // import's own wording, names why the insertion did
+        // not land, and says where the new modules stand.
+        let import_msg = "导入完成：已新建模块「新模块」，包含 3 页";
+        let left = canonical_import_insert_receipt(
+            import_msg,
+            &CanonicalImportInsertOutcome::NotInserted("你已离开原索引".to_string()),
+        );
+        assert!(left.starts_with(import_msg));
+        assert!(left.contains("未插入（你已离开原索引）"));
+        assert!(left.contains("新模块已在 #30 中"));
+        let failed = canonical_import_insert_receipt(
+            import_msg,
+            &CanonicalImportInsertOutcome::NotInserted(
+                "没有可插入的内容（所选版本槽已存在或暂无正式版）".to_string(),
+            ),
+        );
+        assert!(failed.contains("所选版本槽已存在"));
+        assert!(failed.contains("可从页面库插入"));
+        // The success receipts: silent landing appends the
+        // insertion's own line; a skipped-picks note rides
+        // verbatim behind the import's wording.
+        let plain = canonical_import_insert_receipt(
+            import_msg,
+            &CanonicalImportInsertOutcome::Inserted(None),
+        );
+        assert_eq!(plain, format!("{import_msg}；已插入到当前索引"));
+        let noted = canonical_import_insert_receipt(
+            import_msg,
+            &CanonicalImportInsertOutcome::Inserted(Some("已插入 1 条，跳过 1 条".to_string())),
+        );
+        assert_eq!(noted, format!("{import_msg}；已插入 1 条，跳过 1 条"));
+    }
+
+    #[test]
+    fn import_insert_ticket_starts_unset_and_retires_with_pick_sessions() {
+        // Line ZA: no ticket stands before a seam import
+        // starts one, and a language rebuild — which
+        // clears insertion seams wholesale — retires a
+        // standing ticket with the pick sessions, so its
+        // import's terminal beat finds nothing to insert.
+        let mut st = IndexState::default();
+        assert!(st.canonical_import_insert.is_none());
+        st.canonical_import_insert = Some(import_insert_ticket());
+        st.clear_canonical_pick_session();
+        assert!(st.canonical_import_insert.is_none());
+        // A branch switch retires it on the same ground.
+        st.canonical_import_insert = Some(import_insert_ticket());
+        st.canonical_enter_branch("dev".to_string());
+        assert!(st.canonical_import_insert.is_none());
     }
 }

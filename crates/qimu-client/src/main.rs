@@ -2488,7 +2488,7 @@ impl eframe::App for App {
                     if g == self.import_gen {
                         self.importing = None;
                         self.open_refresh_pending = false;
-                        self.say(m);
+                        self.say(m.clone());
                         // Phase-1 (design §3.1 point 3): the
                         // event payload carries no new-index id
                         // set, so IndexMeta goes in its full form;
@@ -2509,6 +2509,13 @@ impl eframe::App for App {
                         // check keeps the pairs anchored in
                         // them (line VI).
                         self.check_suspected_after_import(&landed_modules);
+                        // Seam import-insert (line ZA): an
+                        // import started from an insertion
+                        // seam hands its landed modules to
+                        // the standing insertion here — the
+                        // composition's second half, spent
+                        // only when its ticket stands.
+                        self.canonical_import_insert_finish(&m, &landed_modules);
                     }
                     // A LAN share save that imported cleanly
                     // leaves 待保存 (lan_share.rs).
@@ -2519,6 +2526,10 @@ impl eframe::App for App {
                         self.importing = None;
                         self.open_refresh_pending = false;
                         self.import_open_units.clear();
+                        // Seam import-insert (line ZA): a
+                        // failed import inserts nothing —
+                        // its ticket retires with the beat.
+                        self.canonical_import_insert_abandon();
                         // Grouping lands block by block and does
                         // NOT roll back on a mid-way failure
                         // (audit N1): a bare "import failed" would
