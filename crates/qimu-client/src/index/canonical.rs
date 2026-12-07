@@ -4437,7 +4437,7 @@ impl App {
     /// Copy the active card's entry into the app clipboard
     /// (SS4.3): the source entry stays; every paste mints a
     /// fresh entry carrying a fresh ID.
-    fn canonical_service_copy(&mut self) {
+    pub(crate) fn canonical_service_copy(&mut self) {
         let Some(clip) = self.canonical_active_clip_entry() else {
             self.msg = "复制失败：先点击一张条目卡片".to_string();
             return;
@@ -4450,7 +4450,7 @@ impl App {
     /// Cut the active card's entry (SS4.4): registration only —
     /// the entry leaves its source index in the paste that
     /// truly moves it, never before.
-    fn canonical_service_cut(&mut self) {
+    pub(crate) fn canonical_service_cut(&mut self) {
         let Some(clip) = self.canonical_active_clip_entry() else {
             self.msg = "剪切失败：先点击一张条目卡片".to_string();
             return;
@@ -4458,6 +4458,32 @@ impl App {
         let list = self.canonical_list_id();
         self.page_ref.clipboard.set_cut_entries(vec![clip], list);
         self.msg = "已剪切条目：到目标位置粘贴即完成移动".to_string();
+    }
+
+    /// Whether the face's active target is a card whose
+    /// stored entry the service copy / cut would spend
+    /// (line XT-3, gaps G13/G14): the read-only twin of
+    /// canonical_active_clip_entry's gate — an index is
+    /// open, the activation is a card of this face's list,
+    /// and the entry is still in the stored head entries.
+    /// The bottom bar's entry clipboard seat and the
+    /// footer count chip gate on it; the spend itself
+    /// stays with the service copy / cut above.
+    pub(crate) fn canonical_entry_clip_ready(&self) -> bool {
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return false;
+        };
+        let list = self.canonical_list_id();
+        let entry_id = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card)
+                if card.list == list =>
+            {
+                card.reference_id.clone()
+            }
+            _ => return false,
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        stored.iter().any(|e| canonical_entry_id(e) == entry_id)
     }
 
     /// The stored entry behind the active card, when the

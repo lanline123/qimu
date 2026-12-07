@@ -76,6 +76,25 @@ fn canonical_unit_share_subject(
     }
 }
 
+/// One standing seat of the bottom bar's copy / cut pair
+/// (line XT-3, gap G14): which face's clipboard operation
+/// the pair mirrors in the current context. A Versions
+/// seat carries the §4.5 (module, version) payload the
+/// click writes into the one app clipboard, with its
+/// source list — the construction the #30 wall seat, the
+/// #31 face's marked-version clipboard acts and the
+/// Canon light's version seat all share. An Entry seat
+/// carries no payload: the click spends the canonical
+/// #20.1.1 face's own service copy / cut, which reads
+/// the face's active entry card itself.
+enum BarClipSeat {
+    Versions(
+        Vec<crate::page_ref_state::ClipVersion>,
+        crate::page_ref_state::ListId,
+    ),
+    Entry,
+}
+
 impl App {
     pub(crate) fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
         // A running wall batch export advances one file per
@@ -314,9 +333,9 @@ impl App {
         };
         // The canonical #31 frame's export seat (line WC):
         // the ACTIVE version whole, while no page refs are
-        // picked — picked refs would export a page
-        // sequence, for which the canonical model has no
-        // page-spec export path (named in the WC report).
+        // picked — picked refs export as the picked page
+        // sequence through the subset seat below (line
+        // XT-3, gap G8).
         let canon_unit_export: Option<(String, String)> = if canon_unit_top {
             match self.content.stack.top() {
                 ContentFrame::Unit(st) => st.canonical.as_ref().and_then(|cu| {
@@ -331,6 +350,176 @@ impl App {
             }
         } else {
             None
+        };
+        // The canonical #31 frame's picked-refs export
+        // seat (line XT-3, gap G8): with page references
+        // picked on the frame, the export pair acts on the
+        // picked pages alone — the ACTIVE version's deck
+        // subset at the picked references' slots in the
+        // shown group (slot order, the group's own order —
+        // not click order). The seat carries (version id,
+        // file stem, slots); the byte assembly is
+        // canon_version_subset_bytes in export.rs, pure
+        // client-side over the whole-version material deck.
+        let canon_unit_export_refs: Option<(String, String, Vec<usize>)> =
+            if canon_unit_top {
+                match self.content.stack.top() {
+                    ContentFrame::Unit(st) => {
+                        st.canonical.as_ref().and_then(|cu| {
+                            if !cu.found || cu.selected_refs.is_empty() {
+                                return None;
+                            }
+                            let version = cu.selected()?;
+                            let mut slots: Vec<usize> = cu
+                                .selected_refs
+                                .iter()
+                                .filter_map(|rid| {
+                                    cu.pages
+                                        .iter()
+                                        .position(|p| &p.reference_id == rid)
+                                })
+                                .collect();
+                            slots.sort_unstable();
+                            slots.dedup();
+                            if slots.is_empty() {
+                                None
+                            } else {
+                                Some((
+                                    version.id.clone(),
+                                    s(&cu.module, "name"),
+                                    slots,
+                                ))
+                            }
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        // The clipboard group's canonical seats (line
+        // XT-3, gap G14): the copy / cut pair mirrors the
+        // in-face clipboard operation of the face in
+        // front, resolved in topmost-context order. A
+        // Canon light seats its own version (the light
+        // presents one version whole; its module id rides
+        // the light state). Under no light: the canonical
+        // #31 frame seats its marked versions (the face's
+        // 复制版本 / 剪切版本 payload, in mark order);
+        // the canonical #20.1.1 face seats its active
+        // entry (spent through the face's service copy /
+        // cut at click time); the #30 wall seats its
+        // selected modules — one through the single seat
+        // read, several through the wall seat list (the
+        // versions presenting pages, in selection order).
+        // A non-Canon light seats nothing: the pair stands
+        // placeholder while it is up, as the legacy faces
+        // have no canonical payload.
+        let light_on_top =
+            matches!(self.overlays.last(), Some(Overlay::Light(_)));
+        let clip_seat: Option<BarClipSeat> =
+            match self.overlays.last() {
+                Some(Overlay::Light(l))
+                    if matches!(l.ctx, LightCtx::Canon) =>
+                {
+                    let version_id = s(&l.version, "id");
+                    let module_id = l.unit_id.clone();
+                    if version_id.is_empty() || module_id.is_empty() {
+                        None
+                    } else {
+                        Some(BarClipSeat::Versions(
+                            vec![crate::page_ref_state::ClipVersion {
+                                module_id: module_id.clone(),
+                                version_id,
+                            }],
+                            crate::page_ref_state::ListId::new(
+                                crate::page_ref_state::WorkspaceKind::UnitDetail,
+                                format!("module:{module_id}"),
+                            ),
+                        ))
+                    }
+                }
+                _ => None,
+            };
+        let clip_seat = if light_on_top {
+            clip_seat
+        } else {
+            clip_seat
+                .or_else(|| {
+                    if !canon_unit_top {
+                        return None;
+                    }
+                    match self.content.stack.top() {
+                        ContentFrame::Unit(st) => st
+                            .canonical
+                            .as_ref()
+                            .filter(|cu| {
+                                cu.found
+                                    && !cu.clip_version_selection.is_empty()
+                            })
+                            .map(|cu| {
+                                BarClipSeat::Versions(
+                                    cu.clip_version_selection
+                                        .iter()
+                                        .map(|vid| {
+                                            crate::page_ref_state::ClipVersion {
+                                                module_id: st.unit_id.clone(),
+                                                version_id: vid.clone(),
+                                            }
+                                        })
+                                        .collect(),
+                                    crate::page_ref_state::ListId::new(
+                                        crate::page_ref_state::WorkspaceKind::UnitDetail,
+                                        format!("module:{}", st.unit_id),
+                                    ),
+                                )
+                            }),
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    if self.page == Page::Index
+                        && self.canonical_entry_clip_ready()
+                    {
+                        Some(BarClipSeat::Entry)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if let Some((module_id, version_id)) =
+                        &wall_one_version
+                    {
+                        Some(BarClipSeat::Versions(
+                            vec![crate::page_ref_state::ClipVersion {
+                                module_id: module_id.clone(),
+                                version_id: version_id.clone(),
+                            }],
+                            crate::page_ref_state::ListId::new(
+                                crate::page_ref_state::WorkspaceKind::ContentWall,
+                                format!("module:{module_id}"),
+                            ),
+                        ))
+                    } else if wall_seats.len() > 1 {
+                        Some(BarClipSeat::Versions(
+                            wall_seats
+                                .iter()
+                                .map(|(module_id, version_id, _)| {
+                                    crate::page_ref_state::ClipVersion {
+                                        module_id: module_id.clone(),
+                                        version_id: version_id.clone(),
+                                    }
+                                })
+                                .collect(),
+                            crate::page_ref_state::ListId::new(
+                                crate::page_ref_state::WorkspaceKind::ContentWall,
+                                "wall:selection".to_string(),
+                            ),
+                        ))
+                    } else {
+                        None
+                    }
+                })
         };
         // Index-detail entry selection (user ruling
         // 2026-11-27): while the index detail is the open
@@ -784,15 +973,21 @@ impl App {
         // channel — a single seated wall module, or the
         // index's assembled deck — while 缩略 / 普通 take
         // concatenated page targets and so also seat a
-        // multi-module wall selection.
+        // multi-module wall selection. Line XT-3 (gap G9):
+        // Play / Presenter / Notes take the multi-module
+        // wall selection too — Play / Presenter over the
+        // seated versions concatenated into one deck,
+        // Notes over the seats' note parts concatenated —
+        // so their predicates read the whole seat list,
+        // not just the single seat.
         let play_seat = page_view_target.is_some()
-            || wall_seat_single.is_some()
+            || !wall_seats.is_empty()
             || index_seat_live;
         let thumb_seat = page_view_target.is_some()
             || !wall_seats.is_empty()
             || index_seat_live;
         let notes_seat = page_view_target.is_some()
-            || wall_seat_single.is_some()
+            || !wall_seats.is_empty()
             || index_seat_live;
         // sdPresent — the show slot's entry (view slots
         // phase 3): Play and Presenter share the one show
@@ -840,6 +1035,13 @@ impl App {
                 {
                     self.open_canonical_show_for_snapshot(&cu, DcMode::Play);
                 }
+            } else if wall_seats.len() > 1 {
+                // #30 wall, several modules (line XT-3,
+                // gap G9): the seated versions concatenated
+                // into one deck, played as one sequence —
+                // the index show's landing shape over the
+                // wall's own seat list.
+                self.open_canonical_wall_show(&wall_seats, DcMode::Play);
             } else if let Some(index_id) = &index_seat {
                 // The index face (line WC): the index plays
                 // as the deck its entries resolve to.
@@ -871,6 +1073,11 @@ impl App {
                 {
                     self.open_canonical_show_for_snapshot(&cu, DcMode::Presenter);
                 }
+            } else if wall_seats.len() > 1 {
+                // #30 wall, several modules (line XT-3,
+                // gap G9): same channel as Play above,
+                // presenter mode.
+                self.open_canonical_wall_show(&wall_seats, DcMode::Presenter);
             } else if let Some(index_id) = &index_seat {
                 // The index face (line WC): same channel as
                 // Play above, presenter mode.
@@ -910,6 +1117,17 @@ impl App {
                 {
                     self.open_canonical_notes_for_snapshot(&cu);
                 }
+            } else if wall_seats.len() > 1 {
+                // #30 wall, several modules (line XT-3,
+                // gap G9): the notes slot over the seats'
+                // concatenated parts — each seat snapshot
+                // contributes its shown group's pages,
+                // titles and note references (keyed by
+                // (version, slot), collision-free across
+                // seats), the index notes construction's
+                // cross-entry shape over the wall's seats.
+                self.close_light();
+                self.open_canonical_wall_notes(&wall_seats);
             } else if let Some(index_id) = &index_seat {
                 // The index face (line WC): the notes slot
                 // over the index's whole presented sequence,
@@ -1196,6 +1414,7 @@ impl App {
             && !single_pptx
             && (canon_light.is_some()
                 || canon_unit_export.is_some()
+                || canon_unit_export_refs.is_some()
                 || !wall_seats.is_empty()
                 || index_seat_live);
         let export_enabled = self.export_batch.is_none()
@@ -1229,6 +1448,7 @@ impl App {
                 "pdf",
                 &canon_light,
                 &canon_unit_export,
+                &canon_unit_export_refs,
                 &wall_seats,
                 &index_seat,
             ) {
@@ -1280,6 +1500,7 @@ impl App {
                 "pptx",
                 &canon_light,
                 &canon_unit_export,
+                &canon_unit_export_refs,
                 &wall_seats,
                 &index_seat,
             ) {
@@ -1396,47 +1617,34 @@ impl App {
             ChromeIcon::PasteGroup,
             "整组成块：剪贴板各页合为一个多页组块",
         );
-        // Copy / cut (line UF, gap G-U8): lit on the content
-        // wall for exactly one selected module — the payload
-        // is the module's in-use version in the §4.5
-        // (module, version) form, the same clipboard the #31
-        // version wall writes; a #20 paste turns it into
-        // entries pinned at that version, and a cut degrades
-        // to a copy there (the version never leaves its
+        // Copy / cut (line UF, gap G-U8; coverage
+        // completed by line XT-3, gap G14): the pair
+        // mirrors the in-face clipboard operation of the
+        // face in front (the clip_seat resolved above) —
+        // the #30 wall's selected modules (one, line UF;
+        // several, line XT-3), the canonical #31 frame's
+        // marked versions, the canonical #20.1.1 face's
+        // active entry, a Canon light's version. The
+        // payload is the §4.5 (module, version) form (or
+        // the entry form on #20.1.1), written into the
+        // same one app clipboard the faces spend; a #20
+        // paste turns a versions payload into entries
+        // pinned at those versions, and a cut degrades to
+        // a copy there (the version never leaves its
         // module). Everywhere else the slots stand
         // placeholder, as they have since R4-FIX.
-        if let Some((module_id, version_id)) = &wall_one_version {
+        if let Some(seat) = &clip_seat {
             if ChromeIcons
                 .tool(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板", true, false, true)
                 .clicked()
             {
-                self.page_ref.clipboard.set_copy_versions(
-                    vec![crate::page_ref_state::ClipVersion {
-                        module_id: module_id.clone(),
-                        version_id: version_id.clone(),
-                    }],
-                    crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::ContentWall,
-                        format!("module:{module_id}"),
-                    ),
-                );
-                self.msg = "已复制 1 个版本：粘贴到索引将生成钉住该版本的条目".to_string();
+                self.deckbar_clip_seat(false, seat);
             }
             if ChromeIcons
                 .tool(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板", true, false, true)
                 .clicked()
             {
-                self.page_ref.clipboard.set_cut_versions(
-                    vec![crate::page_ref_state::ClipVersion {
-                        module_id: module_id.clone(),
-                        version_id: version_id.clone(),
-                    }],
-                    crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::ContentWall,
-                        format!("module:{module_id}"),
-                    ),
-                );
-                self.msg = "已剪切 1 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）".to_string();
+                self.deckbar_clip_seat(true, seat);
             }
         } else {
             self.deckbar_placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
@@ -1847,6 +2055,89 @@ impl App {
         Some(BarViewTarget::Pages { title, pages })
     }
 
+    /// The #30 wall's multi-module show (line XT-3, gap
+    /// G9): the seated versions' material decks
+    /// concatenated into one deck (the wall export's
+    /// one-file assembly, canon_versions_deck_bytes) and
+    /// fed to the hosted show — the index show's landing
+    /// shape (open_deck_views over assembled bytes) over
+    /// the wall's seat list. The page count is read back
+    /// off the assembled deck, the same slide read the
+    /// assembly itself performs per version.
+    fn open_canonical_wall_show(
+        &mut self,
+        seats: &[(String, String, String)],
+        mode: DcMode,
+    ) {
+        let ids: Vec<String> =
+            seats.iter().map(|(_, vid, _)| vid.clone()).collect();
+        match self.canon_versions_deck_bytes(&ids) {
+            Ok(bytes) => {
+                let count = qimu_core::pptx::Package::load(&bytes)
+                    .ok()
+                    .and_then(|p| qimu_core::pptx::slides(&p).ok())
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                if count == 0 {
+                    self.say(format!("{}：{}", tr("演示失败"), tr("没有可演示的页面")));
+                    return;
+                }
+                let title = format!("所选 {} 个模块", seats.len());
+                self.open_deck_views(&title, &bytes, count, mode, 0);
+            }
+            Err(e) => {
+                self.say(format!("{}：{e}", tr("演示失败")));
+            }
+        }
+    }
+
+    /// The #30 wall's multi-module notes (line XT-3, gap
+    /// G9): each seat's snapshot contributes its shown
+    /// group's note parts (canonical_notes_parts — the
+    /// single seat's own construction), concatenated in
+    /// seat order; the note references stay keyed by
+    /// (version, slot), so seats never collide — the
+    /// index notes seat's cross-entry concatenation over
+    /// the wall's seats. A seat whose snapshot no longer
+    /// resolves drops out; no parts at all, no slot.
+    fn open_canonical_wall_notes(
+        &mut self,
+        seats: &[(String, String, String)],
+    ) {
+        let mut pages: Vec<ShowroomPage> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        let mut canon_notes: std::collections::HashMap<
+            (String, usize),
+            crate::CanonNoteRef,
+        > = std::collections::HashMap::new();
+        for (module_id, version_id, _) in seats {
+            let Some(cu) =
+                self.canonical_snapshot_for_seat(module_id, version_id)
+            else {
+                continue;
+            };
+            let Some((_, ps, ts, ns)) =
+                crate::content_detail::canonical_notes_parts(&cu)
+            else {
+                continue;
+            };
+            pages.extend(ps);
+            titles.extend(ts);
+            canon_notes.extend(ns);
+        }
+        if pages.is_empty() {
+            return;
+        }
+        let title = format!("所选 {} 个模块", seats.len());
+        let st = self.build_canonical_pages_notes(
+            &title,
+            &pages,
+            titles,
+            canon_notes,
+        );
+        self.install_notes_slot(st);
+    }
+
     /// The index face's view target (line WC): the
     /// index's whole presented page sequence as one Pages
     /// target, titled with the index's name.
@@ -1860,8 +2151,10 @@ impl App {
 
     /// The canonical export seats' claim (line WC): in
     /// page-scoped priority — the Canon light's version,
-    /// the canonical #31 frame's active version, the #30
-    /// wall's seated modules (one version whole, several
+    /// the canonical #31 frame's active version (whole,
+    /// or the picked page references' subset when refs
+    /// are picked — line XT-3, gap G8), the #30 wall's
+    /// seated modules (one version whole, several
     /// concatenated into one file, the wall caliber), the
     /// index face's seated index. Acquires the bytes
     /// through the canonical material channels and hands
@@ -1875,6 +2168,7 @@ impl App {
         kind: &str,
         light: &Option<(String, String)>,
         unit: &Option<(String, String)>,
+        unit_refs: &Option<(String, String, Vec<usize>)>,
         wall: &[(String, String, String)],
         index: &Option<String>,
     ) -> bool {
@@ -1887,6 +2181,16 @@ impl App {
             } else if let Some((version_id, stem)) = unit {
                 Some(
                     self.canon_version_deck_bytes(version_id)
+                        .map(|bytes| (bytes, stem.clone())),
+                )
+            } else if let Some((version_id, stem, slots)) = unit_refs {
+                // Picked page references on the canonical
+                // #31 frame (line XT-3, gap G8): the
+                // whole-version material deck subset at
+                // the picked slots — the unit seat's page
+                // sequence form.
+                Some(
+                    self.canon_version_subset_bytes(version_id, slots)
                         .map(|bytes| (bytes, stem.clone())),
                 )
             } else if wall.len() == 1 {
@@ -1942,6 +2246,52 @@ impl App {
             }
         }
         true
+    }
+
+    /// Spend one clipboard-group seat (line XT-3, gap
+    /// G14): write the seat's payload into the one app
+    /// clipboard, speaking the message its face speaks.
+    /// A Versions seat writes the §4.5 (module, version)
+    /// payload — the construction the #31 face's
+    /// ClipCopyVersions / ClipCutVersions act arms spend,
+    /// in their count wording (the #30 single seat's
+    /// standing messages are its count-1 form verbatim);
+    /// the act runner's trailing detail reload is not
+    /// replicated — no library data changed, so there is
+    /// nothing to reload. An Entry seat spends the
+    /// canonical #20.1.1 face's service copy / cut
+    /// verbatim, message included. A versions cut
+    /// registers only: the versions never leave their
+    /// module, and a paste into #20 executes it as a
+    /// copy (§4.5).
+    fn deckbar_clip_seat(&mut self, cut: bool, seat: &BarClipSeat) {
+        match seat {
+            BarClipSeat::Versions(versions, source) => {
+                let count = versions.len();
+                if cut {
+                    self.page_ref
+                        .clipboard
+                        .set_cut_versions(versions.clone(), source.clone());
+                    self.msg = format!(
+                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                    );
+                } else {
+                    self.page_ref
+                        .clipboard
+                        .set_copy_versions(versions.clone(), source.clone());
+                    self.msg = format!(
+                        "已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目"
+                    );
+                }
+            }
+            BarClipSeat::Entry => {
+                if cut {
+                    self.canonical_service_cut();
+                } else {
+                    self.canonical_service_copy();
+                }
+            }
+        }
     }
 
     /// Placeholder slot — a bottom-bar slot whose feature is

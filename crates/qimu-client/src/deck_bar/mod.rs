@@ -508,8 +508,46 @@ impl App {
                     // every wall's count sits at this one spot.
                     let sel_count = if self.page == Page::Content {
                         match self.content.stack.top() {
+                            // The canonical #30 wall's own
+                            // selection (line XT-3, gap G13):
+                            // the chip used to read only the
+                            // legacy wall frame's set below,
+                            // which the canonical wall never
+                            // writes — a canonical selection
+                            // showed no count at all.
+                            ContentFrame::Wall(_)
+                                if !self.content.module_multi.is_empty() =>
+                            {
+                                Some(format!(
+                                    "已选 {} 个模块",
+                                    self.content.module_multi.len()
+                                ))
+                            }
+                            ContentFrame::Wall(_)
+                                if self
+                                    .content
+                                    .module_selected_id
+                                    .is_some() =>
+                            {
+                                Some("已选 1 个模块".to_string())
+                            }
                             ContentFrame::Wall(w) if !w.multi.is_empty() => {
                                 Some(format!("已选 {} 个模块", w.multi.len()))
+                            }
+                            ContentFrame::Unit(st)
+                                if st.canonical.is_some() =>
+                            {
+                                // The canonical #31 frame's
+                                // pick is its reference
+                                // selection — the same
+                                // context the delete pair and
+                                // the export seat read (line
+                                // XT-3, gap G13).
+                                self.canonical_delete_ctx().map(
+                                    |(_, _, ids)| {
+                                        format!("已选 {} 页", ids.len())
+                                    },
+                                )
                             }
                             ContentFrame::Unit(st) => {
                                 // #31 page faces: the page
@@ -535,7 +573,26 @@ impl App {
                             _ => None,
                         }
                     } else if self.page == Page::Index {
-                        None
+                        // The canonical index faces' picks
+                        // (line XT-3, gap G13): the
+                        // #20.1.1 face's active entry card —
+                        // the same gate the clipboard seat
+                        // spends — else the #20 wall's
+                        // selected index. The legacy index
+                        // faces keep no count, as before.
+                        if self.index.canonical_selected_id.is_some()
+                            && self.canonical_entry_clip_ready()
+                        {
+                            Some("已选 1 个条目".to_string())
+                        } else if self
+                            .index
+                            .canonical_wall_selected_id
+                            .is_some()
+                        {
+                            Some("已选 1 个索引".to_string())
+                        } else {
+                            None
+                        }
                     } else if self.page == Page::Showroom {
                         // Showroom wall multi set (same
                         // 2026-11-30 model extension).
