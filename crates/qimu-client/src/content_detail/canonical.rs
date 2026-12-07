@@ -334,8 +334,15 @@ pub(crate) struct CanonicalUnit {
     /// press record (line WK) — the page twin of
     /// `version_drag`, by reference id.
     pub page_drag: Option<CanonCardDrag>,
-    /// Page references selected for the clipboard / delete
-    /// gestures (line W), in click order (spec §7.1).
+    /// Page references currently selected on this face
+    /// (line W): a membership set, nothing more — no
+    /// click order is recorded (user ruling 2026-12-07
+    /// 09:57, line YA: the page mark set and its order
+    /// mechanism retired). Every consumer that works the
+    /// selection (the clipboard chords, the delete seats,
+    /// the picked-refs export, the full editor's entry
+    /// page) takes it in the shown group's presentation
+    /// order, through `selected_in_shown_order`.
     /// Selection is by reference ID, never by row index
     /// (§2.4), and belongs to one page group:
     /// `selection_group` names it, and the draw voids the
@@ -359,6 +366,17 @@ pub(crate) struct CanonicalUnit {
     /// version wall, so an opening that lands off-screen
     /// reads as no opening at all.
     pub edit_panel_scroll_pending: bool,
+    /// Version card rects from the previous frame, by
+    /// version id (line YA): the version cards carry one
+    /// clickable face button (the tag row's 使用 / 在用
+    /// seat), so their gesture signals are allocated
+    /// BEFORE the card renders, over the rect the last
+    /// frame left — the site-wide stop-propagation
+    /// discipline for card-face buttons (line XF's
+    /// card_rects faces): the card's own button keeps its
+    /// rect in the hit test, and the signals never read
+    /// the button's clicks as card clicks.
+    pub version_card_rects: HashMap<String, egui::Rect>,
 }
 
 impl CanonicalUnit {
@@ -392,6 +410,7 @@ impl CanonicalUnit {
             edit_notes: String::new(),
             edit_content_size: None,
             edit_panel_scroll_pending: false,
+            version_card_rects: HashMap::new(),
         }
     }
 
@@ -462,6 +481,12 @@ impl CanonicalUnit {
         // voids the stale half there).
         self.selected_refs = old.selected_refs.clone();
         self.selection_group = old.selection_group.clone();
+        // Card geometry carries as it stands (line YA):
+        // the version cards' gesture read rides the
+        // previous frame's rects, and a reload must not
+        // blank them for a frame — the draw prunes the
+        // ids the new wall no longer holds.
+        self.version_card_rects = old.version_card_rects.clone();
     }
 
     /// Drop the whole session half for a content-language
@@ -520,8 +545,10 @@ impl CanonicalUnit {
         })
     }
 
-    /// Toggle one reference in the click-ordered selection
-    /// (§7.1): a re-click removes it; the rest keep order.
+    /// Toggle one reference in the selection (line YA:
+    /// membership only — a re-click removes it; the set
+    /// records no order, and consumers read the selection
+    /// back in the shown group's presentation order).
     pub(crate) fn toggle_ref_selection(&mut self, reference_id: &str) {
         if let Some(pos) = self
             .selected_refs
@@ -532,6 +559,18 @@ impl CanonicalUnit {
         } else {
             self.selected_refs.push(reference_id.to_string());
         }
+    }
+
+    /// The selected pages in the shown group's
+    /// presentation order (line YA): the one order every
+    /// selection consumer works in, now that the
+    /// selection itself records no click order (user
+    /// ruling 2026-12-07 09:57).
+    pub(crate) fn selected_in_shown_order(&self) -> Vec<&CanonicalPage> {
+        self.pages
+            .iter()
+            .filter(|p| self.selected_refs.iter().any(|r| r == &p.reference_id))
+            .collect()
     }
 }
 
@@ -873,14 +912,35 @@ impl App {
             edit_notes: String::new(),
             edit_content_size: None,
             edit_panel_scroll_pending: false,
+            version_card_rects: HashMap::new(),
         };
+        // The previous snapshot's selected version carries
+        // FIRST, on its own: the pages fill below reads the
+        // selection, so the pick must stand before it runs.
         if let Some(old) = keep {
-            cu.preserve_session_from(old);
+            if let Some(id) = &old.selected_version {
+                if cu.versions.iter().any(|v| &v.id == id) {
+                    cu.selected_version = Some(id.clone());
+                }
+            }
         }
         if cu.selected_version.is_none() {
             cu.selected_version = canonical_default_version(&cu.versions);
         }
         self.fill_canonical_pages(&mut cu);
+        // The rest of the session carries only AFTER the
+        // fill: `preserve_session_from` judges the page
+        // editor dialog and the merge pick against the
+        // fresh snapshot's pages, and before this line
+        // those pages are still empty — carrying earlier
+        // dropped the editor on every act reload, however
+        // it was opened (line YA: the page cards' double
+        // click fired, the act set the dialog, and this
+        // same reload discarded it, so the panel never
+        // rendered and the drill read as dead).
+        if let Some(old) = keep {
+            cu.preserve_session_from(old);
+        }
         Ok(cu)
     }
 
@@ -1405,9 +1465,11 @@ impl App {
                     // content-language preference's landing
                     // (the editor's load resolves it through
                     // the unified fallback chain). The entry
-                    // page is the face's selected reference
-                    // when the opened version is the shown
-                    // one, else the group's first page.
+                    // page is the face's first selected
+                    // reference in the shown group's
+                    // presentation order when the opened
+                    // version is the shown one, else the
+                    // group's first page.
                     let cu = st
                         .canonical
                         .as_ref()
@@ -1419,12 +1481,12 @@ impl App {
                         .ok_or_else(|| "版本不存在".to_string())?;
                     let page = if cu.selected_version.as_deref() == Some(version_id.as_str())
                     {
-                        cu.selected_refs
+                        cu.selected_in_shown_order()
                             .first()
-                            .and_then(|reference_id| {
+                            .and_then(|first| {
                                 cu.pages
                                     .iter()
-                                    .position(|p| &p.reference_id == reference_id)
+                                    .position(|p| p.reference_id == first.reference_id)
                             })
                             .unwrap_or(0)
                     } else {
@@ -2128,12 +2190,12 @@ impl App {
         };
         let cu = st.canonical.as_ref().filter(|cu| cu.found)?;
         let list = cu.page_list_id()?;
+        // The payload walks the selection in the shown
+        // group's presentation order (line YA — the
+        // selection records no click order any more).
         let items = cu
-            .selected_refs
-            .iter()
-            .filter_map(|rid| {
-                cu.pages.iter().find(|p| &p.reference_id == rid)
-            })
+            .selected_in_shown_order()
+            .into_iter()
             .map(|p| ClipItem {
                 reference_id: p.reference_id.clone(),
                 page_id: p.id.clone(),
@@ -2143,8 +2205,9 @@ impl App {
     }
 
     /// The canonical #31 face's Delete-chord context:
-    /// (unit id, shown rows, selected reference ids in click
-    /// order), or None when the chord is not this face's.
+    /// (unit id, shown rows, selected reference ids in
+    /// the shown group's presentation order), or None
+    /// when the chord is not this face's.
     pub(crate) fn canonical_delete_ctx(
         &self,
     ) -> Option<(String, Vec<CanonicalPage>, Vec<String>)> {
@@ -2153,12 +2216,9 @@ impl App {
         };
         let cu = st.canonical.as_ref().filter(|cu| cu.found)?;
         let ids: Vec<String> = cu
-            .selected_refs
-            .iter()
-            .filter(|rid| {
-                cu.pages.iter().any(|p| p.reference_id == **rid)
-            })
-            .cloned()
+            .selected_in_shown_order()
+            .into_iter()
+            .map(|p| p.reference_id.clone())
             .collect();
         if ids.is_empty() {
             return None;
@@ -2633,10 +2693,10 @@ impl App {
             // module_page_thumb, in the presentation
             // language the group read resolved). The body
             // is the standard card's own two rows and
-            // nothing else: the facts chips (the
-            // selection's click-order mark, read-only —
-            // the toggle rides the click gesture; the
-            // shared-entity reference count) over the tag
+            // nothing else: the facts chip (the
+            // shared-entity reference count — the page
+            // selection wears no face mark since line YA)
+            // over the tag
             // row (the shown language, 缺译 on fallback,
             // and the reference's landing provenance
             // riding the tag row's caller seat — the one
@@ -2647,10 +2707,12 @@ impl App {
             // identity stays the reference's (§2.2/§2.3).
             // The gestures read through the standard
             // card's one gesture reader: a click toggles
-            // the reference in the click-ordered selection
+            // the reference's membership in the selection
             // and activates the card as the paste target
-            // (§3.2/§7.1 — the brick wall's standing
-            // seats, unchanged); a double click drills
+            // (§3.2 — the brick wall's standing seats,
+            // unchanged; the selection itself records no
+            // order since line YA, user ruling 2026-12-07
+            // 09:57); a double click drills
             // into the page editor; a drag reorders the
             // reference — the drop lands through the
             // standing ReorderPages act, so the unified
@@ -2700,10 +2762,16 @@ impl App {
                 egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
             ui.horizontal_wrapped(|ui| {
                 for (slot, page) in shown_pages.iter().enumerate() {
-                    let sel_pos = cu
+                    // Selection is membership only (line
+                    // YA): the card wears the selected
+                    // outline, and no order mark stands on
+                    // its face — the ✓N chip retired with
+                    // the mark-order mechanism (user ruling
+                    // 2026-12-07 09:57).
+                    let is_selected = cu
                         .selected_refs
                         .iter()
-                        .position(|r| r == &page.reference_id);
+                        .any(|r| r == &page.reference_id);
                     let title = if page.title.is_empty() {
                         tr("（无标题）").to_string()
                     } else {
@@ -2730,43 +2798,30 @@ impl App {
                             title: &title,
                             cover: &version_id,
                             cover_page: slot,
-                            selected: sel_pos.is_some(),
+                            selected: is_selected,
                             scope: None,
                             variant: CardVariant::Normal,
                         },
                         |_app, ui| {
-                            if sel_pos.is_some() || shared_count > 1 {
+                            if shared_count > 1 {
                                 ui.horizontal(|ui| {
-                                    // The selection's
-                                    // click-order mark, as a
-                                    // read-only fact (the
-                                    // version cards' mark
-                                    // form): the toggle
-                                    // itself rides the
-                                    // card's click gesture
-                                    // through the standard
-                                    // signals below.
-                                    if let Some(pos) = sel_pos {
-                                        chip(
-                                            ui,
-                                            &format!("\u{2713}{}", pos + 1),
-                                            palette_color(CHIP_GRAY_FG),
-                                            CHIP_GRAY_BG,
-                                        );
-                                    }
-                                    if shared_count > 1 {
-                                        chip(
-                                            ui,
-                                            &format!(
-                                                "{} {} {}",
-                                                tr("共享 · 被引用"),
-                                                shared_count,
-                                                tr("处")
-                                            ),
-                                            palette_color(CHIP_GRAY_FG),
-                                            CHIP_GRAY_BG,
-                                        );
-                                    }
+                                    // The shared-entity fact
+                                    // (the version cards'
+                                    // chip form): how many
+                                    // references across the
+                                    // library point at this
+                                    // page entity.
+                                    chip(
+                                        ui,
+                                        &format!(
+                                            "{} {} {}",
+                                            tr("共享 · 被引用"),
+                                            shared_count,
+                                            tr("处")
+                                        ),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
                                 });
                             }
                             card_tag_row(ui, &page_tags, |ui| {
@@ -2774,29 +2829,36 @@ impl App {
                                 // provenance (V2 §5, line
                                 // P5-6): the data rode the
                                 // pages read all along.
-                                // 自动 = detection decided
-                                // the landing, 指定 = an
-                                // import named the language,
-                                // 人工 = a user gesture
-                                // placed it. It rides the
-                                // tag row's caller seat
-                                // (line WV): the card's
-                                // language facts live in
-                                // the tag row only.
+                                // 自动标记 = detection
+                                // decided the landing,
+                                // 显式标记 = an import named
+                                // the language, 手动标记 =
+                                // a user gesture placed it
+                                // (the labels name the
+                                // marking itself — user
+                                // ruling 2026-12-07 09:58,
+                                // line YA; the stored
+                                // values 'auto' / 'explicit'
+                                // / 'manual' and their
+                                // meaning do not change).
+                                // It rides the tag row's
+                                // caller seat (line WV): the
+                                // card's language facts live
+                                // in the tag row only.
                                 let (prov_label, prov_fg, prov_bg) =
                                     match page.provenance.as_str() {
                                         "manual" => (
-                                            tr("人工"),
+                                            tr("手动标记"),
                                             CHIP_GREEN_FG,
                                             CHIP_GREEN_BG,
                                         ),
                                         "explicit" => (
-                                            tr("指定"),
+                                            tr("显式标记"),
                                             palette_color(ACCENT_DEEP),
                                             CHIP_BLUE_BG,
                                         ),
                                         _ => (
-                                            tr("自动"),
+                                            tr("自动标记"),
                                             palette_color(CHIP_GRAY_FG),
                                             CHIP_GRAY_BG,
                                         ),
@@ -2913,15 +2975,9 @@ impl App {
                     // working form, line WV).
                     let distinct_sel: Vec<String> = {
                         let mut ids: Vec<String> = Vec::new();
-                        for rid in cu.selected_refs.iter() {
-                            if let Some(p) = cu
-                                .pages
-                                .iter()
-                                .find(|p| &p.reference_id == rid)
-                            {
-                                if !ids.contains(&p.id) {
-                                    ids.push(p.id.clone());
-                                }
+                        for p in cu.selected_in_shown_order() {
+                            if !ids.contains(&p.id) {
+                                ids.push(p.id.clone());
                             }
                         }
                         ids
@@ -3104,9 +3160,9 @@ impl App {
                     );
                 }
             }
-            // Apply the card toggles (§7.1 order) and the
-            // target activation that rides each click
-            // (§3.2).
+            // Apply the card toggles (membership only,
+            // line YA) and the target activation that
+            // rides each click (§3.2).
             for rid in ref_toggles {
                 cu.toggle_ref_selection(&rid);
                 if let Some(list) = cu.page_list_id() {
@@ -3185,12 +3241,16 @@ impl App {
         // facts chips and the tag row (line VF: the
         // language facts ride the tag row — draft,
         // per-language pairs, 缺译 — in the seat the
-        // overview text line held) — and carries no
-        // buttons (user ruling 2026-12-07 00:44):
-        // every per-version management action lives in
-        // the card's right-click menu below, on the
-        // same seats and gating the card-body button
-        // row used to hold.
+        // overview text line held). Per-version
+        // management actions live in the card's
+        // right-click menu below, on the same seats and
+        // gating the card-body button row used to hold
+        // (user ruling 2026-12-07 00:44) — the tag row
+        // carries the one face element the later rulings
+        // added (2026-12-07 10:01/10:02, line YA): the
+        // version number as the row's leading status tag
+        // and the 使用 / 在用 button at its right end,
+        // both reading the one derived in-use state.
         let versions_snapshot = cu.versions.clone();
         let (_, version_cell_w) = showroom_columns(ui, 280.0);
         let prev_spacing = ui.spacing().item_spacing;
@@ -3235,6 +3295,29 @@ impl App {
                 // shows it as a chip, the right-click
                 // menu toggles it.
                 let mark_pos = cu.clip_version_selection.iter().position(|x| x == &vid);
+                // The gesture read comes BEFORE the card
+                // (line YA — the XF card_rects discipline,
+                // the site-wide stop-propagation form for
+                // cards that carry a face button): the tag
+                // row's use button must keep its own rect
+                // in the hit test, and a signals read
+                // allocated after the card would sense the
+                // button's clicks as card clicks. The rect
+                // is the previous frame's; a card in its
+                // first frame has none and reads no
+                // gestures that frame.
+                let pre_signals = cu.version_card_rects.get(&vid).map(|rect| {
+                    std_card_signals(
+                        ui,
+                        *rect,
+                        ui.id().with(("canonical-version-card", vid.as_str())),
+                        egui::Sense::click_and_drag(),
+                    )
+                });
+                // The tag-row use button's click, reported
+                // out of the card body closure; the act is
+                // pushed after the card.
+                let mut use_hit = false;
                 let resp = self.std_card(
                     ui,
                     StdCard {
@@ -3253,16 +3336,8 @@ impl App {
                         },
                     },
                     |_app, ui| {
-                        if is_in_use || v.review_mark.is_some() || mark_pos.is_some() {
+                        if v.review_mark.is_some() || mark_pos.is_some() {
                             ui.horizontal(|ui| {
-                                if is_in_use {
-                                    chip(
-                                        ui,
-                                        tr("在用"),
-                                        egui::Color32::WHITE,
-                                        ACCENT,
-                                    );
-                                }
                                 if let Some(source) = &v.review_mark {
                                     App::paint_review_chip(ui, source);
                                 }
@@ -3286,7 +3361,61 @@ impl App {
                                 }
                             });
                         }
-                        card_tag_row(ui, &version_tags, |_| {});
+                        // The tag row (line YA, user rulings
+                        // 2026-12-07 10:01/10:02). The
+                        // version number leads the row as a
+                        // status tag: accent-filled while
+                        // this version is the in-use one,
+                        // the standing grey chip colours
+                        // otherwise. The facts tags follow,
+                        // and the row's right end carries
+                        // the use button — 在用 on the
+                        // in-use version, 使用 on the rest —
+                        // the button the operation seat, the
+                        // number's colour the state echo,
+                        // both reading the same derived
+                        // `is_in_use`. The in-use state
+                        // itself is derived (the greatest
+                        // active formal number, else the
+                        // first version — see
+                        // `canonical_default_version`) and
+                        // has no setter anywhere in the
+                        // canonical model; the button fires
+                        // the face's standing activation
+                        // seat, SelectVersion, so the
+                        // thumbnails section above follows
+                        // the pick, as it follows every
+                        // version pick (line VB).
+                        ui.horizontal_wrapped(|ui| {
+                            if is_in_use {
+                                chip(ui, &title, egui::Color32::WHITE, ACCENT);
+                            } else {
+                                chip(
+                                    ui,
+                                    &title,
+                                    palette_color(CHIP_GRAY_FG),
+                                    CHIP_GRAY_BG,
+                                );
+                            }
+                            card_tags(ui, &version_tags);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if is_in_use {
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(tr("在用"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT);
+                                        if ui.add(btn).clicked() {
+                                            use_hit = true;
+                                        }
+                                    } else if ui.button(tr("使用")).clicked() {
+                                        use_hit = true;
+                                    }
+                                },
+                            );
+                        });
                     },
                 );
                 if is_draft {
@@ -3302,32 +3431,38 @@ impl App {
                         CARD_STROKE_W,
                     );
                 }
-                // The whole card is the gesture unit
-                // here too (line XA, the page cards'
-                // note above).
-                let signals = std_card_signals(
-                    ui,
-                    resp.response.rect,
-                    ui.id().with(("canonical-version-card", vid.as_str())),
-                    egui::Sense::click_and_drag(),
-                );
-                if signals.open || signals.select {
+                // The rect this frame leaves behind for
+                // the next frame's gesture read (line YA).
+                cu.version_card_rects
+                    .insert(vid.clone(), resp.response.rect);
+                if use_hit {
                     acts.push(CanonicalAct::SelectVersion(vid.clone()));
                 }
-                if signals.response.drag_started() {
-                    // The drag's press record (line WK): the
-                    // version id with the card's title, grip
-                    // and size for the shared ghost.
-                    let grab_pos = signals
-                        .response
-                        .interact_pointer_pos()
-                        .unwrap_or(resp.response.rect.center());
-                    cu.version_drag = Some(CanonCardDrag {
-                        id: vid.clone(),
-                        title: title.clone(),
-                        grab: grab_pos - resp.response.rect.min,
-                        size: resp.response.rect.size(),
-                    });
+                // The whole card is the gesture unit here
+                // too (line XA, the page cards' note
+                // above) — consumed from the pre-allocated
+                // read above (line YA); a card in its
+                // first frame has no read yet.
+                if let Some(signals) = &pre_signals {
+                    if signals.open || signals.select {
+                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                    }
+                    if signals.response.drag_started() {
+                        // The drag's press record (line
+                        // WK): the version id with the
+                        // card's title, grip and size for
+                        // the shared ghost.
+                        let grab_pos = signals
+                            .response
+                            .interact_pointer_pos()
+                            .unwrap_or(resp.response.rect.center());
+                        cu.version_drag = Some(CanonCardDrag {
+                            id: vid.clone(),
+                            title: title.clone(),
+                            grab: grab_pos - resp.response.rect.min,
+                            size: resp.response.rect.size(),
+                        });
+                    }
                 }
                 // The drop: a dragged version released over
                 // this card arms the merge confirmation for
@@ -3592,7 +3727,13 @@ impl App {
                         &drop_lang_label,
                     ));
                 }
-                match card_context_menu(&signals.response, 160.0, &version_nodes) {
+                // The menu hangs on the pre-allocated
+                // read's response (line YA); a card in its
+                // first frame offers no menu yet.
+                let picked = pre_signals.as_ref().and_then(|signals| {
+                    card_context_menu(&signals.response, 160.0, &version_nodes)
+                });
+                match picked {
                     Some(0) => {
                         if let Some(pos) = mark_pos {
                             cu.clip_version_selection.remove(pos);
@@ -3690,6 +3831,11 @@ impl App {
                     _ => {}
                 }
             }
+        });
+        // Prune the gesture rects of versions that left
+        // the wall (line YA).
+        cu.version_card_rects.retain(|id, _| {
+            versions_snapshot.iter().any(|v| &v.id == id)
         });
         ui.spacing_mut().item_spacing = prev_spacing;
         // The version drag's ghost (line WK): the shared
@@ -4385,19 +4531,97 @@ mod tests {
 
     // ---- Line W: page-reference wiring -------------------
 
+    fn page_row(id: &str, reference_id: &str) -> CanonicalPage {
+        CanonicalPage {
+            id: id.to_string(),
+            reference_id: reference_id.to_string(),
+            group_id: "g1".to_string(),
+            position: 0,
+            content_hash: String::new(),
+            title: String::new(),
+            description: String::new(),
+            notes_text: String::new(),
+            fingerprint: String::new(),
+            text_fp: String::new(),
+            loose_fp: String::new(),
+            provenance: "auto".to_string(),
+            reference_count: 1,
+        }
+    }
+
     #[test]
-    fn selection_toggles_keep_click_order() {
-        // §7.1: the selection is the payload's order — a
-        // re-click removes, the rest never reshuffle.
+    fn selection_toggles_are_membership_only() {
+        // Line YA (user ruling 2026-12-07 09:57): the
+        // selection records no click order — a re-click
+        // removes the reference, and nothing about the
+        // set remembers when a member arrived.
         let mut cu = CanonicalUnit::not_found(String::new());
         cu.toggle_ref_selection("r2");
         cu.toggle_ref_selection("r1");
         cu.toggle_ref_selection("r3");
-        assert_eq!(cu.selected_refs, ["r2", "r1", "r3"]);
+        assert_eq!(cu.selected_refs.len(), 3);
         cu.toggle_ref_selection("r1");
-        assert_eq!(cu.selected_refs, ["r2", "r3"]);
+        assert_eq!(cu.selected_refs.len(), 2);
+        assert!(!cu.selected_refs.iter().any(|r| r == "r1"));
         cu.toggle_ref_selection("r1");
-        assert_eq!(cu.selected_refs, ["r2", "r3", "r1"]);
+        assert_eq!(cu.selected_refs.len(), 3);
+    }
+
+    #[test]
+    fn selection_reads_back_in_shown_order() {
+        // Whatever order the clicks landed in, the
+        // selection's consumers (clipboard, delete,
+        // export, the full editor's entry page) see the
+        // shown group's presentation order (line YA).
+        let mut cu = CanonicalUnit::not_found(String::new());
+        cu.pages = vec![
+            page_row("p1", "r1"),
+            page_row("p2", "r2"),
+            page_row("p3", "r3"),
+        ];
+        cu.toggle_ref_selection("r3");
+        cu.toggle_ref_selection("r1");
+        let shown: Vec<&str> = cu
+            .selected_in_shown_order()
+            .iter()
+            .map(|p| p.reference_id.as_str())
+            .collect();
+        assert_eq!(shown, ["r1", "r3"]);
+    }
+
+    #[test]
+    fn session_preservation_keeps_editor_for_a_standing_page() {
+        // Line YA's regression pin: the snapshot reload
+        // validates the page editor against the FILLED
+        // pages (the loader now preserves only after its
+        // fill — preserved against the still-empty page
+        // list, the dialog died on every act reload and
+        // the page cards' double click never landed).
+        // This test pins the contract that ordering
+        // relies on: with the fresh snapshot's pages
+        // populated, a standing page's editor — fields
+        // and scroll debt included — survives.
+        let mut old = CanonicalUnit::not_found(String::new());
+        old.dialog = Some(CanonicalDialog::EditPage {
+            page_id: "p1".to_string(),
+        });
+        old.edit_title = "标题".to_string();
+        old.edit_desc = "说明".to_string();
+        old.edit_notes = "讲稿".to_string();
+        old.edit_content_size = Some(42);
+        old.edit_panel_scroll_pending = true;
+        let mut fresh = CanonicalUnit::not_found(String::new());
+        fresh.pages = vec![page_row("p1", "r1"), page_row("p2", "r2")];
+        fresh.preserve_session_from(&old);
+        assert!(matches!(
+            fresh.dialog,
+            Some(CanonicalDialog::EditPage { ref page_id }) if page_id.as_str() == "p1"
+        ));
+        assert_eq!(fresh.edit_title, "标题");
+        assert_eq!(fresh.edit_desc, "说明");
+        assert_eq!(fresh.edit_notes, "讲稿");
+        assert_eq!(fresh.edit_content_size, Some(42));
+        assert!(fresh.edit_panel_scroll_pending);
     }
 
     #[test]
