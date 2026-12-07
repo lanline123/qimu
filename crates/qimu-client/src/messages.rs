@@ -423,7 +423,7 @@ impl App {
                 ui.set_width(420.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
-                    ui.label(title_text("清除消息"));
+                    ui.label(dialog_title_text("清除消息"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             cancel = true;

@@ -1079,17 +1079,14 @@ impl App {
                         if matches!(ctx.wall_scroll, Some(None)) {
                             ui.scroll_to_cursor(Some(egui::Align::TOP));
                         }
-                        if ctx.listed == 0 && ctx.wall_anchor.is_none() {
-                            // The unfiltered empty wall says so. A
-                            // filtered-to-empty wall shows only its
-                            // sections and their placeholder cards —
-                            // the filter-state empty sentence is
-                            // removed (user ruling 2026-12-06 19:12).
-                            ui.label(
-                                egui::RichText::new("暂无模块")
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
+                        // No empty-wall sentence: with no
+                        // modules the wall shows only its
+                        // sections and their placeholder cards
+                        // (the create / import entries live on
+                        // those cards) — the unfiltered empty
+                        // sentence goes the way of the filtered
+                        // one (user rulings 2026-12-06 19:12
+                        // and 2026-12-07 08:53).
                         // The drag resolve's wall clip (line
                         // WK): the section blocks span it.
                         let wall_clip = ui.clip_rect();

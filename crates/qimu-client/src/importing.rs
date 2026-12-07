@@ -1371,7 +1371,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(620.0);
-                        ui.label(title_text("确认导入计划"));
+                        ui.label(dialog_title_text("确认导入计划"));
                     });
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Min),
@@ -1711,7 +1711,7 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(700.0);
                 ui.horizontal(|ui| {
-                    ui.label(title_text("将两页合并为同一页"));
+                    ui.label(dialog_title_text("将两页合并为同一页"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             act = Some("cancel");
@@ -1895,7 +1895,7 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(640.0);
                 ui.horizontal(|ui| {
-                    ui.label(title_text("发现疑似重复的页面"));
+                    ui.label(dialog_title_text("发现疑似重复的页面"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             close = true;

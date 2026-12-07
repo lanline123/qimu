@@ -71,7 +71,7 @@ pub(super) fn show<T>(
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(title_text(spec.title));
+                    ui.label(dialog_title_text(spec.title));
                     if let Some(subtitle) = spec.subtitle {
                         ui.add(egui::Label::new(title_note_text(subtitle)).wrap());
                     }

@@ -1887,7 +1887,7 @@ impl App {
         let mut submit = false;
         egui::Modal::new(egui::Id::new("force-change-password")).show(ui.ctx(), |ui| {
             ui.set_width(360.0);
-            ui.label(title_text(tr("修改密码")));
+            ui.label(dialog_title_text(tr("修改密码")));
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(tr(

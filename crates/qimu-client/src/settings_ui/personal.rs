@@ -57,6 +57,28 @@ impl App {
                         });
                     }
                     ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new(tr("弹窗标题字号"))
+                            .size(13.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    // The dialog title size (user ruling
+                    // 2026-12-07 08:53): a local preference
+                    // in the sidebar_width family — read
+                    // through its loader each frame, saved
+                    // the moment the value changes, exactly
+                    // as the theme / language rows above save
+                    // on selection. Only dialog titles follow
+                    // it (see dialog_title_text in widgets.rs).
+                    let mut title_size = load_dialog_title_size();
+                    let dv = ui.add(egui::DragValue::new(&mut title_size).range(
+                        f64::from(DIALOG_TITLE_SIZE_MIN)..=f64::from(DIALOG_TITLE_SIZE_MAX),
+                    ));
+                    if dv.changed() {
+                        save_dialog_title_size(title_size);
+                    }
+                    ui.end_row();
                 });
         });
 

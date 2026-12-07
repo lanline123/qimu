@@ -105,9 +105,15 @@ pub(super) fn page_title_bar<R>(
 /// （用户 2026-12-06 定案：全站标题同一个样式，把式样抽
 /// 离出来、全站调用）。四档口径同源一处，任何面不得再手
 /// 写标题的字号/字重/颜色字面量：
-/// - 页面/弹窗标题 `title_text`：18px strong、TEXT_MAIN
+/// - 页面标题 `title_text`：18px strong、TEXT_MAIN
 ///   （即 std_title 的文本口径；cards.rs 的 std_title_text
 ///   委托于此，std_title 行机与双击改名仍在 cards.rs）。
+/// - 弹窗标题 `dialog_title_text`：strong、TEXT_MAIN，字号
+///   读设置 `dialog_title_size`（标准值即 18；用户
+///   2026-12-07 08:53 定案：18 定为标准值、另在设置页
+///   可调）。只限弹窗/对话框标题（modal_kit 的标题与各
+///   对话框内的标题点）；内容页标题不跟随此设置，恒走
+///   `title_text` 的 18 定值。
 /// - 分区/组头标题 `section_title_text`：15px strong、
 ///   TEXT_MAIN（group_header 名行的口径）。
 /// - 面板标题 `panel_title_text`：strong、TEXT_MAIN、不带
@@ -131,6 +137,19 @@ pub(super) fn title_text(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into())
         .strong()
         .size(TITLE_PAGE_SIZE)
+        .color(palette_color(TEXT_MAIN))
+}
+
+/// A dialog title: the title kit's strong / TEXT_MAIN form
+/// at the user-set dialog title size (standard 18, see
+/// `load_dialog_title_size`). Dialogs only — modal_kit's
+/// header and the hand-rolled dialog windows' in-body
+/// titles render through here; content-page titles keep
+/// `title_text`'s fixed 18 and never follow the setting.
+pub(super) fn dialog_title_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .strong()
+        .size(load_dialog_title_size())
         .color(palette_color(TEXT_MAIN))
 }
 

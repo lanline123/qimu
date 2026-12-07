@@ -884,6 +884,34 @@ pub(super) fn save_sidebar_width(width: f32) {
     save_client_settings(json!({ "sidebar_width": width }));
 }
 
+/// The dialog title size (user ruling 2026-12-07 08:53:
+/// the dialog title standard is a fixed 18, and the size
+/// also becomes adjustable in settings): persisted in
+/// client-settings.json under `dialog_title_size` as a
+/// plain number, in the same settings family as
+/// `sidebar_width` above. A missing or unreadable value
+/// falls back to the standard 18 (the title kit's
+/// TITLE_PAGE_SIZE); a stored value is clamped to
+/// DIALOG_TITLE_SIZE_MIN..=DIALOG_TITLE_SIZE_MAX, so a
+/// hand-edited settings file cannot strand dialog titles
+/// at an unusable size. Only dialog titles read this
+/// (widgets::dialog_title_text); content-page titles keep
+/// the fixed 18 (widgets::title_text).
+pub(super) const DIALOG_TITLE_SIZE_MIN: f32 = 12.0;
+pub(super) const DIALOG_TITLE_SIZE_MAX: f32 = 28.0;
+
+pub(super) fn load_dialog_title_size() -> f32 {
+    match client_settings()["dialog_title_size"].as_f64() {
+        Some(v) => (v as f32).clamp(DIALOG_TITLE_SIZE_MIN, DIALOG_TITLE_SIZE_MAX),
+        None => TITLE_PAGE_SIZE,
+    }
+}
+
+pub(super) fn save_dialog_title_size(size: f32) {
+    let size = size.clamp(DIALOG_TITLE_SIZE_MIN, DIALOG_TITLE_SIZE_MAX);
+    save_client_settings(json!({ "dialog_title_size": size }));
+}
+
 /// The #105 light's language-rail collapse state (user
 /// ruling 2026-12-03): persisted in client-settings.json
 /// under `light_rail_collapsed` as a plain bool, in the
