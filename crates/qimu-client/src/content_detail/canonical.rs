@@ -3120,45 +3120,21 @@ impl App {
             cu.versions.iter().map(|v| v.id.clone()).collect();
         // The section title is the title kit's section
         // form (line WV): group_header — the kit section
-        // title with its anchored rule. Two of the four
-        // module-level seats that rode the header's extra
-        // seat retired here (user ruling 2026-12-07
-        // 08:42, line XR): 新建草稿 is carried by the
-        // version cards' 复制 menu seat (a new draft is
-        // born as a copy of an existing version), and
-        // the into-module 导入 PPT is carried by the OS
-        // drop road (a deck dropped on this face lands
-        // in the open module as its next formal version
-        // through the standing funnel). The clipboard
-        // pair below stays: it is the only producer of
-        // the §4.5 versions payload for marked versions
-        // (named in line XR's report).
-        group_header(ui, tr("版本管理"), None, 0, |ui| {
-            // Clipboard registration for the §4.5 unit
-            // (module, version): mark versions on their
-            // cards, then copy/cut the marked set in mark
-            // order.
-            let marked = cu.clip_version_selection.len();
-            if ui
-                .add_enabled(marked > 0, egui::Button::new(tr("复制版本")))
-                .clicked()
-            {
-                acts.push(CanonicalAct::ClipCopyVersions {
-                    version_ids: cu.clip_version_selection.clone(),
-                });
-            }
-            if ui
-                .add_enabled(marked > 0, egui::Button::new(tr("剪切版本")))
-                .clicked()
-            {
-                acts.push(CanonicalAct::ClipCutVersions {
-                    version_ids: cu.clip_version_selection.clone(),
-                });
-            }
-            if marked > 0 {
-                ui.label(format!("{} {marked}", tr("已标记")));
-            }
-        });
+        // title with its anchored rule, in its bare form.
+        // All four module-level seats that rode the
+        // header's extra slot have retired (user rulings
+        // 2026-12-07 08:42 and 08:51, lines XR/XR-2):
+        // 新建草稿 is carried by the version cards' 复制
+        // menu seat (a new draft is born as a copy of an
+        // existing version), the into-module 导入 PPT by
+        // the OS drop road (a deck dropped on this face
+        // lands in the open module as its next formal
+        // version through the standing funnel), and the
+        // §4.5 clipboard pair （复制版本/剪切版本） by the
+        // version cards' right-click menu below, acting
+        // on the marked set — the header keeps no seats
+        // of its own.
+        group_header(ui, tr("版本管理"), None, 0, |_| {});
         let selected_id = cu.selected_version.clone().unwrap_or_default();
         // The module's in-use version, for the card mark:
         // the same derivation the face's default selection
@@ -3455,7 +3431,9 @@ impl App {
                 // the seats the card-body button row held,
                 // with the same gating: the mark toggles
                 // this version's place in the §4.5
-                // clipboard selection, 转正 exists only on
+                // clipboard selection, the copy/cut pair
+                // beside it registers that marked set
+                // (line XR-2), 转正 exists only on
                 // drafts, the move seats grey at the
                 // wall's ends, and each item fires the
                 // same act or dialog its button fired.
@@ -3469,6 +3447,24 @@ impl App {
                     } else {
                         tr("标记")
                     },
+                ));
+                // The §4.5 clipboard registration (line
+                // XR-2, user ruling 2026-12-07 08:51):
+                // copy/cut the marked set, in mark order.
+                // The pair rode the section header's
+                // extra slot until this line; the acts
+                // fired and the payload are the header
+                // seats' own, and the gating is theirs
+                // too — grey while nothing is marked.
+                version_nodes.push(CardMenuNode::item_enabled(
+                    505,
+                    tr("复制版本"),
+                    !cu.clip_version_selection.is_empty(),
+                ));
+                version_nodes.push(CardMenuNode::item_enabled(
+                    506,
+                    tr("剪切版本"),
+                    !cu.clip_version_selection.is_empty(),
                 ));
                 if !v.is_formal() {
                     // The three-tier increment pick
@@ -3592,6 +3588,16 @@ impl App {
                         } else {
                             cu.clip_version_selection.push(vid.clone());
                         }
+                    }
+                    Some(505) => {
+                        acts.push(CanonicalAct::ClipCopyVersions {
+                            version_ids: cu.clip_version_selection.clone(),
+                        });
+                    }
+                    Some(506) => {
+                        acts.push(CanonicalAct::ClipCutVersions {
+                            version_ids: cu.clip_version_selection.clone(),
+                        });
                     }
                     Some(n) if (100..103).contains(&n) => {
                         acts.push(CanonicalAct::Formalize {
