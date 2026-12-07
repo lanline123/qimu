@@ -724,6 +724,45 @@ impl App {
         assembled.to_bytes().map_err(|e| format!("{e}"))
     }
 
+    /// Picked pages of one canonical version (line XT-4,
+    /// the G8 subset assembly): the version's material deck
+    /// split at the picked slots — the presented language
+    /// group's page order — and reassembled, the
+    /// canon_versions_deck_bytes craft narrowed to a slot
+    /// list. Speaker notes ride the material deck's own
+    /// slides, so nothing is written back. The share seat's
+    /// ModulePages subject spends this (line XT-4); the
+    /// #31 export seat's picked-refs branch (gap G8)
+    /// spends the same helper.
+    pub(crate) fn canon_version_subset_bytes(
+        &self,
+        version_id: &str,
+        slots: &[usize],
+    ) -> Result<Vec<u8>, String> {
+        if slots.is_empty() {
+            return Err(tr("没有可导出的页面").to_string());
+        }
+        let bytes = self.canon_version_deck_bytes(version_id)?;
+        let package = qimu_core::pptx::Package::load(&bytes)
+            .map_err(|e| format!("读取演示失败：{e}"))?;
+        let count = qimu_core::pptx::slides(&package)
+            .map_err(|e| format!("读取演示失败：{e}"))?
+            .len();
+        let mut singles = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            if slot >= count {
+                return Err(format!("无法提取第 {} 页", slot + 1));
+            }
+            singles.push(
+                qimu_core::pptx::split_one(&package, slot)
+                    .map_err(|e| format!("拆分页面失败：{e}"))?,
+            );
+        }
+        let assembled = qimu_core::assemble::assemble(&singles)
+            .map_err(|e| format!("组装演示失败：{e}"))?;
+        assembled.to_bytes().map_err(|e| format!("{e}"))
+    }
+
     /// Write already-acquired deck bytes out as a PPTX
     /// (line WC): the save dialog and write the in-process
     /// landing of the bar's PDF seat performs after its

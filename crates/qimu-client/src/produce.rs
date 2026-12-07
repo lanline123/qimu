@@ -1269,6 +1269,95 @@ async fn share_item_bytes(
     b64d(data)
 }
 
+/// One canonical module version's deck bytes (line
+/// XT-4): the LocalStore material assembly — a module is
+/// a local-only object (ruling G3), so there is no
+/// server leg; a version this library does not hold
+/// cannot be acquired. The sync seat
+/// (share_dialogs.rs) spends the same assembly through
+/// App::canon_version_deck_bytes.
+async fn share_module_version_bytes_w(
+    snap: &RouteSnap,
+    version_id: &str,
+) -> Result<Vec<u8>, String> {
+    match snap
+        .local
+        .as_ref()
+        .and_then(|l| l.assemble_product_material_deck("module_version", version_id))
+    {
+        Some(Ok((bytes, _))) => Ok(bytes),
+        Some(Err(e)) => Err(e),
+        None => Err("本地库未打开".to_string()),
+    }
+}
+
+/// Several canonical versions concatenated (line XT-4):
+/// each version's material deck split to single-page
+/// packages and the sequence reassembled — the sync
+/// seat's canon_versions_deck_bytes craft, fed by the
+/// worker leg above.
+async fn share_module_versions_bytes_w(
+    snap: &RouteSnap,
+    version_ids: &[String],
+) -> Result<Vec<u8>, String> {
+    let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
+    for version_id in version_ids {
+        let bytes = share_module_version_bytes_w(snap, version_id).await?;
+        let package = qimu_core::pptx::Package::load(&bytes)
+            .map_err(|e| format!("读取演示失败：{e}"))?;
+        let count = qimu_core::pptx::slides(&package)
+            .map_err(|e| format!("读取演示失败：{e}"))?
+            .len();
+        for slot in 0..count {
+            singles.push(
+                qimu_core::pptx::split_one(&package, slot)
+                    .map_err(|e| format!("拆分页面失败：{e}"))?,
+            );
+        }
+    }
+    if singles.is_empty() {
+        return Err("没有可分享的页面".into());
+    }
+    let assembled = qimu_core::assemble::assemble(&singles)
+        .map_err(|e| format!("组装演示失败：{e}"))?;
+    assembled.to_bytes().map_err(|e| format!("{e}"))
+}
+
+/// Picked pages of one canonical module version (line
+/// XT-4): the version's material deck split at the
+/// picked slots (the presented group's page order) and
+/// reassembled — the sync seat's
+/// canon_version_subset_bytes craft, fed by the worker
+/// leg above. Notes ride the material deck's slides.
+async fn share_module_pages_bytes_w(
+    snap: &RouteSnap,
+    version_id: &str,
+    slots: &[usize],
+) -> Result<Vec<u8>, String> {
+    if slots.is_empty() {
+        return Err("没有可分享的页面".into());
+    }
+    let bytes = share_module_version_bytes_w(snap, version_id).await?;
+    let package = qimu_core::pptx::Package::load(&bytes)
+        .map_err(|e| format!("读取演示失败：{e}"))?;
+    let count = qimu_core::pptx::slides(&package)
+        .map_err(|e| format!("读取演示失败：{e}"))?
+        .len();
+    let mut singles = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        if slot >= count {
+            return Err(format!("无法提取第 {} 页", slot + 1));
+        }
+        singles.push(
+            qimu_core::pptx::split_one(&package, slot)
+                .map_err(|e| format!("拆分页面失败：{e}"))?,
+        );
+    }
+    let assembled = qimu_core::assemble::assemble(&singles)
+        .map_err(|e| format!("组装演示失败：{e}"))?;
+    assembled.to_bytes().map_err(|e| format!("{e}"))
+}
+
 /// share_index_bytes' port: the LocalStore assembly (its
 /// failure is terminal, the sync seat's discipline), else
 /// the Work export leg.
@@ -1563,6 +1652,27 @@ async fn acquire_subject_unchecked(
             }
             let assembled = qimu_core::assemble::assemble(&singles)?;
             let bytes = assembled.to_bytes().map_err(|e| format!("{e}"))?;
+            Ok((bytes, title.clone()))
+        }
+        ShareSubject::ModuleVersion {
+            title, version_id, ..
+        } => {
+            let bytes = share_module_version_bytes_w(snap, version_id).await?;
+            Ok((bytes, title.clone()))
+        }
+        ShareSubject::ModuleVersions {
+            title, version_ids, ..
+        } => {
+            let bytes = share_module_versions_bytes_w(snap, version_ids).await?;
+            Ok((bytes, title.clone()))
+        }
+        ShareSubject::ModulePages {
+            title,
+            version_id,
+            slots,
+            ..
+        } => {
+            let bytes = share_module_pages_bytes_w(snap, version_id, slots).await?;
             Ok((bytes, title.clone()))
         }
     }

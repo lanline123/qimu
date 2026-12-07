@@ -3,6 +3,79 @@
 use crate::*;
 use super::*;
 
+/// The canonical #30 wall's share subject (line XT-4,
+/// gap G6): the wall's seated modules (the
+/// canonical_wall_seat_targets read — each selected
+/// module at the version its card face presents). One
+/// seated module shares its version whole; several share
+/// concatenated in selection order, the wall's one-file
+/// caliber. No seats, no subject: a wall shares only
+/// what it has selected (user ruling 2026-11-30).
+fn canonical_wall_share_subject(
+    seats: &[(String, String, String)],
+) -> Option<crate::share_dialogs::ShareSubject> {
+    use crate::share_dialogs::ShareSubject;
+    match seats {
+        [] => None,
+        [(_, version_id, name)] => Some(ShareSubject::ModuleVersion {
+            title: name.clone(),
+            meta: "整个模块".to_string(),
+            version_id: version_id.clone(),
+        }),
+        _ => Some(ShareSubject::ModuleVersions {
+            title: format!("所选 {} 个模块", seats.len()),
+            meta: "各自的当前版本".to_string(),
+            version_ids: seats.iter().map(|(_, vid, _)| vid.clone()).collect(),
+        }),
+    }
+}
+
+/// The canonical #31 frame's share subject (line XT-4,
+/// gap G6): the ACTIVE version whole when no page
+/// references are picked; the picked references' pages
+/// when some are — slots in the presented group's page
+/// order (the canonical_delete_ctx resolution), the
+/// share caliber "a selection shares only the selection,
+/// in page order" (user ruling 2026-11-30). Picked
+/// references the shown group no longer carries void to
+/// the whole version, the way the draw voids the stale
+/// selection itself. A version presenting no pages has
+/// no subject.
+fn canonical_unit_share_subject(
+    cu: &crate::content_detail::CanonicalUnit,
+) -> Option<crate::share_dialogs::ShareSubject> {
+    use crate::share_dialogs::ShareSubject;
+    let version = cu.selected()?;
+    let name = s(&cu.module, "name");
+    let title = format!("{name} · {}", version.label());
+    let slots: Vec<usize> = cu
+        .pages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| cu.selected_refs.iter().any(|rid| rid == &p.reference_id))
+        .map(|(slot, _)| slot)
+        .collect();
+    if slots.is_empty() {
+        if cu.pages.is_empty() {
+            return None;
+        }
+        let total: usize = version.page_counts.iter().map(|(_, n)| n).sum();
+        let pages = if total > 0 { total } else { cu.pages.len() };
+        Some(ShareSubject::ModuleVersion {
+            title,
+            meta: format!("{pages} 页 · 当前版本"),
+            version_id: version.id.clone(),
+        })
+    } else {
+        Some(ShareSubject::ModulePages {
+            title,
+            meta: format!("所选页面 · {} 页", slots.len()),
+            version_id: version.id.clone(),
+            slots,
+        })
+    }
+}
+
 impl App {
     pub(crate) fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
         // A running wall batch export advances one file per
@@ -347,6 +420,18 @@ impl App {
                 // carries no page selection — the whole deck
                 // shares.
                 Some(crate::share_dialogs::ShareSubject::Item(st.item.clone()))
+            } else if let Some((version_id, module_name)) = &canon_light {
+                // The Canon light (line XT-4, gap G6): the
+                // #105 canonical channel's version, whole —
+                // the light's current page is a reading
+                // position, not a selection (the notes
+                // arm's whole-deck precedent), so the
+                // version it presents shares whole.
+                Some(crate::share_dialogs::ShareSubject::ModuleVersion {
+                    title: module_name.clone(),
+                    meta: "整个模块".to_string(),
+                    version_id: version_id.clone(),
+                })
             } else if deck_open {
             let it = item.clone().unwrap();
             if self.normal_here()
@@ -423,6 +508,20 @@ impl App {
         } else if self.page == Page::Content {
             match self.content.stack.top() {
                 ContentFrame::Wall(w) => {
+                    // The canonical wall's subject (line
+                    // XT-4, gap G6): the wall's own
+                    // selection (ContentState) resolved by
+                    // the seat read above. The legacy read
+                    // below never fires on this wall — the
+                    // canonical wall writes no WallState
+                    // selection, which is why this seat stood
+                    // dark after the wall went canonical; it
+                    // stands for the frame's remaining
+                    // legacy consumers.
+                    let canon_subject = canonical_wall_share_subject(&wall_seats);
+                    if canon_subject.is_some() {
+                        canon_subject
+                    } else {
                     // The effective selection (the multi
                     // set, else the anchor as a one-block
                     // set — the copy/cut target rule),
@@ -484,12 +583,30 @@ impl App {
                             },
                         })
                     }
+                    }
                 }
-                ContentFrame::Unit(st) => crate::content_detail::resolve_unit_share(
-                    st,
-                    &self.lang_priority_codes(),
-                )
-                .map(
+                ContentFrame::Unit(st) => {
+                    // The canonical frame's subject (line
+                    // XT-4, gap G6): the ACTIVE version
+                    // whole, or its picked references' pages
+                    // (canonical_unit_share_subject). The
+                    // legacy resolver below reads the frame
+                    // detail's renditions, which a canonical
+                    // payload never carries, so it could
+                    // only ever answer None on this frame.
+                    let canon_subject = st
+                        .canonical
+                        .as_ref()
+                        .filter(|cu| cu.found)
+                        .and_then(canonical_unit_share_subject);
+                    if canon_subject.is_some() {
+                        canon_subject
+                    } else {
+                        crate::content_detail::resolve_unit_share(
+                            st,
+                            &self.lang_priority_codes(),
+                        )
+                        .map(
                     |(version, only_page, non_latest)| {
                         let name = st
                             .detail
@@ -536,7 +653,9 @@ impl App {
                             only_page,
                         }
                     },
-                ),
+                        )
+                    }
+                },
             }
         } else if self.page == Page::Products {
             match self.products.stack.top() {
@@ -570,6 +689,7 @@ impl App {
             "分享给…（先选中一个索引）"
         } else if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
+            && wall_sel.is_empty()
         {
             "分享给…（先选中要分享的模块）"
         } else if self.page == Page::Content {
@@ -1615,6 +1735,27 @@ impl App {
                                 meta,
                                 product_id,
                             } => (product_id.clone(), title.clone(), meta.clone()),
+                            // Canonical module subjects (line
+                            // XT-4): no server form reads the
+                            // id (they have no referent); a
+                            // whole version / picked pages name
+                            // their version for the dialog
+                            // state, a multi-module sequence
+                            // names none.
+                            ShareSubject::ModuleVersion {
+                                title,
+                                meta,
+                                version_id,
+                            } => (version_id.clone(), title.clone(), meta.clone()),
+                            ShareSubject::ModuleVersions {
+                                title, meta, ..
+                            } => (String::new(), title.clone(), meta.clone()),
+                            ShareSubject::ModulePages {
+                                title,
+                                meta,
+                                version_id,
+                                ..
+                            } => (version_id.clone(), title.clone(), meta.clone()),
                             ShareSubject::Item(_) => unreachable!(),
                         };
                         self.open_share_dialog_subject(subject, item_id, title, meta);

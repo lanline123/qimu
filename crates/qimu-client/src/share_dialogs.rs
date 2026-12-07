@@ -83,6 +83,41 @@ pub(super) enum ShareSubject {
         meta: String,
         product_id: String,
     },
+    /// One canonical module version, whole (line XT-4, gap
+    /// G6): the #30 wall's one seated module, the canonical
+    /// #31 frame's active version, or the Canon light's
+    /// version. A module is a local-only object (ruling
+    /// G3), so the subject has no server-side referent: it
+    /// rides the link and LAN forms with the version's
+    /// material deck assembled locally, and nothing is
+    /// persisted or re-owned.
+    ModuleVersion {
+        title: String,
+        meta: String,
+        version_id: String,
+    },
+    /// Several canonical module versions concatenated
+    /// (line XT-4, gap G6): the #30 wall's multi-selection,
+    /// each module at its seated version, in selection
+    /// order — the wall's one-file caliber. Link/LAN only,
+    /// like every multi-object sequence.
+    ModuleVersions {
+        title: String,
+        meta: String,
+        version_ids: Vec<String>,
+    },
+    /// Picked pages of one canonical module version (line
+    /// XT-4, gap G6): the canonical #31 frame's picked page
+    /// references, as slots into the version's presented
+    /// language group in page order. A temporary sequence
+    /// assembled from the version's material deck, never
+    /// persisted — the picked-excerpt caliber.
+    ModulePages {
+        title: String,
+        meta: String,
+        version_id: String,
+        slots: Vec<usize>,
+    },
 }
 
 impl ShareSubject {
@@ -104,6 +139,14 @@ impl ShareSubject {
             }
             ShareSubject::Pages { unit_id, .. } => unit_id.as_ref().map(|_| "unit"),
             ShareSubject::Product { .. } => Some("product"),
+            // Canonical module subjects (line XT-4): a
+            // module never leaves this machine as a server
+            // object (ruling G3), so none of them has a
+            // server-side referent — link and LAN forms
+            // only, assembled locally.
+            ShareSubject::ModuleVersion { .. }
+            | ShareSubject::ModuleVersions { .. }
+            | ShareSubject::ModulePages { .. } => None,
         }
     }
 }
@@ -1547,6 +1590,15 @@ Err(error) => {
                 version, only_page, ..
             } => self.share_version_bytes(version, *only_page),
             ShareSubject::Product { product_id, .. } => self.share_product_bytes(product_id),
+            ShareSubject::ModuleVersion { version_id, .. } => {
+                self.canon_version_deck_bytes(version_id)
+            }
+            ShareSubject::ModuleVersions { version_ids, .. } => {
+                self.canon_versions_deck_bytes(version_ids)
+            }
+            ShareSubject::ModulePages {
+                version_id, slots, ..
+            } => self.canon_version_subset_bytes(version_id, slots),
         };
         let bytes = match acquired {
             Ok(bytes) => bytes,
@@ -1584,6 +1636,9 @@ Err(error) => {
             ShareSubject::Index { .. } => "索引",
             ShareSubject::ModuleIndex { .. } => "索引",
             ShareSubject::Version { .. } => "模块",
+            ShareSubject::ModuleVersion { .. }
+            | ShareSubject::ModuleVersions { .. }
+            | ShareSubject::ModulePages { .. } => "模块",
             ShareSubject::Product { .. } => "产品",
         };
         self.lan_service.register_offer(super::lan_share::LanOffer {
