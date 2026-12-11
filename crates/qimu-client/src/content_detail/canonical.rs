@@ -1234,9 +1234,32 @@ impl App {
         let result: Result<Option<String>, String> = (|| {
             match act {
                 CanonicalAct::SelectVersion(version_id) => {
-                    if let Some(cu) = &mut st.canonical {
+                    // Clicking a version card activates that
+                    // version for the face (user ruling
+                    // 2026-12-11): the 页面缩略图 section
+                    // above shows the clicked version's
+                    // page set in the presented language —
+                    // it is not fixed on the in-use
+                    // version. Refill the shown pages
+                    // here, on the act itself, so the
+                    // thumbnails switch with the click
+                    // rather than only when the trailing
+                    // snapshot reload lands; the reload
+                    // still follows and reconciles. This
+                    // activation is view-only: it never
+                    // pins the in-use version (使用 /
+                    // 在用 keep that seat).
+                    if let Some(mut cu) = st.canonical.take() {
+                        let changed =
+                            cu.selected_version.as_deref() != Some(version_id.as_str());
                         cu.selected_version = Some(version_id);
                         cu.dialog = None;
+                        if changed {
+                            cu.selected_refs.clear();
+                            cu.selection_group.clear();
+                            self.fill_canonical_pages(&mut cu);
+                        }
+                        st.canonical = Some(cu);
                     }
                     Ok(None)
                 }
