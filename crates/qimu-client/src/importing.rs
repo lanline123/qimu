@@ -1546,7 +1546,6 @@ impl App {
                 self.index.canonical_history = None;
                 self.index.canonical_pins_open = false;
                 self.index.canonical_pick_open = false;
-                self.index.canonical_replace_for = None;
                 self.change_version = None;
                 self.page_ref.target.leave_workspace();
                 self.msg = format!("已打开已有索引「{index_name}」，本次导入已放弃");

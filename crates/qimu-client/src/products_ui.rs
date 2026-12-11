@@ -1282,7 +1282,6 @@ impl App {
             self.index.canonical_history = None;
             self.index.canonical_pins_open = false;
             self.index.canonical_pick_open = false;
-            self.index.canonical_replace_for = None;
             self.change_version = None;
         }
         self.navigate_to(Page::Index);
