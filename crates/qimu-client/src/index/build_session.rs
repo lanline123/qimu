@@ -39,6 +39,7 @@ impl App {
         &mut self,
         folder: Option<String>,
         preset: Vec<CanonicalPick>,
+        cancel_returns_to_index: bool,
     ) {
         let seat = self
             .index
@@ -60,21 +61,34 @@ impl App {
             drill_module: None,
             template: None,
             reselect: None,
+            cancel_returns_to_index,
         });
     }
 
-    /// Cancel the session: the picks are discarded, no
-    /// index is created, and the #30 wall's standing
-    /// gestures resume the moment the field clears — the
-    /// wall's session branch keys on the field alone
-    /// (line XN-2). The user stays where they stand.
+    /// Cancel the session: the picks are discarded and
+    /// nothing is written — no index is created, a
+    /// reselect leaves the entry set exactly as it
+    /// stood. The user returns to the page the session
+    /// was opened from (user ruling 2026-12-11): a
+    /// reselect lands back on its index's #20.1.1 face
+    /// (the seed's index and branch, the finish's own
+    /// landing), a plain build opened from the index
+    /// face returns there, and only the wall's own
+    /// combine seat stays on #30, where its standing
+    /// gestures resume the moment the field clears.
     pub(crate) fn build_index_cancel(&mut self) {
         if let Some(session) = self.build_index.take() {
-            self.msg = if session.reselect.is_some() {
-                "已取消重选页面".to_string()
+            if let Some(seed) = &session.reselect {
+                self.index.canonical_selected_id = Some(seed.index_id.clone());
+                self.index.canonical_branch = seed.branch.clone();
+                self.navigate_to(Page::Index);
+                self.msg = "已取消重选页面".to_string();
             } else {
-                "已取消新建索引".to_string()
-            };
+                if session.cancel_returns_to_index {
+                    self.navigate_to(Page::Index);
+                }
+                self.msg = "已取消新建索引".to_string();
+            }
         }
     }
 

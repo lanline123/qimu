@@ -155,6 +155,16 @@ pub(super) struct BuildIndexSession {
     /// either way — only the bar's head and the finish
     /// differ.
     pub(super) reselect: Option<CanonicalReselectSeed>,
+    /// Where cancelling lands (user ruling 2026-12-11:
+    /// cancel returns to the page the session was opened
+    /// from, writing nothing): true when the entry seat
+    /// stood on the index face （新建索引 / 空夹占位 /
+    /// 从模板新建 / 重选页面）, false when it stood on
+    /// the #30 wall itself （组合为索引 — cancelling
+    /// simply stays). The reselect seed's own landing
+    /// (its index and branch) rides the seed; this flag
+    /// is the plain build's.
+    pub(super) cancel_returns_to_index: bool,
 }
 
 impl BuildIndexSession {
@@ -467,6 +477,7 @@ mod build_index_session_tests {
             drill_module: None,
             template: None,
             reselect: None,
+            cancel_returns_to_index: false,
         }
     }
 

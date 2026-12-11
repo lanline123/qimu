@@ -1978,13 +1978,6 @@ impl App {
                                                             .color(palette_color(TEXT_WEAK)),
                                                         );
                                                     }
-                                                    if let Some(badge) = &pick_badge {
-                                                        ui.label(
-                                                            egui::RichText::new(badge)
-                                                                .size(11.5)
-                                                                .color(palette_color(ACCENT)),
-                                                        );
-                                                    }
                                                     if !summary.is_empty() {
                                                         ui.label(
                                                             egui::RichText::new(summary)
@@ -2011,6 +2004,36 @@ impl App {
                                                             .color(palette_color(TEXT_WEAK)),
                                                         );
                                                     });
+                                                    // The pick badge line
+                                                    // stands at the card's
+                                                    // foot, below the meta
+                                                    // line (user ruling
+                                                    // 2026-12-11, named on
+                                                    // the 重选页面 session;
+                                                    // the one shared line
+                                                    // serves every picking
+                                                    // session alike). In a
+                                                    // session the line
+                                                    // always holds its
+                                                    // height: an unpicked
+                                                    // card renders the
+                                                    // same label empty, so
+                                                    // toggling a pick never
+                                                    // collapses or grows
+                                                    // the card. Outside a
+                                                    // session no line
+                                                    // renders at all.
+                                                    if in_session {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                pick_badge
+                                                                    .as_deref()
+                                                                    .unwrap_or("\u{00a0}"),
+                                                            )
+                                                            .size(11.5)
+                                                            .color(palette_color(ACCENT)),
+                                                        );
+                                                    }
                                                 },
                                             );
                                             if insert_greyed {

@@ -88,15 +88,18 @@ impl App {
     /// position, so a paste can still land there).
     pub(crate) fn insert_pick_cancel(&mut self) {
         if let Some(session) = self.insert_pick.take() {
-            if session.replace.is_some() {
+            if let Some(seed) = &session.replace {
                 // The replacement's cancel writes nothing
                 // and returns to the entry's #20.1.1 face
-                // exactly as it stood.
-                self.index.canonical_selected_id = Some(session.index_id);
+                // exactly as it stood — the session's own
+                // index and branch, the confirm's landing.
+                self.index.canonical_selected_id = Some(session.index_id.clone());
+                self.index.canonical_branch = seed.branch.clone();
                 self.navigate_to(Page::Index);
                 self.msg = "已取消更换".to_string();
             } else {
                 self.page_ref.target.picker_cancelled();
+                self.index.canonical_selected_id = Some(session.index_id);
                 self.navigate_to(Page::Index);
                 self.msg = "已取消插入".to_string();
             }

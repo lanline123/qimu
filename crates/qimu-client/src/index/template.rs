@@ -37,7 +37,7 @@ impl App {
         let picks = canonical_template_picks(&stored);
         let count = picks.len();
         self.navigate_to(Page::Content);
-        self.build_index_open(Some(template_folder.clone()), picks);
+        self.build_index_open(Some(template_folder.clone()), picks, true);
         if let Some(session) = &mut self.build_index {
             // build_index_open's seat rule would trade an
             // unfiled template's empty folder for whatever

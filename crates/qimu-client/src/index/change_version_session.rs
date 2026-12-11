@@ -88,7 +88,14 @@ impl App {
     /// #31 bar, or its unconfirmed-close path) lands the
     /// user back on #20.1.1.
     pub(crate) fn change_version_cancel(&mut self) {
-        if self.change_version.take().is_some() {
+        if let Some(session) = self.change_version.take() {
+            // The landing index and branch are the
+            // session's own, however the user wandered
+            // mid-session — the confirm's landing, so the
+            // caller's return to Page::Index opens the
+            // entry's #20.1.1 face exactly as it stood.
+            self.index.canonical_selected_id = Some(session.index_id);
+            self.index.canonical_branch = session.branch;
             self.msg = "已取消更换版本".to_string();
         }
     }

@@ -44,7 +44,7 @@ impl App {
             .clone()
             .filter(|f| !f.is_empty());
         self.navigate_to(Page::Content);
-        self.build_index_open(seat, Vec::new());
+        self.build_index_open(seat, Vec::new(), true);
     }
 
     /// 从模板新建 (the file menu's second create entry,

@@ -2863,7 +2863,7 @@ impl App {
         // folder in #20 runs (line P5-8).
         if let Some((fid, label)) = empty_new {
             self.index.canonical_folder = Some(fid.clone());
-            self.build_index_open(Some(fid), Vec::new());
+            self.build_index_open(Some(fid), Vec::new(), true);
             self.navigate_to(Page::Content);
             self.msg = format!("新索引将建在「{label}」：在 #30 点选模块，顶部横条里填名后点完成即建");
         }
@@ -6369,6 +6369,7 @@ impl App {
                             branch: self.index.canonical_branch.clone(),
                             entries: stored,
                         }),
+                        cancel_returns_to_index: true,
                     });
                     self.navigate_to(Page::Content);
                     self.msg =
