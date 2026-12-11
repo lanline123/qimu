@@ -35,7 +35,6 @@ impl App {
         let template_folder = s(template, "folder_id");
         let stored = self.canonical_stored_entries_on(&template_id, "main");
         let picks = canonical_template_picks(&stored);
-        let count = picks.len();
         self.navigate_to(Page::Content);
         self.build_index_open(Some(template_folder.clone()), picks, true);
         if let Some(session) = &mut self.build_index {
@@ -52,10 +51,6 @@ impl App {
                 name: template_name,
             });
         }
-        self.msg = craft_i18n::fmt(
-            tr("已按模板带入 {n} 个条目，可在 #30 继续增删，横条里改名后点完成即建"),
-            &[("n", &count.to_string())],
-        );
     }
 
     /// The create-from-template picker (line YW): every

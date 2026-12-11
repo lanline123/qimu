@@ -1982,11 +1982,7 @@ impl App {
                         version_id: None,
                     })
                     .collect();
-                let count = preset.len();
                 self.build_index_open(seat, preset, false);
-                self.msg = format!(
-                    "已带 {count} 个模块进入新建索引：在顶部横条里调整顺序、填名后点完成即建"
-                );
             }
         } else {
             self.deckbar_placeholder(

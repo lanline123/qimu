@@ -2861,11 +2861,10 @@ impl App {
         // 导入 PPT runs the index-landing picker import
         // for it, the very canonical funnel a drop on this
         // folder in #20 runs (line P5-8).
-        if let Some((fid, label)) = empty_new {
+        if let Some((fid, _label)) = empty_new {
             self.index.canonical_folder = Some(fid.clone());
             self.build_index_open(Some(fid), Vec::new(), true);
             self.navigate_to(Page::Content);
-            self.msg = format!("新索引将建在「{label}」：在 #30 点选模块，顶部横条里填名后点完成即建");
         }
         if let Some(fid) = empty_import {
             self.act_import_ppt_for_index(fid);
@@ -6372,9 +6371,6 @@ impl App {
                         cancel_returns_to_index: true,
                     });
                     self.navigate_to(Page::Content);
-                    self.msg =
-                        "重选页面：已选模块呈激活状态，单击切换、双击进详情选版本，顶部横条确认"
-                            .to_string();
                 }
                 CanonicalAction::OpenIndexManage { index_id, kind } => {
                     // Snapshot the index's stored fields from

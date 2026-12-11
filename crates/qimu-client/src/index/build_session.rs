@@ -82,12 +82,10 @@ impl App {
                 self.index.canonical_selected_id = Some(seed.index_id.clone());
                 self.index.canonical_branch = seed.branch.clone();
                 self.navigate_to(Page::Index);
-                self.msg = "已取消重选页面".to_string();
             } else {
                 if session.cancel_returns_to_index {
                     self.navigate_to(Page::Index);
                 }
-                self.msg = "已取消新建索引".to_string();
             }
         }
     }

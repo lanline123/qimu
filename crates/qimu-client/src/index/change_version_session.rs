@@ -79,8 +79,6 @@ impl App {
         self.content.module_selected_id = Some(module_id.clone());
         self.navigate_to(Page::Content);
         self.open_unit_detail(&module_id);
-        self.msg =
-            "在版本管理中选择版本，顶部横条点确认更换".to_string();
     }
 
     /// Cancel the session: nothing is written and the
@@ -96,7 +94,6 @@ impl App {
             // entry's #20.1.1 face exactly as it stood.
             self.index.canonical_selected_id = Some(session.index_id);
             self.index.canonical_branch = session.branch;
-            self.msg = "已取消更换版本".to_string();
         }
     }
 

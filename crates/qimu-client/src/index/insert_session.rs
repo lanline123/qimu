@@ -76,9 +76,6 @@ impl App {
             drill_module: None,
         });
         self.navigate_to(Page::Content);
-        self.msg =
-            "在 #30 点选要插入的模块（已在索引中的置灰不可选），顶部横条点确认插入"
-                .to_string();
     }
 
     /// Cancel the session: the picks are discarded,
@@ -96,12 +93,10 @@ impl App {
                 self.index.canonical_selected_id = Some(session.index_id.clone());
                 self.index.canonical_branch = seed.branch.clone();
                 self.navigate_to(Page::Index);
-                self.msg = "已取消更换".to_string();
             } else {
                 self.page_ref.target.picker_cancelled();
                 self.index.canonical_selected_id = Some(session.index_id);
                 self.navigate_to(Page::Index);
-                self.msg = "已取消插入".to_string();
             }
         }
     }
@@ -163,9 +158,6 @@ impl App {
             drill_module: None,
         });
         self.navigate_to(Page::Content);
-        self.msg =
-            "在 #30 用 Ctrl/Shift+单击多选替换模块（双击进详情选具体版本），顶部横条点确定"
-                .to_string();
     }
 
     /// Confirm the session: run the standing insertion
