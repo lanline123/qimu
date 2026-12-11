@@ -633,6 +633,92 @@ pub(super) fn btn_weak(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+/// 标准确认栏 (std_confirm_bar, user ruling 2026-12-11):
+/// the #31 drill header's 确定 / 取消 row — its position
+/// and style judged good on the real device — named as
+/// the shared component (the std_card / std_title naming
+/// line) and carried to the #30 session heads. The bar
+/// is accent-filled (radius 6, 12x8 inner margin); the
+/// caller's left content stands in white on it, and the
+/// seats sit at the right with the confirm rightmost:
+/// white fill, accent strong text. 取消 — and the
+/// optional extra seat left of it （页面排序 on the #30
+/// session heads) — is white text on a translucent
+/// white fill. Every seat is 28 high at radius 6; the
+/// confirm's min width follows its label (72 for a
+/// two-character label, 88 beyond, 确认更换's standing
+/// width on #31). Returns which seat was clicked.
+pub(super) struct StdConfirmBar {
+    pub(super) confirm: bool,
+    pub(super) cancel: bool,
+    pub(super) extra: bool,
+}
+
+pub(super) fn std_confirm_bar(
+    ui: &mut egui::Ui,
+    confirm_label: &str,
+    can_confirm: bool,
+    extra_label: Option<&str>,
+    left: impl FnOnce(&mut egui::Ui),
+) -> StdConfirmBar {
+    let mut act = StdConfirmBar {
+        confirm: false,
+        cancel: false,
+        extra: false,
+    };
+    egui::Frame::NONE
+        .fill(palette_color(ACCENT))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                left(ui);
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let confirm_width = if confirm_label.chars().count() > 2 {
+                            88.0
+                        } else {
+                            72.0
+                        };
+                        let button = egui::Button::new(
+                            egui::RichText::new(confirm_label)
+                                .size(12.5)
+                                .strong()
+                                .color(palette_color(ACCENT)),
+                        )
+                        .fill(egui::Color32::WHITE)
+                        .corner_radius(6)
+                        .min_size(egui::vec2(confirm_width, 28.0));
+                        if ui.add_enabled(can_confirm, button).clicked() {
+                            act.confirm = true;
+                        }
+                        let ghost = |label: &str| {
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(12.5)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_white_alpha(36))
+                            .corner_radius(6)
+                            .min_size(egui::vec2(72.0, 28.0))
+                        };
+                        if ui.add(ghost(tr("取消"))).clicked() {
+                            act.cancel = true;
+                        }
+                        if let Some(extra_label) = extra_label {
+                            if ui.add(ghost(extra_label)).clicked() {
+                                act.extra = true;
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    act
+}
+
 /// Segmented selected-state styles (A6), following the
 /// prototype's own division of labour: Soft is the segctl form
 /// （视图/页签切换 — a --panel2 container, neutral --panel3

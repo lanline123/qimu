@@ -1177,9 +1177,20 @@ impl App {
         let Some(session) = self.insert_pick.clone() else {
             return;
         };
-        let mut confirm = false;
-        let mut cancel = false;
-        let mut open_sort = false;
+        // The head row is the 标准确认栏 (std_confirm_bar,
+        // user ruling 2026-12-11): the #31 drill header's
+        // position and style carried to #30 — accent bar,
+        // 页面排序 as the extra seat, then 取消, the
+        // confirm rightmost under its own name. The bar's
+        // head speaks the session's mode: the seam insert
+        // and the entry card's 模块更换 replacement share
+        // this face; only the title, the gesture hint and
+        // the confirm's name differ. No chips row below:
+        // order lives on the 页面排序 thumbnail face, and
+        // each card's foot line names its own place and
+        // strategy.
+        let replacing = session.replace.is_some();
+        let mut act = None;
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 20,
@@ -1188,60 +1199,38 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // The bar's head speaks the session's
-                    // mode (user ruling 2026-12-11): the
-                    // seam insert and the entry card's
-                    // 模块更换 replacement share this face;
-                    // only the title, the gesture hint and
-                    // the confirm's name differ.
-                    let replacing = session.replace.is_some();
-                    ui.label(
-                        egui::RichText::new(tr(if replacing {
-                            "模块更换"
-                        } else {
-                            "选择页面插入"
-                        }))
-                        .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(tr(if replacing {
-                            "Ctrl/Shift+单击多选替换模块，单击单选；双击进详情选具体版本；已在索引中的模块置灰不可选。确定后原条目删除、所选模块在其位置插入。"
-                        } else {
-                            "单击模块卡选中，再点一次取消；双击进详情选具体版本；已在索引中的模块置灰不可选。"
-                        }))
-                        .size(12.0)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // One row of three seats (user
-                        // ruling 2026-12-11, the reselect
-                        // head's form): 页面排序, then the
-                        // confirm under its own name, then
-                        // 取消, reading left to right —
-                        // added in reverse under this
-                        // right-to-left layout. No chips
-                        // row below: order lives on the
-                        // 页面排序 thumbnail face, and each
-                        // card's foot line names its own
-                        // place and strategy.
-                        if btn_weak(ui, tr("取消")).clicked() {
-                            cancel = true;
-                        }
-                        if btn_primary(
-                            ui,
-                            tr(if replacing { "确定" } else { "确认插入" }),
-                        )
-                        .clicked()
-                        {
-                            confirm = true;
-                        }
-                        if btn_default(ui, tr("页面排序")).clicked() {
-                            open_sort = true;
-                        }
-                    });
-                });
+                act = Some(std_confirm_bar(
+                    ui,
+                    tr(if replacing { "确定" } else { "确认插入" }),
+                    true,
+                    Some(tr("页面排序")),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(tr(if replacing {
+                                "模块更换"
+                            } else {
+                                "选择页面插入"
+                            }))
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr(if replacing {
+                                "Ctrl/Shift+单击多选替换模块，单击单选；双击进详情选具体版本；已在索引中的模块置灰不可选。确定后原条目删除、所选模块在其位置插入。"
+                            } else {
+                                "单击模块卡选中，再点一次取消；双击进详情选具体版本；已在索引中的模块置灰不可选。"
+                            }))
+                            .size(12.5)
+                            .color(egui::Color32::from_white_alpha(200)),
+                        );
+                    },
+                ));
             });
+        let act = act.expect("the head bar drew");
+        let confirm = act.confirm;
+        let cancel = act.cancel;
+        let open_sort = act.extra;
         if open_sort {
             if let Some(session) = &mut self.insert_pick {
                 session.sort_draft = Some(session.picks.clone());
@@ -1291,9 +1280,13 @@ impl App {
         // as the bar last showed them.
         let mut name_edit = session.name.clone();
         let mut folder_edit = session.folder.clone();
-        let mut finish = false;
-        let mut cancel = false;
-        let mut open_sort = false;
+        // The head row is the 标准确认栏 (std_confirm_bar,
+        // user ruling 2026-12-11): the #31 drill header's
+        // position and style carried to #30 — accent bar,
+        // 页面排序 as the extra seat, then 取消, the
+        // confirm rightmost under its own name （确认 on
+        // the reselect, 完成 on the plain build).
+        let mut act = None;
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 20,
@@ -1302,29 +1295,48 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                act = Some(std_confirm_bar(
+                    ui,
+                    tr(if session.reselect.is_some() {
+                        "确认"
+                    } else {
+                        "完成"
+                    }),
+                    true,
+                    Some(tr("页面排序")),
+                    |ui| {
                     // The 重选页面 head (user rulings
                     // 2026-12-04 23:28 / 2026-12-11): the
                     // same bar, naming the index being
                     // re-picked instead of the new-index
                     // name/folder seats below.
                     if let Some(seed) = &session.reselect {
-                        ui.label(egui::RichText::new(tr("重选页面")).strong());
+                        ui.label(
+                            egui::RichText::new(tr("重选页面"))
+                                .size(13.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
                         ui.label(
                             egui::RichText::new(seed.index_name.clone())
-                                .size(12.0)
-                                .color(palette_color(TEXT_WEAK)),
+                                .size(12.5)
+                                .color(egui::Color32::from_white_alpha(200)),
                         );
                     } else {
-                    ui.label(egui::RichText::new(tr("新建索引")).strong());
+                    ui.label(
+                        egui::RichText::new(tr("新建索引"))
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
                     if let Some(template) = &session.template {
                         ui.label(
                             egui::RichText::new(craft_i18n::fmt(
                                 tr("模板：{name}"),
                                 &[("name", template.name.as_str())],
                             ))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
+                            .size(12.5)
+                            .color(egui::Color32::from_white_alpha(200)),
                         );
                     }
                     ui.add(
@@ -1332,7 +1344,11 @@ impl App {
                             .hint_text(tr("输入索引名称"))
                             .desired_width(220.0),
                     );
-                    ui.label(tr("建在："));
+                    ui.label(
+                        egui::RichText::new(tr("建在："))
+                            .size(12.5)
+                            .color(egui::Color32::WHITE),
+                    );
                     egui::ComboBox::from_id_salt("build-index-folder")
                         .selected_text(current_folder_label)
                         .show_ui(ui, |ui| {
@@ -1341,35 +1357,8 @@ impl App {
                             }
                         });
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // The session head is one row of
-                        // three seats (user ruling
-                        // 2026-12-11): 页面排序, then the
-                        // confirm under its own name （确认
-                        // on the reselect, 完成 on the plain
-                        // build), then 取消, reading left
-                        // to right — added in reverse under
-                        // this right-to-left layout.
-                        if btn_weak(ui, tr("取消")).clicked() {
-                            cancel = true;
-                        }
-                        if btn_primary(
-                            ui,
-                            tr(if session.reselect.is_some() {
-                                "确认"
-                            } else {
-                                "完成"
-                            }),
-                        )
-                        .clicked()
-                        {
-                            finish = true;
-                        }
-                        if btn_default(ui, tr("页面排序")).clicked() {
-                            open_sort = true;
-                        }
-                    });
-                });
+                    },
+                ));
                 // No chips row under the head (user
                 // ruling 2026-12-11): the long numbered
                 // pick string is retired on every session
@@ -1377,6 +1366,10 @@ impl App {
                 // thumbnail face, and each card's foot
                 // line names its own place and strategy.
             });
+        let act = act.expect("the head bar drew");
+        let finish = act.confirm;
+        let cancel = act.cancel;
+        let open_sort = act.extra;
         if let Some(session) = &mut self.build_index {
             if open_sort {
                 session.sort_draft = Some(session.picks.clone());
@@ -1522,8 +1515,12 @@ impl App {
             };
             tiles.push((name, cover, strategy));
         }
-        let mut confirm = false;
-        let mut cancel = false;
+        // The top row is the 标准确认栏 (std_confirm_bar,
+        // user ruling 2026-12-11), the #31 drill header's
+        // position and style: 页面排序 named at the left
+        // in white on the accent bar, 取消 then 确认 at
+        // the right, confirm rightmost.
+        let mut act = None;
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 20,
@@ -1532,30 +1529,30 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(tr("页面排序")).strong());
+                act = Some(std_confirm_bar(ui, tr("确认"), true, None, |ui| {
+                    ui.label(
+                        egui::RichText::new(tr("页面排序"))
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
                     if let Some(subtitle) = &subtitle {
                         ui.label(
                             egui::RichText::new(subtitle.clone())
-                                .size(12.0)
-                                .color(palette_color(TEXT_WEAK)),
+                                .size(12.5)
+                                .color(egui::Color32::from_white_alpha(200)),
                         );
                     }
                     ui.label(
                         egui::RichText::new(tr("拖动缩略图调整顺序"))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
+                            .size(12.5)
+                            .color(egui::Color32::from_white_alpha(200)),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn_weak(ui, tr("取消")).clicked() {
-                            cancel = true;
-                        }
-                        if btn_primary(ui, tr("确认")).clicked() {
-                            confirm = true;
-                        }
-                    });
-                });
+                }));
             });
+        let act = act.expect("the head bar drew");
+        let confirm = act.confirm;
+        let cancel = act.cancel;
         let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
         // The sort wall counts its columns from the
         // viewport width measured outside its scroll area,

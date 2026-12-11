@@ -2861,120 +2861,84 @@ impl App {
         let module_name = s(&cu.module, "name");
         let selected = cu.selected().cloned();
         let can_confirm = selected.as_ref().is_some_and(|v| v.is_formal());
-        let mut confirm = false;
-        let mut cancel = false;
-        egui::Frame::NONE
-            .fill(palette_color(ACCENT))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    match &selected {
-                        Some(version) => {
-                            let version_label = version.label();
-                            ui.label(
-                                egui::RichText::new(
-                                    craft_i18n::fmt(
-                                        tr(if change_drill {
-                                            "为「{name}」更换版本 {version}"
-                                        } else {
-                                            "为「{name}」固定版本 {version}"
-                                        }),
-                                        &[
-                                            ("name", module_name.as_str()),
-                                            ("version", version_label.as_str()),
-                                        ],
-                                    )
-                                    .to_string(),
-                                )
-                                .size(13.0)
-                                .color(egui::Color32::WHITE),
-                            );
-                            if !version.is_formal() {
-                                ui.label(
-                                    egui::RichText::new(tr(if change_drill {
-                                        "草稿不能作为更换目标，请在下方版本管理中选择正式版本"
+        // The header row is the 标准确认栏 (std_confirm_bar,
+        // user ruling 2026-12-11): this drill bar's own
+        // 确定 / 取消 position and style, named and shared
+        // with the #30 session heads — confirm rightmost
+        // （确认更换 in the change-version session, the
+        // standing 确认 in the drills), 取消 beside it,
+        // leaving unconfirmed exactly as the bottom-bar
+        // back does. The form here is unchanged.
+        let act = std_confirm_bar(
+            ui,
+            tr(if change_drill { "确认更换" } else { "确认" }),
+            can_confirm,
+            None,
+            |ui| {
+                match &selected {
+                    Some(version) => {
+                        let version_label = version.label();
+                        ui.label(
+                            egui::RichText::new(
+                                craft_i18n::fmt(
+                                    tr(if change_drill {
+                                        "为「{name}」更换版本 {version}"
                                     } else {
-                                        "草稿不能固定，请在下方版本管理中选择正式版本"
-                                    }))
-                                    .size(12.5)
-                                    .color(egui::Color32::from_white_alpha(200)),
-                                );
-                            }
-                        }
-                        None => {
-                            ui.label(
-                                egui::RichText::new(
-                                    craft_i18n::fmt(
-                                        tr(if change_drill {
-                                            "为「{name}」更换版本"
-                                        } else {
-                                            "为「{name}」固定版本"
-                                        }),
-                                        &[("name", module_name.as_str())],
-                                    )
-                                    .to_string(),
+                                        "为「{name}」固定版本 {version}"
+                                    }),
+                                    &[
+                                        ("name", module_name.as_str()),
+                                        ("version", version_label.as_str()),
+                                    ],
                                 )
-                                .size(13.0)
-                                .color(egui::Color32::WHITE),
-                            );
+                                .to_string(),
+                            )
+                            .size(13.0)
+                            .color(egui::Color32::WHITE),
+                        );
+                        if !version.is_formal() {
                             ui.label(
                                 egui::RichText::new(tr(if change_drill {
-                                    "暂无可更换的版本"
+                                    "草稿不能作为更换目标，请在下方版本管理中选择正式版本"
                                 } else {
-                                    "暂无可固定的版本"
+                                    "草稿不能固定，请在下方版本管理中选择正式版本"
                                 }))
                                 .size(12.5)
                                 .color(egui::Color32::from_white_alpha(200)),
                             );
                         }
                     }
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            // The 确定 / 取消 header seats
-                            // (user ruling 2026-12-11): confirm
-                            // rightmost — 确认更换 in the
-                            // change-version session, the
-                            // standing 确认 in the drills —
-                            // with 取消 beside it, leaving
-                            // unconfirmed exactly as the
-                            // bottom-bar back does.
-                            let button = egui::Button::new(
-                                egui::RichText::new(tr(if change_drill {
-                                    "确认更换"
-                                } else {
-                                    "确认"
-                                }))
-                                .size(12.5)
-                                .strong()
-                                .color(palette_color(ACCENT)),
+                    None => {
+                        ui.label(
+                            egui::RichText::new(
+                                craft_i18n::fmt(
+                                    tr(if change_drill {
+                                        "为「{name}」更换版本"
+                                    } else {
+                                        "为「{name}」固定版本"
+                                    }),
+                                    &[("name", module_name.as_str())],
+                                )
+                                .to_string(),
                             )
-                            .fill(egui::Color32::WHITE)
-                            .corner_radius(6)
-                            .min_size(egui::vec2(
-                                if change_drill { 88.0 } else { 72.0 },
-                                28.0,
-                            ));
-                            if ui.add_enabled(can_confirm, button).clicked() {
-                                confirm = true;
-                            }
-                            let cancel_button = egui::Button::new(
-                                egui::RichText::new(tr("取消"))
-                                    .size(12.5)
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_white_alpha(36))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(72.0, 28.0));
-                            if ui.add(cancel_button).clicked() {
-                                cancel = true;
-                            }
-                        },
-                    );
-                });
-            });
+                            .size(13.0)
+                            .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr(if change_drill {
+                                "暂无可更换的版本"
+                            } else {
+                                "暂无可固定的版本"
+                            }))
+                            .size(12.5)
+                            .color(egui::Color32::from_white_alpha(200)),
+                        );
+                    }
+                }
+            },
+        );
+        let confirm = act.confirm;
+        let cancel = act.cancel;
         ui.add_space(10.0);
         if cancel {
             if change_drill {
