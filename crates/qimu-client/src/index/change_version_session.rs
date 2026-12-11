@@ -68,7 +68,6 @@ impl App {
         self.build_index = None;
         self.insert_pick = None;
         self.index.canonical_pick_open = false;
-        self.index.canonical_replace_for = None;
         self.index.canonical_pick_selection.clear();
         self.change_version = Some(ChangeVersionSession {
             index_id,

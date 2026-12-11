@@ -13,9 +13,18 @@
 //! 入口的语义——全部条目模块回显激活、确认后条目集合等于
 //! 激活集；本会话是插入新条目，已在索引的模块置灰不可选，
 //! 确认只把新选模块按选序插进捕获的插入缝，既有条目不动。
+//!
+//! 同一会话还承载「模块更换」替换（用户裁定 2026-12-11，
+//! 取代 2026-12-04 单选面板）：#20.1.1 条目卡上的「模块
+//! 更换」按钮直达同一 #30 选择面、同一确定/取消页头，
+//! Ctrl/Shift+左键多选模块，确定后删除被替换条目、多选
+//! 模块按选序在其位置插入；取消不写任何东西回原地。模式
+//! 开关是会话的 replace 种子（index/mod.rs）。
 
 use super::canonical::{
-    canonical_entry_module_id, CanonicalAction,
+    canonical_commit_row, canonical_entry_id, canonical_entry_module_id,
+    canonical_latest_formal, canonical_pick_entry, canonical_pick_slot,
+    canonical_stored_entry_slot, CanonicalAction,
 };
 use super::*;
 
@@ -56,11 +65,12 @@ impl App {
         self.build_index = None;
         self.change_version = None;
         self.index.canonical_pick_open = false;
-        self.index.canonical_replace_for = None;
         self.index.canonical_pick_selection.clear();
         self.insert_pick = Some(InsertPickSession {
             index_id,
-            anchor,
+            anchor: Some(anchor),
+            replace: None,
+            pick_anchor: None,
             taken_modules,
             picks: Vec::new(),
             drill_module: None,
@@ -77,11 +87,82 @@ impl App {
     /// cancelling the picker keeps the insertion
     /// position, so a paste can still land there).
     pub(crate) fn insert_pick_cancel(&mut self) {
-        if self.insert_pick.take().is_some() {
-            self.page_ref.target.picker_cancelled();
-            self.navigate_to(Page::Index);
-            self.msg = "已取消插入".to_string();
+        if let Some(session) = self.insert_pick.take() {
+            if session.replace.is_some() {
+                // The replacement's cancel writes nothing
+                // and returns to the entry's #20.1.1 face
+                // exactly as it stood.
+                self.index.canonical_selected_id = Some(session.index_id);
+                self.navigate_to(Page::Index);
+                self.msg = "已取消更换".to_string();
+            } else {
+                self.page_ref.target.picker_cancelled();
+                self.navigate_to(Page::Index);
+                self.msg = "已取消插入".to_string();
+            }
         }
+    }
+
+    /// Open the 模块更换 replacement session from the
+    /// entry card's 「模块更换」 button on #20.1.1 (user
+    /// ruling 2026-12-11, replacing the 2026-12-04
+    /// single-select panel): capture the entry, its
+    /// module and the branch, then land straight on the
+    /// #30 wall in the same picking posture as the
+    /// insert session — same 确定 / 取消 header, same
+    /// double-click drill into #31 for a concrete
+    /// version. Every module already in the index stands
+    /// greyed and unselectable, the replaced entry's own
+    /// module included: the confirm deletes that entry
+    /// and inserts the Ctrl/Shift multi-selected modules
+    /// at its position, so re-picking what is being
+    /// replaced away (or a sibling's slot) is not
+    /// offered. Opening runs the standing
+    /// mutual-exclusion cleanup.
+    pub(crate) fn replace_pick_open(&mut self, entry_id: String) {
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return;
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        let Some(entry) = stored
+            .iter()
+            .find(|e| canonical_entry_id(e) == entry_id)
+            .cloned()
+        else {
+            return;
+        };
+        let module_id = canonical_entry_module_id(&entry);
+        if module_id.is_empty() {
+            return;
+        }
+        let mut taken_modules: Vec<String> = Vec::new();
+        for entry in &stored {
+            let held = canonical_entry_module_id(entry);
+            if !held.is_empty() && !taken_modules.contains(&held) {
+                taken_modules.push(held);
+            }
+        }
+        self.build_index = None;
+        self.change_version = None;
+        self.index.canonical_pick_open = false;
+        self.index.canonical_pick_selection.clear();
+        self.insert_pick = Some(InsertPickSession {
+            index_id,
+            anchor: None,
+            replace: Some(CanonicalReplaceSeed {
+                entry_id,
+                branch: self.index.canonical_branch.clone(),
+                module_id,
+            }),
+            pick_anchor: None,
+            taken_modules,
+            picks: Vec::new(),
+            drill_module: None,
+        });
+        self.navigate_to(Page::Content);
+        self.msg =
+            "在 #30 用 Ctrl/Shift+单击多选替换模块（双击进详情选具体版本），顶部横条点确定"
+                .to_string();
     }
 
     /// Confirm the session: run the standing insertion
@@ -100,6 +181,10 @@ impl App {
         let Some(session) = self.insert_pick.clone() else {
             return;
         };
+        if session.replace.is_some() {
+            self.replace_pick_confirm(&session);
+            return;
+        }
         if session.picks.is_empty() {
             self.msg = "还没有选择要插入的模块".to_string();
             return;
@@ -109,7 +194,9 @@ impl App {
         // the confirm writes there and the return lands
         // on its #20.1.1 face.
         self.index.canonical_selected_id = Some(session.index_id.clone());
-        self.page_ref.target.activate_seam(session.anchor.clone());
+        if let Some(anchor) = &session.anchor {
+            self.page_ref.target.activate_seam(anchor.clone());
+        }
         self.index.canonical_pick_selection = session.picks.clone();
         self.canonical_apply_actions(vec![CanonicalAction::ConfirmPick], &[], &[]);
         if self.index.canonical_pick_selection.is_empty() {
@@ -120,6 +207,127 @@ impl App {
             // drop the seeded selection so no stale picks
             // leak into another flow, keep the session.
             self.index.canonical_pick_selection.clear();
+        }
+    }
+
+    /// Confirm the 模块更换 replacement (user ruling
+    /// 2026-12-11): the captured entry is deleted and
+    /// the multi-selected modules land at its position
+    /// in pick order, in ONE commit. Each pick lands by
+    /// the same rules an insert pick lands by — its
+    /// version slot judged against the OTHER entries
+    /// (the replaced entry's slot is freed by its own
+    /// deletion, a sibling's held slot refuses that
+    /// pick), the landing language resolved the same
+    /// way, drafts never landing. A pick that cannot
+    /// land is skipped and named in the receipt; when
+    /// nothing can land the session stands on #30
+    /// untouched so the selection can be corrected —
+    /// the entry is never deleted into an empty
+    /// replacement. Success returns to #20.1.1.
+    fn replace_pick_confirm(&mut self, session: &InsertPickSession) {
+        let Some(seed) = session.replace.clone() else {
+            return;
+        };
+        if session.picks.is_empty() {
+            self.msg = "还没有选择替换模块".to_string();
+            return;
+        }
+        // The landing index and branch are the session's
+        // own, however the user wandered mid-session.
+        self.index.canonical_selected_id = Some(session.index_id.clone());
+        self.index.canonical_branch = seed.branch.clone();
+        let (stored, _) = self.canonical_head_entries(&session.index_id);
+        let Some(pos) = stored
+            .iter()
+            .position(|e| canonical_entry_id(e) == seed.entry_id)
+        else {
+            self.msg = "更换失败：条目已不存在".to_string();
+            return;
+        };
+        let taken: Vec<(String, String)> = stored
+            .iter()
+            .filter(|e| canonical_entry_id(e) != seed.entry_id)
+            .map(canonical_stored_entry_slot)
+            .collect();
+        let mut claimed: Vec<(String, String)> = Vec::new();
+        let mut landed: Vec<Value> = Vec::new();
+        let mut skipped = 0usize;
+        for pick in &session.picks {
+            let slot = canonical_pick_slot(&pick.module_id, pick.version_id.as_deref());
+            if taken.contains(&slot) || claimed.contains(&slot) {
+                skipped += 1;
+                continue;
+            }
+            let detail = self
+                .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                .ok();
+            let versions = detail
+                .as_ref()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let anchor = match &pick.version_id {
+                Some(version_id) => Some(version_id.clone()),
+                None => canonical_latest_formal(&versions),
+            };
+            let Some(anchor) = anchor else {
+                skipped += 1;
+                continue;
+            };
+            let mut language = self.canonical_resolved_landing_language(&anchor);
+            if language.is_empty() {
+                language = self
+                    .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("languages")
+                            .and_then(Value::as_array)
+                            .and_then(|ls| ls.first())
+                            .map(|l| s(l, "language"))
+                    })
+                    .unwrap_or_default();
+            }
+            if language.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let Some(entry) =
+                canonical_pick_entry(&versions, pick.version_id.as_deref(), &language)
+            else {
+                skipped += 1;
+                continue;
+            };
+            claimed.push(slot);
+            landed.push(entry);
+        }
+        if landed.is_empty() {
+            self.msg = "没有可替换的内容（所选版本槽已存在或暂无正式版）".to_string();
+            return;
+        }
+        let inserted = landed.len();
+        let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        rows.remove(pos);
+        for (offset, entry) in landed.into_iter().enumerate() {
+            rows.insert(pos + offset, entry);
+        }
+        if self.canonical_commit_entries(&session.index_id, rows, "更换条目模块") {
+            let after = self.canonical_stored_entries_on(&session.index_id, &seed.branch);
+            self.canonical_record_entry_history(vec![(
+                session.index_id.clone(),
+                seed.branch.clone(),
+                stored,
+                after,
+            )]);
+            self.page_ref
+                .target
+                .reference_deleted(&self.canonical_list_id(), &seed.entry_id);
+            self.insert_pick = None;
+            self.navigate_to(Page::Index);
+            self.msg = if skipped > 0 {
+                format!("已更换为 {inserted} 个模块，跳过 {skipped} 个")
+            } else {
+                format!("已更换为 {inserted} 个模块")
+            };
         }
     }
 }

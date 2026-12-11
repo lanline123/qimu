@@ -1216,7 +1216,7 @@ pub(super) enum CanonicalAction {
     /// and the bar's confirm makes the entry set exactly
     /// the final picks. Not the seam insert （页面库选择并
     /// 插入， where held modules grey out) and not the
-    /// single-entry 模块更换 panel.
+    /// entry card's 模块更换 replacement.
     RePickEntry,
     /// Pick or unpick one commit for the history face's
     /// two-commit comparison (line YV).
@@ -1263,16 +1263,10 @@ pub(super) enum CanonicalAction {
     /// with no road of its own.
     ImportPptAtSeam,
     ConfirmPick,
-    ReplaceWith {
-        entry_id: String,
-        module_id: String,
-        version_id: Option<String>,
-    },
     ChangeVersion {
         entry_id: String,
         version_id: String,
     },
-    ClosePickers,
     OpenHistory(String),
     PublishPins(String),
     ClearPins,
@@ -1334,7 +1328,7 @@ impl App {
     /// the pages read. Empty when the preference chain resolves
     /// to no group of this version at all; callers then fall
     /// back to the version's first group as the creation record.
-    fn canonical_resolved_landing_language(&mut self, version_id: &str) -> String {
+    pub(super) fn canonical_resolved_landing_language(&mut self, version_id: &str) -> String {
         let pref = self.pref_lang();
         if pref.is_empty() || version_id.is_empty() {
             return String::new();
@@ -1352,7 +1346,7 @@ impl App {
     /// Commit a full stored-entry set through the canonical
     /// commit door. Rows are built from stored entries verbatim
     /// (entry IDs ride along; the core keeps or mints them).
-    fn canonical_commit_entries(&mut self, index_id: &str, rows: Vec<Value>, message: &str) -> bool {
+    pub(super) fn canonical_commit_entries(&mut self, index_id: &str, rows: Vec<Value>, message: &str) -> bool {
         let branch = self.index.canonical_branch.clone();
         let body = json!({ "message": message, "entries": rows });
         match self.call_work(
@@ -1613,7 +1607,7 @@ impl App {
     /// becomes ONE history entry on the shared stack, next to
     /// the page-reference records; there is no second history.
     /// A change whose before equals its after is not recorded.
-    fn canonical_record_entry_history(
+    pub(super) fn canonical_record_entry_history(
         &self,
         changes: Vec<(String, String, Vec<Value>, Vec<Value>)>,
     ) {
@@ -3389,12 +3383,11 @@ impl App {
         // (The activation-target seat rides the face strip
         // above since line YD — see its note there.)
 
-        // Pickers render above the list; opening or cancelling
-        // them never touches the target (spec SS3.5).
-        if let Some(entry_id) = self.index.canonical_replace_for.clone() {
-            self.canonical_replace_panel(ui, &entry_id, modules, &stored_entries, actions);
-        }
-        // No version panel renders here: 「更换版本」 lands
+        // No replace panel renders here: the entry card's
+        // 「模块更换」 lands straight on the #30 wall in a
+        // multi-select replacement session (user ruling
+        // 2026-12-11 — index/insert_session.rs), and no
+        // version panel either: 「更换版本」 lands
         // straight on the module's #31 in a change-version
         // session (user rulings 2026-12-04 23:20 /
         // 2026-12-11 — index/change_version_session.rs).
@@ -3544,7 +3537,6 @@ impl App {
         // never starts.
         if self.index.canonical_entry_press.is_none()
             && !self.index.canonical_pick_open
-            && self.index.canonical_replace_for.is_none()
             && ui.input(|i| i.pointer.primary_pressed())
         {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -4329,103 +4321,6 @@ impl App {
                     });
                 });
             });
-    }
-
-    /// Module replacement (single-select): the replacement lands
-    /// on the chosen module's latest formal version, or on a
-    /// specific formal version picked here (the #31 drill-in's
-    /// canonical counterpart).
-    fn canonical_replace_panel(
-        &self,
-        ui: &mut egui::Ui,
-        entry_id: &str,
-        modules: &[Value],
-        stored_entries: &[Value],
-        actions: &mut Vec<CanonicalAction>,
-    ) {
-        let current_module = stored_entries
-            .iter()
-            .find(|e| canonical_entry_id(e) == entry_id)
-            .map(canonical_entry_module_id)
-            .unwrap_or_default();
-        // Slot-aware offering (rulings 2026-12-06
-        // 02:15/02:19): the replacement takes the landing
-        // slot of what it lands on — the module's latest slot
-        // for the latest formal, a fixed slot for any older
-        // formal. A target is offered only when that slot is
-        // free among the OTHER entries; a module present via
-        // other versions can still receive this entry.
-        let taken: Vec<(String, String)> = stored_entries
-            .iter()
-            .filter(|e| canonical_entry_id(e) != entry_id)
-            .map(canonical_stored_entry_slot)
-            .collect();
-        detail_card_frame(false).show(ui, |ui| {
-            ui.label(panel_title_text("模块更换（单选）"));
-            for module in modules {
-                let module_id = s(module, "id");
-                if module_id == current_module {
-                    continue;
-                }
-                let Some(detail) = self
-                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-                    .ok()
-                else {
-                    continue;
-                };
-                let versions = detail
-                    .get("versions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let latest = canonical_latest_formal(&versions);
-                let slot_of = |version_id: &str| {
-                    if latest.as_deref() == Some(version_id) {
-                        (module_id.clone(), "latest".to_string())
-                    } else {
-                        (module_id.clone(), format!("fixed:{version_id}"))
-                    }
-                };
-                let latest_free =
-                    !taken.contains(&(module_id.clone(), "latest".to_string()));
-                let formal: Vec<&Value> = versions
-                    .iter()
-                    .filter(|v| s(v, "kind") == "formal")
-                    .collect();
-                if !latest_free && !formal.iter().any(|v| !taken.contains(&slot_of(&s(v, "id")))) {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    ui.label(s(module, "name"));
-                    if latest_free && ui.button("换为此模块（最新版）").clicked() {
-                        actions.push(CanonicalAction::ReplaceWith {
-                            entry_id: entry_id.to_string(),
-                            module_id: module_id.clone(),
-                            version_id: None,
-                        });
-                    }
-                });
-                for version in formal {
-                    if taken.contains(&slot_of(&s(version, "id"))) {
-                        continue;
-                    }
-                    if ui
-                        .small_button(format!("换为 v{}", s(version, "number")))
-                        .clicked()
-                    {
-                        actions.push(CanonicalAction::ReplaceWith {
-                            entry_id: entry_id.to_string(),
-                            module_id: module_id.clone(),
-                            version_id: Some(s(version, "id")),
-                        });
-                    }
-                }
-            }
-            if ui.button("取消").clicked() {
-                actions.push(CanonicalAction::ClosePickers);
-            }
-        });
-        ui.add_space(6.0);
     }
 
     /// The history face (#20.1.3's canonical counterpart): commit
@@ -6187,7 +6082,6 @@ impl App {
                         self.index.canonical_compare = None;
                         self.index.canonical_compare_picks.clear();
                         self.index.canonical_pick_open = false;
-                        self.index.canonical_replace_for = None;
                         self.change_version = None;
                     }
                 }
@@ -6361,8 +6255,8 @@ impl App {
                     self.index.canonical_lineage_open = false;
                     self.index.canonical_compare = None;
                     self.index.canonical_compare_picks.clear();
-                    self.index.canonical_replace_for = None;
                     self.change_version = None;
+                    self.insert_pick = None;
                     self.index.canonical_pick_open = false;
                     self.index.canonical_pick_selection.clear();
                     self.build_index = Some(BuildIndexSession {
@@ -6457,8 +6351,7 @@ impl App {
                                 self.index.canonical_lineage_open = false;
                                 self.index.canonical_pick_open = false;
                                 self.index.canonical_pick_selection.clear();
-                                self.index.canonical_replace_for = None;
-                                self.change_version = None;
+                                        self.change_version = None;
                                 self.page_ref.target.leave_workspace();
                             }
                             self.msg = "索引已删除".to_string();
@@ -6640,8 +6533,17 @@ impl App {
                     }
                 }
                 CanonicalAction::OpenReplace(entry_id) => {
-                    self.index.canonical_replace_for = Some(entry_id);
-                    self.index.canonical_pick_open = false;
+                    // The entry card's 「模块更换」 button
+                    // (user ruling 2026-12-11): straight to
+                    // the #30 wall in the multi-select
+                    // replacement session — Ctrl/Shift+click
+                    // picks the modules that replace this
+                    // entry, 确定 / 取消 in the top bar —
+                    // instead of the in-face single-select
+                    // panel this arm used to raise. The
+                    // session's lifecycle is
+                    // index/insert_session.rs.
+                    self.replace_pick_open(entry_id);
                 }
                 CanonicalAction::OpenVersion(entry_id) => {
                     // 「更换版本」直达该模块 #31 带确认页头
@@ -6656,9 +6558,6 @@ impl App {
                     // The session's lifecycle is
                     // index/change_version_session.rs.
                     self.change_version_open(entry_id);
-                }
-                CanonicalAction::ClosePickers => {
-                    self.index.canonical_replace_for = None;
                 }
                 CanonicalAction::OpenPick => {
                     // 「从页面库选择并插入」直达 #30 选页
@@ -6850,52 +6749,6 @@ impl App {
                         && self.module_dup_prompt.is_none()
                     {
                         self.index.canonical_import_insert = None;
-                    }
-                }
-                CanonicalAction::ReplaceWith {
-                    entry_id,
-                    module_id,
-                    version_id,
-                } => {
-                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
-                    let (stored, _) = self.canonical_head_entries(&index_id);
-                    let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else { continue };
-                    let detail = self
-                        .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-                        .ok();
-                    let versions = detail
-                        .as_ref()
-                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
-                        .unwrap_or_default();
-                    let chosen = version_id.or_else(|| canonical_latest_formal(&versions));
-                    let Some(chosen) = chosen else {
-                        self.msg = "更换失败：目标模块暂无正式版".to_string();
-                        continue;
-                    };
-                    let Some(mut row) = canonical_landing_entry(&versions, &chosen, &s(&stored[pos], "language")) else {
-                        self.msg = "更换失败：所选版本不是正式版".to_string();
-                        continue;
-                    };
-                    // The slot keeps its identity: the payload is
-                    // patched to carry the same entry_id (and the
-                    // new module/version), never rebuilt (line O).
-                    row["entry_json"] = json!(json!({
-                        "entry_id": entry_id,
-                        "module_id": module_id,
-                        "version_id": chosen,
-                    }).to_string());
-                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
-                    rows[pos] = row;
-                    if self.canonical_commit_entries(&index_id, rows, "更换条目模块") {
-                        let branch = self.index.canonical_branch.clone();
-                        let after = self.canonical_stored_entries_on(&index_id, &branch);
-                        self.canonical_record_entry_history(vec![(
-                            index_id.clone(),
-                            branch,
-                            stored,
-                            after,
-                        )]);
-                        self.index.canonical_replace_for = None;
                     }
                 }
                 CanonicalAction::ChangeVersion { entry_id, version_id } => {

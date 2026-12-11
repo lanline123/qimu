@@ -2990,6 +2990,10 @@ impl App {
                 // face with the selection state intact.
                 let latest = canonical_default_version(&cu.versions);
                 let follow_latest = latest.as_deref() == Some(version.id.as_str());
+                let replacing = self
+                    .insert_pick
+                    .as_ref()
+                    .is_some_and(|session| session.replace.is_some());
                 if let Some(session) = &mut self.insert_pick {
                     session.set_pick_version(
                         &st.unit_id,
@@ -3004,7 +3008,11 @@ impl App {
                 st.closed = true;
                 self.say(if follow_latest {
                     craft_i18n::fmt(
-                        tr("已为「{name}」选择版本 {version}，插入后保持最新"),
+                        tr(if replacing {
+                            "已为「{name}」选择版本 {version}，更换后保持最新"
+                        } else {
+                            "已为「{name}」选择版本 {version}，插入后保持最新"
+                        }),
                         &[
                             ("name", module_name.as_str()),
                             ("version", version_label.as_str()),

@@ -137,9 +137,7 @@ impl App {
         // folder trees are inert; both resume the moment it
         // is spent or cancelled.
         if gestured
-            && ((domain == TreeDomain::Index
-                && (self.index.canonical_pick_open
-                    || self.index.canonical_replace_for.is_some()))
+            && ((domain == TreeDomain::Index && self.index.canonical_pick_open)
                 || ((self.build_index.is_some()
                     || self.insert_pick.is_some()
                     || self.change_version.is_some())

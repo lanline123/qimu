@@ -917,9 +917,20 @@ impl App {
                         session.toggle_module(&id);
                     }
                 }
-                ModuleWallAct::InsertToggle(id) => {
+                ModuleWallAct::InsertToggle { id, ctrl, shift } => {
                     if let Some(session) = &mut self.insert_pick {
-                        session.toggle_module(&id);
+                        if session.replace.is_some() {
+                            // The 模块更换 replacement's
+                            // gestures (user ruling
+                            // 2026-12-11): Ctrl/Shift+click
+                            // multi-selects, a plain click
+                            // single-selects — the wall's
+                            // standing selection model on
+                            // the picks.
+                            session.wall_click(&id, ctrl, shift, &display_order);
+                        } else {
+                            session.toggle_module(&id);
+                        }
                     }
                 }
                 ModuleWallAct::InsertDrill(id) => {
@@ -1209,16 +1220,38 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(tr("选择页面插入")).strong());
+                    // The bar's head speaks the session's
+                    // mode (user ruling 2026-12-11): the
+                    // seam insert and the entry card's
+                    // 模块更换 replacement share this face
+                    // and its 确定 / 取消 seats; only the
+                    // title, the gesture hint and the
+                    // confirm's name differ.
+                    let replacing = session.replace.is_some();
                     ui.label(
-                        egui::RichText::new(tr(
-                            "单击模块卡选中，再点一次取消；双击进详情选具体版本；已在索引中的模块置灰不可选。",
-                        ))
+                        egui::RichText::new(tr(if replacing {
+                            "模块更换"
+                        } else {
+                            "选择页面插入"
+                        }))
+                        .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(tr(if replacing {
+                            "Ctrl/Shift+单击多选替换模块，单击单选；双击进详情选具体版本；已在索引中的模块置灰不可选。确定后原条目删除、所选模块在其位置插入。"
+                        } else {
+                            "单击模块卡选中，再点一次取消；双击进详情选具体版本；已在索引中的模块置灰不可选。"
+                        }))
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn_primary(ui, tr("确认插入")).clicked() {
+                        if btn_primary(
+                            ui,
+                            tr(if replacing { "确定" } else { "确认插入" }),
+                        )
+                        .clicked()
+                        {
                             confirm = true;
                         }
                         if btn_weak(ui, tr("取消")).clicked() {
@@ -1707,6 +1740,16 @@ impl App {
                                                 .insert_pick
                                                 .as_ref()
                                                 .is_some_and(|sess| sess.is_taken(&id));
+                                            // In the 模块更换
+                                            // replacement the
+                                            // replaced entry's own
+                                            // module greys with its
+                                            // own reason.
+                                            let replace_current = self
+                                                .insert_pick
+                                                .as_ref()
+                                                .and_then(|sess| sess.replace.as_ref())
+                                                .is_some_and(|seed| seed.module_id == id);
                                             let selected = match session_pick_pos {
                                                 Some(_) => true,
                                                 None if in_session => false,
@@ -1925,7 +1968,11 @@ impl App {
                                                     if insert_greyed {
                                                         ui.label(
                                                             egui::RichText::new(tr(
-                                                                "已在索引中",
+                                                                if replace_current {
+                                                                    "当前条目"
+                                                                } else {
+                                                                    "已在索引中"
+                                                                },
                                                             ))
                                                             .size(11.5)
                                                             .color(palette_color(TEXT_WEAK)),
@@ -2110,10 +2157,19 @@ impl App {
                                                         ),
                                                     );
                                                 } else if card_signals.select {
+                                                    let (ctrl, shift) = ui.input(|i| {
+                                                        (
+                                                            i.modifiers.ctrl
+                                                                || i.modifiers.command,
+                                                            i.modifiers.shift,
+                                                        )
+                                                    });
                                                     ctx.acts.push(
-                                                        ModuleWallAct::InsertToggle(
-                                                            id.clone(),
-                                                        ),
+                                                        ModuleWallAct::InsertToggle {
+                                                            id: id.clone(),
+                                                            ctrl,
+                                                            shift,
+                                                        },
                                                     );
                                                 }
                                             } else if in_session {
@@ -2596,7 +2652,11 @@ enum ModuleWallAct {
     /// An insert-session card click (user ruling
     /// 2026-12-11): toggle the module's pick in the
     /// standing insert-pick session.
-    InsertToggle(String),
+    InsertToggle {
+        id: String,
+        ctrl: bool,
+        shift: bool,
+    },
     /// An insert-session double click: pick the module
     /// first if it stands unpicked, arm the #31 drill
     /// on it, and open the detail — the version choice

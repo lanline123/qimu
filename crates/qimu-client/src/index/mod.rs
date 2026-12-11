@@ -218,6 +218,36 @@ impl BuildIndexSession {
 /// the build session because the #30 wall, the sidebar
 /// landing guard and the language rebuild all read it,
 /// exactly as they read the build session.
+///
+/// The same session carries the 模块更换 replacement
+/// (user ruling 2026-12-11, replacing the 2026-12-04
+/// single-select panel): the entry card's 「模块更换」
+/// button lands on the same #30 picking face with the
+/// same 确定 / 取消 header, but the confirm DELETES the
+/// captured entry and inserts the multi-selected modules
+/// at its position in pick order. The gestures differ by
+/// the ruling's own words — Ctrl/Shift+click multi-select
+/// (plain click single-selects, the wall's standing
+/// selection model) instead of the insert's plain toggle
+/// — and the greyed set is every module already in the
+/// index, the replaced entry's own module included (it
+/// is the thing being replaced away). `replace` being
+/// Some is the whole mode switch; the seam anchor is
+/// then absent.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalReplaceSeed {
+    /// The entry being replaced — deleted at confirm,
+    /// its position taken by the picks in pick order.
+    pub(super) entry_id: String,
+    /// The branch the work face stood on: the confirm
+    /// commits there and the return lands back on it.
+    pub(super) branch: String,
+    /// The replaced entry's module: greyed on the wall
+    /// with its own reason （当前条目）, never pickable
+    /// back into its own replacement.
+    pub(super) module_id: String,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct InsertPickSession {
     /// The index the picks insert into — the one open on
@@ -225,8 +255,22 @@ pub(super) struct InsertPickSession {
     pub(super) index_id: String,
     /// The insertion seam captured at click time: the
     /// confirm's landing position, kept through the whole
-    /// pick flow (spec SS3.5).
-    pub(super) anchor: crate::page_ref_state::SeamAnchor,
+    /// pick flow (spec SS3.5). None in the 模块更换
+    /// replacement mode, whose landing is the replaced
+    /// entry's position instead.
+    pub(super) anchor: Option<crate::page_ref_state::SeamAnchor>,
+    /// The 模块更换 seed when this session replaces an
+    /// entry instead of inserting at a seam (see
+    /// CanonicalReplaceSeed); the wall, the drill bar and
+    /// the sidebar guard read the session the same either
+    /// way — only the bar's head, the click gestures and
+    /// the confirm differ.
+    pub(super) replace: Option<CanonicalReplaceSeed>,
+    /// The replacement multi-select's range anchor: the
+    /// last module plain- or Ctrl-clicked, whose display
+    /// position a Shift+click ranges from (the wall's
+    /// standing selection model). Unused in insert mode.
+    pub(super) pick_anchor: Option<String>,
     /// Modules already holding an entry in the index when
     /// the session opened: greyed and unselectable on the
     /// wall (user ruling 2026-12-11). The confirm's slot
@@ -277,6 +321,70 @@ impl InsertPickSession {
     /// The module's current pick, if it has one.
     pub(super) fn pick_for(&self, module_id: &str) -> Option<&CanonicalPick> {
         self.picks.iter().find(|p| p.module_id == module_id)
+    }
+
+    /// One wall click in the 模块更换 replacement mode
+    /// (user ruling 2026-12-11): Ctrl/Shift+click
+    /// multi-selects the modules that will replace the
+    /// entry. The gestures are the wall's standing
+    /// selection model carried onto the picks — a plain
+    /// click single-selects (the pick set becomes this
+    /// module alone), Ctrl+click toggles one module in
+    /// or out, Shift+click takes the display-order range
+    /// from the anchor. Greyed modules (already in the
+    /// index, the replaced entry's own included) never
+    /// pick, in any gesture; a range simply passes over
+    /// them. Picks already standing keep their version
+    /// strategy when a gesture re-selects them.
+    pub(super) fn wall_click(
+        &mut self,
+        module_id: &str,
+        ctrl: bool,
+        shift: bool,
+        display_order: &[String],
+    ) {
+        if self.is_taken(module_id) {
+            return;
+        }
+        if shift {
+            let anchor = self.pick_anchor.clone().unwrap_or_else(|| module_id.to_string());
+            let a = display_order.iter().position(|m| m == &anchor);
+            let b = display_order.iter().position(|m| m == module_id);
+            if let (Some(a), Some(b)) = (a, b) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let mut next: Vec<CanonicalPick> = Vec::new();
+                for id in &display_order[lo..=hi] {
+                    if self.is_taken(id) {
+                        continue;
+                    }
+                    next.push(
+                        self.pick_for(id).cloned().unwrap_or(CanonicalPick {
+                            module_id: id.clone(),
+                            version_id: None,
+                        }),
+                    );
+                }
+                self.picks = next;
+                return;
+            }
+        }
+        if ctrl {
+            if self.picks.iter().any(|p| p.module_id == module_id) {
+                self.picks.retain(|p| p.module_id != module_id);
+            } else {
+                self.picks.push(CanonicalPick {
+                    module_id: module_id.to_string(),
+                    version_id: None,
+                });
+            }
+        } else {
+            let keep = self.pick_for(module_id).cloned().unwrap_or(CanonicalPick {
+                module_id: module_id.to_string(),
+                version_id: None,
+            });
+            self.picks = vec![keep];
+        }
+        self.pick_anchor = Some(module_id.to_string());
     }
 
     /// Land the #31 drill's version choice on the
@@ -393,14 +501,16 @@ mod build_index_session_tests {
     fn insert_session_greys_taken_modules_and_lands_drill_version() {
         let mut s = InsertPickSession {
             index_id: "ix1".to_string(),
-            anchor: crate::page_ref_state::SeamAnchor {
+            anchor: Some(crate::page_ref_state::SeamAnchor {
                 list: crate::page_ref_state::ListId::new(
                     crate::page_ref_state::WorkspaceKind::Index,
                     "ix1#main",
                 ),
                 before: None,
                 after: None,
-            },
+            }),
+            replace: None,
+            pick_anchor: None,
             taken_modules: vec!["m1".to_string()],
             picks: Vec::new(),
             drill_module: None,
@@ -413,6 +523,42 @@ mod build_index_session_tests {
         assert_eq!(s.picks[0].version_id.as_deref(), Some("v3"));
         s.set_pick_version("m2", None);
         assert_eq!(s.picks[0].version_id, None);
+    }
+
+    #[test]
+    fn replace_wall_click_multi_selects_with_ctrl_and_shift() {
+        let mut s = InsertPickSession {
+            index_id: "ix1".to_string(),
+            anchor: None,
+            replace: Some(CanonicalReplaceSeed {
+                entry_id: "e1".to_string(),
+                branch: "main".to_string(),
+                module_id: "m0".to_string(),
+            }),
+            pick_anchor: None,
+            taken_modules: vec!["m0".to_string(), "m3".to_string()],
+            picks: Vec::new(),
+            drill_module: None,
+        };
+        let order: Vec<String> = ["m0", "m1", "m2", "m3", "m4", "m5"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+        // The replaced entry's own module never picks.
+        s.wall_click("m0", false, false, &order);
+        assert!(s.picks.is_empty());
+        // Plain click single-selects; Ctrl+click adds.
+        s.wall_click("m1", false, false, &order);
+        s.wall_click("m2", true, false, &order);
+        assert_eq!(s.picks.len(), 2);
+        // Shift+click ranges from the anchor, passing over
+        // the greyed m3.
+        s.wall_click("m5", false, true, &order);
+        let picked: Vec<&str> = s.picks.iter().map(|p| p.module_id.as_str()).collect();
+        assert_eq!(picked, vec!["m2", "m4", "m5"]);
+        // Ctrl+click toggles one back out.
+        s.wall_click("m4", true, false, &order);
+        assert_eq!(s.picks.len(), 2);
     }
 
     #[test]
@@ -668,8 +814,6 @@ pub(super) struct IndexState {
     /// so a later import's terminal beat can never fire a
     /// stale insertion.
     pub(super) canonical_import_insert: Option<CanonicalImportInsert>,
-    /// Entry ID whose module-replacement picker is open.
-    pub(super) canonical_replace_for: Option<String>,
     // The canonical face's folder seats (line DF3): the
     // sidebar tree's landings on this face, mirroring the
     // overview_folder / overview_filter / overview_scroll
@@ -761,7 +905,6 @@ impl Default for IndexState {
             canonical_pick_open: false,
             canonical_pick_selection: Vec::new(),
             canonical_import_insert: None,
-            canonical_replace_for: None,
             canonical_folder: None,
             canonical_filter: None,
             canonical_scroll: None,
@@ -809,7 +952,6 @@ impl IndexState {
         // pick sessions; the import itself runs on and
         // its own receipt still lands.
         self.canonical_import_insert = None;
-        self.canonical_replace_for = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
         self.canonical_merge = None;
@@ -851,7 +993,6 @@ impl IndexState {
         self.canonical_exports_open = false;
         self.canonical_lineage_open = false;
         self.canonical_pick_open = false;
-        self.canonical_replace_for = None;
         self.canonical_branch_create = None;
         // The seam import-insert ticket (line ZA) names a
         // seam of the branch it was armed on — it may not
@@ -878,7 +1019,6 @@ mod canonical_pick_session_tests {
                 CanonicalPick { module_id: "m1".to_string(), version_id: None },
                 CanonicalPick { module_id: "m2".to_string(), version_id: Some("v1".to_string()) },
             ],
-            canonical_replace_for: Some("e1".to_string()),
             canonical_index_manage: Some(CanonicalIndexManage {
                 index_id: "idx-1".to_string(),
                 kind: CanonicalIndexManageKind::Rename,
@@ -902,7 +1042,6 @@ mod canonical_pick_session_tests {
         st.clear_canonical_pick_session();
         assert!(!st.canonical_pick_open);
         assert!(st.canonical_pick_selection.is_empty());
-        assert!(st.canonical_replace_for.is_none());
         // The management dialog's unsaved drafts die with the
         // rebuild like every other piece of interaction state.
         assert!(st.canonical_index_manage.is_none());
@@ -947,7 +1086,6 @@ mod canonical_branch_tests {
             canonical_exports_open: true,
             canonical_lineage_open: true,
             canonical_pick_open: true,
-            canonical_replace_for: Some("e1".to_string()),
             canonical_branch_create: Some(branch_dialog()),
             ..Default::default()
         };
@@ -961,7 +1099,6 @@ mod canonical_branch_tests {
         assert!(!st.canonical_exports_open);
         assert!(!st.canonical_lineage_open);
         assert!(!st.canonical_pick_open);
-        assert!(st.canonical_replace_for.is_none());
         assert!(st.canonical_branch_create.is_none());
         // The open index is identity state and stays.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
