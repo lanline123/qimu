@@ -250,13 +250,15 @@ pub(crate) enum CanonicalAct {
     OpenPageEditor {
         page_id: String,
     },
-    /// Drill into one page of the shown version: the
-    /// #105 canonical light over that version's presented
-    /// group, landing on the clicked slot — the page
-    /// cards' double-click seat (site-wide card gesture:
-    /// single click selects, double click drills). The
-    /// page-entity editor above stays on the card's
-    /// right-click 编辑… item only.
+    /// Drill into one page of a version: the #105
+    /// canonical light over that version's presented
+    /// group, landing on the named slot — the page
+    /// cards' double-click seat (the clicked slot) and
+    /// the version cards' (slot 0, after selecting the
+    /// version). Site-wide card gesture: single click
+    /// selects, double click drills. The page-entity
+    /// editor above stays on the page card's right-click
+    /// 编辑… item only.
     OpenPageLight {
         version_id: String,
         slot: usize,
@@ -3752,7 +3754,26 @@ impl App {
                 // read above (line YA); a card in its
                 // first frame has no read yet.
                 if let Some(signals) = &pre_signals {
-                    if signals.open || signals.select {
+                    if signals.open {
+                        // Double click drills (site-wide
+                        // card gesture, user ruling
+                        // 2026-12-06): select this version
+                        // so the thumbnails above follow,
+                        // then into the #105 canonical
+                        // light over this version's
+                        // presented group on its first
+                        // page — the version card's drill
+                        // landing, the same light the page
+                        // cards above open on the clicked
+                        // slot. The card's operations stay
+                        // on the right-click menu and the
+                        // tag row's use button.
+                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                        acts.push(CanonicalAct::OpenPageLight {
+                            version_id: vid.clone(),
+                            slot: 0,
+                        });
+                    } else if signals.select {
                         acts.push(CanonicalAct::SelectVersion(vid.clone()));
                     }
                     if signals.response.drag_started() {
