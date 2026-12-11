@@ -685,6 +685,17 @@ pub(super) fn dispatch(
                 let version = store.create_module_version(module_id, VersionKind::Draft, None)?;
                 Ok(json!({ "version": version }))
             }
+            ("POST", ["v1", "module-versions", version_id, "rename"]) => {
+                // The version card's name (schema 20, user
+                // ruling 2026-12-11): the #31 card's first
+                // line, written through the card's
+                // right-click 重命名 seat. Display label
+                // only — id and number never move.
+                let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                let version = store.rename_module_version(version_id, name)?;
+                Ok(json!({ "version": version }))
+            }
             ("POST", ["v1", "module-versions", version_id, "formalize"]) => {
                 let increment: Increment =
                     serde_json::from_value(body.get("increment").cloned().unwrap_or(Value::Null))

@@ -44,6 +44,12 @@ pub(crate) struct CanonicalVersion {
     pub kind: String,
     /// Formal versions only; drafts carry none.
     pub number: Option<String>,
+    /// The version's user-given card name (schema 20, user
+    /// ruling 2026-12-11), as the versions read carried it.
+    /// Empty means unnamed — the card's first line falls
+    /// back to `label()`, and the number keeps the tag
+    /// row's leading chip either way.
+    pub name: String,
     pub position: i64,
     pub languages: Vec<CanonicalLanguage>,
     /// Page count per language group, as the version detail
@@ -70,6 +76,17 @@ impl CanonicalVersion {
         match &self.number {
             Some(n) if self.is_formal() => format!("v{n}"),
             _ => tr("草稿").to_string(),
+        }
+    }
+    /// The card's first line (user ruling 2026-12-11): the
+    /// version's name, not its number — the number rides
+    /// the tag row's leading chip. Unnamed versions fall
+    /// back to the label, the standing first line.
+    pub(crate) fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.label()
+        } else {
+            self.name.clone()
         }
     }
 }
@@ -160,6 +177,11 @@ pub(crate) enum CanonicalGroupInput {
     /// `CanonicalUnit::assembly_name`; the payload is the
     /// selection in shown order at confirm time.
     NewAssembly,
+    /// Rename a version (user ruling 2026-12-11): the
+    /// version card's right-click 重命名 seat; the field
+    /// is `CanonicalUnit::version_name`, seeded with the
+    /// card's current name when the menu item fires.
+    RenameVersion { version_id: String },
 }
 
 /// Deferred outcomes of one canonical body draw, executed
@@ -237,6 +259,12 @@ pub(crate) enum CanonicalAct {
     AddLanguage {
         version_id: String,
         language: String,
+    },
+    /// Write a version's card name (user ruling
+    /// 2026-12-11): POST /v1/module-versions/{id}/rename.
+    RenameVersion {
+        version_id: String,
+        name: String,
     },
     RemoveLanguage {
         version_id: String,
@@ -390,6 +418,11 @@ pub(crate) struct CanonicalUnit {
     /// (line ZC): the page menu's 存为拼装 seat collects
     /// it through the group-input modal.
     pub assembly_name: String,
+    /// The name field of the version rename input (user
+    /// ruling 2026-12-11): the version card menu's 重命名
+    /// seat collects it through the group-input modal,
+    /// seeded with the card's current name.
+    pub version_name: String,
     pub edit_title: String,
     pub edit_desc: String,
     pub edit_notes: String,
@@ -443,6 +476,7 @@ impl CanonicalUnit {
             ref_page_id: String::new(),
             new_language: String::new(),
             assembly_name: String::new(),
+            version_name: String::new(),
             edit_title: String::new(),
             edit_desc: String::new(),
             edit_notes: String::new(),
@@ -626,6 +660,7 @@ pub(crate) fn canonical_version_from(v: &Value) -> CanonicalVersion {
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty())
             .map(str::to_string),
+        name: s(v, "name"),
         position: i(v, "position"),
         languages: Vec::new(),
         page_counts: Vec::new(),
@@ -977,6 +1012,7 @@ impl App {
             ref_page_id: String::new(),
             new_language: String::new(),
             assembly_name: String::new(),
+            version_name: String::new(),
             edit_title: String::new(),
             edit_desc: String::new(),
             edit_notes: String::new(),
@@ -1546,6 +1582,15 @@ impl App {
                         .map(|a| s(a, "name"))
                         .unwrap_or(name);
                     Ok(Some(format!("{}「{}」", tr("已存为拼装"), saved)))
+                }
+                CanonicalAct::RenameVersion { version_id, name } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/rename"),
+                        Some(json!({ "name": name })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已重命名").to_string()))
                 }
                 CanonicalAct::AddLanguage {
                     version_id,
@@ -3784,7 +3829,7 @@ impl App {
                 let is_selected = vid == selected_id;
                 let is_in_use = in_use_id.as_deref() == Some(vid.as_str());
                 let is_draft = !v.is_formal();
-                let title = v.label();
+                let title = v.display_name();
                 // The version's merged tags (line VF, on
                 // the VC tag caliber): the draft state,
                 // one language/count chip pair per
@@ -3928,12 +3973,18 @@ impl App {
                         // follows the pick, as it follows
                         // every version pick (line VB).
                         ui.horizontal_wrapped(|ui| {
+                            // The number's chip (line YA):
+                            // the version number leads the
+                            // tag row even though the card's
+                            // first line is now the name
+                            // (user ruling 2026-12-11).
+                            let number_label = v.label();
                             if is_in_use {
-                                chip(ui, &title, egui::Color32::WHITE, ACCENT);
+                                chip(ui, &number_label, egui::Color32::WHITE, ACCENT);
                             } else {
                                 chip(
                                     ui,
-                                    &title,
+                                    &number_label,
                                     palette_color(CHIP_GRAY_FG),
                                     CHIP_GRAY_BG,
                                 );
@@ -4266,6 +4317,11 @@ impl App {
                     order.len() > 1,
                     merge_nodes,
                 ));
+                // The card name's seat (user ruling
+                // 2026-12-11): rename rides the same
+                // group-input modal as the other text
+                // operations, seeded with the current name.
+                version_nodes.push(CardMenuNode::item(507, tr("重命名")));
                 version_nodes.push(CardMenuNode::item(501, tr("全屏编辑")));
                 version_nodes.push(CardMenuNode::item(502, tr("删除")));
                 version_nodes.push(CardMenuNode::Separator);
@@ -4367,6 +4423,14 @@ impl App {
                             subject_id: other.id.clone(),
                             consumed_id: vid.clone(),
                         });
+                    }
+                    Some(507) => {
+                        cu.version_name = v.name.clone();
+                        cu.group_input = Some(
+                            CanonicalGroupInput::RenameVersion {
+                                version_id: vid.clone(),
+                            },
+                        );
                     }
                     Some(501) => {
                         // #106 on this version (line
@@ -4524,6 +4588,9 @@ impl App {
                 CanonicalGroupInput::NewAssembly => {
                     (tr("存为拼装"), tr("拼装名称"), tr("保存"))
                 }
+                CanonicalGroupInput::RenameVersion { .. } => {
+                    (tr("重命名"), tr("版本名称"), tr("确定"))
+                }
             };
             let mut submitted = false;
             let resp = crate::modal_kit::show(
@@ -4548,6 +4615,9 @@ impl App {
                             CanonicalGroupInput::NewAssembly => {
                                 &mut cu.assembly_name
                             }
+                            CanonicalGroupInput::RenameVersion { .. } => {
+                                &mut cu.version_name
+                            }
                         };
                         ui.add(
                             egui::TextEdit::singleline(buffer)
@@ -4565,6 +4635,9 @@ impl App {
                         }
                         CanonicalGroupInput::NewAssembly => {
                             !cu.assembly_name.trim().is_empty()
+                        }
+                        CanonicalGroupInput::RenameVersion { .. } => {
+                            !cu.version_name.trim().is_empty()
                         }
                     };
                     submitted = crate::modal_kit::footer(ui, confirm_label, enabled);
@@ -4605,6 +4678,16 @@ impl App {
                                 });
                                 cu.ref_page_id.clear();
                             }
+                        }
+                    }
+                    CanonicalGroupInput::RenameVersion { version_id } => {
+                        let name = cu.version_name.trim().to_string();
+                        if !name.is_empty() {
+                            acts.push(CanonicalAct::RenameVersion {
+                                version_id: version_id.clone(),
+                                name,
+                            });
+                            cu.version_name.clear();
                         }
                     }
                     CanonicalGroupInput::NewAssembly => {
@@ -5227,6 +5310,7 @@ mod tests {
             id: "v1".to_string(),
             kind: "draft".to_string(),
             number: None,
+            name: String::new(),
             position: 0,
             page_counts: Vec::new(),
             review_mark: None,
