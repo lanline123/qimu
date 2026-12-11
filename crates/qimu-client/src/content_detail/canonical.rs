@@ -3799,6 +3799,13 @@ impl App {
                     draft: is_draft,
                     missing: !presented_lang.is_empty()
                         && !v.languages.iter().any(|l| l.language == presented_lang),
+                    // User ruling 2026-12-11: the #31
+                    // version cards show no page count —
+                    // a new exception beside the #30
+                    // module wall's, on the component's
+                    // own 页数 switch. The language
+                    // chips, 草稿 and 缺译 ride as usual.
+                    show_pages: false,
                     ..Default::default()
                 };
                 let mut groups: Vec<&CanonicalLanguage> = v.languages.iter().collect();
