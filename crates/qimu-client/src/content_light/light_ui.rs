@@ -1,4 +1,4 @@
-//! #105 主渲染：light_ui 本体（左舞台/右栏语言模块/备注栏/尾声结算）与编辑器入口。
+//! #105 主渲染：light_ui 本体（左舞台/右栏语言模块/备注栏/尾声结算）。
 
 use super::*;
 
@@ -1878,65 +1878,6 @@ impl App {
                 self.msg = format!("拆出失败：{e}");
             }
         }
-    }
-
-    /// The 编辑这一页 door over a canonical light (line
-    /// WC): the #105 canonical light (line VM) carries a
-    /// synthesized version row, so the Unit door above
-    /// cannot serve it — the canonical fullscreen editor
-    /// (line VN) is its landing, the same door the #31
-    /// face's own entry opens. The spec's kind / number /
-    /// module name come from the version detail read (the
-    /// read the light's own opening spent); the edited
-    /// group is the one the light presents (its resolved
-    /// language), and the entry page is the page on show.
-    /// The light pops first — the editor replaces it, as
-    /// at the Unit door.
-    pub(crate) fn open_canon_light_editor(&mut self) {
-        let Some(Overlay::Light(light_ref)) = self.overlays.last() else {
-            return;
-        };
-        let light = light_ref.clone();
-        if !matches!(light.ctx, LightCtx::Canon) {
-            return;
-        }
-        let version_id = s(&light.version, "id");
-        if version_id.is_empty() {
-            return;
-        }
-        let detail = match self.call_work(
-            "GET",
-            &format!("/v1/module-versions/{version_id}"),
-            None,
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                self.msg = format!("打开编辑器失败：{e}");
-                return;
-            }
-        };
-        let version_row = detail.get("version").cloned().unwrap_or(Value::Null);
-        let spec = crate::full_editor::CanonEditorSpec {
-            module_id: light.unit_id.clone(),
-            module_name: detail
-                .get("module")
-                .map(|m| s(m, "name"))
-                .unwrap_or_default(),
-            version_id,
-            kind: s(&version_row, "kind"),
-            number: version_row
-                .get("number")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            language: light.cur_lang.clone(),
-        };
-        // The entry page is the page on show: `slot` is the
-        // current page's own position in its version group,
-        // re-synced on every page change — the same value
-        // the Unit door hands its editor.
-        let page = light.slot;
-        self.overlays.pop();
-        self.open_canonical_page_editor(spec, page);
     }
 }
 

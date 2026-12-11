@@ -1071,18 +1071,6 @@ impl App {
         {
             self.deckbar_back();
         }
-        if canon_light.is_some() {
-            // 编辑这一页 over a canonical light (line WC):
-            // the canonical fullscreen editor is the door.
-            // (The legacy Unit door retired with the old
-            // editor chain, line XJ.)
-            if ChromeIcons
-                .tool(ui, ChromeIcon::Doc, "编辑这一页", true, false, true)
-                .clicked()
-            {
-                self.open_canon_light_editor();
-            }
-        }
         tool_vsep(ui);
         // The five views' canonical seats (line WC): the
         // #30 wall and the index face light the group on
