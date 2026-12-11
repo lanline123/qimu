@@ -1172,7 +1172,7 @@ struct CanonicalCardData {
     strip_versions: Vec<(String, String)>,
 }
 
-enum CanonicalAction {
+pub(super) enum CanonicalAction {
     SelectIndex(String),
     /// A wall card's single click (user ruling
     /// 2026-12-06 21:42): select the index on the wall
@@ -1262,13 +1262,7 @@ enum CanonicalAction {
     /// capabilities (the import funnel + ConfirmPick),
     /// with no road of its own.
     ImportPptAtSeam,
-    TogglePickModule(String),
-    TogglePickVersion {
-        module_id: String,
-        version_id: Option<String>,
-    },
     ConfirmPick,
-    CancelPick,
     ReplaceWith {
         entry_id: String,
         module_id: String,
@@ -1326,7 +1320,7 @@ enum CanonicalAction {
 }
 
 impl App {
-    fn canonical_list_id(&self) -> crate::page_ref_state::ListId {
+    pub(super) fn canonical_list_id(&self) -> crate::page_ref_state::ListId {
         canonical_list_id_for(
             &self.index.canonical_selected_id.clone().unwrap_or_default(),
             &self.index.canonical_branch,
@@ -3397,9 +3391,6 @@ impl App {
 
         // Pickers render above the list; opening or cancelling
         // them never touches the target (spec SS3.5).
-        if self.index.canonical_pick_open {
-            self.canonical_pick_panel(ui, modules, &stored_entries, actions);
-        }
         if let Some(entry_id) = self.index.canonical_replace_for.clone() {
             self.canonical_replace_panel(ui, &entry_id, modules, &stored_entries, actions);
         }
@@ -4336,142 +4327,6 @@ impl App {
                     });
                 });
             });
-    }
-
-    /// One strategy option under a module in the insert
-    /// panel: numbered and lit while it is among the picks,
-    /// greyed out with the reason on hover while a stored
-    /// entry holds its slot, a plain selectable label
-    /// otherwise.
-    fn canonical_pick_chip(
-        &self,
-        ui: &mut egui::Ui,
-        taken: &[(String, String)],
-        module_id: &str,
-        version_id: Option<String>,
-        text: &str,
-        actions: &mut Vec<CanonicalAction>,
-    ) {
-        let order = self
-            .index
-            .canonical_pick_selection
-            .iter()
-            .position(|p| p.module_id == module_id && p.version_id == version_id);
-        if let Some(pos) = order {
-            if ui
-                .selectable_label(true, format!("{}. {}", pos + 1, text))
-                .clicked()
-            {
-                actions.push(CanonicalAction::TogglePickVersion {
-                    module_id: module_id.to_string(),
-                    version_id,
-                });
-            }
-            return;
-        }
-        match canonical_pick_block_reason(taken, module_id, version_id.as_deref()) {
-            Some(reason) => {
-                ui.add_enabled(false, egui::Button::new(text))
-                    .on_disabled_hover_text(reason);
-            }
-            None => {
-                if ui.selectable_label(false, text).clicked() {
-                    actions.push(CanonicalAction::TogglePickVersion {
-                        module_id: module_id.to_string(),
-                        version_id,
-                    });
-                }
-            }
-        }
-    }
-
-    /// The seam-initiated insert picker (the #30 pick form's
-    /// canonical counterpart), version-level since the ruling
-    /// of 2026-12-06 03:26: two stages in one panel — first
-    /// the module (its name starts it with the default
-    /// strategy, follow-latest), then the version strategies
-    /// under it: the latest slot, or one fixed slot per
-    /// formal version (drafts are never offered as fixed
-    /// options). One module may contribute several picks, one
-    /// per free slot; confirmation inserts every pick at the
-    /// seam in click order — the position decides only the
-    /// sequence position, never the version. An option whose
-    /// slot a stored entry already holds renders greyed with
-    /// the reason; that greying is a pre-check only, the core
-    /// commit stays the authoritative slot check.
-    fn canonical_pick_panel(
-        &self,
-        ui: &mut egui::Ui,
-        modules: &[Value],
-        stored_entries: &[Value],
-        actions: &mut Vec<CanonicalAction>,
-    ) {
-        let taken: Vec<(String, String)> = stored_entries
-            .iter()
-            .map(canonical_stored_entry_slot)
-            .collect();
-        detail_card_frame(false).show(ui, |ui| {
-            ui.label(panel_title_text("选择要插入的模块与版本（按点击顺序插入）"));
-            for module in modules {
-                let module_id = s(module, "id");
-                let detail = self
-                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-                    .ok();
-                let versions = detail
-                    .as_ref()
-                    .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
-                    .unwrap_or_default();
-                let formal: Vec<&Value> = versions
-                    .iter()
-                    .filter(|v| s(v, "kind") == "formal")
-                    .collect();
-                let pick_count = self
-                    .index
-                    .canonical_pick_selection
-                    .iter()
-                    .filter(|p| p.module_id == module_id)
-                    .count();
-                ui.horizontal(|ui| {
-                    let label = if pick_count > 0 {
-                        format!("{}（已选 {} 条）", s(module, "name"), pick_count)
-                    } else {
-                        s(module, "name")
-                    };
-                    if ui.selectable_label(pick_count > 0, label).clicked() {
-                        actions.push(CanonicalAction::TogglePickModule(module_id.clone()));
-                    }
-                    if formal.is_empty() {
-                        ui.label("暂无正式版");
-                    }
-                });
-                if formal.is_empty() {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    self.canonical_pick_chip(ui, &taken, &module_id, None, "保持最新", actions);
-                    for version in &formal {
-                        let text = format!("固定 v{}", s(version, "number"));
-                        self.canonical_pick_chip(
-                            ui,
-                            &taken,
-                            &module_id,
-                            Some(s(version, "id")),
-                            &text,
-                            actions,
-                        );
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                if ui.button("确认插入").clicked() {
-                    actions.push(CanonicalAction::ConfirmPick);
-                }
-                if ui.button("取消").clicked() {
-                    actions.push(CanonicalAction::CancelPick);
-                }
-            });
-        });
-        ui.add_space(6.0);
     }
 
     /// Module replacement (single-select): the replacement lands
@@ -5905,7 +5760,7 @@ impl App {
             });
     }
 
-    fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
+    pub(super) fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
         let branch = self.index.canonical_branch.clone();
         // The resolved half answers in the presentation language
         // (the global preference, line L2), so acts that read it
@@ -6373,7 +6228,7 @@ impl App {
         self.index.canonical_import_insert = None;
     }
 
-    fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
+    pub(super) fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
                 CanonicalAction::SelectIndex(id) => {
@@ -6866,81 +6721,16 @@ impl App {
                     self.index.canonical_version_for = None;
                 }
                 CanonicalAction::OpenPick => {
-                    self.page_ref.target.picker_opened();
-                    self.index.canonical_pick_open = true;
-                    self.index.canonical_pick_selection.clear();
-                    self.index.canonical_replace_for = None;
-                    self.index.canonical_version_for = None;
-                }
-                CanonicalAction::TogglePickModule(module_id) => {
-                    if module_id.is_empty() {
-                        continue;
-                    }
-                    // The module name toggles the module's
-                    // whole presence in the panel (ruling
-                    // 2026-12-06 03:26): while it has picks
-                    // the click clears them all; while it has
-                    // none it starts the module with its
-                    // default strategy — follow-latest while
-                    // that slot is free (see
-                    // canonical_pick_default).
-                    if self
-                        .index
-                        .canonical_pick_selection
-                        .iter()
-                        .any(|p| p.module_id == module_id)
-                    {
-                        self.index
-                            .canonical_pick_selection
-                            .retain(|p| p.module_id != module_id);
-                        continue;
-                    }
-                    // The taken slots the default strategy
-                    // is chosen against: the open index's
-                    // stored entries. (The panel once also
-                    // targeted a NEW index for the create
-                    // dialog, where every slot was free by
-                    // construction; that face was retired by
-                    // line XN-4 — new indexes are picked in
-                    // the build session on #30 now.)
-                    let taken: Vec<(String, String)> = {
-                        let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
-                        let (stored, _) = self.canonical_head_entries(&index_id);
-                        stored.iter().map(canonical_stored_entry_slot).collect()
-                    };
-                    let detail = self
-                        .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-                        .ok();
-                    let versions = detail
-                        .as_ref()
-                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
-                        .unwrap_or_default();
-                    if let Some(version_id) =
-                        canonical_pick_default(&taken, &module_id, &versions)
-                    {
-                        self.index.canonical_pick_selection.push(CanonicalPick {
-                            module_id,
-                            version_id,
-                        });
-                    }
-                }
-                CanonicalAction::TogglePickVersion { module_id, version_id } => {
-                    let selection = &mut self.index.canonical_pick_selection;
-                    if let Some(pos) = selection
-                        .iter()
-                        .position(|p| p.module_id == module_id && p.version_id == version_id)
-                    {
-                        selection.remove(pos);
-                    } else {
-                        selection.push(CanonicalPick { module_id, version_id });
-                    }
-                }
-                CanonicalAction::CancelPick => {
-                    // Cancelling the picker keeps the insertion
-                    // position (spec SS3.5).
-                    self.page_ref.target.picker_cancelled();
-                    self.index.canonical_pick_open = false;
-                    self.index.canonical_pick_selection.clear();
+                    // 「从页面库选择并插入」直达 #30 选页
+                    // (user ruling 2026-12-11): the seat
+                    // opens the insert-pick session and
+                    // lands on the module wall — modules
+                    // already in the index greyed and
+                    // unselectable there — instead of the
+                    // in-face insert panel this arm used
+                    // to raise. The session's lifecycle is
+                    // index/insert_session.rs.
+                    self.insert_pick_open();
                 }
                 CanonicalAction::ConfirmPick => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };

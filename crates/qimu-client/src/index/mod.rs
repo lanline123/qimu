@@ -14,6 +14,7 @@ use super::*;
 
 mod build_session;
 mod canonical;
+mod insert_session;
 mod overview;
 mod template;
 
@@ -197,6 +198,112 @@ impl BuildIndexSession {
     }
 }
 
+/// The insert-pick session (user ruling 2026-12-11):
+/// #20.1.1's 「从页面库选择并插入」 (the seam's circular +
+/// and its right-click seat) goes STRAIGHT to the #30 wall
+/// in a picking posture — no intermediate panel on the
+/// index face. This is an INSERT of new entries at the
+/// captured seam, NOT the 重选页面 global re-pick (that
+/// entry's semantics — every entry module echoed active,
+/// confirm makes the entry set equal the active set —
+/// belong to that entry alone and are not reused here):
+/// a module already in the index stands GREYED and
+/// unselectable on the wall, a plain click toggles a
+/// free module's follow-latest pick, and the bar's
+/// confirm lands the picks at the seam through the
+/// standing ConfirmPick write path, in pick order.
+/// Cancel returns to #20.1.1 with the seam still located
+/// (spec SS3.5). The session is mounted on the App beside
+/// the build session because the #30 wall, the sidebar
+/// landing guard and the language rebuild all read it,
+/// exactly as they read the build session.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct InsertPickSession {
+    /// The index the picks insert into — the one open on
+    /// #20.1.1 when the seat was clicked.
+    pub(super) index_id: String,
+    /// The insertion seam captured at click time: the
+    /// confirm's landing position, kept through the whole
+    /// pick flow (spec SS3.5).
+    pub(super) anchor: crate::page_ref_state::SeamAnchor,
+    /// Modules already holding an entry in the index when
+    /// the session opened: greyed and unselectable on the
+    /// wall (user ruling 2026-12-11). The confirm's slot
+    /// check re-derives the live truth, so a module that
+    /// entered the index mid-session is still refused
+    /// there; this list is the wall's pre-check only.
+    pub(super) taken_modules: Vec<String>,
+    /// The picks so far, in pick order: the confirm
+    /// inserts them at the seam in exactly this order.
+    /// One module, one pick in this flow — follow-latest
+    /// from a wall click, re-pinned by a #31 drill.
+    pub(super) picks: Vec<CanonicalPick>,
+    /// The module whose version is being chosen in the
+    /// #31 drill, while that drill stands (user ruling
+    /// 2026-12-11: a double click in this session drills
+    /// into #31 to pick the module's concrete version):
+    /// the drill's confirm bar keys off this field, and
+    /// leaving #31 without confirming clears it without
+    /// touching the module's pick.
+    pub(super) drill_module: Option<String>,
+}
+
+impl InsertPickSession {
+    /// Whether the module already stands in the index —
+    /// the wall greys it and its clicks do nothing.
+    pub(super) fn is_taken(&self, module_id: &str) -> bool {
+        self.taken_modules.iter().any(|m| m == module_id)
+    }
+
+    /// Toggle one free module's pick from a #30 wall
+    /// click: a picked module loses its pick, an unpicked
+    /// one gains the follow-latest pick. A taken module
+    /// never toggles (greyed, unselectable).
+    pub(super) fn toggle_module(&mut self, module_id: &str) {
+        if self.is_taken(module_id) {
+            return;
+        }
+        if self.picks.iter().any(|p| p.module_id == module_id) {
+            self.picks.retain(|p| p.module_id != module_id);
+        } else {
+            self.picks.push(CanonicalPick {
+                module_id: module_id.to_string(),
+                version_id: None,
+            });
+        }
+    }
+
+    /// The module's current pick, if it has one.
+    pub(super) fn pick_for(&self, module_id: &str) -> Option<&CanonicalPick> {
+        self.picks.iter().find(|p| p.module_id == module_id)
+    }
+
+    /// Land the #31 drill's version choice on the
+    /// module's pick, in place — its place in the pick
+    /// order does not move — or append the pick for a
+    /// module drilled into before it was ever clicked.
+    /// `version_id: None` is the follow-latest landing
+    /// (the drill chose the module's latest formal: the
+    /// entry is born follow-latest, the standing landing
+    /// rule); `Some(id)` pins that formal version into a
+    /// fixed entry. Drafts never arrive here (the drill
+    /// bar refuses them, fixed-purity).
+    pub(super) fn set_pick_version(
+        &mut self,
+        module_id: &str,
+        version_id: Option<String>,
+    ) {
+        if let Some(pick) = self.picks.iter_mut().find(|p| p.module_id == module_id) {
+            pick.version_id = version_id;
+        } else {
+            self.picks.push(CanonicalPick {
+                module_id: module_id.to_string(),
+                version_id,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod build_index_session_tests {
     use super::*;
@@ -243,6 +350,32 @@ mod build_index_session_tests {
         assert_eq!(s.picks[0].version_id.as_deref(), Some("v9"));
         assert_eq!(s.picks[1].module_id, "m2");
         assert_eq!(s.picks[1].version_id, None);
+    }
+
+    #[test]
+    fn insert_session_greys_taken_modules_and_lands_drill_version() {
+        let mut s = InsertPickSession {
+            index_id: "ix1".to_string(),
+            anchor: crate::page_ref_state::SeamAnchor {
+                list: crate::page_ref_state::ListId::new(
+                    crate::page_ref_state::WorkspaceKind::Index,
+                    "ix1#main",
+                ),
+                before: None,
+                after: None,
+            },
+            taken_modules: vec!["m1".to_string()],
+            picks: Vec::new(),
+            drill_module: None,
+        };
+        s.toggle_module("m1");
+        assert!(s.picks.is_empty(), "taken modules are unselectable");
+        s.toggle_module("m2");
+        s.set_pick_version("m2", Some("v3".to_string()));
+        assert_eq!(s.picks.len(), 1);
+        assert_eq!(s.picks[0].version_id.as_deref(), Some("v3"));
+        s.set_pick_version("m2", None);
+        assert_eq!(s.picks[0].version_id, None);
     }
 
     #[test]

@@ -49,6 +49,7 @@ impl App {
             .filter(|f| !f.is_empty())
             .or(seat)
             .unwrap_or_default();
+        self.insert_pick = None;
         self.index.canonical_pick_open = false;
         self.index.canonical_replace_for = None;
         self.index.canonical_version_for = None;

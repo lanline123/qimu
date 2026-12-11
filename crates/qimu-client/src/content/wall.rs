@@ -677,6 +677,15 @@ impl App {
         if self.build_index.is_some() {
             self.build_index_bar(ui, &modules);
         }
+        // The insert-pick session's top bar (user ruling
+        // 2026-12-11): while it stands, this wall is the
+        // #20.1.1 insert's picking face — the picks in
+        // their order and the session's two exits. The
+        // skeleton (index/insert_session.rs) owns the
+        // state it binds; this workspace only renders it.
+        if self.insert_pick.is_some() {
+            self.insert_pick_bar(ui, &modules);
+        }
 
         // The module-merge arm banner (the two-step gesture's
         // standing state, completable from any card's menu or
@@ -756,7 +765,7 @@ impl App {
         // drag start (a later element in this same render
         // already sees it), spent by the drop checks below,
         // cleared once the pointer lifts.
-        let mut drag_source = if self.build_index.is_some() {
+        let mut drag_source = if self.build_index.is_some() || self.insert_pick.is_some() {
             // A build session suspends the card drag whole
             // (line XN-2): no source is taken up, so the
             // body's drag resolve never runs in a session.
@@ -840,6 +849,7 @@ impl App {
         // XN-2, XN plan §3.3.)
         if blank_clear
             && self.build_index.is_none()
+            && self.insert_pick.is_none()
             && acts.is_empty()
             && self.overlays.is_empty()
             && self.content.module_pending_create.is_none()
@@ -906,6 +916,30 @@ impl App {
                     if let Some(session) = &mut self.build_index {
                         session.toggle_module(&id);
                     }
+                }
+                ModuleWallAct::InsertToggle(id) => {
+                    if let Some(session) = &mut self.insert_pick {
+                        session.toggle_module(&id);
+                    }
+                }
+                ModuleWallAct::InsertDrill(id) => {
+                    if let Some(session) = &mut self.insert_pick {
+                        // 先入选再下钻，the build session's
+                        // posture: a card drilled into
+                        // before it was ever clicked gains
+                        // the follow-latest pick at the
+                        // drill's door; the #31 confirm is
+                        // what re-pins it to the chosen
+                        // version, and leaving #31
+                        // unconfirmed keeps this pick
+                        // exactly as it stands here.
+                        if session.pick_for(&id).is_none() {
+                            session.toggle_module(&id);
+                        }
+                        session.drill_module = Some(id.clone());
+                    }
+                    self.content.module_selected_id = Some(id.clone());
+                    self.open_unit_detail(&id);
                 }
                 ModuleWallAct::BuildDrill(id) => {
                     if let Some(session) = &mut self.build_index {
@@ -1119,6 +1153,159 @@ impl App {
     /// a picture of it. A fixed pick's version number
     /// resolves off the module detail read — the pick
     /// panel's own source (index/canonical.rs).
+    /// The insert-pick session's top bar (user ruling
+    /// 2026-12-11): the picks in their order with their
+    /// strategies, and the session's two exits — 确认插入
+    /// lands them at the captured seam and returns to
+    /// #20.1.1, 取消 returns with nothing inserted and
+    /// the seam still located. Modules already in the
+    /// index stand greyed on the wall below; this bar
+    /// only ever names the new picks.
+    fn insert_pick_bar(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
+        let Some(session) = self.insert_pick.clone() else {
+            return;
+        };
+        let mut chips: Vec<(String, String)> = Vec::new();
+        for pick in &session.picks {
+            let name = modules
+                .iter()
+                .find(|m| s(m, "id") == pick.module_id)
+                .map(|m| s(m, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| pick.module_id.clone());
+            let strategy = match &pick.version_id {
+                None => tr("保持最新").to_string(),
+                Some(version_id) => {
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                        .ok();
+                    let number = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|v| s(v, "id") == *version_id)
+                        .map(|v| s(v, "number"))
+                        .filter(|n| !n.is_empty());
+                    match number {
+                        Some(n) => craft_i18n::fmt(tr("固定 v{n}"), &[("n", &n)]).to_string(),
+                        None => tr("固定版").to_string(),
+                    }
+                }
+            };
+            chips.push((name, strategy));
+        }
+        let mut swap: Option<(usize, usize)> = None;
+        let mut remove: Option<String> = None;
+        let mut confirm = false;
+        let mut cancel = false;
+        let last = chips.len().saturating_sub(1);
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr("选择页面插入")).strong());
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "单击模块卡选中，再点一次取消；双击进详情选具体版本；已在索引中的模块置灰不可选。",
+                        ))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_primary(ui, tr("确认插入")).clicked() {
+                            confirm = true;
+                        }
+                        if btn_weak(ui, tr("取消")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if chips.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("尚未选择模块"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (pos, (name, strategy)) in chips.iter().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}. {} \u{b7} {}",
+                                            pos + 1,
+                                            name,
+                                            strategy
+                                        ))
+                                        .size(12.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            pos > 0,
+                                            egui::Button::new(
+                                                egui::RichText::new("\u{2039}").size(11.0),
+                                            ),
+                                        )
+                                        .on_hover_text(tr("前移"))
+                                        .clicked()
+                                    {
+                                        swap = Some((pos, pos - 1));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            pos < last,
+                                            egui::Button::new(
+                                                egui::RichText::new("\u{203a}").size(11.0),
+                                            ),
+                                        )
+                                        .on_hover_text(tr("后移"))
+                                        .clicked()
+                                    {
+                                        swap = Some((pos, pos + 1));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("\u{d7}").size(11.0),
+                                            ),
+                                        )
+                                        .on_hover_text(tr("移除"))
+                                        .clicked()
+                                    {
+                                        remove =
+                                            Some(session.picks[pos].module_id.clone());
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        if let Some(session) = &mut self.insert_pick {
+            if let Some(module_id) = remove {
+                session.picks.retain(|p| p.module_id != module_id);
+            }
+            if let Some((a, b)) = swap {
+                if a < session.picks.len() && b < session.picks.len() {
+                    session.picks.swap(a, b);
+                }
+            }
+        }
+        if confirm {
+            self.insert_pick_confirm();
+        } else if cancel {
+            self.insert_pick_cancel();
+        }
+    }
+
     fn build_index_bar(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
         let Some(session) = self.build_index.clone() else {
             return;
@@ -1361,7 +1548,7 @@ impl App {
         // into #31, now with the session's drill armed;
         // and the moment the session ends, every gesture
         // below is the standing one again, byte for byte.
-        let in_session = self.build_index.is_some();
+        let in_session = self.build_index.is_some() || self.insert_pick.is_some();
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -1495,7 +1682,31 @@ impl App {
                                                     sess.picks
                                                         .iter()
                                                         .position(|p| p.module_id == id)
+                                                })
+                                                .or_else(|| {
+                                                    self.insert_pick
+                                                        .as_ref()
+                                                        .and_then(|sess| {
+                                                            sess.picks.iter().position(|p| {
+                                                                p.module_id == id
+                                                            })
+                                                        })
                                                 });
+                                            // The insert session's
+                                            // greyed set (user
+                                            // ruling 2026-12-11):
+                                            // a module already in
+                                            // the index stands
+                                            // dimmed with its
+                                            // reason and takes no
+                                            // click — this is an
+                                            // insert of new
+                                            // entries, never the
+                                            // 重选页面 active echo.
+                                            let insert_greyed = self
+                                                .insert_pick
+                                                .as_ref()
+                                                .is_some_and(|sess| sess.is_taken(&id));
                                             let selected = match session_pick_pos {
                                                 Some(_) => true,
                                                 None if in_session => false,
@@ -1637,6 +1848,13 @@ impl App {
                                                     .build_index
                                                     .as_ref()
                                                     .and_then(|sess| sess.pick_for(&id))
+                                                    .or_else(|| {
+                                                        self.insert_pick
+                                                            .as_ref()
+                                                            .and_then(|sess| {
+                                                                sess.pick_for(&id)
+                                                            })
+                                                    })
                                                     .and_then(|pick| pick.version_id.clone())
                                                 {
                                                     None => tr("保持最新").to_string(),
@@ -1704,6 +1922,15 @@ impl App {
                                                     variant: CardVariant::Normal,
                                                 },
                                                 |app, ui| {
+                                                    if insert_greyed {
+                                                        ui.label(
+                                                            egui::RichText::new(tr(
+                                                                "已在索引中",
+                                                            ))
+                                                            .size(11.5)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    }
                                                     if let Some(badge) = &pick_badge {
                                                         ui.label(
                                                             egui::RichText::new(badge)
@@ -1739,6 +1966,15 @@ impl App {
                                                     });
                                                 },
                                             );
+                                            if insert_greyed {
+                                                ui.painter().rect_filled(
+                                                    resp.response.rect,
+                                                    egui::CornerRadius::same(6),
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        128, 128, 128, 90,
+                                                    ),
+                                                );
+                                            }
                                             content_rects.push(resp.response.rect);
                                             // The drag resolve's card
                                             // geometry (line WK): the
@@ -1847,7 +2083,40 @@ impl App {
                                                     size: resp.response.rect.size(),
                                                 });
                                             }
-                                            if in_session {
+                                            if self.insert_pick.is_some() {
+                                                // The insert
+                                                // session's gestures
+                                                // (user ruling
+                                                // 2026-12-11): a
+                                                // greyed module
+                                                // (already in the
+                                                // index) takes no
+                                                // click at all; a
+                                                // plain click
+                                                // toggles the
+                                                // module's pick; a
+                                                // double click
+                                                // drills into #31
+                                                // to choose its
+                                                // concrete version
+                                                // (the drill bar
+                                                // there lands it).
+                                                if insert_greyed {
+                                                    // Inert.
+                                                } else if card_signals.open {
+                                                    ctx.acts.push(
+                                                        ModuleWallAct::InsertDrill(
+                                                            id.clone(),
+                                                        ),
+                                                    );
+                                                } else if card_signals.select {
+                                                    ctx.acts.push(
+                                                        ModuleWallAct::InsertToggle(
+                                                            id.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            } else if in_session {
                                                 // The session's two
                                                 // gestures (line XN-2,
                                                 // XN plan §3.3): a
@@ -2324,6 +2593,15 @@ enum ModuleWallAct {
     /// A build-session card click (line XN-2): toggle the
     /// module's pick in the standing session.
     BuildToggle(String),
+    /// An insert-session card click (user ruling
+    /// 2026-12-11): toggle the module's pick in the
+    /// standing insert-pick session.
+    InsertToggle(String),
+    /// An insert-session double click: pick the module
+    /// first if it stands unpicked, arm the #31 drill
+    /// on it, and open the detail — the version choice
+    /// is the drill's confirm.
+    InsertDrill(String),
     /// A build-session double click (line XN-2): pick the
     /// module first if it stands unpicked, arm the #31
     /// drill on it, and open the detail — the pin itself

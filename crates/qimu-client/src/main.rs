@@ -980,6 +980,13 @@ struct App {
     /// 对 Content/Index 两域惰性。状态本体与生命周期在
     /// index 域（BuildIndexSession / build_session.rs）。
     build_index: Option<index::BuildIndexSession>,
+    /// 插入选页会话（用户裁定 2026-12-11）：Some 时一场
+    /// #20.1.1→#30 的插入选页存续——#30 墙读它进会话
+    /// 分支（已在索引的模块置灰不可选）、侧栏落点守卫
+    /// 与语言重建同建索引会话一样对待它。状态本体与
+    /// 生命周期在 index 域（InsertPickSession /
+    /// insert_session.rs）。
+    insert_pick: Option<index::InsertPickSession>,
     /// 页面引用操作的应用级状态（规范 §十一；线 S4 建状态层、
     /// 线 L4 挂载）：激活目标（Target Manager）与应用级剪贴板
     /// （Clipboard Manager）的唯一持有者。各工作面一律从这里
@@ -1473,6 +1480,7 @@ impl App {
             pending_unit_reload: None,
             index: IndexState::default(),
             build_index: None,
+            insert_pick: None,
             page_ref: page_ref_state::PageRefState::new(),
             settings: SettingsState {
                 grant_subject_type: "dept".into(),

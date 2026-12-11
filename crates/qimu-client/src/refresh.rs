@@ -554,6 +554,11 @@ impl App {
         // name draft discarded with it (§五: unsaved edits
         // die with the switch, unconfirmed).
         self.build_index = None;
+        // The insert-pick session (user ruling
+        // 2026-12-11) is a pick session over the old
+        // display set in the same way: it retires with
+        // the rebuild, picks discarded.
+        self.insert_pick = None;
         let mut unit_ids: Vec<String> = Vec::new();
         for frame in self.content.stack.iter_mut() {
             match frame {

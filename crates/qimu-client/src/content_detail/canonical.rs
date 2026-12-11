@@ -2693,10 +2693,24 @@ impl App {
     /// (its own frame still stands in the stack beneath),
     /// and clears when that frame is gone for good.
     pub(crate) fn unit_drill_bar(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        // Two sessions drill here with the same bar: the
+        // build-an-index session (line XN-3) and the
+        // insert-pick session (user ruling 2026-12-11 —
+        // double-clicking a module on the #30 insert face
+        // drills in to choose its concrete version). They
+        // never stand together (each open clears the
+        // other), so one drill seat serves both; only the
+        // confirm's landing differs, below.
+        let insert_drill = self.insert_pick.is_some();
         let Some(drill) = self
             .build_index
             .as_ref()
             .and_then(|session| session.drill_module.clone())
+            .or_else(|| {
+                self.insert_pick
+                    .as_ref()
+                    .and_then(|session| session.drill_module.clone())
+            })
         else {
             return;
         };
@@ -2708,11 +2722,17 @@ impl App {
                 if let Some(session) = &mut self.build_index {
                     session.drill_module = None;
                 }
+                if let Some(session) = &mut self.insert_pick {
+                    session.drill_module = None;
+                }
             }
             return;
         }
         if st.closed {
             if let Some(session) = &mut self.build_index {
+                session.drill_module = None;
+            }
+            if let Some(session) = &mut self.insert_pick {
                 session.drill_module = None;
             }
             return;
@@ -2802,12 +2822,55 @@ impl App {
         ui.add_space(10.0);
         if confirm {
             let version = selected.expect("a confirmable selection stands");
+            let version_label = version.label();
+            if insert_drill {
+                // The insert landing rule: choosing the
+                // module's latest formal births the entry
+                // follow-latest; any older formal pins it
+                // fixed. The pick keeps its place in the
+                // session's order either way, and the
+                // frame closes back onto the #30 insert
+                // face with the selection state intact.
+                let latest = canonical_default_version(&cu.versions);
+                let follow_latest = latest.as_deref() == Some(version.id.as_str());
+                if let Some(session) = &mut self.insert_pick {
+                    session.set_pick_version(
+                        &st.unit_id,
+                        if follow_latest {
+                            None
+                        } else {
+                            Some(version.id.clone())
+                        },
+                    );
+                    session.drill_module = None;
+                }
+                st.closed = true;
+                self.say(if follow_latest {
+                    craft_i18n::fmt(
+                        tr("已为「{name}」选择版本 {version}，插入后保持最新"),
+                        &[
+                            ("name", module_name.as_str()),
+                            ("version", version_label.as_str()),
+                        ],
+                    )
+                    .to_string()
+                } else {
+                    craft_i18n::fmt(
+                        tr("已为「{name}」固定版本 {version}"),
+                        &[
+                            ("name", module_name.as_str()),
+                            ("version", version_label.as_str()),
+                        ],
+                    )
+                    .to_string()
+                });
+                return;
+            }
             if let Some(session) = &mut self.build_index {
                 session.pin_module_fixed(&st.unit_id, &version.id);
                 session.drill_module = None;
             }
             st.closed = true;
-            let version_label = version.label();
             self.say(
                 craft_i18n::fmt(
                     tr("已为「{name}」固定版本 {version}"),
