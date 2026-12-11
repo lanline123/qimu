@@ -3581,40 +3581,18 @@ impl App {
             crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
         );
         let width = ui.available_width();
-        // The seam in the original detail page's insert-bar
-        // form (line YD): a 28px strip between cards. While
-        // this seam is the activation target it opens into
-        // the choice row — the original's activated-strip
-        // form, its seats mapped to the canonical actions
-        // （从页面库选 = the module picker, 粘贴剪贴板页到此位
-        // = the paste at this target, 插入 PPT 文件 = the
-        // standing import funnel landing its new modules at
-        // this seam — a composition of the two standing
-        // capabilities, line ZA, 取消 = clear target).
-        // While the picker stands open the strip stays in
-        // its lit plain form — the panel above the list is
-        // the choice surface then.
-        if active && !self.index.canonical_pick_open {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label("插入条目：");
-                    if ui.button("从页面库选").clicked() {
-                        actions.push(CanonicalAction::OpenPick);
-                    }
-                    if ui.button("插入 PPT 文件").clicked() {
-                        actions.push(CanonicalAction::ImportPptAtSeam);
-                    }
-                    if ui.button("粘贴剪贴板页到此位").clicked() {
-                        actions.push(CanonicalAction::Paste);
-                    }
-                    if ui.button("取消").clicked() {
-                        actions.push(CanonicalAction::ClearTarget);
-                    }
-                });
-            });
-            return rect;
-        }
+        // Clicking a seam only locates it (user ruling
+        // 2026-12-11): the seam becomes the activation
+        // target and stays lit in the accent form — the
+        // one seam behaviour site-wide — and whatever
+        // comes next (paste by Ctrl+V / the bottom bar,
+        // the picker by the circular +) lands at this
+        // position. The strip never expands into a choice
+        // row; the seats that row carried （从页面库选 /
+        // 插入 PPT 文件 / 粘贴到此位 / 取消定位） live on
+        // the seam's right-click menu below, each first
+        // locating this seam so its landing is this
+        // position.
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
         paint_insert_affordance(ui, rect, resp.hovered() || active);
         // The circular + is a distinct hit target. It alone
@@ -3639,10 +3617,57 @@ impl App {
             });
             actions.push(CanonicalAction::OpenPick);
         } else if resp.clicked() {
-            actions.push(CanonicalAction::ActivateSeam { before, after });
+            // The seam body only locates this seam as the
+            // activation target (spec SS3.1) — no picker,
+            // no expansion; a later paste lands here.
+            actions.push(CanonicalAction::ActivateSeam {
+                before: before.clone(),
+                after: after.clone(),
+            });
         }
+        // The seam's right-click menu: the seats the old
+        // activated choice row carried, each locating
+        // this seam first so the action lands at this
+        // position (the action drain runs in push order).
+        resp.context_menu(|ui| {
+            if ui.button("定位到此插入缝").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                ui.close();
+            }
+            if ui.button("从页面库选").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::OpenPick);
+                ui.close();
+            }
+            if ui.button("插入 PPT 文件").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::ImportPptAtSeam);
+                ui.close();
+            }
+            if ui.button("粘贴到此位").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::Paste);
+                ui.close();
+            }
+            if active && ui.button("取消定位").clicked() {
+                actions.push(CanonicalAction::ClearTarget);
+                ui.close();
+            }
+        });
         plus.on_hover_text("从页面库选择并插入");
-        resp.on_hover_text("激活插入位置；可粘贴到此处");
+        resp.on_hover_text("点击定位到此插入缝；之后粘贴将落到此处");
         rect
     }
 
