@@ -250,6 +250,17 @@ pub(crate) enum CanonicalAct {
     OpenPageEditor {
         page_id: String,
     },
+    /// Drill into one page of the shown version: the
+    /// #105 canonical light over that version's presented
+    /// group, landing on the clicked slot — the page
+    /// cards' double-click seat (site-wide card gesture:
+    /// single click selects, double click drills). The
+    /// page-entity editor above stays on the card's
+    /// right-click 编辑… item only.
+    OpenPageLight {
+        version_id: String,
+        slot: usize,
+    },
     /// Open the #106 full editor on one version's presented
     /// language group (line VN — the canonical editor trio):
     /// the runner builds the CanonEditorSpec from the face's
@@ -1214,7 +1225,9 @@ impl App {
         // otherwise resurrect it).
         let opens_editor = matches!(
             act,
-            CanonicalAct::OpenPageEditor { .. } | CanonicalAct::OpenFullEditor { .. }
+            CanonicalAct::OpenPageEditor { .. }
+                | CanonicalAct::OpenPageLight { .. }
+                | CanonicalAct::OpenFullEditor { .. }
         );
         let result: Result<Option<String>, String> = (|| {
             match act {
@@ -1601,6 +1614,19 @@ impl App {
                         }
                     }
                     Ok(None)
+                }
+                CanonicalAct::OpenPageLight { version_id, slot } => {
+                    // The drill seat (the #20.1.1 entry
+                    // tiles' landing): the #105 canonical
+                    // light over the shown version, on the
+                    // clicked page's slot. A failed open
+                    // keeps the standing not-ready report
+                    // the other light doors use.
+                    if self.open_canonical_light(&version_id, slot) {
+                        Ok(None)
+                    } else {
+                        Err("该页的版本信息未就绪，无法打开预览".to_string())
+                    }
                 }
                 CanonicalAct::OpenFullEditor { version_id } => {
                     // The spec comes from this face's own
@@ -3097,8 +3123,15 @@ impl App {
                         egui::Sense::click_and_drag(),
                     );
                     if signals.open {
-                        acts.push(CanonicalAct::OpenPageEditor {
-                            page_id: page.id.clone(),
+                        // Double click drills (site-wide
+                        // card gesture): into the #105
+                        // canonical light on this page.
+                        // The page-entity editor is the
+                        // right-click 编辑… item below,
+                        // not this seat.
+                        acts.push(CanonicalAct::OpenPageLight {
+                            version_id: version_id.clone(),
+                            slot,
                         });
                     } else if signals.select {
                         ref_toggles.push(page.reference_id.clone());
