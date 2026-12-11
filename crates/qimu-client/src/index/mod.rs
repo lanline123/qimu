@@ -165,6 +165,17 @@ pub(super) struct BuildIndexSession {
     /// (its index and branch) rides the seed; this flag
     /// is the plain build's.
     pub(super) cancel_returns_to_index: bool,
+    /// The 重选页面 sort face's draft order (user ruling
+    /// 2026-12-11): Some while the 页面排序 thumbnail face
+    /// stands over the #30 session — the tiles drag this
+    /// draft, its 确认 writes it back as the session's
+    /// picks, its 取消 discards it and the picks stand
+    /// exactly as they were. Only the reselect head opens
+    /// it; a plain build never carries one.
+    pub(super) sort_draft: Option<Vec<CanonicalPick>>,
+    /// The tile being dragged on the sort face, by draft
+    /// index, while the pointer holds it.
+    pub(super) sort_drag: Option<usize>,
 }
 
 impl BuildIndexSession {
@@ -478,6 +489,8 @@ mod build_index_session_tests {
             template: None,
             reselect: None,
             cancel_returns_to_index: false,
+            sort_draft: None,
+            sort_drag: None,
         }
     }
 

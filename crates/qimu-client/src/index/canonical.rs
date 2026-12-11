@@ -6369,6 +6369,8 @@ impl App {
                             entries: stored,
                         }),
                         cancel_returns_to_index: true,
+                        sort_draft: None,
+                        sort_drag: None,
                     });
                     self.navigate_to(Page::Content);
                 }

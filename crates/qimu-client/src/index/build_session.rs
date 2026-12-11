@@ -62,6 +62,8 @@ impl App {
             template: None,
             reselect: None,
             cancel_returns_to_index,
+            sort_draft: None,
+            sort_drag: None,
         });
     }
 

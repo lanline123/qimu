@@ -646,6 +646,20 @@ impl App {
             .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
             .unwrap_or_default();
 
+        // The 重选页面 sort face (user ruling 2026-12-11):
+        // while its draft order stands, this wall renders
+        // the thumbnail sort face instead of the picking
+        // wall — the session underneath is untouched until
+        // the sort face's own 确认 writes the draft back.
+        if self
+            .build_index
+            .as_ref()
+            .is_some_and(|sess| sess.sort_draft.is_some())
+        {
+            self.reselect_sort_body(ui, &modules);
+            return;
+        }
+
         // No filter banner on this wall (user ruling
         // 2026-12-06 19:12): the double-click filter and
         // its anchor stand exactly as they were, but the
@@ -1412,6 +1426,7 @@ impl App {
         let mut remove: Option<usize> = None;
         let mut finish = false;
         let mut cancel = false;
+        let mut open_sort = false;
         let last = chips.len().saturating_sub(1);
         egui::Frame::new()
             .inner_margin(egui::Margin {
@@ -1461,31 +1476,46 @@ impl App {
                         });
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let finish_label = if session.reselect.is_some() {
-                            tr("确认")
-                        } else {
-                            tr("完成")
-                        };
-                        if btn_primary(ui, finish_label).clicked() {
-                            finish = true;
-                        }
+                        // The 重选页面 head is one row of
+                        // three seats (user ruling
+                        // 2026-12-11): 页面排序, then 确认,
+                        // then 取消, reading left to right —
+                        // added in reverse under this
+                        // right-to-left layout. The plain
+                        // build keeps its 完成 / 取消 pair.
                         if btn_weak(ui, tr("取消")).clicked() {
                             cancel = true;
                         }
+                        if session.reselect.is_some() {
+                            if btn_primary(ui, tr("确认")).clicked() {
+                                finish = true;
+                            }
+                            if btn_default(ui, tr("页面排序")).clicked() {
+                                open_sort = true;
+                            }
+                        } else if btn_primary(ui, tr("完成")).clicked() {
+                            finish = true;
+                        }
                     });
                 });
-                ui.add_space(6.0);
-                if chips.is_empty() {
+                if session.reselect.is_some() {
+                    // No chips row on the reselect head
+                    // (user ruling 2026-12-11): the long
+                    // numbered pick string is retired —
+                    // order lives on the 页面排序 thumbnail
+                    // face, and each card's foot line names
+                    // its own place and strategy.
+                } else if chips.is_empty() {
+                    ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(if session.reselect.is_some() {
-                            tr("已选模块呈激活状态：单击切换，双击进详情选择具体版本；确认后索引条目与当前选择一致。")
-                        } else {
-                            tr("单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。")
-                        })
+                        egui::RichText::new(
+                            tr("单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。"),
+                        )
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
                     );
                 } else {
+                    ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for (pos, (name, strategy)) in chips.iter().enumerate() {
                             ui.group(|ui| {
@@ -1541,6 +1571,10 @@ impl App {
                 }
             });
         if let Some(session) = &mut self.build_index {
+            if open_sort {
+                session.sort_draft = Some(session.picks.clone());
+                session.sort_drag = None;
+            }
             if name_edit != session.name {
                 session.name = name_edit;
             }
@@ -1562,6 +1596,273 @@ impl App {
             self.build_index_finish();
         } else if cancel {
             self.build_index_cancel();
+        }
+    }
+
+
+    /// The 重选页面 sort face (user ruling 2026-12-11):
+    /// 页面排序 on the reselect head opens this face over
+    /// the #30 session — the sequence thumbnails view's
+    /// tile wall form (280 tiles through the standard
+    /// page thumbnail, showroom_columns' grid) carrying
+    /// one tile per pick in draft order, dragged with the
+    /// thumbnails wall's own seam discipline
+    /// (deck_drag_target). The top row is the #30 session
+    /// head's form: 页面排序 named at the left, 确认 then
+    /// 取消 at the right. 确认 writes the draft back as
+    /// the session's pick order and returns to the #30
+    /// picking wall; 取消 (or Esc) discards the draft —
+    /// the picks stand exactly as they were. Nothing here
+    /// writes outside the session.
+    fn reselect_sort_body(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
+        let Some(session) = self.build_index.clone() else {
+            return;
+        };
+        let Some(draft) = session.sort_draft.clone() else {
+            return;
+        };
+        // Tile data in draft order: name and cover version
+        // off the wall's own list read (a fixed pick covers
+        // with its pinned version), strategy wording the
+        // retired chips row's own.
+        let mut tiles: Vec<(String, String, String)> = Vec::new();
+        for pick in &draft {
+            let module = modules.iter().find(|m| s(m, "id") == pick.module_id);
+            let name = module
+                .map(|m| s(m, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| pick.module_id.clone());
+            let cover = match &pick.version_id {
+                Some(version_id) => version_id.clone(),
+                None => module
+                    .and_then(|m| {
+                        m.get("latest_resolution")
+                            .filter(|v| v.is_object())
+                            .map(|res| s(res, "version_id"))
+                            .filter(|v| !v.is_empty())
+                            .or_else(|| {
+                                m.get("draft_cover")
+                                    .filter(|v| v.is_object())
+                                    .map(|dc| s(dc, "version_id"))
+                            })
+                    })
+                    .unwrap_or_default(),
+            };
+            let strategy = match &pick.version_id {
+                None => tr("保持最新").to_string(),
+                Some(version_id) => {
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                        .ok();
+                    let number = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|v| s(v, "id") == *version_id)
+                        .map(|v| s(v, "number"))
+                        .filter(|n| !n.is_empty());
+                    match number {
+                        Some(n) => craft_i18n::fmt(tr("固定 v{n}"), &[("n", &n)]).to_string(),
+                        None => tr("固定版").to_string(),
+                    }
+                }
+            };
+            tiles.push((name, cover, strategy));
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr("页面排序")).strong());
+                    if let Some(seed) = &session.reselect {
+                        ui.label(
+                            egui::RichText::new(seed.index_name.clone())
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(tr("拖动缩略图调整顺序"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_weak(ui, tr("取消")).clicked() {
+                            cancel = true;
+                        }
+                        if btn_primary(ui, tr("确认")).clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            });
+        let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("reselect-sort-thumbs")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if tiles.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr("尚未选择模块"))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            return;
+                        }
+                        let total = tiles.len();
+                        let (cols, cell_w) = showroom_columns(ui, 280.0);
+                        for row_start in (0..total).step_by(cols) {
+                            let row_end = (row_start + cols).min(total);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for idx in row_start..row_end {
+                                    let (name, cover, strategy) = &tiles[idx];
+                                    ui.vertical(|ui| {
+                                        ui.set_width(cell_w);
+                                        let page = ShowroomPage {
+                                            version_id: cover.clone(),
+                                            slot: 0,
+                                            note: String::new(),
+                                        };
+                                        let response = self.showroom_page_thumbnail(
+                                            ui,
+                                            &page,
+                                            cell_w,
+                                            session.sort_drag == Some(idx),
+                                            false,
+                                        );
+                                        rects.push((idx, response.rect));
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}. {} \u{b7} {}",
+                                                idx + 1,
+                                                name,
+                                                strategy
+                                            ))
+                                            .size(11.0)
+                                            .color(palette_color(TEXT_FAINT)),
+                                        );
+                                    });
+                                }
+                            });
+                            if row_end < total {
+                                ui.add_space(12.0);
+                            }
+                        }
+                    });
+            });
+        // The drag, on the thumbnails wall's discipline: a
+        // press on a tile holds it, the seam paints where
+        // it would land, the release moves it in the draft
+        // and nowhere else.
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if let Some(pos) = pointer {
+            if primary_down
+                && session.sort_drag.is_none()
+                && ui.input(|i| i.pointer.primary_pressed())
+            {
+                if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                    if let Some((idx, _)) = rects.iter().find(|(_, r)| r.contains(origin)) {
+                        if let Some(sess) = &mut self.build_index {
+                            sess.sort_drag = Some(*idx);
+                        }
+                    }
+                }
+            }
+            if let Some(from) = session.sort_drag {
+                let target = deck_drag_target(&rects, pos);
+                let painter = ui.painter();
+                if let Some((_, r)) = rects.get(target) {
+                    let x = r.left() - 6.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        egui::Stroke::new(2.5, ACCENT),
+                    );
+                } else if let Some((_, r)) = rects.last() {
+                    let x = r.right() + 6.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        egui::Stroke::new(2.5, ACCENT),
+                    );
+                }
+                if let Some((_, cover, _)) = tiles.get(from) {
+                    let ghost_w = rects
+                        .get(from)
+                        .map(|(_, r)| r.width())
+                        .unwrap_or(280.0);
+                    let ghost = egui::Rect::from_min_size(
+                        pos - egui::vec2(ghost_w / 2.0, 10.0),
+                        egui::vec2(ghost_w, ghost_w * 9.0 / 16.0),
+                    );
+                    if let Some(tex) = self.thumb(cover, 0) {
+                        painter.image(
+                            tex.id(),
+                            ghost,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                        );
+                    } else {
+                        painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+                    }
+                    painter.rect_stroke(
+                        ghost,
+                        0.0,
+                        egui::Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                if ui.input(|i| i.pointer.primary_released()) {
+                    if let Some(sess) = &mut self.build_index {
+                        sess.sort_drag = None;
+                        if let Some(draft) = &mut sess.sort_draft {
+                            if from < draft.len() {
+                                let pick = draft.remove(from);
+                                let mut at = target;
+                                if at > from {
+                                    at -= 1;
+                                }
+                                let at = at.min(draft.len());
+                                draft.insert(at, pick);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !primary_down {
+            if let Some(sess) = &mut self.build_index {
+                sess.sort_drag = None;
+            }
+        }
+        if confirm {
+            if let Some(sess) = &mut self.build_index {
+                if let Some(draft) = sess.sort_draft.take() {
+                    sess.picks = draft;
+                }
+                sess.sort_drag = None;
+            }
+        } else if cancel {
+            if let Some(sess) = &mut self.build_index {
+                sess.sort_draft = None;
+                sess.sort_drag = None;
+            }
         }
     }
 
