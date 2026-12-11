@@ -519,7 +519,23 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive
 }
 
 pub(super) fn showroom_columns(ui: &egui::Ui, minimum_width: f32) -> (usize, f32) {
-    let available = ui.available_width();
+    showroom_columns_for_width(ui.available_width(), minimum_width)
+}
+
+/// The same streaming count from a width measured OUTSIDE
+/// a scroll area (user report 2026-12-11, the #30 picking
+/// wall): inside a vertical ScrollArea the content Ui is
+/// free to be wider than the viewport — with horizontal
+/// scrolling off and auto_shrink off on that axis the
+/// area expands to fit its content — so once any row
+/// overflows, `available_width` there reports the
+/// content's own width, the count grows, the next row is
+/// wider still, and the cards run off to the right in
+/// one row instead of wrapping to the screen. A wall
+/// that measures its viewport before entering the scroll
+/// area and counts from that width wraps adaptively no
+/// matter what the content did last frame.
+pub(super) fn showroom_columns_for_width(available: f32, minimum_width: f32) -> (usize, f32) {
     let columns = ((available + 12.0) / (minimum_width + 12.0))
         .floor()
         .max(1.0) as usize;
@@ -1238,4 +1254,30 @@ pub(super) fn sort_rows(
         }
     }
     dropped
+}
+
+
+#[cfg(test)]
+mod showroom_columns_tests {
+    use super::showroom_columns_for_width;
+
+    #[test]
+    fn columns_wrap_to_the_measured_width() {
+        // A 1200px viewport at the 280 minimum: four
+        // columns of 291, never a fifth running off-screen.
+        assert_eq!(showroom_columns_for_width(1200.0, 280.0), (4, 291.0));
+        // Narrower than one minimum column: one column at
+        // the width there is.
+        assert_eq!(showroom_columns_for_width(200.0, 280.0), (1, 200.0));
+        // The row a count admits always fits the width it
+        // was counted from.
+        for available in [320.0, 575.0, 576.0, 900.0, 1600.0, 2560.0] {
+            let (columns, width) = showroom_columns_for_width(available, 280.0);
+            assert!(columns >= 1);
+            assert!(
+                columns as f32 * width + (columns - 1) as f32 * 12.0 <= available + 0.5,
+                "{available}: {columns} x {width} overflows"
+            );
+        }
+    }
 }

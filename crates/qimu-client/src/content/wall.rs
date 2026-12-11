@@ -1557,6 +1557,12 @@ impl App {
                 });
             });
         let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
+        // The sort wall counts its columns from the
+        // viewport width measured outside its scroll area,
+        // the picking wall's discipline (module_wall_body):
+        // the content's own available_width can ratchet
+        // wider than the screen and stop the wrap.
+        let sort_w = (ui.available_width() - 40.0).max(1.0);
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -1564,6 +1570,7 @@ impl App {
                     .id_salt("pick-sort-thumbs")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_max_width(sort_w);
                         if tiles.is_empty() {
                             ui.label(
                                 egui::RichText::new(tr("尚未选择模块"))
@@ -1573,7 +1580,7 @@ impl App {
                             return;
                         }
                         let total = tiles.len();
-                        let (cols, cell_w) = showroom_columns(ui, 280.0);
+                        let (cols, cell_w) = showroom_columns_for_width(sort_w, 280.0);
                         for row_start in (0..total).step_by(cols) {
                             let row_end = (row_start + cols).min(total);
                             ui.horizontal_top(|ui| {
@@ -1735,6 +1742,24 @@ impl App {
         // and the moment the session ends, every gesture
         // below is the standing one again, byte for byte.
         let in_session = self.build_index.is_some() || self.insert_pick.is_some();
+        // The wall's viewport width, measured OUTSIDE the
+        // scroll area (user report 2026-12-11: entering
+        // #30 through 重选页面, a folder's cards ran off
+        // to the right in one row instead of wrapping to
+        // the screen). Inside the vertical ScrollArea the
+        // content Ui can be wider than the viewport — the
+        // area expands to fit overflowing content — so a
+        // column count read from the content's own
+        // available_width feeds on itself: one overflowing
+        // row widens the content, the next count admits
+        // more columns, and the grid never wraps again.
+        // The frame's 20px margins are the only inset (the
+        // scroll bar floats, palette.rs), so the grid
+        // counts from this width and the content's max
+        // width is pinned to it; the standing wall and
+        // every picking session share this one body, so
+        // all of them wrap to the screen alike.
+        let wall_w = (ui.available_width() - 40.0).max(1.0);
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -1742,6 +1767,7 @@ impl App {
                     .id_salt("canonical-module-wall")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_max_width(wall_w);
                         if matches!(ctx.wall_scroll, Some(None)) {
                             ui.scroll_to_cursor(Some(egui::Align::TOP));
                         }
@@ -1845,7 +1871,13 @@ impl App {
                                 // bodies — the #20 wall's posture, line UC).
                                 let prev_spacing = ui.spacing().item_spacing;
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                let (columns, card_w) = showroom_columns(ui, 280.0);
+                                // Counted from the viewport
+                                // width measured outside the
+                                // scroll area (wall_w above),
+                                // never the content's own
+                                // available_width.
+                                let (columns, card_w) =
+                                    showroom_columns_for_width(wall_w, 280.0);
                                 for row in sec.rows.chunks(columns) {
                                     ui.horizontal_top(|ui| {
                                         for module in row {
