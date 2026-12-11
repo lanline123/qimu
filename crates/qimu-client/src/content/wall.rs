@@ -1844,6 +1844,7 @@ impl App {
                                 // its rect bookkeeping and its acts.
                                 let (rect, want_new, want_import) = empty_placeholder_card(
                                     ui,
+                                    wall_w,
                                     tr("新建模块"),
                                     tr("导入 PPT"),
                                 );

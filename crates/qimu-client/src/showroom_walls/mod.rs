@@ -1099,6 +1099,7 @@ impl App {
     pub(super) fn showroom_cards(
         &mut self,
         ui: &mut egui::Ui,
+        wall_w: f32,
         items: &[Value],
         mut card: impl FnMut(&mut Self, &mut egui::Ui, &Value, f32),
     ) {
@@ -1117,7 +1118,7 @@ impl App {
         // grid exactly as the #30 wall does.
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-        let (columns, width) = showroom_columns(ui, 280.0);
+        let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
         for row in items.chunks(columns) {
             ui.horizontal_top(|ui| {
                 for item in row {

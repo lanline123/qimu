@@ -996,11 +996,18 @@ impl App {
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
+                // Wall width measured outside the scroll area
+                // (the #30 wrap discipline, 2026-12-11): inside,
+                // available_width can ratchet wider than the
+                // screen and the grid stops wrapping; the count
+                // reads this width and the content is pinned to it.
+                let wall_w = ui.available_width().max(1.0);
                 egui::ScrollArea::vertical()
                     .id_salt("workspace-search-results")
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_max_width(wall_w);
                         if let Some(error) = &error {
                             ui.label(format!("{} · {error}", tr("搜索失败")));
                         }
@@ -1035,7 +1042,7 @@ impl App {
                             group_header(ui, &label, None, 0, |_| {});
                             let prev_spacing = ui.spacing().item_spacing;
                             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                            let (columns, card_w) = showroom_columns(ui, 280.0);
+                            let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
                             for row in positions.chunks(columns) {
                                 ui.horizontal_top(|ui| {
                                     for &position in row {

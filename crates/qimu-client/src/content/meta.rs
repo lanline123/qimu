@@ -201,10 +201,17 @@ impl App {
         // phase 4. The workspace dispatch renders the
         // slot over this page, so this body never runs
         // under it.)
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+            ui.set_max_width(wall_w);
             if st.deck_view != UnitDeckView::Detail {
                 // A native deck view (缩略 #211 / 备注
                 // #212) replaces the detail face inside
@@ -214,7 +221,7 @@ impl App {
                 // own. Pick mode never carries a deck
                 // view (it is entered from other pages),
                 // so the pick face keeps the detail body.
-                self.unit_deck_view_body(ui, st);
+                self.unit_deck_view_body(ui, st, wall_w);
             } else {
                 // The canonical body (phase-4 line D):
                 // every live Unit frame holds a canonical
@@ -225,7 +232,7 @@ impl App {
                 // old face, line R3.)
                 let mut acts = Vec::new();
                 let mut ref_acts = Vec::new();
-                self.unit_canonical_body(ui, st, &mut acts, &mut ref_acts);
+                self.unit_canonical_body(ui, st, wall_w, &mut acts, &mut ref_acts);
                 let unit_id = st.unit_id.clone();
                 for act in acts {
                     self.run_canonical_act(&unit_id, st, act);

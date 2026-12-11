@@ -162,18 +162,25 @@ impl App {
         // tail group, #30's folder-less tail. Only a
         // client that knows no folders at all keeps the
         // flat wall.
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             .id_salt("showroom-plaza")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+            ui.set_max_width(wall_w);
                 if matches!(folder_scroll, Some(None)) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
                 let groups = self.plaza_folder_groups(&items);
                 let has_folders = groups.iter().any(|(fid, _, _, _, _)| !fid.is_empty());
                 if !has_folders {
-                    self.showroom_cards(ui, &items, Self::showroom_plaza_card);
+                    self.showroom_cards(ui, wall_w, &items, Self::showroom_plaza_card);
                 } else {
                     for (gi, (fid, name, note, depth, list)) in groups.iter().enumerate() {
                         if fid.is_empty() {
@@ -184,13 +191,13 @@ impl App {
                             if gi > 0 {
                                 ui.add_space(14.0);
                             }
-                            self.showroom_cards(ui, list, Self::showroom_plaza_card);
+                            self.showroom_cards(ui, wall_w, list, Self::showroom_plaza_card);
                         } else {
                             let hdr = group_header(ui, name, Some(note.as_str()), *depth, |_| {});
                             if matches!(&folder_scroll, Some(Some(want)) if want == fid) {
                                 ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                             }
-                            self.showroom_cards(ui, list, Self::showroom_plaza_card);
+                            self.showroom_cards(ui, wall_w, list, Self::showroom_plaza_card);
                             ui.add_space(12.0);
                         }
                     }

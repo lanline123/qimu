@@ -48,7 +48,14 @@ impl App {
                 bottom: 18,
             })
             .show(ui, |ui| {
+                // Wall width measured outside the scroll area
+                // (the #30 wrap discipline, 2026-12-11): inside,
+                // available_width can ratchet wider than the
+                // screen and the grid stops wrapping; the count
+                // reads this width and the content is pinned to it.
+                let wall_w = ui.available_width().max(1.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(wall_w);
                     ui.label(egui::RichText::new(tr("欢迎使用启幕")).size(30.0).strong());
                     ui.add_space(5.0);
                     ui.label(

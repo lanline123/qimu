@@ -399,12 +399,13 @@ pub(super) fn empty_note(ui: &mut egui::Ui, text: &str) {
 /// clicked, in (new, import) order.
 pub(super) fn empty_placeholder_card(
     ui: &mut egui::Ui,
+    wall_w: f32,
     new_label: &str,
     import_label: &str,
 ) -> (egui::Rect, bool, bool) {
     let prior_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-    let (_, placeholder_width) = showroom_columns(ui, 280.0);
+    let (_, placeholder_width) = showroom_columns_for_width(wall_w, 280.0);
     ui.spacing_mut().item_spacing = prior_spacing;
     let placeholder_height = placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
     let (rect, _) = ui.allocate_exact_size(
@@ -516,10 +517,6 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive
         );
     }
     response
-}
-
-pub(super) fn showroom_columns(ui: &egui::Ui, minimum_width: f32) -> (usize, f32) {
-    showroom_columns_for_width(ui.available_width(), minimum_width)
 }
 
 /// The same streaming count from a width measured OUTSIDE

@@ -274,12 +274,19 @@ impl App {
     /// a scroll seat.)
     pub(crate) fn uni_wall(&mut self, ui: &mut egui::Ui) {
         let items = self.showroom_wall_search_filter(self.uni_wall_items());
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             .id_salt("showroom-allwall")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                self.showroom_cards(ui, &items, Self::showroom_uni_card);
+            ui.set_max_width(wall_w);
+                self.showroom_cards(ui, wall_w, &items, Self::showroom_uni_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

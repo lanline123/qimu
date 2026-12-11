@@ -66,9 +66,9 @@ impl App {
     /// scroll area, under the unit header (the header, the
     /// Esc/back order and the bottom bar are the detail's
     /// own and stay).
-    pub(crate) fn unit_deck_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+    pub(crate) fn unit_deck_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState, wall_w: f32) {
         match st.deck_view {
-            UnitDeckView::Thumbnails => self.unit_thumbs_view_body(ui, st),
+            UnitDeckView::Thumbnails => self.unit_thumbs_view_body(ui, st, wall_w),
             UnitDeckView::Notes => self.unit_notes_view_body(ui, st),
             UnitDeckView::Detail => {}
         }
@@ -90,7 +90,7 @@ impl App {
     /// data source is unchanged by the tile convergence —
     /// it follows no language switch, exactly as before;
     /// the version it shows is picked on the detail face.
-    fn unit_thumbs_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+    fn unit_thumbs_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState, wall_w: f32) {
         // No leading add_space(20) (user ruling 2026-12-01):
         // the gap under the header is the std_title B segment
         // composed in unit_header_ui, on this face too.
@@ -106,7 +106,7 @@ impl App {
             ui.label(egui::RichText::new("该版本暂无页面").color(palette_color(TEXT_WEAK)));
             return;
         }
-        let (cols, cell_w) = showroom_columns(ui, 280.0);
+        let (cols, cell_w) = showroom_columns_for_width(wall_w, 280.0);
         let mut open_slot: Option<usize> = None;
         for row_start in (0..page_count).step_by(cols) {
             let row_end = (row_start + cols).min(page_count);

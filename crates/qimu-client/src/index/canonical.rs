@@ -2015,9 +2015,16 @@ impl App {
             egui::Frame::new()
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
+                    // Wall width measured outside the scroll area
+                    // (the #30 wrap discipline, 2026-12-11): inside,
+                    // available_width can ratchet wider than the
+                    // screen and the grid stops wrapping; the count
+                    // reads this width and the content is pinned to it.
+                    let wall_w = ui.available_width().max(1.0);
                     egui::ScrollArea::vertical()
                         .id_salt("canonical-index-list")
                         .show(ui, |ui| {
+                            ui.set_max_width(wall_w);
                             // The scroll landing (see the take at
                             // the top): Some(None) rides to the top;
                             // a named folder's section header
@@ -2105,6 +2112,7 @@ impl App {
                                     // outcomes.
                                     let (rect, want_new, want_import) = empty_placeholder_card(
                                         ui,
+                                        wall_w,
                                         tr("新建索引"),
                                         tr("导入 PPT"),
                                     );
@@ -2131,7 +2139,7 @@ impl App {
                                 // render, with the sections.
                                 let prev_spacing = ui.spacing().item_spacing;
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                let (columns, card_w) = showroom_columns(ui, 280.0);
+                                let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
                                 for row in sec.rows.chunks(columns) {
                                     ui.horizontal_top(|ui| {
                                         for index in row {
@@ -3508,6 +3516,9 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
+                // Pin the content to the width measured
+                // outside (the #30 wrap discipline).
+                ui.set_max_width(body_w);
                 let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
                 // Seam 0 stands before the first card; each
                 // card is followed by its trailing seam (the
@@ -4561,6 +4572,9 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
+                // Pin the content to the width measured
+                // outside (the #30 wrap discipline).
+                ui.set_max_width(body_w);
                 let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
                 for (pos, (name, version_id, number, is_latest, page_count)) in
                     rows.iter().enumerate()
@@ -4916,6 +4930,9 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
+                // Pin the content to the width measured
+                // outside (the #30 wrap discipline).
+                ui.set_max_width(body_w);
                 let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
                 for (pos, (name, version_id, number, is_latest, page_count, note)) in
                     rows.iter().enumerate()

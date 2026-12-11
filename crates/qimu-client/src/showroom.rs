@@ -3225,11 +3225,18 @@ impl App {
         // #212 the guard has nothing left to exclude.)
         ui.add_space(15.0);
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             .id_salt(item["id"].as_str())
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                ui.set_max_width(wall_w);
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                 let mut open = false;
                 // Thumbnails wall + the N4 page drag: card
@@ -3246,7 +3253,7 @@ impl App {
                 // wall fits fewer, larger thumbnails per row.
                 // The drag ghost uses the wall's computed width
                 // and follows automatically.
-                let (columns, width) = showroom_columns(ui, 280.0);
+                let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
                 let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                 for (row_index, row) in pages.chunks(columns).enumerate() {
                     ui.horizontal_top(|ui| {

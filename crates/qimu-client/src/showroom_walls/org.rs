@@ -101,12 +101,19 @@ impl App {
         match self.showroom.org_tree_sel.clone() {
             Some(OrgTreeSel::Dept(dept_id)) => {
                 let items = self.showroom_wall_search_filter(self.org_tree_dept_items(&dept_id));
+                // Wall width measured outside the scroll area
+                // (the #30 wrap discipline, 2026-12-11): inside,
+                // available_width can ratchet wider than the
+                // screen and the grid stops wrapping; the count
+                // reads this width and the content is pinned to it.
+                let wall_w = ui.available_width().max(1.0);
                 egui::ScrollArea::vertical()
                     .id_salt("showroom-orgtree")
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        self.showroom_cards(ui, &items, Self::showroom_org_card);
+                        ui.set_max_width(wall_w);
+                        self.showroom_cards(ui, wall_w, &items, Self::showroom_org_card);
                         if blank_click_clear(ui, &self.showroom.frame_rects) {
                             self.showroom.selected_card = None;
                             self.showroom.multi.clear();
@@ -121,12 +128,19 @@ impl App {
                         .and_then(|space| space["items"].as_array().cloned())
                         .unwrap_or_default(),
                 );
+                // Wall width measured outside the scroll area
+                // (the #30 wrap discipline, 2026-12-11): inside,
+                // available_width can ratchet wider than the
+                // screen and the grid stops wrapping; the count
+                // reads this width and the content is pinned to it.
+                let wall_w = ui.available_width().max(1.0);
                 egui::ScrollArea::vertical()
                     .id_salt("showroom-orgtree-group")
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        self.showroom_cards(ui, &items, Self::showroom_shared_card);
+                        ui.set_max_width(wall_w);
+                        self.showroom_cards(ui, wall_w, &items, Self::showroom_shared_card);
                         if blank_click_clear(ui, &self.showroom.frame_rects) {
                             self.showroom.selected_card = None;
                             self.showroom.multi.clear();

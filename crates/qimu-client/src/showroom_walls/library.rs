@@ -67,11 +67,18 @@ impl App {
             .collect();
         let local_items = self.showroom_wall_search_filter(local_items);
         let local_nonempty = !local_items.is_empty();
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             .id_salt("showroom-library")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+            ui.set_max_width(wall_w);
                 if fav_nonempty {
                     // Source-group header (user ruling
                     // 2026-12-05: the library wall's
@@ -85,6 +92,7 @@ impl App {
                 }
                 self.showroom_cards(
                     ui,
+                    wall_w,
                     &fav_items,
                     |app, ui, e, width| {
                         let item_id = s(e, "item_id");
@@ -214,6 +222,7 @@ impl App {
                 }
                 self.showroom_cards(
                     ui,
+                    wall_w,
                     &cache_items,
                     |app, ui, e, width| {
                         let key = s(&e, "key");
@@ -298,7 +307,7 @@ impl App {
                 // 本地演示: this library's own showroom rows
                 // (local_showroom, fed by refresh_local),
                 // folder-filtered above (local_items).
-                self.showroom_cards(ui, &local_items, Self::showroom_local_card);
+                self.showroom_cards(ui, wall_w, &local_items, Self::showroom_local_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

@@ -63,11 +63,18 @@ impl App {
         let Some(space) = self.active_showroom_group().cloned() else {
             return;
         };
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             .id_salt("showroom-groups")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+            ui.set_max_width(wall_w);
                 let head_top = ui.cursor().min.y;
                 self.group_space_header(ui, &space);
                 // The group header is content for the
@@ -86,7 +93,7 @@ impl App {
                         .map(|items| items.to_vec())
                         .unwrap_or_default(),
                 );
-                self.showroom_cards(ui, &items, Self::showroom_shared_card);
+                self.showroom_cards(ui, wall_w, &items, Self::showroom_shared_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

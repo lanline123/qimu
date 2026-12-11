@@ -836,11 +836,18 @@ impl App {
                 out
             }
         };
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
         egui::ScrollArea::vertical()
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
-            let (columns, width) = showroom_columns(ui, 280.0);
+            ui.set_max_width(wall_w);
+            let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             if matches!(scroll_target, Some(None)) {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));

@@ -3062,6 +3062,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         st: &mut UnitState,
+        wall_w: f32,
         acts: &mut Vec<CanonicalAct>,
         ref_acts: &mut Vec<CanonicalRefAct>,
     ) {
@@ -3233,7 +3234,7 @@ impl App {
             let mut page_rects: Vec<(usize, egui::Rect)> = Vec::new();
             let shown_pages = cu.pages.clone();
             let version_id = version.id.clone();
-            let (_, page_cell_w) = showroom_columns(ui, 280.0);
+            let (_, page_cell_w) = showroom_columns_for_width(wall_w, 280.0);
             let prev_spacing = ui.spacing().item_spacing;
             ui.spacing_mut().item_spacing =
                 egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
@@ -3783,7 +3784,7 @@ impl App {
         // both reading the one in-use state — pinned or
         // derived (line YC's dual mode).
         let versions_snapshot = cu.versions.clone();
-        let (_, version_cell_w) = showroom_columns(ui, 280.0);
+        let (_, version_cell_w) = showroom_columns_for_width(wall_w, 280.0);
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing =
             egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
