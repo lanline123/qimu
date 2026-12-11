@@ -4418,11 +4418,30 @@ impl App {
             });
     }
 
-    /// The history face (#20.1.3's canonical counterpart): commit
-    /// list, then a read-only resolved read of one commit through
-    /// the same chain as the working face (ruling 2026-12-06
-    /// 00:16 — a trashed fixed target lands on the latest formal
-    /// here too, so published content can drift with deletions).
+    /// The history face (#20.1.1 历史版本）, rebuilt on the
+    /// original HTML prototype's version band （版本带 ·
+    /// 发布版本（tag)): a grid of version cards — big version
+    /// chip, state badge, the snapshot's first three entry
+    /// minis, and a caption block — each card opening that
+    /// commit's read-only snapshot wall under the prototype's
+    /// amber old-page banner. Canonical commits carry no
+    /// release tag, so the card's big chip is the commit's
+    /// short id and the newest commit wears 当前提交 where
+    /// the prototype's newest tag wears 当前发布版. The
+    /// two-commit comparison pick (line YV) and 发布此提交到
+    /// 钉板 are canonical capabilities the prototype face
+    /// does not carry; their seats stay — the pick toggle on
+    /// each card's head row, the publish button in the
+    /// snapshot banner where the prototype puts 导出当时整稿
+    /// (no canonical export-this-commit seat exists). The
+    /// snapshot read resolves through the same chain as the
+    /// working face (ruling 2026-12-06 00:16 — a trashed
+    /// fixed target lands on the latest formal here too, so
+    /// published content can drift with deletions). No back
+    /// link in the banner: the fold back to the list is the
+    /// bottom bar's back button (back convergence, user
+    /// ruling 2026-12-06 17:50), where the prototype's
+    /// banner carries 返回当前版.
     fn canonical_history_face(
         &mut self,
         ui: &mut egui::Ui,
@@ -4443,10 +4462,14 @@ impl App {
                 .ok()
                 .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
-            ui.label(panel_title_text(format!("历史提交（{}）", commits.len())));
+            ui.label(panel_title_text(format!(
+                "版本带 · 历史提交（{}）",
+                commits.len()
+            )));
             // The two-commit comparison's pick bar (line
-            // YV): each row below carries a pick toggle; with
-            // two commits picked, this bar opens the diff.
+            // YV): each card below carries a pick toggle;
+            // with two commits picked, this bar opens the
+            // diff.
             let picks = self.index.canonical_compare_picks.clone();
             ui.horizontal(|ui| {
                 ui.label(
@@ -4458,6 +4481,43 @@ impl App {
                 }
             });
             ui.add_space(6.0);
+            if commits.is_empty() {
+                empty_note(ui, "这个分支还没有提交。");
+                return;
+            }
+            // Each card's snapshot facts (entry count and
+            // the first three entry names for the minis)
+            // are read ahead of the render, like the
+            // snapshot wall's rows.
+            let mut cards: Vec<(String, String, String, usize, Vec<String>)> = Vec::new();
+            for commit in &commits {
+                let commit_id = s(commit, "id");
+                let entries = self
+                    .call_work(
+                        "GET",
+                        &format!("/v1/module-indexes/{index_id}/commits/{commit_id}"),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let minis = entries
+                    .iter()
+                    .take(3)
+                    .map(|entry| {
+                        let module_id = canonical_entry_module_id(entry);
+                        module_names.get(&module_id).cloned().unwrap_or(module_id)
+                    })
+                    .collect();
+                cards.push((
+                    commit_id,
+                    s(commit, "message"),
+                    fmt_time(i(commit, "created_ms")),
+                    entries.len(),
+                    minis,
+                ));
+            }
+            let body_w = ui.available_width() - 10.0;
             egui::ScrollArea::vertical()
                 .id_salt("canonical-commit-list")
                 // The detail faces' right reserve (line YD,
@@ -4469,47 +4529,182 @@ impl App {
                     bottom: 0,
                 })
                 .show(ui, |ui| {
-                    for commit in &commits {
-                        let commit_id = s(commit, "id");
-                        let label = format!(
-                            "{} · {}",
-                            s(commit, "message"),
-                            &commit_id[..commit_id.len().min(8)]
-                        );
-                        ui.horizontal(|ui| {
-                            let pick_no = picks.iter().position(|pick| pick == &commit_id);
-                            let pick_label = match pick_no {
-                                Some(no) => format!("已选 {}", no + 1),
-                                None => "＋对比".to_string(),
-                            };
-                            if ui.small_button(pick_label).clicked() {
-                                actions.push(CanonicalAction::ToggleComparePick(commit_id.clone()));
-                            }
-                            if ui.selectable_label(pick_no.is_some(), label).clicked() {
-                                actions.push(CanonicalAction::OpenHistory(commit_id));
+                    // Pin the content to the width measured
+                    // outside (the #30 wrap discipline);
+                    // the band cards grid at the prototype
+                    // vh-card's 248-300px measure (280
+                    // minimum, the walls' shared count).
+                    ui.set_max_width(body_w);
+                    let prev_spacing = ui.spacing().item_spacing;
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                    let (columns, card_w) = showroom_columns_for_width(body_w, 280.0);
+                    for (row_no, row) in cards.chunks(columns).enumerate() {
+                        ui.horizontal_top(|ui| {
+                            for (col_no, (commit_id, message, time, entry_count, minis)) in
+                                row.iter().enumerate()
+                            {
+                                let is_current = row_no == 0 && col_no == 0;
+                                let pick_no =
+                                    picks.iter().position(|pick| pick == commit_id);
+                                let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+                                let frame_resp = card_frame_square()
+                                    .inner_margin(egui::Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 10,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 20.0);
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                // The prototype's
+                                                // vh-bigver chip.
+                                                if is_current {
+                                                    chip(
+                                                        ui,
+                                                        &commit_id
+                                                            [..commit_id.len().min(8)],
+                                                        palette_color(ACCENT_DEEP),
+                                                        CHIP_BLUE_BG,
+                                                    );
+                                                    chip(
+                                                        ui,
+                                                        tr("当前提交"),
+                                                        palette_color(CHIP_GREEN_FG),
+                                                        CHIP_GREEN_BG,
+                                                    );
+                                                } else {
+                                                    chip(
+                                                        ui,
+                                                        &commit_id
+                                                            [..commit_id.len().min(8)],
+                                                        palette_color(CHIP_GRAY_FG),
+                                                        CHIP_GRAY_BG,
+                                                    );
+                                                    chip(
+                                                        ui,
+                                                        tr("历史版本 · 只读"),
+                                                        palette_color(CHIP_GRAY_FG),
+                                                        CHIP_GRAY_BG,
+                                                    );
+                                                }
+                                                let pick_label = match pick_no {
+                                                    Some(no) => format!("已选 {}", no + 1),
+                                                    None => "＋对比".to_string(),
+                                                };
+                                                let pick_resp = ui.small_button(pick_label);
+                                                blocked_rects.push(pick_resp.rect);
+                                                if pick_resp.clicked() {
+                                                    actions.push(
+                                                        CanonicalAction::ToggleComparePick(
+                                                            commit_id.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                            // The snapshot's first
+                                            // three entry minis
+                                            // (the prototype's
+                                            // alt-thumbs row).
+                                            ui.add_space(9.0);
+                                            if minis.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("（无条目）")
+                                                        .size(11.5)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                );
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let mini_w = ((card_w - 20.0 - 12.0)
+                                                        / 3.0)
+                                                        .max(0.0);
+                                                    for name in minis {
+                                                        egui::Frame::new()
+                                                            .fill(palette_color(HOVER_BG))
+                                                            .corner_radius(6.0)
+                                                            .inner_margin(egui::Margin {
+                                                                left: 6,
+                                                                right: 6,
+                                                                top: 6,
+                                                                bottom: 6,
+                                                            })
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(mini_w - 12.0);
+                                                                ui.set_min_height(44.0);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            name,
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(palette_color(
+                                                                            TEXT_MAIN,
+                                                                        )),
+                                                                    )
+                                                                    .truncate()
+                                                                    .halign(
+                                                                        egui::Align::LEFT,
+                                                                    ),
+                                                                );
+                                                            });
+                                                    }
+                                                });
+                                            }
+                                            // The prototype's
+                                            // vh-caption block.
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "提交说明：{message}\n提交时间：{time} · 快照：{entry_count} 条目\n点开看当时整页图墙 →"
+                                                ))
+                                                .size(11.5)
+                                                .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        });
+                                    });
+                                // The whole card opens the
+                                // snapshot, as on the
+                                // prototype's band; a click
+                                // on the pick toggle belongs
+                                // to that seat (the walls'
+                                // blocked-rect discipline).
+                                let interact_pos = ui.input(|i| i.pointer.interact_pos());
+                                let over_child = interact_pos.is_some_and(|p| {
+                                    blocked_rects.iter().any(|rect| rect.contains(p))
+                                });
+                                if !over_child {
+                                    let resp = ui.interact(
+                                        frame_resp.response.rect,
+                                        ui.id().with(("canon_history_card", commit_id)),
+                                        egui::Sense::click(),
+                                    );
+                                    if resp.clicked() {
+                                        actions.push(CanonicalAction::OpenHistory(
+                                            commit_id.clone(),
+                                        ));
+                                    }
+                                    if resp.hovered() {
+                                        ui.painter().rect_stroke(
+                                            frame_resp.response.rect,
+                                            6.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                palette_color(ACCENT),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                }
                             }
                         });
                     }
+                    ui.spacing_mut().item_spacing = prev_spacing;
                 });
             return;
         }
-        ui.label(panel_title_text(format!(
-            "历史版本 · 提交 {}",
-            &open[..open.len().min(8)]
-        )));
-        ui.label(
-            egui::RichText::new("该提交的条目快照，只读；与条目图墙的当前条目不是同一面。")
-                .color(palette_color(TEXT_WEAK)),
-        );
-        ui.horizontal(|ui| {
-            // No back link here: the fold back to the list
-            // is the bottom bar's back button (back
-            // convergence, user ruling 2026-12-06 17:50).
-            if btn_default(ui, "发布此提交到钉板").clicked() {
-                actions.push(CanonicalAction::PublishPins(open.clone()));
-            }
-        });
-        ui.add_space(10.0);
         let mut path = format!("/v1/module-indexes/{index_id}/commits/{open}");
         if !lang.is_empty() {
             path.push_str(&format!("?language={lang}"));
@@ -4562,6 +4757,52 @@ impl App {
                 page_count,
             ));
         }
+        let total_pages: usize = rows.iter().map(|row| row.4).sum();
+        // The prototype's old-page banner: amber strip
+        // naming the version and its snapshot size, the
+        // action button at its right end.
+        egui::Frame::new()
+            .fill(CHIP_ORANGE_BG)
+            .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 14,
+                top: 11,
+                bottom: 11,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "历史版本 {} · 只读",
+                            &open[..open.len().min(8)]
+                        ))
+                        .strong()
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "按该提交的条目快照呈现 · 共 {} 条目 / {} 页",
+                            rows.len(),
+                            total_pages
+                        ))
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if btn_default(ui, "发布此提交到钉板").clicked() {
+                                actions.push(CanonicalAction::PublishPins(open.clone()));
+                            }
+                        },
+                    );
+                });
+            });
+        ui.add_space(14.0);
         let body_w = ui.available_width() - 10.0;
         egui::ScrollArea::vertical()
             .id_salt("canonical-history-entries")
