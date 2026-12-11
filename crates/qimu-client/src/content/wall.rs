@@ -1552,7 +1552,7 @@ impl App {
             });
         let act = act.expect("the head bar drew");
         let confirm = act.confirm;
-        let cancel = act.cancel;
+        let mut cancel = act.cancel;
         let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
         // The sort wall counts its columns from the
         // viewport width measured outside its scroll area,
