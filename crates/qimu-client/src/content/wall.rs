@@ -1189,7 +1189,7 @@ impl App {
         let mut name_edit = session.name.clone();
         let mut folder_edit = session.folder.clone();
         let mut swap: Option<(usize, usize)> = None;
-        let mut remove: Option<String> = None;
+        let mut remove: Option<usize> = None;
         let mut finish = false;
         let mut cancel = false;
         let last = chips.len().saturating_sub(1);
@@ -1202,6 +1202,19 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // The 重选页面 head (user rulings
+                    // 2026-12-04 23:28 / 2026-12-11): the
+                    // same bar, naming the index being
+                    // re-picked instead of the new-index
+                    // name/folder seats below.
+                    if let Some(seed) = &session.reselect {
+                        ui.label(egui::RichText::new(tr("重选页面")).strong());
+                        ui.label(
+                            egui::RichText::new(seed.index_name.clone())
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    } else {
                     ui.label(egui::RichText::new(tr("新建索引")).strong());
                     if let Some(template) = &session.template {
                         ui.label(
@@ -1226,8 +1239,14 @@ impl App {
                                 ui.selectable_value(&mut folder_edit, fid.clone(), label.clone());
                             }
                         });
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn_primary(ui, tr("完成")).clicked() {
+                        let finish_label = if session.reselect.is_some() {
+                            tr("确认")
+                        } else {
+                            tr("完成")
+                        };
+                        if btn_primary(ui, finish_label).clicked() {
                             finish = true;
                         }
                         if btn_weak(ui, tr("取消")).clicked() {
@@ -1238,9 +1257,11 @@ impl App {
                 ui.add_space(6.0);
                 if chips.is_empty() {
                     ui.label(
-                        egui::RichText::new(
-                            tr("单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。"),
-                        )
+                        egui::RichText::new(if session.reselect.is_some() {
+                            tr("已选模块呈激活状态：单击切换，双击进详情选择具体版本；确认后索引条目与当前选择一致。")
+                        } else {
+                            tr("单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。")
+                        })
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
                     );
@@ -1291,8 +1312,7 @@ impl App {
                                         .on_hover_text(tr("移除"))
                                         .clicked()
                                     {
-                                        remove =
-                                            Some(session.picks[pos].module_id.clone());
+                                        remove = Some(pos);
                                     }
                                 });
                             });
@@ -1307,8 +1327,10 @@ impl App {
             if folder_edit != session.folder {
                 session.folder = folder_edit;
             }
-            if let Some(module_id) = remove {
-                session.picks.retain(|p| p.module_id != module_id);
+            if let Some(pos) = remove {
+                if pos < session.picks.len() {
+                    session.picks.remove(pos);
+                }
             }
             if let Some((a, b)) = swap {
                 if a < session.picks.len() && b < session.picks.len() {

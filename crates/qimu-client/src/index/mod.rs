@@ -100,6 +100,25 @@ pub(super) struct CanonicalTemplateSource {
 /// content-language change (refresh.rs — a pick session
 /// over the old display set retires with the rest, per
 /// the language spec 2026-12-06 §五).
+/// The seed a 重选页面 session (user rulings
+/// 2026-12-04 23:28 / 2026-12-11) carries beside the
+/// shared pick state: the index being re-picked, the
+/// branch its work face stood on, and its stored
+/// entries at open time. The session's picks are seeded
+/// from those entries (every entry module active on the
+/// #30 wall), and the finish commits the entry set to
+/// exactly the final picks — surviving slots keep their
+/// stored rows verbatim, new picks land by the landing
+/// rule, dropped picks leave the index. `None` on the
+/// session is the plain build-an-index flow.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalReselectSeed {
+    pub(super) index_id: String,
+    pub(super) index_name: String,
+    pub(super) branch: String,
+    pub(super) entries: Vec<Value>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct BuildIndexSession {
     /// The picks so far, in pick order: the finish writes
@@ -127,6 +146,13 @@ pub(super) struct BuildIndexSession {
     /// derivation against the new index. A plain session
     /// carries None and writes no provenance.
     pub(super) template: Option<CanonicalTemplateSource>,
+    /// The 重选页面 seed when this session re-picks an
+    /// existing index instead of building a new one (see
+    /// CanonicalReselectSeed); the wall, the drill bar
+    /// and the sidebar guard read the session the same
+    /// either way — only the bar's head and the finish
+    /// differ.
+    pub(super) reselect: Option<CanonicalReselectSeed>,
 }
 
 impl BuildIndexSession {
@@ -188,6 +214,7 @@ mod build_index_session_tests {
             folder: String::new(),
             drill_module: None,
             template: None,
+            reselect: None,
         }
     }
 

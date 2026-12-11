@@ -59,6 +59,7 @@ impl App {
             folder,
             drill_module: None,
             template: None,
+            reselect: None,
         });
     }
 
@@ -68,8 +69,12 @@ impl App {
     /// wall's session branch keys on the field alone
     /// (line XN-2). The user stays where they stand.
     pub(crate) fn build_index_cancel(&mut self) {
-        if self.build_index.take().is_some() {
-            self.msg = "已取消新建索引".to_string();
+        if let Some(session) = self.build_index.take() {
+            self.msg = if session.reselect.is_some() {
+                "已取消重选页面".to_string()
+            } else {
+                "已取消新建索引".to_string()
+            };
         }
     }
 
@@ -93,6 +98,22 @@ impl App {
         let Some(session) = self.build_index.clone() else {
             return;
         };
+        // The 重选页面 finish (user rulings 2026-12-04
+        // 23:28 / 2026-12-11): the entry set becomes
+        // exactly the final picks, committed on the seed's
+        // branch; success lands back on the index face
+        // with that index open, refusal keeps the session
+        // standing on #30 for correction.
+        if let Some(seed) = &session.reselect {
+            let (index_id, branch) = (seed.index_id.clone(), seed.branch.clone());
+            if self.canonical_reselect_finish() {
+                self.build_index = None;
+                self.index.canonical_selected_id = Some(index_id);
+                self.index.canonical_branch = branch;
+                self.navigate_to(Page::Index);
+            }
+            return;
+        }
         let name = session.name.trim().to_string();
         if name.is_empty() {
             self.msg = "请先填写索引名称".to_string();

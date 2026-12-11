@@ -98,6 +98,30 @@ pub(super) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
     )
 }
 
+/// The picks a 重选页面 session opens with (user rulings
+/// 2026-12-04 23:28 / 2026-12-11): one pick per stored
+/// entry, in entry order, wearing the entry's own slot —
+/// a follow-latest entry seeds the latest pick, a fixed
+/// entry seeds its pinned version — so every module
+/// already in the index stands active on the #30 wall
+/// exactly as the index holds it. A module holding both
+/// slots seeds both picks; the wall card reads active
+/// while any of its picks stands.
+pub(super) fn canonical_reselect_seed_picks(entries: &[Value]) -> Vec<CanonicalPick> {
+    entries
+        .iter()
+        .map(|entry| CanonicalPick {
+            module_id: canonical_entry_module_id(entry),
+            version_id: if canonical_policy_is_latest(&s(entry, "policy_json")) {
+                None
+            } else {
+                Some(s(entry, "version_id"))
+            },
+        })
+        .filter(|pick| !pick.module_id.is_empty())
+        .collect()
+}
+
 /// The first candidate slot that is already taken — by a
 /// stored entry or by an earlier candidate (a clipboard
 /// payload must not collide with itself either). Callers fail
@@ -1184,11 +1208,15 @@ enum CanonicalAction {
     },
     /// Land the merge with the recorded rulings (line YU).
     MergeExecute,
-    /// The header's 重选页面 (line YQ): open the canonical
-    /// replace picker on the current entry — the
-    /// activation target's card when it names one of this
-    /// index's entries, else the first entry (the original
-    /// backbar button's anchor rule).
+    /// The header's 重选页面: open the global re-pick
+    /// session on the #30 wall (user rulings 2026-12-04
+    /// 23:28 / 2026-12-11) — every entry module seeded
+    /// active, plain clicks toggle, a double click
+    /// drills into #31 to choose the module's version,
+    /// and the bar's confirm makes the entry set exactly
+    /// the final picks. Not the seam insert （页面库选择并
+    /// 插入， where held modules grey out) and not the
+    /// single-entry 模块更换 panel.
     RePickEntry,
     /// Pick or unpick one commit for the history face's
     /// two-commit comparison (line YV).
@@ -1347,6 +1375,103 @@ impl App {
                 false
             }
         }
+    }
+
+    /// The 重选页面 finish (user rulings 2026-12-04
+    /// 23:28 / 2026-12-11): commit the seed index's entry
+    /// set to EXACTLY the session's final picks, in pick
+    /// order (the bar's reorder is the order). A pick
+    /// whose slot a current stored entry still holds is
+    /// that entry surviving — its row goes back verbatim,
+    /// entry_id and policy untouched （未下钻的存活条目
+    /// 原样保留）. Every other pick is newly joining (a
+    /// wall toggle, or a #31 drill's chosen version) and
+    /// lands by the landing rule: the module's latest
+    /// formal builds a follow-latest entry, an older
+    /// formal pins — so a drill that confirms the latest
+    /// version returns to #30 as a latest pick, never a
+    /// fixed pin of the newest number. Dropped picks
+    /// simply leave the set. The build is whole-order: a
+    /// slot collision inside the final set, or a pick
+    /// with no formal version / no usable language,
+    /// refuses the whole confirm with nothing written
+    /// and the session standing for correction.
+    pub(super) fn canonical_reselect_finish(&mut self) -> bool {
+        let Some(session) = self.build_index.clone() else {
+            return false;
+        };
+        let Some(seed) = session.reselect.clone() else {
+            return false;
+        };
+        let before = self.canonical_stored_entries_on(&seed.index_id, &seed.branch);
+        let mut used = vec![false; before.len()];
+        let mut rows: Vec<Value> = Vec::with_capacity(session.picks.len());
+        let mut slots: Vec<(String, String)> = Vec::with_capacity(session.picks.len());
+        for pick in &session.picks {
+            let slot = canonical_pick_slot(&pick.module_id, pick.version_id.as_deref());
+            let surviving = before.iter().enumerate().find(|(i, entry)| {
+                !used[*i] && canonical_stored_entry_slot(entry) == slot
+            });
+            if let Some((i, entry)) = surviving {
+                used[i] = true;
+                slots.push(slot);
+                rows.push(canonical_commit_row(entry));
+                continue;
+            }
+            let detail = self
+                .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                .ok();
+            let versions = detail
+                .as_ref()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let chosen = match &pick.version_id {
+                Some(version_id) => Some(version_id.clone()),
+                None => canonical_latest_formal(&versions),
+            };
+            let Some(chosen) = chosen else {
+                self.msg = "重选失败：所选模块暂无正式版".to_string();
+                return false;
+            };
+            let mut language = self.canonical_resolved_landing_language(&chosen);
+            if language.is_empty() {
+                language = self
+                    .call_work("GET", &format!("/v1/module-versions/{chosen}"), None)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("languages")
+                            .and_then(Value::as_array)
+                            .and_then(|ls| ls.first())
+                            .map(|l| s(l, "language"))
+                    })
+                    .unwrap_or_default();
+            }
+            let Some(row) = canonical_landing_entry(&versions, &chosen, &language) else {
+                self.msg = "重选失败：所选版本不可用或没有可用语言".to_string();
+                return false;
+            };
+            slots.push(canonical_entry_slot(&pick.module_id, &chosen, &s(&row, "policy_json")));
+            rows.push(row);
+        }
+        if canonical_first_slot_collision(&[], &slots).is_some() {
+            self.msg =
+                "重选失败：所选条目中有重复的版本槽（同一模块的保持最新、或同一版本，只能选一次）"
+                    .to_string();
+            return false;
+        }
+        let count = rows.len();
+        if !self.canonical_commit_entries_on(&seed.index_id, &seed.branch, rows, "重选页面") {
+            return false;
+        }
+        let after = self.canonical_stored_entries_on(&seed.index_id, &seed.branch);
+        self.canonical_record_entry_history(vec![(
+            seed.index_id.clone(),
+            seed.branch.clone(),
+            before,
+            after,
+        )]);
+        self.msg = format!("已重选页面：索引现有 {count} 条");
+        true
     }
 
     /// THE create-an-index write path (operation-layer
@@ -6414,35 +6539,32 @@ impl App {
                     }
                 }
                 CanonicalAction::RePickEntry => {
-                    // The header's 重选页面 (line YQ): the
-                    // original backbar button's anchor rule —
-                    // the last-clicked entry (the activation
-                    // target's card, when it names a stored
-                    // entry of THIS index) first, else the
-                    // first entry; an empty index says so and
-                    // opens nothing. The landing is the
-                    // canonical replace picker (the card-level
-                    // 模块更换's own panel), on the work face.
+                    // The header's 重选页面 (user rulings
+                    // 2026-12-04 23:28 / 2026-12-11): the
+                    // GLOBAL re-pick — straight to the #30
+                    // wall in the pick-session posture,
+                    // every entry module seeded active in
+                    // entry order. Plain clicks toggle,
+                    // a double click drills into #31 to
+                    // choose that module's version (the
+                    // session drill bar), the top bar
+                    // carries the order （调整顺序） and the
+                    // confirm makes the entry set exactly
+                    // the final picks. An empty index opens
+                    // the session too (the button is always
+                    // enabled); a standing build session is
+                    // never silently overwritten.
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
-                    let (stored, _resolved) = self.canonical_head_entries(&index_id);
-                    if stored.is_empty() {
-                        self.msg = tr("暂无条目可重选").to_string();
+                    if self.build_index.is_some() {
+                        self.msg = "已有选页会话进行中，请先完成或取消它".to_string();
                         continue;
                     }
-                    let list = self.canonical_list_id();
-                    let anchored = match self.page_ref.target.current() {
-                        crate::page_ref_state::ActivationTarget::Card(card)
-                            if card.list == list =>
-                        {
-                            Some(card.reference_id.clone())
-                        }
-                        _ => None,
-                    };
-                    let entry_id = anchored
-                        .filter(|id| {
-                            stored.iter().any(|e| canonical_entry_id(e) == *id)
-                        })
-                        .unwrap_or_else(|| canonical_entry_id(&stored[0]));
+                    let (stored, _resolved) = self.canonical_head_entries(&index_id);
+                    let index_name = indexes
+                        .iter()
+                        .find(|ix| s(ix, "id") == index_id)
+                        .map(|ix| s(ix, "name"))
+                        .unwrap_or_default();
                     self.index.canonical_history = None;
                     self.index.canonical_pins_open = false;
                     self.index.canonical_submissions_open = false;
@@ -6450,9 +6572,27 @@ impl App {
                     self.index.canonical_lineage_open = false;
                     self.index.canonical_compare = None;
                     self.index.canonical_compare_picks.clear();
-                    self.index.canonical_replace_for = Some(entry_id);
+                    self.index.canonical_replace_for = None;
                     self.index.canonical_version_for = None;
                     self.index.canonical_pick_open = false;
+                    self.index.canonical_pick_selection.clear();
+                    self.build_index = Some(BuildIndexSession {
+                        picks: canonical_reselect_seed_picks(&stored),
+                        name: String::new(),
+                        folder: String::new(),
+                        drill_module: None,
+                        template: None,
+                        reselect: Some(CanonicalReselectSeed {
+                            index_id,
+                            index_name,
+                            branch: self.index.canonical_branch.clone(),
+                            entries: stored,
+                        }),
+                    });
+                    self.navigate_to(Page::Content);
+                    self.msg =
+                        "重选页面：已选模块呈激活状态，单击切换、双击进详情选版本，顶部横条确认"
+                            .to_string();
                 }
                 CanonicalAction::OpenIndexManage { index_id, kind } => {
                     // Snapshot the index's stored fields from
@@ -7854,6 +7994,22 @@ mod tests {
             "policy_json": policy,
             "entry_json": format!("{{\"entry_id\":\"{id}\",\"module_id\":\"m1\",\"version_id\":\"{version}\"}}"),
         })
+    }
+
+    #[test]
+    fn reselect_seed_picks_wear_each_entry_slot() {
+        // 重选页面 opens with every entry module active
+        // in its own slot: latest stays latest, a fixed
+        // entry seeds its pinned version, order kept.
+        let entries = vec![
+            entry("e1", "v2", "{\"mode\":\"latest\"}"),
+            entry("e2", "v1", "{\"mode\":\"locked\"}"),
+        ];
+        let picks = canonical_reselect_seed_picks(&entries);
+        assert_eq!(picks.len(), 2);
+        assert_eq!(picks[0].module_id, "m1");
+        assert_eq!(picks[0].version_id, None);
+        assert_eq!(picks[1].version_id.as_deref(), Some("v1"));
     }
 
     fn versions_fixture() -> Vec<Value> {
