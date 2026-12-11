@@ -101,7 +101,7 @@ impl App {
         // (target version + slot), recorded by the render
         // pass and applied to the light's module selection
         // in the epilogue, beside the bind it may ride with.
-        let mut select_card: Option<(String, i64)> = None;
+        let mut select_card: Option<(String, i64, Option<String>)> = None;
         // The module whose switch button was clicked this
         // frame (language code); the epilogue swaps the
         // stage to that language's version.
@@ -368,21 +368,77 @@ impl App {
                 code
             }
         };
+        let is_canon = matches!(light.ctx, LightCtx::Canon);
         let mut modules: Vec<LangModule> = Vec::new();
         for (code, name) in self.content_language_pairs() {
             if code == bind_cur_lang || modules.iter().any(|m| m.code == code) {
                 continue;
             }
-            let target = light
-                .targets
-                .iter()
-                .find(|t| t.lang == code)
-                .cloned();
+            // A Canon light's module target is the version's
+            // own group in that language, carried in the
+            // synthetic version-row shape the rail renders
+            // (id = the module version, page_count + per-page
+            // title/desc from the group inventory); a
+            // language the version holds no group for keeps
+            // the 尚无此语言版本 module, exactly the legacy
+            // rail's no-version state.
+            let target = if is_canon {
+                light
+                    .canon_groups
+                    .iter()
+                    .find(|g| lang_code_of(&g.language) == code)
+                    .map(|g| UnitVersion {
+                        rendition_id: String::new(),
+                        form: String::new(),
+                        lang: g.language.clone(),
+                        version: json!({
+                            "id": ver_id.clone(),
+                            "page_count": g.pages.len() as i64,
+                            "lang": g.language,
+                            "pages": g.pages.iter().map(|(title, desc)| {
+                                json!({ "title": title, "desc": desc })
+                            }).collect::<Vec<_>>(),
+                        }),
+                    })
+            } else {
+                light
+                    .targets
+                    .iter()
+                    .find(|t| t.lang == code)
+                    .cloned()
+            };
             modules.push(LangModule {
                 code,
                 name,
                 target,
             });
+        }
+        if is_canon {
+            for g in &light.canon_groups {
+                let code = lang_code_of(&g.language);
+                if code == bind_cur_lang
+                    || modules.iter().any(|m| m.code == code)
+                {
+                    continue;
+                }
+                modules.push(LangModule {
+                    code: code.clone(),
+                    name: self.lang_list_name(&g.language),
+                    target: Some(UnitVersion {
+                        rendition_id: String::new(),
+                        form: String::new(),
+                        lang: g.language.clone(),
+                        version: json!({
+                            "id": ver_id.clone(),
+                            "page_count": g.pages.len() as i64,
+                            "lang": g.language,
+                            "pages": g.pages.iter().map(|(title, desc)| {
+                                json!({ "title": title, "desc": desc })
+                            }).collect::<Vec<_>>(),
+                        }),
+                    }),
+                });
+            }
         }
         for t in &light.targets {
             if lang_code_of(&t.lang) == bind_cur_lang
@@ -415,7 +471,7 @@ impl App {
         // so there are no unbound page cards inside a
         // bound module: every page of the member is a full
         // member of the language's list.
-        {
+        if !is_canon {
             let bound_of = |m: &LangModule| -> bool {
                 rail_set_bound(&light.version, m.target.as_ref())
             };
@@ -506,12 +562,37 @@ impl App {
                 let stage_px = (stage_width * ui.ctx().pixels_per_point())
                     .round()
                     .max(1280.0) as u32;
+                // The stage group of a Canon light, named for
+                // the render legs: after a rail switch the
+                // stage pages another group than the
+                // preference chain would resolve, so its
+                // pixels must come from that group.
+                let canon_stage_lang: Option<String> = if is_canon {
+                    Some(
+                        light
+                            .main_lang
+                            .clone()
+                            .unwrap_or_else(|| light.cur_lang.clone()),
+                    )
+                } else {
+                    None
+                };
                 if let Some(next) = light.pages.get(light.index + 1) {
-                    let _ = self.stage_slide(&s(&next.version, "id"), next.slot, stage_px);
+                    let _ = self.stage_slide_lang(
+                        &s(&next.version, "id"),
+                        next.slot,
+                        stage_px,
+                        canon_stage_lang.as_deref(),
+                    );
                 }
                 if light.index > 0 {
                     let prev = &light.pages[light.index - 1];
-                    let _ = self.stage_slide(&s(&prev.version, "id"), prev.slot, stage_px);
+                    let _ = self.stage_slide_lang(
+                        &s(&prev.version, "id"),
+                        prev.slot,
+                        stage_px,
+                        canon_stage_lang.as_deref(),
+                    );
                 }
 
                 // Scrollbar hidden, scrolling kept (user
@@ -544,6 +625,7 @@ impl App {
                                             stage_width,
                                             &eyebrow,
                                             &version_tag,
+                                            canon_stage_lang.as_deref(),
                                         );
                                         if present {
                                             launch_present = true;
@@ -557,6 +639,7 @@ impl App {
                                         stage_width,
                                         &eyebrow,
                                         &version_tag,
+                                        canon_stage_lang.as_deref(),
                                     );
                                     if present {
                                         launch_present = true;
@@ -1222,13 +1305,12 @@ impl App {
                             // column stays entirely empty rather than
                             // claiming 暂无其他语言版本 for a face that
                             // never had variants. A canonical page
-                            // (line VM) stands the same way: its
-                            // version's other language groups are not
-                            // bind targets — the rail's set-membership
-                            // model belongs to the legacy version
-                            // sets — so the column stays empty rather
-                            // than claiming 暂无其他语言版本 for a
-                            // version that may well hold other groups.
+                            // renders the same rail over its version's
+                            // own language groups (user report
+                            // 2026-12-11: the column stood empty) —
+                            // modules, switch and cards below read
+                            // canon_groups through the synthetic
+                            // targets derived above.
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
                                 if rail_collapsed {
@@ -1256,10 +1338,7 @@ impl App {
                                     }
                                     return;
                                 }
-                                if matches!(
-                                    light.ctx,
-                                    LightCtx::Deck { .. } | LightCtx::Canon
-                                ) {
+                                if matches!(light.ctx, LightCtx::Deck { .. }) {
                                     return;
                                 }
                                 // ---- Rail header: 多语言 + 新增语言 ----
@@ -1393,7 +1472,10 @@ impl App {
                                     let any_other = light
                                         .targets
                                         .iter()
-                                        .any(|t| lang_code_of(&t.lang) != bind_cur_lang);
+                                        .any(|t| lang_code_of(&t.lang) != bind_cur_lang)
+                                        || light.canon_groups.iter().any(|g| {
+                                            lang_code_of(&g.language) != bind_cur_lang
+                                        });
                                     ui.label(
                                         egui::RichText::new(if any_other {
                                             "尚无已绑定的语言"
@@ -1425,6 +1507,12 @@ impl App {
                                         ui.add(egui::Separator::default().spacing(2.0));
                                     }
                                     let bound_count = module.target.as_ref().map_or(0, |t| {
+                                        if is_canon {
+                                            // The group's own page
+                                            // count; there is no
+                                            // binding to count.
+                                            i(&t.version, "page_count").max(0) as usize
+                                        } else
                                         // The count is the member
                                         // version's LIST length
                                         // (version-set model): the
@@ -1442,7 +1530,11 @@ impl App {
                                         None => tr("尚无此语言版本").to_string(),
                                         Some(_) if bound_count > 0 => {
                                             craft_i18n::fmt(
-                                                tr("已绑 {bound_count} 页"),
+                                                tr(if is_canon {
+                                                    "{bound_count} 页"
+                                                } else {
+                                                    "已绑 {bound_count} 页"
+                                                }),
                                                 &[(
                                                     "bound_count",
                                                     bound_count.to_string().as_str(),
@@ -1517,7 +1609,15 @@ impl App {
                                                     light.ctx,
                                                     LightCtx::Unit
                                                 ) && split_line_count >= 2;
-                                                if ChromeIcons
+                                                // No canonical split-out
+                                                // seat stands yet (the
+                                                // legacy line split has
+                                                // no group equivalent
+                                                // ruled), so a Canon
+                                                // module shows the
+                                                // switch alone rather
+                                                // than a dead button.
+                                                if !is_canon && ChromeIcons
                                                     .tool_with_tip(
                                                         ui,
                                                         ChromeIcon::Split,
@@ -1618,6 +1718,11 @@ impl App {
                                                         title: &card_title,
                                                         cover: &target_id,
                                                         cover_page: slot,
+                                                        cover_lang: if is_canon {
+                                                            Some(module.code.as_str())
+                                                        } else {
+                                                            None
+                                                        },
                                                         selected: card_selected,
                                                         scope: None,
                                                         variant: CardVariant::Normal,
@@ -1692,6 +1797,7 @@ impl App {
                                                             select_card = Some((
                                                                 target_id.clone(),
                                                                 slot as i64,
+                                                                Some(module.code.clone()),
                                                             ));
                                                         }
                                                     }
@@ -1720,13 +1826,22 @@ impl App {
             save_light_rail_collapsed(collapsed);
         }
 
-        if let Some((to_version_id, to_slot)) = select_card {
+        if let Some((to_version_id, to_slot, to_code)) = select_card {
             light.module_sel = Some((
                 s(&light.version, "id"),
                 light.slot as i64,
                 to_version_id,
                 to_slot,
             ));
+            // A Canon module card is the page itself in its
+            // group: clicking it lands the stage on that
+            // page (the switch, at the card's slot).
+            if is_canon {
+                if let Some(code) = to_code {
+                    let landing = to_slot.max(0) as usize;
+                    self.switch_canonical_light_group(&mut light, &code, landing);
+                }
+            }
         }
         if let Some(name) = add_lang {
             if self.add_content_language(&name) {
@@ -1737,7 +1852,12 @@ impl App {
             // untouched) so the name can be corrected.
         }
         if let Some(code) = set_main {
-            self.apply_main_swap(&mut light, &code);
+            if is_canon {
+                let landing = light.slot;
+                self.switch_canonical_light_group(&mut light, &code, landing);
+            } else {
+                self.apply_main_swap(&mut light, &code);
+            }
         }
         if let Some((code, display_name)) = split_out {
             self.split_out_module(&mut light, &code, &display_name, &unit_name);

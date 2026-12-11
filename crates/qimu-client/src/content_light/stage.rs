@@ -18,12 +18,13 @@ impl App {
         width: f32,
         eyebrow: &str,
         version_tag: &str,
+        lang: Option<&str>,
     ) -> (bool, egui::Rect) {
         let h = width * 9.0 / 16.0;
         let version_id = s(version, "id");
         let target_px = (width * ui.ctx().pixels_per_point()).round().max(1280.0) as u32;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
-        let state = self.stage_slide(&version_id, slot, target_px);
+        let state = self.stage_slide_lang(&version_id, slot, target_px, lang);
         match state {
             ThumbState::Ready(tex) => {
                 ui.painter().rect_filled(rect, 6.0, palette_color(PANEL_BG));

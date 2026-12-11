@@ -44,6 +44,30 @@ pub fn local_stage_image(
     page: usize,
     target_px_w: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    local_stage_image_lang(local, version_id, page, target_px_w, None)
+}
+
+/// local_stage_image with the canonical language group
+/// named (the #105 rail's group switch): `page` indexes
+/// THAT group, so the canonical leg resolves inside it
+/// and a miss returns None — falling through to the
+/// legacy fragment would paint another language's page
+/// under this group's slot. None keeps the standing
+/// chain (legacy entity, canonical preference group,
+/// fragment) byte for byte.
+pub fn local_stage_image_lang(
+    local: &crate::local_store::LocalStore,
+    version_id: &str,
+    page: usize,
+    target_px_w: u32,
+    language: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(language) = language {
+        let (page_id, _language, _content_hash) =
+            local.module_version_page(version_id, page, Some(language))?;
+        let bytes = local.module_page_package_bytes(&page_id)?;
+        return render_stage_image(&bytes, 0, target_px_w);
+    }
     if let Some(page_id) = local.version_page_id(version_id, page) {
         if let Some(bytes) = local.page_package_bytes(&page_id) {
             if let Some(img) = render_stage_image(&bytes, 0, target_px_w) {

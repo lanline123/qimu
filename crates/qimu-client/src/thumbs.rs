@@ -454,10 +454,30 @@ impl App {
     /// server, which renders it once via DeckCraft and caches it on
     /// disk under the same layout.
     pub(super) fn thumb(&mut self, version_id: &str, page: usize) -> Option<egui::TextureHandle> {
+        self.thumb_lang(version_id, page, None)
+    }
+
+    /// thumb with the canonical language group named (the
+    /// #105 rail's other-language module cards): the cache
+    /// key carries the language, and the local leg resolves
+    /// the page inside that group through the canonical
+    /// thumbnail channel — never the preference group's
+    /// page at the same slot, and never the server's legacy
+    /// thumb route, which cannot name a group. None is the
+    /// standing thumb, unchanged.
+    pub(super) fn thumb_lang(
+        &mut self,
+        version_id: &str,
+        page: usize,
+        lang: Option<&str>,
+    ) -> Option<egui::TextureHandle> {
         if version_id.is_empty() {
             return None;
         }
-        let key = format!("{version_id}:{page}");
+        let key = match lang {
+            Some(lang) => format!("{version_id}:{lang}:{page}"),
+            None => format!("{version_id}:{page}"),
+        };
         match self.thumbs.get(&key) {
             Some(ThumbState::Ready(t)) => {
                 let t = t.clone();
@@ -488,6 +508,7 @@ impl App {
                 let local = self.local.clone();
                 let bundle = self.cache_bundle_block(version_id);
                 let version_id = version_id.to_string();
+                let lang = lang.map(str::to_string);
                 let job_key = key.clone();
                 spawn_render(&job_key, move || {
                     // Audit2 E-M2: the whole fetch runs under
@@ -500,11 +521,25 @@ impl App {
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Option<Vec<u8>> {
                             if let Some(local) = &local {
+                                if let Some(lang) = &lang {
+                                    // A named group resolves
+                                    // only inside itself; a
+                                    // miss is a miss, never
+                                    // another language's page.
+                                    return local_render::module_page_thumb(
+                                        local,
+                                        &version_id,
+                                        page,
+                                        Some(lang),
+                                    );
+                                }
                                 if let Some(bytes) =
                                     local_render::local_thumb(local, &version_id, page)
                                 {
                                     return Some(bytes);
                                 }
+                            } else if lang.is_some() {
+                                return None;
                             }
                             // Offline cache bundle (T1): a cached deck's
                             // blocks render in-process from their cached
@@ -642,6 +677,22 @@ impl App {
         page: usize,
         target_px_w: u32,
     ) -> ThumbState {
+        self.stage_slide_lang(version_id, page, target_px_w, None)
+    }
+
+    /// stage_slide with the canonical language group named
+    /// (the #105 rail's group switch): the cache key
+    /// carries the language and the local leg renders that
+    /// group's page; the bundle/server fragment legs are
+    /// skipped for a named group, since a fragment cannot
+    /// name one. None is the standing stage_slide.
+    pub(super) fn stage_slide_lang(
+        &mut self,
+        version_id: &str,
+        page: usize,
+        target_px_w: u32,
+        lang: Option<&str>,
+    ) -> ThumbState {
         if version_id.is_empty() {
             return ThumbState::Failed(std::time::Instant::now());
         }
@@ -669,8 +720,14 @@ impl App {
             .and_then(|l| l.version_fragment_hash(version_id))
             .filter(|h| !h.is_empty())
         {
-            Some(h) => format!("stage:{version_id}:{h}:{page}:{bucket_px}"),
-            None => format!("stage:{version_id}:{page}:{bucket_px}"),
+            Some(h) => match lang {
+                Some(lang) => format!("stage:{version_id}:{h}:{lang}:{page}:{bucket_px}"),
+                None => format!("stage:{version_id}:{h}:{page}:{bucket_px}"),
+            },
+            None => match lang {
+                Some(lang) => format!("stage:{version_id}:{lang}:{page}:{bucket_px}"),
+                None => format!("stage:{version_id}:{page}:{bucket_px}"),
+            },
         };
         match self.stage_slides.get(&key) {
             Some(ThumbState::Ready(t)) => {
@@ -694,20 +751,29 @@ impl App {
                 let local = self.local.clone();
                 let bundle = self.cache_bundle_block(version_id);
                 let version_id = version_id.to_string();
+                let lang = lang.map(str::to_string);
                 let ctx = self.egui_ctx.clone();
                 let job_key = key.clone();
                 spawn_render(&job_key, move || {
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Option<(u32, u32, Vec<u8>)> {
                             if let Some(local) = &local {
-                                if let Some(img) = local_render::local_stage_image(
+                                if let Some(img) = local_render::local_stage_image_lang(
                                     local,
                                     &version_id,
                                     page,
                                     bucket_px,
+                                    lang.as_deref(),
                                 ) {
                                     return Some(img);
                                 }
+                            }
+                            if lang.is_some() {
+                                // A named group never falls
+                                // through to a fragment: it
+                                // would paint another
+                                // language's page.
+                                return None;
                             }
                             if let Some((frag_file, _thumb_dir)) = &bundle {
                                 let frag = cache_key().and_then(|ck| {

@@ -40,11 +40,12 @@ pub(crate) enum LightCtx {
     /// through local_stage_image's canonical leg (module
     /// version id + group slot, the unified language
     /// resolution), the note save base rides `canon_notes`
-    /// on the state, and there is no unit frame, no bind
-    /// targets and no language rail — in the canonical
-    /// model a version's languages are its own page
-    /// groups, reached through the faces' presentation
-    /// resolution, not through this light's rail.
+    /// on the state. There is no unit frame and no bind
+    /// targets; the language rail reads the version's own
+    /// page groups (`canon_groups`) — one module per
+    /// language, the switch button swapping the stage's
+    /// group in place (the canonical counterpart of the
+    /// legacy rail, user report 2026-12-11).
     Canon,
 }
 
@@ -121,6 +122,12 @@ pub(crate) struct LightState {
     /// notes view's canonical save shape). Empty for every
     /// other context.
     pub canon_notes: std::collections::HashMap<(String, usize), CanonNoteRef>,
+    /// The canonical version's language groups (Canon
+    /// lights only): every group the version holds, with
+    /// its pages' titles/descriptions for the rail cards,
+    /// read at open from the version detail + one pages
+    /// read per group. Empty for every other context.
+    pub canon_groups: Vec<CanonGroup>,
     /// The current page's own language, resolved when the
     /// light was opened (from the unit detail's rendition
     /// rows). The language modules exclude it; lights over
@@ -167,6 +174,17 @@ pub(crate) struct LightState {
     pub lang_menu_open: bool,
     /// The add-language panel's custom-name input buffer.
     pub lang_input: String,
+}
+
+/// One language group of a canonical module version, as
+/// the #105 rail reads it: the group's language code and
+/// its pages' (title, description) in group order. The
+/// rail builds one module per group (plus the global
+/// list's languages the version holds no group for).
+#[derive(Clone)]
+pub(crate) struct CanonGroup {
+    pub language: String,
+    pub pages: Vec<(String, String)>,
 }
 
 /// One language module of the #105 sidebar (language module
@@ -251,6 +269,7 @@ impl App {
             variants: None,
             variants_for: None,
             canon_notes: std::collections::HashMap::new(),
+            canon_groups: Vec::new(),
             cur_lang,
             main_lang: None,
             module_sel: None,
@@ -372,6 +391,7 @@ impl App {
             variants: None,
             variants_for: None,
             canon_notes: std::collections::HashMap::new(),
+            canon_groups: Vec::new(),
             cur_lang,
             main_lang: None,
             module_sel: None,
@@ -462,6 +482,71 @@ impl App {
         if pages.is_empty() || slot >= pages.len() {
             return false;
         }
+        // The rail's group inventory: every language group
+        // the version holds (the detail's `languages`), each
+        // with its pages' titles for the module cards. The
+        // stage group reuses the read above; other groups
+        // read their own pages by exact language — the
+        // route resolves along the fallback chain, so a
+        // group whose read lands on another language is
+        // dropped rather than mislabelled. A failed read
+        // keeps the group with no cards (its page count
+        // still rides the detail's page_counts in the
+        // status line through the module target below).
+        let mut canon_groups: Vec<CanonGroup> = Vec::new();
+        if let Some(langs) = detail.get("languages").and_then(Value::as_array) {
+            for row in langs {
+                let language = s(row, "language");
+                if language.is_empty()
+                    || canon_groups.iter().any(|g| g.language == language)
+                {
+                    continue;
+                }
+                let group_pages: Vec<(String, String)> = if language == resolved {
+                    pages
+                        .iter()
+                        .map(|pg| (pg.title.clone(), pg.description.clone()))
+                        .collect()
+                } else {
+                    match self.call_work(
+                        "GET",
+                        &format!(
+                            "/v1/module-versions/{version_id}/pages?language={language}"
+                        ),
+                        None,
+                    ) {
+                        Ok(resp) => {
+                            let (landed, _fb, group) =
+                                crate::content_detail::canonical_pages_from(&resp);
+                            if landed == language {
+                                group
+                                    .iter()
+                                    .map(|pg| {
+                                        (pg.title.clone(), pg.description.clone())
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        Err(_) => Vec::new(),
+                    }
+                };
+                canon_groups.push(CanonGroup {
+                    language,
+                    pages: group_pages,
+                });
+            }
+        }
+        if !canon_groups.iter().any(|g| g.language == resolved) {
+            canon_groups.push(CanonGroup {
+                language: resolved.clone(),
+                pages: pages
+                    .iter()
+                    .map(|pg| (pg.title.clone(), pg.description.clone()))
+                    .collect(),
+            });
+        }
         let version = json!({
             "id": version_id,
             "page_count": pages.len() as i64,
@@ -512,6 +597,7 @@ impl App {
             variants: None,
             variants_for: None,
             canon_notes,
+            canon_groups,
             cur_lang: resolved,
             main_lang: None,
             module_sel: None,
@@ -522,6 +608,106 @@ impl App {
             .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
         self.overlays.push(Overlay::Light(light));
         true
+    }
+
+    /// Swap a Canon light's stage to another language
+    /// group of the same version (the rail switch button
+    /// and its module cards): the sequence rebuilds from
+    /// that group's pages, landing on `landing` clamped to
+    /// the group's list — the position is the only
+    /// correspondence a swap keeps, exactly the legacy
+    /// apply_main_swap caliber. View-local: the global
+    /// content-language preference never moves. A read
+    /// that lands on a different language (the group is
+    /// gone) refuses with the standing words and leaves
+    /// the light untouched.
+    pub(crate) fn switch_canonical_light_group(
+        &mut self,
+        light: &mut LightState,
+        code: &str,
+        landing: usize,
+    ) {
+        if !matches!(light.ctx, LightCtx::Canon) {
+            return;
+        }
+        let version_id = s(&light.version, "id");
+        let Ok(resp) = self.call_work(
+            "GET",
+            &format!("/v1/module-versions/{version_id}/pages?language={code}"),
+            None,
+        ) else {
+            self.msg = tr("尚无此语言版本，无法切换").to_string();
+            return;
+        };
+        let (resolved, _fallback, pages) =
+            crate::content_detail::canonical_pages_from(&resp);
+        if resolved != code || pages.is_empty() {
+            self.msg = tr("尚无此语言版本，无法切换").to_string();
+            return;
+        }
+        let module_name = s(&light.version, "module_name");
+        let number = s(&light.version, "semver");
+        let version = json!({
+            "id": version_id,
+            "page_count": pages.len() as i64,
+            "lang": resolved.clone(),
+            "semver": number,
+            "module_name": module_name,
+            "pages": pages
+                .iter()
+                .map(|pg| json!({ "title": pg.title, "desc": pg.description }))
+                .collect::<Vec<_>>(),
+        });
+        let mut canon_notes: std::collections::HashMap<(String, usize), CanonNoteRef> =
+            std::collections::HashMap::new();
+        light.pages = pages
+            .iter()
+            .enumerate()
+            .map(|(at, pg)| {
+                canon_notes.insert(
+                    (version_id.clone(), at),
+                    CanonNoteRef {
+                        page_id: pg.id.clone(),
+                        content_hash: pg.content_hash.clone(),
+                        title: pg.title.clone(),
+                        description: pg.description.clone(),
+                    },
+                );
+                LightPage {
+                    version: version.clone(),
+                    slot: at,
+                    note: pg.notes_text.clone(),
+                }
+            })
+            .collect();
+        light.canon_notes = canon_notes;
+        // Keep the rail inventory honest for the group just
+        // landed on (its titles may have moved since open).
+        if let Some(group) = light
+            .canon_groups
+            .iter_mut()
+            .find(|g| g.language == resolved)
+        {
+            group.pages = pages
+                .iter()
+                .map(|pg| (pg.title.clone(), pg.description.clone()))
+                .collect();
+        }
+        let home = {
+            let c = lang_code_of(&light.cur_lang);
+            if c.is_empty() {
+                "zh".to_string()
+            } else {
+                c
+            }
+        };
+        light.main_lang = if code == home {
+            None
+        } else {
+            Some(code.to_string())
+        };
+        let landing = landing.min(pages.len() - 1);
+        light.sync_to(landing);
     }
 
     /// Language targets for a light whose unit frame is not

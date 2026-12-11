@@ -1048,6 +1048,7 @@ impl App {
                                                 title: &hit.title,
                                                 cover: &hit.cover_version_id,
                                                 cover_page: 0,
+                                                cover_lang: None,
                                                 selected: selected == Some(position),
                                                 scope: None,
                                                 variant: CardVariant::Normal,

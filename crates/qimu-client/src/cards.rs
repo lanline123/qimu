@@ -474,6 +474,14 @@ pub(super) struct StdCard<'a> {
     /// of a version — the bound page itself — so they pass
     /// its slot.
     pub(super) cover_page: usize,
+    /// The language group the cover page belongs to, when
+    /// the cover version is a canonical multi-language
+    /// bundle and the card names a page outside the
+    /// presentation group (the #105 rail's other-language
+    /// modules): the cover resolves inside that group
+    /// instead of the preference chain. None = the
+    /// standing resolution every wall card uses.
+    pub(super) cover_lang: Option<&'a str>,
     pub(super) selected: bool,
     pub(super) scope: Option<egui::Color32>,
     pub(super) variant: CardVariant,
@@ -619,12 +627,27 @@ impl App {
         page: usize,
         width: f32,
     ) {
+        self.std_card_cover_lang(ui, cover, page, width, None)
+    }
+
+    /// std_card_cover with the cover page's language group
+    /// named (StdCard::cover_lang): a canonical bundle's
+    /// non-presentation group page paints its own pixels,
+    /// never the preference group's page at the same slot.
+    pub(super) fn std_card_cover_lang(
+        &mut self,
+        ui: &mut egui::Ui,
+        cover: &str,
+        page: usize,
+        width: f32,
+        lang: Option<&str>,
+    ) {
         let h = width * 9.0 / 16.0;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
         let inner = cover_top_rect(rect);
         let painter = ui.painter();
         if !cover.is_empty() {
-            if let Some(tex) = self.thumb(cover, page) {
+            if let Some(tex) = self.thumb_lang(cover, page, lang) {
                 paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
                 return;
             }
@@ -663,7 +686,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let cover_rect = ui
                 .allocate_ui(egui::vec2(card.width, card.width * 9.0 / 16.0), |ui| {
-                    self.std_card_cover(ui, card.cover, card.cover_page, card.width);
+                    self.std_card_cover_lang(ui, card.cover, card.cover_page, card.width, card.cover_lang);
                 })
                 .response
                 .rect;

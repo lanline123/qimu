@@ -3038,6 +3038,7 @@ impl App {
                             title: &title,
                             cover: &version_id,
                             cover_page: slot,
+                            cover_lang: None,
                             selected: is_selected,
                             scope: None,
                             variant: CardVariant::Normal,
@@ -3624,6 +3625,7 @@ impl App {
                         title: &title,
                         cover: &vid,
                         cover_page: 0,
+                        cover_lang: None,
                         selected: is_selected,
                         scope: None,
                         variant: if is_draft {

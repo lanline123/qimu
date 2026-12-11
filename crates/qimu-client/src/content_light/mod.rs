@@ -24,5 +24,5 @@ mod views;
 mod stage;
 mod light_ui;
 
-pub(super) use state::{LightPage, LightCtx, light_pages_of, LightState, LangModule};
+pub(super) use state::{CanonGroup, LightPage, LightCtx, light_pages_of, LightState, LangModule};
 pub(crate) use state::obj_name_resolved;

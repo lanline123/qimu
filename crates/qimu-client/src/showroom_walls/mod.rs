@@ -1152,6 +1152,7 @@ impl App {
                 title,
                 cover,
                 cover_page: 0,
+                cover_lang: None,
                 selected,
                 scope: None,
                 variant,
