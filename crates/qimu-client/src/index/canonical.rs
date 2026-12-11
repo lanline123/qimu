@@ -1172,6 +1172,58 @@ struct CanonicalCardData {
     strip_versions: Vec<(String, String)>,
 }
 
+/// Which sub-face the #20.1.1 workspace shows (user report
+/// 2026-12-11: the header tabs looked like one page). The
+/// six tabs ARE separate faces — 条目图墙 the editable
+/// working wall, 提交图 this index's submission ledger,
+/// 历史版本 the branch commit list and its read-only
+/// snapshot, 钉板 the frozen pin set, 导出记录 the export
+/// ledger, 派生关系 the lineage ledger — but three of
+/// them render entry-card walls, so without a face title
+/// they read as the same page. The dispatch is this one
+/// pure function of the face state (the header's active
+/// pill and the body below read the same verdict), and
+/// every face now heads itself with its own title.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CanonicalDetailFace {
+    Work,
+    Submissions,
+    History,
+    Compare,
+    Pins,
+    Exports,
+    Lineage,
+    Merge,
+}
+
+pub(super) fn canonical_detail_face(
+    pins_open: bool,
+    compare_open: bool,
+    history_open: bool,
+    submissions_open: bool,
+    exports_open: bool,
+    lineage_open: bool,
+    merge_open: bool,
+) -> CanonicalDetailFace {
+    if pins_open {
+        CanonicalDetailFace::Pins
+    } else if compare_open && history_open {
+        CanonicalDetailFace::Compare
+    } else if history_open {
+        CanonicalDetailFace::History
+    } else if submissions_open {
+        CanonicalDetailFace::Submissions
+    } else if exports_open {
+        CanonicalDetailFace::Exports
+    } else if lineage_open {
+        CanonicalDetailFace::Lineage
+    } else if merge_open {
+        CanonicalDetailFace::Merge
+    } else {
+        CanonicalDetailFace::Work
+    }
+}
+
 pub(super) enum CanonicalAction {
     SelectIndex(String),
     /// A wall card's single click (user ruling
@@ -2737,12 +2789,15 @@ impl App {
                             if canonical_pill_button(ui, "提交图", app.index.canonical_submissions_open) {
                                 actions.push(CanonicalAction::OpenSubmissionsFace);
                             }
-                            let on_work = app.index.canonical_history.is_none()
-                                && !app.index.canonical_pins_open
-                                && !app.index.canonical_submissions_open
-                                && !app.index.canonical_exports_open
-                                && !app.index.canonical_lineage_open
-                                && app.index.canonical_merge.is_none();
+                            let on_work = canonical_detail_face(
+                                app.index.canonical_pins_open,
+                                app.index.canonical_compare.is_some(),
+                                app.index.canonical_history.is_some(),
+                                app.index.canonical_submissions_open,
+                                app.index.canonical_exports_open,
+                                app.index.canonical_lineage_open,
+                                app.index.canonical_merge.is_some(),
+                            ) == CanonicalDetailFace::Work;
                             if canonical_pill_button(ui, "条目图墙", on_work) {
                                 actions.push(CanonicalAction::OpenWorkFace);
                             }
@@ -2759,22 +2814,39 @@ impl App {
                     }
                 });
             ui.add_space(15.0);
-            if self.index.canonical_pins_open {
-                self.canonical_pins_face(ui, &index_id, &module_names, &mut actions);
-            } else if self.index.canonical_compare.is_some() && self.index.canonical_history.is_some() {
-                self.canonical_compare_face(ui, &index_id, &module_names, &mut actions);
-            } else if self.index.canonical_history.is_some() {
-                self.canonical_history_face(ui, &index_id, &module_names, &mut actions);
-            } else if self.index.canonical_submissions_open {
-                self.canonical_submissions_face(ui, &index_id, &mut actions);
-            } else if self.index.canonical_exports_open {
-                self.canonical_exports_face(ui, &index_id, &mut actions);
-            } else if self.index.canonical_lineage_open {
-                self.canonical_lineage_face(ui, &index_id, &mut actions);
-            } else if self.index.canonical_merge.is_some() {
-                self.canonical_merge_face(ui, &index_id, &module_names, &mut actions);
-            } else {
-                self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions);
+            match canonical_detail_face(
+                self.index.canonical_pins_open,
+                self.index.canonical_compare.is_some(),
+                self.index.canonical_history.is_some(),
+                self.index.canonical_submissions_open,
+                self.index.canonical_exports_open,
+                self.index.canonical_lineage_open,
+                self.index.canonical_merge.is_some(),
+            ) {
+                CanonicalDetailFace::Pins => {
+                    self.canonical_pins_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::Compare => {
+                    self.canonical_compare_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::History => {
+                    self.canonical_history_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::Submissions => {
+                    self.canonical_submissions_face(ui, &index_id, &mut actions)
+                }
+                CanonicalDetailFace::Exports => {
+                    self.canonical_exports_face(ui, &index_id, &mut actions)
+                }
+                CanonicalDetailFace::Lineage => {
+                    self.canonical_lineage_face(ui, &index_id, &mut actions)
+                }
+                CanonicalDetailFace::Merge => {
+                    self.canonical_merge_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::Work => {
+                    self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions)
+                }
             }
             });
         }
@@ -3392,6 +3464,19 @@ impl App {
         // session (user rulings 2026-12-04 23:20 /
         // 2026-12-11 — index/change_version_session.rs).
 
+        // The face heads itself (user report 2026-12-11):
+        // the working wall, the history snapshot and the
+        // pin set all render entry cards, so each names
+        // itself and its object above the wall.
+        ui.label(panel_title_text(format!(
+            "条目图墙 · 分支 {branch}（{} 条）",
+            cards.len()
+        )));
+        ui.label(
+            egui::RichText::new("当前分支的条目，可编辑：插入、更换、排序都在这一面。")
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(6.0);
         let list_id = self.canonical_list_id();
         // The entry drag's geometry, collected with the
         // render: every card's position and frame rect, and
@@ -4398,6 +4483,14 @@ impl App {
                 });
             return;
         }
+        ui.label(panel_title_text(format!(
+            "历史版本 · 提交 {}",
+            &open[..open.len().min(8)]
+        )));
+        ui.label(
+            egui::RichText::new("该提交的条目快照，只读；与条目图墙的当前条目不是同一面。")
+                .color(palette_color(TEXT_WEAK)),
+        );
         ui.horizontal(|ui| {
             // No back link here: the fold back to the list
             // is the bottom bar's back button (back
@@ -4723,6 +4816,7 @@ impl App {
             .as_ref()
             .and_then(|p| p.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
+        ui.label(panel_title_text("钉板"));
         if pin_set.is_null() {
             ui.label(egui::RichText::new("尚未发布到钉板。").color(palette_color(TEXT_WEAK)));
             let branch = self.index.canonical_branch.clone();
@@ -4740,6 +4834,10 @@ impl App {
             }
             return;
         }
+        ui.label(
+            egui::RichText::new("已冻结的钉板条目，只读；与条目图墙的当前条目不是同一面。")
+                .color(palette_color(TEXT_WEAK)),
+        );
         ui.horizontal(|ui| {
             let commit_id = s(&pin_set, "commit_id");
             ui.label(format!("钉板提交 {}", &commit_id[..commit_id.len().min(8)]));
@@ -4873,7 +4971,7 @@ impl App {
                 item.get("source_index_id").and_then(Value::as_str) == Some(index_id)
             })
             .collect();
-        ui.label(panel_title_text(format!("投稿记录（{}）", rows.len())));
+        ui.label(panel_title_text(format!("提交图 · 投稿记录（{}）", rows.len())));
         egui::ScrollArea::vertical()
             .id_salt("canonical-submissions")
             .content_margin(egui::Margin {
@@ -8641,5 +8739,25 @@ mod tests {
         st.canonical_import_insert = Some(import_insert_ticket());
         st.canonical_enter_branch("dev".to_string());
         assert!(st.canonical_import_insert.is_none());
+    }
+
+    #[test]
+    fn detail_tabs_dispatch_to_distinct_faces() {
+        // User report 2026-12-11: the header tabs looked
+        // like one page. Each tab's state must dispatch
+        // to its own face, and only the all-closed state
+        // is the working wall.
+        use CanonicalDetailFace::*;
+        let f = |pins, cmp, hist, subs, exp, lin, merge| {
+            canonical_detail_face(pins, cmp, hist, subs, exp, lin, merge)
+        };
+        assert_eq!(f(false, false, false, false, false, false, false), Work);
+        assert_eq!(f(false, false, false, true, false, false, false), Submissions);
+        assert_eq!(f(false, false, true, false, false, false, false), History);
+        assert_eq!(f(false, true, true, false, false, false, false), Compare);
+        assert_eq!(f(true, false, false, false, false, false, false), Pins);
+        assert_eq!(f(false, false, false, false, true, false, false), Exports);
+        assert_eq!(f(false, false, false, false, false, true, false), Lineage);
+        assert_eq!(f(false, false, false, false, false, false, true), Merge);
     }
 }
