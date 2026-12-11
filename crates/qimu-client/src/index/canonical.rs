@@ -3152,11 +3152,6 @@ impl App {
             .as_ref()
             .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        let head_commit_id = head
-            .as_ref()
-            .and_then(|h| h.get("head"))
-            .map(|c| s(c, "id"))
-            .unwrap_or_default();
 
         // The entry drag's housekeeping (line WJ): the
         // shared EntryPress over the LongPressGate — the
@@ -3193,62 +3188,6 @@ impl App {
             .canonical_entry_press
             .as_ref()
             .is_some_and(|p| p.gate.armed);
-
-        // The face strip (line YD): the original detail page
-        // carried nothing between its backbar and the wall
-        // but space; the canonical face's orientation facts
-        // and its activation-target seat (spec SS3.2/SS5)
-        // have no original counterpart, so they share ONE
-        // weak-text row here — the presentation language,
-        // branch and head on the left (the language is the
-        // global preference, line L2: named for orientation,
-        // switched only from the toolbar — this face offers
-        // no switch of its own), the current target and the
-        // paste / clear seats right-aligned in the backbar's
-        // pill form.
-        let target_text = match self.page_ref.target.current() {
-            crate::page_ref_state::ActivationTarget::None => {
-                "当前目标：无（粘贴将失败）".to_string()
-            }
-            crate::page_ref_state::ActivationTarget::Seam(_) => "当前目标：插入缝".to_string(),
-            crate::page_ref_state::ActivationTarget::Card(card) => {
-                format!(
-                    "当前目标：卡片 {}",
-                    &card.reference_id[..card.reference_id.len().min(8)]
-                )
-            }
-        };
-        ui.horizontal(|ui| {
-            ui.label(title_note_text(format!(
-                "呈现语言：{}（全局偏好）",
-                if lang.is_empty() {
-                    "默认".to_string()
-                } else {
-                    lang.clone()
-                }
-            )));
-            ui.add_space(12.0);
-            ui.label(title_note_text(format!("分支 {branch}")));
-            if !head_commit_id.is_empty() {
-                ui.add_space(12.0);
-                ui.label(title_note_text(format!(
-                    "头部 {}",
-                    &head_commit_id[..head_commit_id.len().min(8)]
-                )));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if *self.page_ref.target.current() != crate::page_ref_state::ActivationTarget::None
-                    && canonical_pill_button(ui, "清除目标", false)
-                {
-                    actions.push(CanonicalAction::ClearTarget);
-                }
-                if canonical_pill_button(ui, "粘贴", false) {
-                    actions.push(CanonicalAction::Paste);
-                }
-                ui.label(title_note_text(target_text.clone()));
-            });
-        });
-        ui.add_space(10.0);
 
         // Precompute card data (reads happen here, not in closures).
         let pairs = canonical_pair_entries(&stored_entries, &resolved_entries);
