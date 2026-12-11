@@ -54,9 +54,9 @@ impl App {
         }
         self.page_ref.target.picker_opened();
         self.build_index = None;
+        self.change_version = None;
         self.index.canonical_pick_open = false;
         self.index.canonical_replace_for = None;
-        self.index.canonical_version_for = None;
         self.index.canonical_pick_selection.clear();
         self.insert_pick = Some(InsertPickSession {
             index_id,

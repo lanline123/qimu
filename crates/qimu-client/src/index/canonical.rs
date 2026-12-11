@@ -3352,7 +3352,7 @@ impl App {
             };
             let module_id = canonical_entry_module_id(&stored);
             // The quick strip's feed: the module's formal
-            // versions, newest first (the version panel's
+            // versions, newest first (the quick strip's
             // own read, taken here with the card's other
             // reads — never inside a closure).
             let strip_versions: Vec<(String, String)> = self
@@ -3394,9 +3394,10 @@ impl App {
         if let Some(entry_id) = self.index.canonical_replace_for.clone() {
             self.canonical_replace_panel(ui, &entry_id, modules, &stored_entries, actions);
         }
-        if let Some(entry_id) = self.index.canonical_version_for.clone() {
-            self.canonical_version_panel(ui, &entry_id, &stored_entries, actions);
-        }
+        // No version panel renders here: 「更换版本」 lands
+        // straight on the module's #31 in a change-version
+        // session (user rulings 2026-12-04 23:20 /
+        // 2026-12-11 — index/change_version_session.rs).
 
         let list_id = self.canonical_list_id();
         // The entry drag's geometry, collected with the
@@ -3544,7 +3545,6 @@ impl App {
         if self.index.canonical_entry_press.is_none()
             && !self.index.canonical_pick_open
             && self.index.canonical_replace_for.is_none()
-            && self.index.canonical_version_for.is_none()
             && ui.input(|i| i.pointer.primary_pressed())
         {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -4028,7 +4028,7 @@ impl App {
                                                 ),
                                             )
                                             .on_hover_text(tr(
-                                                "打开版本管理，切换这个条目引用的版本",
+                                                "到该模块的版本管理选择版本，确认后切换这个条目引用的版本",
                                             ));
                                         blocked_rects.push(version_resp.rect);
                                         if version_resp.clicked() {
@@ -4097,8 +4097,10 @@ impl App {
                             // switch (the original's
                             // arbitration — the branch order
                             // is the arbitration). Overflow
-                            // goes to the version panel, the
-                            // canonical version manager.
+                            // goes to the module's #31
+                            // change-version session, the
+                            // same seat the 更换版本 button
+                            // opens.
                             if !card.strip_versions.is_empty() {
                                 let cur_id = card.resolved_version_id.clone();
                                 let max_quick = ((ui.available_width() + 8.0) / 168.0)
@@ -4415,75 +4417,6 @@ impl App {
                             entry_id: entry_id.to_string(),
                             module_id: module_id.clone(),
                             version_id: Some(s(version, "id")),
-                        });
-                    }
-                }
-            }
-            if ui.button("取消").clicked() {
-                actions.push(CanonicalAction::ClosePickers);
-            }
-        });
-        ui.add_space(6.0);
-    }
-
-    /// Version change (the #31带条 form's canonical counterpart):
-    /// formal versions only; the landing rule decides the policy.
-    fn canonical_version_panel(
-        &self,
-        ui: &mut egui::Ui,
-        entry_id: &str,
-        stored_entries: &[Value],
-        actions: &mut Vec<CanonicalAction>,
-    ) {
-        let Some(entry) = stored_entries
-            .iter()
-            .find(|e| canonical_entry_id(e) == entry_id)
-        else {
-            return;
-        };
-        let module_id = canonical_entry_module_id(entry);
-        let current_version = s(entry, "version_id");
-        // Versions whose landing slot a sibling entry of the
-        // same module already occupies are not offered
-        // (rulings 2026-12-06 02:15/02:19): landing there
-        // would be a duplicate entry. This entry's own slot
-        // does not block it.
-        let taken: Vec<(String, String)> = stored_entries
-            .iter()
-            .filter(|e| canonical_entry_id(e) != entry_id)
-            .map(canonical_stored_entry_slot)
-            .collect();
-        detail_card_frame(false).show(ui, |ui| {
-            ui.label(panel_title_text("更换版本（正式版）"));
-            if let Some(detail) = self
-                .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-                .ok()
-            {
-                let versions = detail
-                    .get("versions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let latest = canonical_latest_formal(&versions);
-                for version in versions.iter().filter(|v| s(v, "kind") == "formal") {
-                    let version_id = s(version, "id");
-                    let slot = if latest.as_deref() == Some(version_id.as_str()) {
-                        (module_id.clone(), "latest".to_string())
-                    } else {
-                        (module_id.clone(), format!("fixed:{version_id}"))
-                    };
-                    if taken.contains(&slot) {
-                        continue;
-                    }
-                    let label = format!(
-                        "v{}{}",
-                        s(version, "number"),
-                        if version_id == current_version { "（当前）" } else { "" }
-                    );
-                    if ui.button(label).clicked() {
-                        actions.push(CanonicalAction::ChangeVersion {
-                            entry_id: entry_id.to_string(),
-                            version_id,
                         });
                     }
                 }
@@ -6255,7 +6188,7 @@ impl App {
                         self.index.canonical_compare_picks.clear();
                         self.index.canonical_pick_open = false;
                         self.index.canonical_replace_for = None;
-                        self.index.canonical_version_for = None;
+                        self.change_version = None;
                     }
                 }
                 CanonicalAction::WallSelectIndex(id) => {
@@ -6429,7 +6362,7 @@ impl App {
                     self.index.canonical_compare = None;
                     self.index.canonical_compare_picks.clear();
                     self.index.canonical_replace_for = None;
-                    self.index.canonical_version_for = None;
+                    self.change_version = None;
                     self.index.canonical_pick_open = false;
                     self.index.canonical_pick_selection.clear();
                     self.build_index = Some(BuildIndexSession {
@@ -6525,7 +6458,7 @@ impl App {
                                 self.index.canonical_pick_open = false;
                                 self.index.canonical_pick_selection.clear();
                                 self.index.canonical_replace_for = None;
-                                self.index.canonical_version_for = None;
+                                self.change_version = None;
                                 self.page_ref.target.leave_workspace();
                             }
                             self.msg = "索引已删除".to_string();
@@ -6708,17 +6641,24 @@ impl App {
                 }
                 CanonicalAction::OpenReplace(entry_id) => {
                     self.index.canonical_replace_for = Some(entry_id);
-                    self.index.canonical_version_for = None;
                     self.index.canonical_pick_open = false;
                 }
                 CanonicalAction::OpenVersion(entry_id) => {
-                    self.index.canonical_version_for = Some(entry_id);
-                    self.index.canonical_replace_for = None;
-                    self.index.canonical_pick_open = false;
+                    // 「更换版本」直达该模块 #31 带确认页头
+                    // (user rulings 2026-12-04 23:20 /
+                    // 2026-12-11): the seat opens the
+                    // change-version session and lands on
+                    // the module's version wall — the same
+                    // selection-session page as the drills
+                    // just discussed, 确认更换 / 取消 in the
+                    // top bar — instead of the in-face
+                    // version panel this arm used to raise.
+                    // The session's lifecycle is
+                    // index/change_version_session.rs.
+                    self.change_version_open(entry_id);
                 }
                 CanonicalAction::ClosePickers => {
                     self.index.canonical_replace_for = None;
-                    self.index.canonical_version_for = None;
                 }
                 CanonicalAction::OpenPick => {
                     // 「从页面库选择并插入」直达 #30 选页
@@ -6994,7 +6934,13 @@ impl App {
                             stored,
                             after,
                         )]);
-                        self.index.canonical_version_for = None;
+                        // A landed change spends the
+                        // change-version session standing
+                        // on #31 (its confirm reads the
+                        // absence as the success signal);
+                        // the quick strip's own clicks carry
+                        // no session and clear nothing.
+                        self.change_version = None;
                     }
                 }
                 CanonicalAction::OpenHistory(commit_id) => {

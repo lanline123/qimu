@@ -559,6 +559,12 @@ impl App {
         // display set in the same way: it retires with
         // the rebuild, picks discarded.
         self.insert_pick = None;
+        // The change-version session (user rulings
+        // 2026-12-04 23:20 / 2026-12-11) is a pick session
+        // over the old display set in the same way: it
+        // retires with the rebuild, the unconfirmed version
+        // choice discarded.
+        self.change_version = None;
         let mut unit_ids: Vec<String> = Vec::new();
         for frame in self.content.stack.iter_mut() {
             match frame {

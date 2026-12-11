@@ -421,7 +421,7 @@ impl App {
                     self.index.canonical_pins_open = false;
                     self.index.canonical_pick_open = false;
                     self.index.canonical_replace_for = None;
-                    self.index.canonical_version_for = None;
+                    self.change_version = None;
                 } else if self.deep_source == Some(Page::Home) {
                     // The wall root with the home deep-jump
                     // marker standing: the jump's return, as

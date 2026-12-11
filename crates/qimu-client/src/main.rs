@@ -987,6 +987,13 @@ struct App {
     /// 生命周期在 index 域（InsertPickSession /
     /// insert_session.rs）。
     insert_pick: Option<index::InsertPickSession>,
+    /// 更换版本会话（用户裁定 2026-12-04 23:20 / 2026-12-11）：
+    /// Some 时一场 #20.1.1→#31 的更换版本存续——#31 顶部
+    /// 确认条读它出「确认更换 / 取消」页头、侧栏落点守卫与
+    /// 语言重建同建索引/插入会话一样对待它。状态本体与
+    /// 生命周期在 index 域（ChangeVersionSession /
+    /// change_version_session.rs）。
+    change_version: Option<index::ChangeVersionSession>,
     /// 页面引用操作的应用级状态（规范 §十一；线 S4 建状态层、
     /// 线 L4 挂载）：激活目标（Target Manager）与应用级剪贴板
     /// （Clipboard Manager）的唯一持有者。各工作面一律从这里
@@ -1481,6 +1488,7 @@ impl App {
             index: IndexState::default(),
             build_index: None,
             insert_pick: None,
+            change_version: None,
             page_ref: page_ref_state::PageRefState::new(),
             settings: SettingsState {
                 grant_subject_type: "dept".into(),

@@ -50,9 +50,9 @@ impl App {
             .or(seat)
             .unwrap_or_default();
         self.insert_pick = None;
+        self.change_version = None;
         self.index.canonical_pick_open = false;
         self.index.canonical_replace_for = None;
-        self.index.canonical_version_for = None;
         self.index.canonical_pick_selection.clear();
         self.build_index = Some(BuildIndexSession {
             picks: preset,

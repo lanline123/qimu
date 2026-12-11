@@ -706,9 +706,10 @@ impl App {
     /// exception is the same discipline).
     fn pick_session_standing(&self) -> bool {
         self.build_index.is_some()
+            || self.insert_pick.is_some()
+            || self.change_version.is_some()
             || self.index.canonical_pick_open
             || self.index.canonical_replace_for.is_some()
-            || self.index.canonical_version_for.is_some()
     }
 
     pub(super) fn workspace_search_box(&mut self, ui: &mut egui::Ui) {
@@ -1122,7 +1123,7 @@ impl App {
                 self.index.canonical_pins_open = false;
                 self.index.canonical_pick_open = false;
                 self.index.canonical_replace_for = None;
-                self.index.canonical_version_for = None;
+                self.change_version = None;
                 self.page_ref.target.leave_workspace();
             }
             SearchTarget::Page {

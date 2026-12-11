@@ -2693,15 +2693,21 @@ impl App {
     /// (its own frame still stands in the stack beneath),
     /// and clears when that frame is gone for good.
     pub(crate) fn unit_drill_bar(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
-        // Two sessions drill here with the same bar: the
-        // build-an-index session (line XN-3) and the
+        // Three sessions drill here with the same bar: the
+        // build-an-index session (line XN-3), the
         // insert-pick session (user ruling 2026-12-11 —
         // double-clicking a module on the #30 insert face
-        // drills in to choose its concrete version). They
-        // never stand together (each open clears the
-        // other), so one drill seat serves both; only the
-        // confirm's landing differs, below.
+        // drills in to choose its concrete version) and
+        // the change-version session (user rulings
+        // 2026-12-04 23:20 / 2026-12-11 — #20.1.1's
+        // 「更换版本」 lands straight on the entry module's
+        // #31, the same selection-session page with the
+        // 确认更换 / 取消 header). They never stand
+        // together (each open clears the others), so one
+        // drill seat serves all three; only the confirm's
+        // landing differs, below.
         let insert_drill = self.insert_pick.is_some();
+        let change_drill = self.change_version.is_some();
         let Some(drill) = self
             .build_index
             .as_ref()
@@ -2710,6 +2716,11 @@ impl App {
                 self.insert_pick
                     .as_ref()
                     .and_then(|session| session.drill_module.clone())
+            })
+            .or_else(|| {
+                self.change_version
+                    .as_ref()
+                    .map(|session| session.module_id.clone())
             })
         else {
             return;
@@ -2725,6 +2736,7 @@ impl App {
                 if let Some(session) = &mut self.insert_pick {
                     session.drill_module = None;
                 }
+                self.change_version = None;
             }
             return;
         }
@@ -2735,7 +2747,42 @@ impl App {
             if let Some(session) = &mut self.insert_pick {
                 session.drill_module = None;
             }
+            // A change-version frame closed unconfirmed
+            // (bottom-bar back / Esc — the confirm and
+            // cancel seats spend the session before closing,
+            // so a session still standing here is the
+            // unconfirmed leave): nothing was written, and
+            // the return lands back on the entry's #20.1.1,
+            // the cancel seat's own landing.
+            if self.change_version.is_some() {
+                self.change_version_cancel();
+                self.navigate_to(Page::Index);
+            }
             return;
+        }
+        // The change-version arrival pre-selects the
+        // version the entry currently resolves to (the
+        // session's seed, consumed once): the standing
+        // version is what the user sees selected, and the
+        // pages below refill to that version's.
+        if let Some(seed) = self
+            .change_version
+            .as_mut()
+            .and_then(|session| session.seed_version.take())
+        {
+            let reseed = st.canonical.as_ref().is_some_and(|cu| {
+                cu.versions.iter().any(|v| v.id == seed)
+                    && cu.selected_version.as_deref() != Some(seed.as_str())
+            });
+            if reseed {
+                if let Some(cu) = st.canonical.as_mut() {
+                    cu.selected_version = Some(seed);
+                }
+                if let Some(mut cu) = st.canonical.take() {
+                    self.fill_canonical_pages(&mut cu);
+                    st.canonical = Some(cu);
+                }
+            }
         }
         let Some(cu) = st.canonical.as_ref() else {
             return;
@@ -2747,6 +2794,7 @@ impl App {
         let selected = cu.selected().cloned();
         let can_confirm = selected.as_ref().is_some_and(|v| v.is_formal());
         let mut confirm = false;
+        let mut cancel = false;
         egui::Frame::NONE
             .fill(palette_color(ACCENT))
             .corner_radius(6)
@@ -2760,7 +2808,11 @@ impl App {
                             ui.label(
                                 egui::RichText::new(
                                     craft_i18n::fmt(
-                                        tr("为「{name}」固定版本 {version}"),
+                                        tr(if change_drill {
+                                            "为「{name}」更换版本 {version}"
+                                        } else {
+                                            "为「{name}」固定版本 {version}"
+                                        }),
                                         &[
                                             ("name", module_name.as_str()),
                                             ("version", version_label.as_str()),
@@ -2773,9 +2825,11 @@ impl App {
                             );
                             if !version.is_formal() {
                                 ui.label(
-                                    egui::RichText::new(tr(
-                                        "草稿不能固定，请在下方版本管理中选择正式版本",
-                                    ))
+                                    egui::RichText::new(tr(if change_drill {
+                                        "草稿不能作为更换目标，请在下方版本管理中选择正式版本"
+                                    } else {
+                                        "草稿不能固定，请在下方版本管理中选择正式版本"
+                                    }))
                                     .size(12.5)
                                     .color(egui::Color32::from_white_alpha(200)),
                                 );
@@ -2785,7 +2839,11 @@ impl App {
                             ui.label(
                                 egui::RichText::new(
                                     craft_i18n::fmt(
-                                        tr("为「{name}」固定版本"),
+                                        tr(if change_drill {
+                                            "为「{name}」更换版本"
+                                        } else {
+                                            "为「{name}」固定版本"
+                                        }),
                                         &[("name", module_name.as_str())],
                                     )
                                     .to_string(),
@@ -2794,35 +2852,111 @@ impl App {
                                 .color(egui::Color32::WHITE),
                             );
                             ui.label(
-                                egui::RichText::new(tr("暂无可固定的版本"))
-                                    .size(12.5)
-                                    .color(egui::Color32::from_white_alpha(200)),
+                                egui::RichText::new(tr(if change_drill {
+                                    "暂无可更换的版本"
+                                } else {
+                                    "暂无可固定的版本"
+                                }))
+                                .size(12.5)
+                                .color(egui::Color32::from_white_alpha(200)),
                             );
                         }
                     }
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
+                            // The 确定 / 取消 header seats
+                            // (user ruling 2026-12-11): confirm
+                            // rightmost — 确认更换 in the
+                            // change-version session, the
+                            // standing 确认 in the drills —
+                            // with 取消 beside it, leaving
+                            // unconfirmed exactly as the
+                            // bottom-bar back does.
                             let button = egui::Button::new(
-                                egui::RichText::new(tr("确认"))
-                                    .size(12.5)
-                                    .strong()
-                                    .color(palette_color(ACCENT)),
+                                egui::RichText::new(tr(if change_drill {
+                                    "确认更换"
+                                } else {
+                                    "确认"
+                                }))
+                                .size(12.5)
+                                .strong()
+                                .color(palette_color(ACCENT)),
                             )
                             .fill(egui::Color32::WHITE)
                             .corner_radius(6)
-                            .min_size(egui::vec2(72.0, 28.0));
+                            .min_size(egui::vec2(
+                                if change_drill { 88.0 } else { 72.0 },
+                                28.0,
+                            ));
                             if ui.add_enabled(can_confirm, button).clicked() {
                                 confirm = true;
+                            }
+                            let cancel_button = egui::Button::new(
+                                egui::RichText::new(tr("取消"))
+                                    .size(12.5)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_white_alpha(36))
+                            .corner_radius(6)
+                            .min_size(egui::vec2(72.0, 28.0));
+                            if ui.add(cancel_button).clicked() {
+                                cancel = true;
                             }
                         },
                     );
                 });
             });
         ui.add_space(10.0);
+        if cancel {
+            if change_drill {
+                self.change_version_cancel();
+                st.closed = true;
+                self.navigate_to(Page::Index);
+                return;
+            }
+            // The drills' cancel is the unconfirmed leave:
+            // the drill context clears, the pick keeps the
+            // strategy it had, and the frame closes back
+            // onto the #30 session face.
+            if let Some(session) = &mut self.build_index {
+                session.drill_module = None;
+            }
+            if let Some(session) = &mut self.insert_pick {
+                session.drill_module = None;
+            }
+            st.closed = true;
+            return;
+        }
         if confirm {
             let version = selected.expect("a confirmable selection stands");
             let version_label = version.label();
+            if change_drill {
+                // The change-version landing (user rulings
+                // 2026-12-04 23:20 / 2026-12-11): the
+                // standing ChangeVersion write decides the
+                // policy (latest formal -> follow-latest,
+                // older formal -> pinned) and commits on
+                // the session's branch; success returns to
+                // the entry's #20.1.1, a refusal (slot held
+                // by a sibling, commit refused) keeps the
+                // session standing here for another choice.
+                if self.change_version_confirm(&version.id) {
+                    st.closed = true;
+                    self.navigate_to(Page::Index);
+                    self.say(
+                        craft_i18n::fmt(
+                            tr("已为「{name}」更换版本 {version}"),
+                            &[
+                                ("name", module_name.as_str()),
+                                ("version", version_label.as_str()),
+                            ],
+                        )
+                        .to_string(),
+                    );
+                }
+                return;
+            }
             if insert_drill {
                 // The insert landing rule: choosing the
                 // module's latest formal births the entry

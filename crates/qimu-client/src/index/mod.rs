@@ -14,6 +14,7 @@ use super::*;
 
 mod build_session;
 mod canonical;
+mod change_version_session;
 mod insert_session;
 mod overview;
 mod template;
@@ -302,6 +303,42 @@ impl InsertPickSession {
             });
         }
     }
+}
+
+/// The change-version session (user rulings 2026-12-04
+/// 23:20 / 2026-12-11): #20.1.1's 「更换版本」 lands
+/// straight on the entry module's #31 — the same
+/// selection-session page as the build/insert drills,
+/// with the confirm/cancel bar （确认更换 / 取消） at its
+/// top — instead of the in-face version panel this flow
+/// used to open. The user picks a version on the version
+/// wall; the bar's confirm lands it through the standing
+/// ChangeVersion write (latest formal -> follow-latest,
+/// older formal -> pinned, drafts refused) and returns
+/// to the entry's #20.1.1; cancel (or leaving #31
+/// unconfirmed) writes nothing and returns the same way.
+/// The session is mounted on the App beside the build /
+/// insert sessions because the #31 bar, the sidebar
+/// landing guard and the language rebuild all read it,
+/// exactly as they read those sessions. Its lifecycle is
+/// index/change_version_session.rs.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ChangeVersionSession {
+    /// The index holding the entry — the one open on
+    /// #20.1.1 when the seat was clicked.
+    pub(super) index_id: String,
+    /// The branch the work face stood on: the confirm
+    /// commits there and the return lands back on it.
+    pub(super) branch: String,
+    /// The entry whose version is being changed.
+    pub(super) entry_id: String,
+    /// The entry's module — the #31 the session stands on.
+    pub(super) module_id: String,
+    /// The version the entry resolves to at open time,
+    /// consumed by the bar's first draw to pre-select it
+    /// on #31 (the standing version is what the user sees
+    /// selected on arrival); None once seeded.
+    pub(super) seed_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -633,8 +670,6 @@ pub(super) struct IndexState {
     pub(super) canonical_import_insert: Option<CanonicalImportInsert>,
     /// Entry ID whose module-replacement picker is open.
     pub(super) canonical_replace_for: Option<String>,
-    /// Entry ID whose version-change picker is open.
-    pub(super) canonical_version_for: Option<String>,
     // The canonical face's folder seats (line DF3): the
     // sidebar tree's landings on this face, mirroring the
     // overview_folder / overview_filter / overview_scroll
@@ -727,7 +762,6 @@ impl Default for IndexState {
             canonical_pick_selection: Vec::new(),
             canonical_import_insert: None,
             canonical_replace_for: None,
-            canonical_version_for: None,
             canonical_folder: None,
             canonical_filter: None,
             canonical_scroll: None,
@@ -776,7 +810,6 @@ impl IndexState {
         // its own receipt still lands.
         self.canonical_import_insert = None;
         self.canonical_replace_for = None;
-        self.canonical_version_for = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
         self.canonical_merge = None;
@@ -819,7 +852,6 @@ impl IndexState {
         self.canonical_lineage_open = false;
         self.canonical_pick_open = false;
         self.canonical_replace_for = None;
-        self.canonical_version_for = None;
         self.canonical_branch_create = None;
         // The seam import-insert ticket (line ZA) names a
         // seam of the branch it was armed on — it may not
@@ -847,7 +879,6 @@ mod canonical_pick_session_tests {
                 CanonicalPick { module_id: "m2".to_string(), version_id: Some("v1".to_string()) },
             ],
             canonical_replace_for: Some("e1".to_string()),
-            canonical_version_for: Some("e2".to_string()),
             canonical_index_manage: Some(CanonicalIndexManage {
                 index_id: "idx-1".to_string(),
                 kind: CanonicalIndexManageKind::Rename,
@@ -872,7 +903,6 @@ mod canonical_pick_session_tests {
         assert!(!st.canonical_pick_open);
         assert!(st.canonical_pick_selection.is_empty());
         assert!(st.canonical_replace_for.is_none());
-        assert!(st.canonical_version_for.is_none());
         // The management dialog's unsaved drafts die with the
         // rebuild like every other piece of interaction state.
         assert!(st.canonical_index_manage.is_none());
@@ -918,7 +948,6 @@ mod canonical_branch_tests {
             canonical_lineage_open: true,
             canonical_pick_open: true,
             canonical_replace_for: Some("e1".to_string()),
-            canonical_version_for: Some("e2".to_string()),
             canonical_branch_create: Some(branch_dialog()),
             ..Default::default()
         };
@@ -933,7 +962,6 @@ mod canonical_branch_tests {
         assert!(!st.canonical_lineage_open);
         assert!(!st.canonical_pick_open);
         assert!(st.canonical_replace_for.is_none());
-        assert!(st.canonical_version_for.is_none());
         assert!(st.canonical_branch_create.is_none());
         // The open index is identity state and stays.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));

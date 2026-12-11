@@ -128,6 +128,14 @@ impl App {
         if let Some(session) = &mut self.build_index {
             session.drill_module = None;
         }
+        if let Some(session) = &mut self.insert_pick {
+            session.drill_module = None;
+        }
+        // A change-version session standing on a popped
+        // frame ends with it, unconfirmed and unwritten —
+        // the same close the bar's cancel performs, minus
+        // the return navigation this teardown's caller owns.
+        self.change_version = None;
         self.content.stack.pop_to(0);
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.selected = None;
