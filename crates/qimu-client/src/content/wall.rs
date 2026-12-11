@@ -646,17 +646,23 @@ impl App {
             .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
             .unwrap_or_default();
 
-        // The 重选页面 sort face (user ruling 2026-12-11):
-        // while its draft order stands, this wall renders
-        // the thumbnail sort face instead of the picking
-        // wall — the session underneath is untouched until
-        // the sort face's own 确认 writes the draft back.
+        // The 页面排序 sort face (user ruling 2026-12-11):
+        // while a session's draft order stands — build,
+        // reselect, insert or replace alike — this wall
+        // renders the thumbnail sort face instead of the
+        // picking wall; the session underneath is
+        // untouched until the sort face's own 确认 writes
+        // the draft back.
         if self
             .build_index
             .as_ref()
             .is_some_and(|sess| sess.sort_draft.is_some())
+            || self
+                .insert_pick
+                .as_ref()
+                .is_some_and(|sess| sess.sort_draft.is_some())
         {
-            self.reselect_sort_body(ui, &modules);
+            self.pick_sort_body(ui, &modules);
             return;
         }
 
@@ -1154,77 +1160,26 @@ impl App {
     }
 
     /// The build-an-index session's top bar (line XN-2,
-    /// XN plan §3.3): the session's head on its picking
-    /// face. Left to right: the name field (the name lives
-    /// here, per ruling point Q1 — validated by the
-    /// skeleton's finish, never by a dialog in front of the
-    /// wall), the landing folder switch (the create
-    /// dialog's own list caliber: index-scope folders by
-    /// chain label, "" as 未分类（根目录）), and the
-    /// session's two exits — 完成 onto the skeleton's
-    /// whole-order create write path, 取消 discarding the
-    /// picks. Both are session exits, not page navigation:
-    /// the page-level back stays the bottom bar's alone
-    /// (back convergence, user ruling 2026-12-06 17:50).
-    ///
-    /// Below the head row, the picks ride as chips IN PICK
-    /// ORDER: module name, its strategy （保持最新 / 固定
-    /// vX), its place number, and the reorder / remove
-    /// seats. Reorder and remove edit the session's picks
-    /// Vec and nothing else — the finish writes the picks
-    /// as the new index's first commit in exactly this
-    /// order (the skeleton's write path reads the Vec as
-    /// it stands), so the bar IS the pre-commit order, not
-    /// a picture of it. A fixed pick's version number
-    /// resolves off the module detail read — the pick
-    /// panel's own source (index/canonical.rs).
-    /// The insert-pick session's top bar (user ruling
-    /// 2026-12-11): the picks in their order with their
-    /// strategies, and the session's two exits — 确认插入
-    /// lands them at the captured seam and returns to
-    /// #20.1.1, 取消 returns with nothing inserted and
-    /// the seam still located. Modules already in the
-    /// index stand greyed on the wall below; this bar
-    /// only ever names the new picks.
+    /// XN plan §3.3) is build_index_bar below; this is
+    /// the insert-pick session's top bar (user ruling
+    /// 2026-12-11): one row — the mode's title and
+    /// gesture hint, then 页面排序 / the confirm under
+    /// its own name （确认插入 at the seam, 确定 on the
+    /// 模块更换 replacement) / 取消. The confirm lands
+    /// the picks and returns to #20.1.1; 取消 returns
+    /// with nothing written (the seam still located in
+    /// insert mode). Modules already in the index stand
+    /// greyed on the wall below. No chips row (user
+    /// ruling 2026-12-11): pick order lives on the
+    /// 页面排序 thumbnail face.
     fn insert_pick_bar(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
+        let _ = modules;
         let Some(session) = self.insert_pick.clone() else {
             return;
         };
-        let mut chips: Vec<(String, String)> = Vec::new();
-        for pick in &session.picks {
-            let name = modules
-                .iter()
-                .find(|m| s(m, "id") == pick.module_id)
-                .map(|m| s(m, "name"))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| pick.module_id.clone());
-            let strategy = match &pick.version_id {
-                None => tr("保持最新").to_string(),
-                Some(version_id) => {
-                    let detail = self
-                        .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
-                        .ok();
-                    let number = detail
-                        .as_ref()
-                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
-                        .unwrap_or_default()
-                        .iter()
-                        .find(|v| s(v, "id") == *version_id)
-                        .map(|v| s(v, "number"))
-                        .filter(|n| !n.is_empty());
-                    match number {
-                        Some(n) => craft_i18n::fmt(tr("固定 v{n}"), &[("n", &n)]).to_string(),
-                        None => tr("固定版").to_string(),
-                    }
-                }
-            };
-            chips.push((name, strategy));
-        }
-        let mut swap: Option<(usize, usize)> = None;
-        let mut remove: Option<String> = None;
         let mut confirm = false;
         let mut cancel = false;
-        let last = chips.len().saturating_sub(1);
+        let mut open_sort = false;
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 20,
@@ -1237,10 +1192,9 @@ impl App {
                     // The bar's head speaks the session's
                     // mode (user ruling 2026-12-11): the
                     // seam insert and the entry card's
-                    // 模块更换 replacement share this face
-                    // and its 确定 / 取消 seats; only the
-                    // title, the gesture hint and the
-                    // confirm's name differ.
+                    // 模块更换 replacement share this face;
+                    // only the title, the gesture hint and
+                    // the confirm's name differ.
                     let replacing = session.replace.is_some();
                     ui.label(
                         egui::RichText::new(tr(if replacing {
@@ -1260,6 +1214,20 @@ impl App {
                         .color(palette_color(TEXT_WEAK)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // One row of three seats (user
+                        // ruling 2026-12-11, the reselect
+                        // head's form): 页面排序, then the
+                        // confirm under its own name, then
+                        // 取消, reading left to right —
+                        // added in reverse under this
+                        // right-to-left layout. No chips
+                        // row below: order lives on the
+                        // 页面排序 thumbnail face, and each
+                        // card's foot line names its own
+                        // place and strategy.
+                        if btn_weak(ui, tr("取消")).clicked() {
+                            cancel = true;
+                        }
                         if btn_primary(
                             ui,
                             tr(if replacing { "确定" } else { "确认插入" }),
@@ -1268,82 +1236,16 @@ impl App {
                         {
                             confirm = true;
                         }
-                        if btn_weak(ui, tr("取消")).clicked() {
-                            cancel = true;
+                        if btn_default(ui, tr("页面排序")).clicked() {
+                            open_sort = true;
                         }
                     });
                 });
-                ui.add_space(6.0);
-                if chips.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr("尚未选择模块"))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        for (pos, (name, strategy)) in chips.iter().enumerate() {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}. {} \u{b7} {}",
-                                            pos + 1,
-                                            name,
-                                            strategy
-                                        ))
-                                        .size(12.0),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            pos > 0,
-                                            egui::Button::new(
-                                                egui::RichText::new("\u{2039}").size(11.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("前移"))
-                                        .clicked()
-                                    {
-                                        swap = Some((pos, pos - 1));
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            pos < last,
-                                            egui::Button::new(
-                                                egui::RichText::new("\u{203a}").size(11.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("后移"))
-                                        .clicked()
-                                    {
-                                        swap = Some((pos, pos + 1));
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("\u{d7}").size(11.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("移除"))
-                                        .clicked()
-                                    {
-                                        remove =
-                                            Some(session.picks[pos].module_id.clone());
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
             });
-        if let Some(session) = &mut self.insert_pick {
-            if let Some(module_id) = remove {
-                session.picks.retain(|p| p.module_id != module_id);
-            }
-            if let Some((a, b)) = swap {
-                if a < session.picks.len() && b < session.picks.len() {
-                    session.picks.swap(a, b);
-                }
+        if open_sort {
+            if let Some(session) = &mut self.insert_pick {
+                session.sort_draft = Some(session.picks.clone());
+                session.sort_drag = None;
             }
         }
         if confirm {
@@ -1354,43 +1256,10 @@ impl App {
     }
 
     fn build_index_bar(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
+        let _ = modules;
         let Some(session) = self.build_index.clone() else {
             return;
         };
-        // Display data, resolved from the standing reads:
-        // module names off this wall's own list read (its
-        // rows are in hand), a fixed pick's number off the
-        // module detail read.
-        let mut chips: Vec<(String, String)> = Vec::new();
-        for pick in &session.picks {
-            let name = modules
-                .iter()
-                .find(|m| s(m, "id") == pick.module_id)
-                .map(|m| s(m, "name"))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| pick.module_id.clone());
-            let strategy = match &pick.version_id {
-                None => tr("保持最新").to_string(),
-                Some(version_id) => {
-                    let detail = self
-                        .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
-                        .ok();
-                    let number = detail
-                        .as_ref()
-                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
-                        .unwrap_or_default()
-                        .iter()
-                        .find(|v| s(v, "id") == *version_id)
-                        .map(|v| s(v, "number"))
-                        .filter(|n| !n.is_empty());
-                    match number {
-                        Some(n) => craft_i18n::fmt(tr("固定 v{n}"), &[("n", &n)]).to_string(),
-                        None => tr("固定版").to_string(),
-                    }
-                }
-            };
-            chips.push((name, strategy));
-        }
         let priority = self.lang_priority_codes();
         let folder_options: Vec<(String, String)> =
             std::iter::once((String::new(), tr("未分类（根目录）").to_string()))
@@ -1422,12 +1291,9 @@ impl App {
         // as the bar last showed them.
         let mut name_edit = session.name.clone();
         let mut folder_edit = session.folder.clone();
-        let mut swap: Option<(usize, usize)> = None;
-        let mut remove: Option<usize> = None;
         let mut finish = false;
         let mut cancel = false;
         let mut open_sort = false;
-        let last = chips.len().saturating_sub(1);
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 20,
@@ -1476,99 +1342,40 @@ impl App {
                         });
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // The 重选页面 head is one row of
+                        // The session head is one row of
                         // three seats (user ruling
-                        // 2026-12-11): 页面排序, then 确认,
-                        // then 取消, reading left to right —
-                        // added in reverse under this
-                        // right-to-left layout. The plain
-                        // build keeps its 完成 / 取消 pair.
+                        // 2026-12-11): 页面排序, then the
+                        // confirm under its own name （确认
+                        // on the reselect, 完成 on the plain
+                        // build), then 取消, reading left
+                        // to right — added in reverse under
+                        // this right-to-left layout.
                         if btn_weak(ui, tr("取消")).clicked() {
                             cancel = true;
                         }
-                        if session.reselect.is_some() {
-                            if btn_primary(ui, tr("确认")).clicked() {
-                                finish = true;
-                            }
-                            if btn_default(ui, tr("页面排序")).clicked() {
-                                open_sort = true;
-                            }
-                        } else if btn_primary(ui, tr("完成")).clicked() {
+                        if btn_primary(
+                            ui,
+                            tr(if session.reselect.is_some() {
+                                "确认"
+                            } else {
+                                "完成"
+                            }),
+                        )
+                        .clicked()
+                        {
                             finish = true;
+                        }
+                        if btn_default(ui, tr("页面排序")).clicked() {
+                            open_sort = true;
                         }
                     });
                 });
-                if session.reselect.is_some() {
-                    // No chips row on the reselect head
-                    // (user ruling 2026-12-11): the long
-                    // numbered pick string is retired —
-                    // order lives on the 页面排序 thumbnail
-                    // face, and each card's foot line names
-                    // its own place and strategy.
-                } else if chips.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            tr("单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。"),
-                        )
-                        .size(12.0)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
-                } else {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (pos, (name, strategy)) in chips.iter().enumerate() {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}. {} · {}",
-                                            pos + 1,
-                                            name,
-                                            strategy
-                                        ))
-                                        .size(12.0),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            pos > 0,
-                                            egui::Button::new(
-                                                egui::RichText::new("‹").size(11.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("前移"))
-                                        .clicked()
-                                    {
-                                        swap = Some((pos, pos - 1));
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            pos < last,
-                                            egui::Button::new(
-                                                egui::RichText::new("›").size(11.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("后移"))
-                                        .clicked()
-                                    {
-                                        swap = Some((pos, pos + 1));
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×").size(11.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("移除"))
-                                        .clicked()
-                                    {
-                                        remove = Some(pos);
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
+                // No chips row under the head (user
+                // ruling 2026-12-11): the long numbered
+                // pick string is retired on every session
+                // head — order lives on the 页面排序
+                // thumbnail face, and each card's foot
+                // line names its own place and strategy.
             });
         if let Some(session) = &mut self.build_index {
             if open_sort {
@@ -1581,16 +1388,6 @@ impl App {
             if folder_edit != session.folder {
                 session.folder = folder_edit;
             }
-            if let Some(pos) = remove {
-                if pos < session.picks.len() {
-                    session.picks.remove(pos);
-                }
-            }
-            if let Some((a, b)) = swap {
-                if a < session.picks.len() && b < session.picks.len() {
-                    session.picks.swap(a, b);
-                }
-            }
         }
         if finish {
             self.build_index_finish();
@@ -1600,31 +1397,86 @@ impl App {
     }
 
 
-    /// The 重选页面 sort face (user ruling 2026-12-11):
-    /// 页面排序 on the reselect head opens this face over
-    /// the #30 session — the sequence thumbnails view's
-    /// tile wall form (280 tiles through the standard
-    /// page thumbnail, showroom_columns' grid) carrying
-    /// one tile per pick in draft order, dragged with the
-    /// thumbnails wall's own seam discipline
-    /// (deck_drag_target). The top row is the #30 session
-    /// head's form: 页面排序 named at the left, 确认 then
-    /// 取消 at the right. 确认 writes the draft back as
-    /// the session's pick order and returns to the #30
-    /// picking wall; 取消 (or Esc) discards the draft —
-    /// the picks stand exactly as they were. Nothing here
-    /// writes outside the session.
-    fn reselect_sort_body(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
-        let Some(session) = self.build_index.clone() else {
-            return;
-        };
-        let Some(draft) = session.sort_draft.clone() else {
+    /// The pick sessions' sort fields — picks, draft
+    /// order, drag seat — off whichever session carries
+    /// a sort draft (build/reselect or insert/replace;
+    /// the sessions are mutually exclusive, so at most
+    /// one answers). The sort face writes only through
+    /// these.
+    fn pick_sort_fields(
+        &mut self,
+    ) -> Option<(
+        &mut Vec<crate::index::CanonicalPick>,
+        &mut Option<Vec<crate::index::CanonicalPick>>,
+        &mut Option<usize>,
+    )> {
+        if let Some(sess) = &mut self.build_index {
+            if sess.sort_draft.is_some() {
+                return Some((&mut sess.picks, &mut sess.sort_draft, &mut sess.sort_drag));
+            }
+        }
+        if let Some(sess) = &mut self.insert_pick {
+            if sess.sort_draft.is_some() {
+                return Some((&mut sess.picks, &mut sess.sort_draft, &mut sess.sort_drag));
+            }
+        }
+        None
+    }
+
+    /// The 页面排序 sort face (user ruling 2026-12-11,
+    /// opened first on the reselect head and carried to
+    /// the build / insert / replace heads the same
+    /// day): 页面排序 on a session head opens this face
+    /// over the #30 session — the sequence thumbnails
+    /// view's tile wall form (280 tiles through the
+    /// standard page thumbnail, showroom_columns' grid)
+    /// carrying one tile per pick in draft order,
+    /// dragged with the thumbnails wall's own seam
+    /// discipline (deck_drag_target). The top row is
+    /// the #30 session head's form: 页面排序 named at
+    /// the left, 确认 then 取消 at the right. 确认
+    /// writes the draft back as the session's pick
+    /// order and returns to the #30 picking wall; 取消
+    /// (or Esc) discards the draft — the picks stand
+    /// exactly as they were. Nothing here writes
+    /// outside the session.
+    fn pick_sort_body(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
+        // Whichever session carries the draft stands
+        // under this face; the subtitle names it where
+        // it has a name to show (the reselect's index,
+        // the plain build's name draft).
+        let (draft, sort_drag, subtitle) = if let Some(session) = self
+            .build_index
+            .as_ref()
+            .filter(|sess| sess.sort_draft.is_some())
+        {
+            let subtitle = match &session.reselect {
+                Some(seed) => Some(seed.index_name.clone()),
+                None if !session.name.trim().is_empty() => Some(session.name.clone()),
+                None => None,
+            };
+            (
+                session.sort_draft.clone().unwrap_or_default(),
+                session.sort_drag,
+                subtitle,
+            )
+        } else if let Some(session) = self
+            .insert_pick
+            .as_ref()
+            .filter(|sess| sess.sort_draft.is_some())
+        {
+            (
+                session.sort_draft.clone().unwrap_or_default(),
+                session.sort_drag,
+                None,
+            )
+        } else {
             return;
         };
         // Tile data in draft order: name and cover version
         // off the wall's own list read (a fixed pick covers
         // with its pinned version), strategy wording the
-        // retired chips row's own.
+        // retired chips row's own wording.
         let mut tiles: Vec<(String, String, String)> = Vec::new();
         for pick in &draft {
             let module = modules.iter().find(|m| s(m, "id") == pick.module_id);
@@ -1682,9 +1534,9 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(tr("页面排序")).strong());
-                    if let Some(seed) = &session.reselect {
+                    if let Some(subtitle) = &subtitle {
                         ui.label(
-                            egui::RichText::new(seed.index_name.clone())
+                            egui::RichText::new(subtitle.clone())
                                 .size(12.0)
                                 .color(palette_color(TEXT_WEAK)),
                         );
@@ -1709,7 +1561,7 @@ impl App {
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("reselect-sort-thumbs")
+                    .id_salt("pick-sort-thumbs")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if tiles.is_empty() {
@@ -1739,7 +1591,7 @@ impl App {
                                             ui,
                                             &page,
                                             cell_w,
-                                            session.sort_drag == Some(idx),
+                                            sort_drag == Some(idx),
                                             false,
                                         );
                                         rects.push((idx, response.rect));
@@ -1773,18 +1625,18 @@ impl App {
         }
         if let Some(pos) = pointer {
             if primary_down
-                && session.sort_drag.is_none()
+                && sort_drag.is_none()
                 && ui.input(|i| i.pointer.primary_pressed())
             {
                 if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                     if let Some((idx, _)) = rects.iter().find(|(_, r)| r.contains(origin)) {
-                        if let Some(sess) = &mut self.build_index {
-                            sess.sort_drag = Some(*idx);
+                        if let Some((_, _, drag)) = self.pick_sort_fields() {
+                            *drag = Some(*idx);
                         }
                     }
                 }
             }
-            if let Some(from) = session.sort_drag {
+            if let Some(from) = sort_drag {
                 let target = deck_drag_target(&rects, pos);
                 let painter = ui.painter();
                 if let Some((_, r)) = rects.get(target) {
@@ -1830,9 +1682,9 @@ impl App {
                     );
                 }
                 if ui.input(|i| i.pointer.primary_released()) {
-                    if let Some(sess) = &mut self.build_index {
-                        sess.sort_drag = None;
-                        if let Some(draft) = &mut sess.sort_draft {
+                    if let Some((_, draft_slot, drag)) = self.pick_sort_fields() {
+                        *drag = None;
+                        if let Some(draft) = draft_slot {
                             if from < draft.len() {
                                 let pick = draft.remove(from);
                                 let mut at = target;
@@ -1847,21 +1699,21 @@ impl App {
                 }
             }
         } else if !primary_down {
-            if let Some(sess) = &mut self.build_index {
-                sess.sort_drag = None;
+            if let Some((_, _, drag)) = self.pick_sort_fields() {
+                *drag = None;
             }
         }
         if confirm {
-            if let Some(sess) = &mut self.build_index {
-                if let Some(draft) = sess.sort_draft.take() {
-                    sess.picks = draft;
+            if let Some((picks, draft_slot, drag)) = self.pick_sort_fields() {
+                if let Some(draft) = draft_slot.take() {
+                    *picks = draft;
                 }
-                sess.sort_drag = None;
+                *drag = None;
             }
         } else if cancel {
-            if let Some(sess) = &mut self.build_index {
-                sess.sort_draft = None;
-                sess.sort_drag = None;
+            if let Some((_, draft_slot, drag)) = self.pick_sort_fields() {
+                *draft_slot = None;
+                *drag = None;
             }
         }
     }

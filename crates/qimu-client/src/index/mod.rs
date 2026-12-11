@@ -170,8 +170,10 @@ pub(super) struct BuildIndexSession {
     /// stands over the #30 session — the tiles drag this
     /// draft, its 确认 writes it back as the session's
     /// picks, its 取消 discards it and the picks stand
-    /// exactly as they were. Only the reselect head opens
-    /// it; a plain build never carries one.
+    /// exactly as they were. Both build heads open it —
+    /// the plain build and the reselect alike (user
+    /// ruling 2026-12-11: the three remaining session
+    /// heads take the reselect head's form).
     pub(super) sort_draft: Option<Vec<CanonicalPick>>,
     /// The tile being dragged on the sort face, by draft
     /// index, while the pointer holds it.
@@ -312,6 +314,18 @@ pub(super) struct InsertPickSession {
     /// leaving #31 without confirming clears it without
     /// touching the module's pick.
     pub(super) drill_module: Option<String>,
+    /// The 页面排序 sort face's draft order (user ruling
+    /// 2026-12-11, the reselect head's form carried to
+    /// this session's two modes — seam insert and 模块更换
+    /// alike): Some while the thumbnail sort face stands
+    /// over the #30 session — the tiles drag this draft,
+    /// its 确认 writes it back as the session's picks,
+    /// its 取消 discards it and the picks stand exactly
+    /// as they were.
+    pub(super) sort_draft: Option<Vec<CanonicalPick>>,
+    /// The tile being dragged on the sort face, by draft
+    /// index, while the pointer holds it.
+    pub(super) sort_drag: Option<usize>,
 }
 
 impl InsertPickSession {
@@ -538,6 +552,8 @@ mod build_index_session_tests {
             taken_modules: vec!["m1".to_string()],
             picks: Vec::new(),
             drill_module: None,
+            sort_draft: None,
+            sort_drag: None,
         };
         s.toggle_module("m1");
         assert!(s.picks.is_empty(), "taken modules are unselectable");
@@ -563,6 +579,8 @@ mod build_index_session_tests {
             taken_modules: vec!["m0".to_string(), "m3".to_string()],
             picks: Vec::new(),
             drill_module: None,
+            sort_draft: None,
+            sort_drag: None,
         };
         let order: Vec<String> = ["m0", "m1", "m2", "m3", "m4", "m5"]
             .iter()

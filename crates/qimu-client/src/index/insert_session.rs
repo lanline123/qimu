@@ -74,6 +74,8 @@ impl App {
             taken_modules,
             picks: Vec::new(),
             drill_module: None,
+            sort_draft: None,
+            sort_drag: None,
         });
         self.navigate_to(Page::Content);
     }
@@ -156,6 +158,8 @@ impl App {
             taken_modules,
             picks: Vec::new(),
             drill_module: None,
+            sort_draft: None,
+            sort_drag: None,
         });
         self.navigate_to(Page::Content);
     }
