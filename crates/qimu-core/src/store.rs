@@ -1370,20 +1370,37 @@ pub struct FolderPosition {
 /// them in place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderTrashContent {
+    /// "unit" | "index" | "showroom" (trash_items overlay
+    /// kinds) | "module" (canonical module binned into
+    /// module_trash) | "module_index" (canonical index
+    /// physically deleted — no bin, so a folder-delete undo
+    /// naming one refuses whole; retire batch 5).
     pub kind: String,
     pub object_id: String,
     pub title: String,
+    /// For overlay kinds: a trash_items row predated the
+    /// delete. For "module": the module already sat in
+    /// module_trash before the delete (the delete leaves it
+    /// there; the undo re-files it without restoring it).
     pub had_trash_row: bool,
+    /// The subtree folder the object was homed in (the
+    /// restore re-files canonical modules there; overlay
+    /// objects keep their folder_id through the delete and
+    /// need no re-filing).
+    #[serde(default)]
+    pub home_folder_id: String,
 }
 
 /// The pre-image of a `delete_folder` call (undo support):
 /// everything the delete rewrites, captured before it runs.
 /// Lift mode records the folder row plus the direct children /
-/// units / indexes whose home the delete rewrites to the
-/// folder's parent. Trash mode records the whole subtree's
-/// folder rows plus the contents the delete trashes (the
-/// contents themselves keep their rows — only the folder rows
-/// and the new trash overlay rows change).
+/// units / indexes / canonical modules / canonical indexes
+/// whose home the delete rewrites to the folder's parent.
+/// Trash mode records the whole subtree's folder rows plus
+/// the contents the delete takes: overlay objects keep their
+/// rows, canonical modules sit in module_trash, and canonical
+/// indexes are physically gone (their presence in `contents`
+/// makes the undo refuse — there is no index bin).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderDeleteSnapshot {
     pub trash_mode: bool,
@@ -1408,6 +1425,18 @@ pub struct FolderDeleteSnapshot {
     /// files them back. Always empty in Lift mode.
     #[serde(default)]
     pub unfiled_products: Vec<(String, String)>,
+    /// Canonical modules homed in the deleted folder itself,
+    /// which Lift mode re-homes to the folder's parent (or
+    /// unfiles, empty folder_id, at the root) alongside the
+    /// legacy contents (retire batch 5). Always empty in
+    /// Trash mode.
+    #[serde(default)]
+    pub lifted_modules: Vec<String>,
+    /// Canonical module indexes homed in the deleted folder
+    /// itself, lifted the same way. Always empty in Trash
+    /// mode.
+    #[serde(default)]
+    pub lifted_module_indexes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

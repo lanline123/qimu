@@ -1316,21 +1316,36 @@ impl Store {
     /// both):
     ///
     /// - Lift: only this folder's row goes away. Its child
-    ///   folders, content units and indexes are re-homed to the
-    ///   folder's parent; for a root folder that means parent_id /
-    ///   folder_id NULL — the root level, which the index page
-    ///   presents as 未分类. Showroom items follow their source
-    ///   index automatically (the plaza homes an item by its
-    ///   index's folder), so nothing else needs to move.
+    ///   folders, content units, indexes, canonical modules
+    ///   and canonical module indexes are re-homed to the
+    ///   folder's parent; for a root folder that means
+    ///   parent_id / folder_id NULL (legacy tables) or empty
+    ///   folder_id (canonical tables, whose unfiled word is
+    ///   the empty string) — the root level, presented as
+    ///   未分类. Showroom items follow their index
+    ///   automatically (the plaza homes an item by its index's
+    ///   folder), so nothing else needs to move.
     /// - Trash: the folder's whole subtree goes. Every content
     ///   unit and index homed in the subtree, and every showroom
     ///   item whose source index is homed there, gets a
     ///   trash_items row (kind / origin follow the single-item
-    ///   trash paths: origin is the home folder's name), then the
-    ///   folder rows themselves are deleted. Trashed objects keep
+    ///   trash paths: origin is the home folder's name).
+    ///   Canonical contents (retire batch 5): modules homed in
+    ///   the subtree move into the module bin (`delete_module`
+    ///   semantics — versions binned under one batch, fixed
+    ///   entries converted; a module already binned stays as
+    ///   it was), canonical indexes are physically deleted
+    ///   (indexes have no bin — the single-index delete's own
+    ///   caliber), and showroom items anchored on those
+    ///   indexes get trash_items showroom rows like their
+    ///   legacy-anchored twins. Then the folder rows
+    ///   themselves are deleted. Trashed overlay objects keep
     ///   their (now dangling) folder_id, exactly like the trash
     ///   overlay treats every other field — restoring one brings
-    ///   it back folder-less, visible under 全部 / 未分类.
+    ///   it back folder-less, visible under 全部 / 未分类. A
+    ///   binned module likewise keeps its folder_id; the
+    ///   folder-delete undo re-files it into the restored
+    ///   subtree.
     ///
     /// `deleted_by` lands on the trash rows in Trash mode (the
     /// server passes the caller's user id, the local store its
@@ -1371,6 +1386,22 @@ impl Store {
                 tx.execute(
                     "UPDATE products SET folder_id=?2 WHERE folder_id=?1",
                     params![id, parent],
+                )
+                .map_err(db_err)?;
+                // Canonical contents lift too (retire batch
+                // 5): modules and module indexes re-home to
+                // the parent folder, or unfile (empty
+                // folder_id — the canonical unfiled word)
+                // when the deleted folder was a root.
+                let canon_parent = parent.clone().unwrap_or_default();
+                tx.execute(
+                    "UPDATE modules SET folder_id=?2 WHERE folder_id=?1",
+                    params![id, canon_parent],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "UPDATE module_indexes SET folder_id=?2 WHERE folder_id=?1",
+                    params![id, canon_parent],
                 )
                 .map_err(db_err)?;
                 tx.execute("DELETE FROM folders WHERE id=?1", params![id])
@@ -1437,6 +1468,67 @@ impl Store {
                         index_ids.push(xid);
                     }
                 }
+                // Canonical contents (retire batch 5):
+                // modules and module indexes homed in the
+                // subtree, gathered with their home folders.
+                // Modules already in the bin are named too —
+                // the transaction leaves them binned as they
+                // were, and the snapshot records that state
+                // for the undo.
+                let mut canon_modules: Vec<String> = Vec::new();
+                let mut canon_index_ids: Vec<String> = Vec::new();
+                for fid in &subtree {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id FROM modules WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let modules = stmt
+                        .query_map(params![fid], |r| r.get::<_, String>(0))
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    canon_modules.extend(modules);
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id FROM module_indexes WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let indexes = stmt
+                        .query_map(params![fid], |r| r.get::<_, String>(0))
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    canon_index_ids.extend(indexes);
+                }
+                // Showroom items anchored on the canonical
+                // indexes go too, as trash_items showroom rows
+                // (origin: the index's home folder, the legacy
+                // arm's caliber).
+                for xid in &canon_index_ids {
+                    let origin = self
+                        .get_module_index(xid)
+                        .ok()
+                        .flatten()
+                        .map(|x| folder_name(&x.folder_id))
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "演示厅".to_string());
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, title FROM showroom WHERE canon_index_id=?1")
+                        .map_err(db_err)?;
+                    let items = stmt
+                        .query_map(params![xid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (sid, title) in items {
+                        contents.push(("showroom", sid, title, origin.clone()));
+                    }
+                }
                 // Showroom items are homed by their source index:
                 // the items of every trashed index go too (their
                 // origin is the index's home folder).
@@ -1464,6 +1556,31 @@ impl Store {
                     }
                 }
                 let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+                // Canonical modules into the bin, canonical
+                // indexes physically deleted — same
+                // transaction as the folder rows, so the
+                // subtree delete is atomic. A module already
+                // binned keeps its own batch (its versions
+                // were binned individually or by an earlier
+                // module delete; this delete does not adopt
+                // them).
+                for mid in &canon_modules {
+                    let binned: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM module_trash WHERE module_id=?1",
+                            params![mid],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_err)?;
+                    if binned == 0 {
+                        crate::module_model::delete_module_in_tx(&tx, mid)
+                            .map_err(db_err)?;
+                    }
+                }
+                for xid in &canon_index_ids {
+                    crate::module_model::delete_index_rows_in_tx(&tx, xid)
+                        .map_err(db_err)?;
+                }
                 let now = now_ms();
                 for (kind, oid, title, origin) in &contents {
                     // INSERT OR IGNORE mirrors trash_add's
@@ -1537,6 +1654,8 @@ impl Store {
             "version" => "versions",
             "index" => "indexes_tbl",
             "showroom" => "showroom",
+            "module" => "modules",
+            "module_index" => "module_indexes",
             other => return Err(format!("unknown trash kind: {other}")),
         };
         conn.query_row(
@@ -1617,7 +1736,9 @@ impl Store {
     }
 
     /// Whether a folder still holds anything (child folders,
-    /// units or indexes homed in it) — the create-undo guard:
+    /// units, indexes, canonical modules or canonical module
+    /// indexes homed in it — retire batch 5) — the
+    /// create-undo guard:
     /// un-creating a folder that has since gained content would
     /// have to move that content somewhere, which is a different
     /// operation than the undo of its creation.
@@ -1625,7 +1746,7 @@ impl Store {
         let n: i64 = self
             .conn
             .query_row(
-                "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id=?1) + (SELECT COUNT(*) FROM units WHERE folder_id=?1) + (SELECT COUNT(*) FROM indexes_tbl WHERE folder_id=?1)",
+                "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id=?1) + (SELECT COUNT(*) FROM units WHERE folder_id=?1) + (SELECT COUNT(*) FROM indexes_tbl WHERE folder_id=?1) + (SELECT COUNT(*) FROM modules WHERE folder_id=?1) + (SELECT COUNT(*) FROM module_indexes WHERE folder_id=?1)",
                 params![id],
                 |r| r.get(0),
             )
@@ -1740,6 +1861,28 @@ impl Store {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(db_err)?;
                 drop(stmt);
+                // Canonical contents homed in the folder
+                // lift with the rest (retire batch 5).
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM modules WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_modules = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(stmt);
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM module_indexes WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_module_indexes = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(stmt);
                 Ok(FolderDeleteSnapshot {
                     trash_mode: false,
                     root,
@@ -1750,6 +1893,8 @@ impl Store {
                     contents: Vec::new(),
                     lifted_products,
                     unfiled_products: Vec::new(),
+                    lifted_modules,
+                    lifted_module_indexes,
                 })
             }
             FolderDeleteMode::Trash => {
@@ -1798,6 +1943,7 @@ impl Store {
                             object_id: uid,
                             title: name,
                             had_trash_row: had,
+                            home_folder_id: fid.clone(),
                         });
                     }
                     let mut stmt = self
@@ -1819,6 +1965,7 @@ impl Store {
                             object_id: xid.clone(),
                             title: name,
                             had_trash_row: had,
+                            home_folder_id: fid.clone(),
                         });
                         index_ids.push(xid);
                     }
@@ -1845,6 +1992,92 @@ impl Store {
                             object_id: sid,
                             title,
                             had_trash_row: had,
+                            home_folder_id: String::new(),
+                        });
+                    }
+                }
+                // Canonical contents (retire batch 5),
+                // gathered as delete_folder gathers them:
+                // modules (had_trash_row = already binned
+                // before the delete), module indexes
+                // (physically deleted — recorded so the undo
+                // can refuse by name), and the showroom items
+                // anchored on those indexes.
+                let mut canon_index_ids: Vec<String> = Vec::new();
+                for fid in &subtree_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM modules WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let modules = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (mid, name) in modules {
+                        let binned: i64 = self
+                            .conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM module_trash WHERE module_id=?1",
+                                params![mid],
+                                |r| r.get(0),
+                            )
+                            .map_err(db_err)?;
+                        contents.push(FolderTrashContent {
+                            kind: "module".into(),
+                            object_id: mid,
+                            title: name,
+                            had_trash_row: binned > 0,
+                            home_folder_id: fid.clone(),
+                        });
+                    }
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM module_indexes WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let indexes = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (xid, name) in indexes {
+                        contents.push(FolderTrashContent {
+                            kind: "module_index".into(),
+                            object_id: xid.clone(),
+                            title: name,
+                            had_trash_row: false,
+                            home_folder_id: fid.clone(),
+                        });
+                        canon_index_ids.push(xid);
+                    }
+                }
+                for xid in &canon_index_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, title FROM showroom WHERE canon_index_id=?1")
+                        .map_err(db_err)?;
+                    let items = stmt
+                        .query_map(params![xid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (sid, title) in items {
+                        let had = self.trash_find("showroom", &sid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "showroom".into(),
+                            object_id: sid,
+                            title,
+                            had_trash_row: had,
+                            home_folder_id: String::new(),
                         });
                     }
                 }
@@ -1877,6 +2110,8 @@ impl Store {
                     contents,
                     lifted_products: Vec::new(),
                     unfiled_products,
+                    lifted_modules: Vec::new(),
+                    lifted_module_indexes: Vec::new(),
                 })
             }
         }
@@ -1885,11 +2120,18 @@ impl Store {
     /// Undo a folder delete from its pre-image snapshot: the
     /// folder rows come back verbatim, then the delete's own
     /// writes reverse — Lift mode takes its lifted children /
-    /// units / indexes / products back from the parent they
-    /// were lifted to (guarded on each still sitting there),
-    /// Trash mode drops the trash overlay rows the delete
-    /// created (rows that predated the delete stay) and files
-    /// the unfiled products back into the restored subtree.
+    /// units / indexes / products / canonical modules /
+    /// canonical indexes back from the parent they were
+    /// lifted to (guarded on each still sitting there), Trash
+    /// mode drops the trash overlay rows the delete created
+    /// (rows that predated the delete stay), restores the
+    /// canonical modules the delete binned (`restore_module`
+    /// semantics; modules binned before the delete stay
+    /// binned and are only re-filed), and files the unfiled
+    /// products back into the restored subtree. A snapshot
+    /// naming a canonical index refuses whole: indexes have
+    /// no bin and the delete destroyed it — that part of the
+    /// delete is not undoable (retire batch 5).
     pub fn restore_folder_delete(&self, snap: &FolderDeleteSnapshot) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
@@ -1906,6 +2148,16 @@ impl Store {
         }
         if snap.trash_mode {
             for c in &snap.contents {
+                if c.kind == "module_index" {
+                    return Err(format!(
+                        "「{}」为索引，删除文件夹时已彻底删除（索引无回收站），无法撤回删除文件夹",
+                        if c.title.is_empty() {
+                            c.object_id.clone()
+                        } else {
+                            c.title.clone()
+                        }
+                    ));
+                }
                 if !Self::object_exists_on(&tx, &c.kind, &c.object_id)? {
                     return Err(format!(
                         "「{}」已被彻底删除，无法撤回删除文件夹",
@@ -1938,6 +2190,28 @@ impl Store {
         }
         if snap.trash_mode {
             for c in &snap.contents {
+                if c.kind == "module" {
+                    // A module the delete binned comes back
+                    // through restore_module; one binned
+                    // before the delete stays binned. Either
+                    // way it is re-filed into its restored
+                    // home folder.
+                    if !c.had_trash_row {
+                        crate::module_model::restore_module_in_tx(
+                            &tx,
+                            &c.object_id,
+                        )
+                        .map_err(db_err)?;
+                    }
+                    if !c.home_folder_id.is_empty() {
+                        tx.execute(
+                            "UPDATE modules SET folder_id=?2 WHERE id=?1",
+                            params![c.object_id, c.home_folder_id],
+                        )
+                        .map_err(db_err)?;
+                    }
+                    continue;
+                }
                 if c.had_trash_row {
                     continue;
                 }
@@ -1983,6 +2257,24 @@ impl Store {
                 tx.execute(
                     "UPDATE products SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
                     params![pid, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            // Canonical lifted contents sit at the parent
+            // folder id, or unfiled (empty) at the root —
+            // the guard names that exact seat.
+            let canon_lift_to = lift_to.clone().unwrap_or_default();
+            for mid in &snap.lifted_modules {
+                tx.execute(
+                    "UPDATE modules SET folder_id=?2 WHERE id=?1 AND folder_id=?3",
+                    params![mid, snap.root.id, canon_lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            for xid in &snap.lifted_module_indexes {
+                tx.execute(
+                    "UPDATE module_indexes SET folder_id=?2 WHERE id=?1 AND folder_id=?3",
+                    params![xid, snap.root.id, canon_lift_to],
                 )
                 .map_err(db_err)?;
             }

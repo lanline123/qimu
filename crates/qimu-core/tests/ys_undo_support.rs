@@ -244,3 +244,105 @@ fn trash_batch_undo_redo_round_trip() {
     let _r = store.trash_add("unit", &u1.id, "U1", "页面", "tester").unwrap();
     assert!(store.undo_trash_restore(&rows).is_err());
 }
+
+/// Retire batch 5: canonical contents ride the folder
+/// delete. Lift re-homes a module and a module index to the
+/// parent (and the undo takes them back); Trash bins the
+/// module (undo restores and re-files it) and physically
+/// deletes the index (undo refuses whole, by name — indexes
+/// have no bin).
+#[test]
+fn folder_delete_canonical_contents_lift_trash_and_undo() {
+    let root = temp_root("canon");
+    let mut store = Store::open(&root).unwrap();
+    let parent = store.create_folder("P", None, "content", None).unwrap();
+    let mid = store
+        .create_folder("M", Some(&parent.id), "content", None)
+        .unwrap();
+    let module = store.create_module_record("模块", "").unwrap();
+    store.update_module_folder(&module.id, &mid.id).unwrap();
+    let index = store
+        .create_module_index_in_group("索引", "g1", &mid.id)
+        .unwrap();
+    assert!(store.folder_has_contents(&mid.id).unwrap());
+
+    // Lift: both canonical rows move to the parent.
+    let snap = store
+        .snapshot_folder_delete(&mid.id, FolderDeleteMode::Lift)
+        .unwrap();
+    assert_eq!(snap.lifted_modules, vec![module.id.clone()]);
+    assert_eq!(snap.lifted_module_indexes, vec![index.id.clone()]);
+    store
+        .delete_folder(&mid.id, FolderDeleteMode::Lift, "tester")
+        .unwrap();
+    assert_eq!(
+        store.get_module_record(&module.id).unwrap().unwrap().folder_id,
+        parent.id
+    );
+    assert_eq!(
+        store.get_module_index(&index.id).unwrap().unwrap().folder_id,
+        parent.id
+    );
+    // Undo takes them back into the restored folder.
+    store.restore_folder_delete(&snap).unwrap();
+    assert_eq!(
+        store.get_module_record(&module.id).unwrap().unwrap().folder_id,
+        mid.id
+    );
+    assert_eq!(
+        store.get_module_index(&index.id).unwrap().unwrap().folder_id,
+        mid.id
+    );
+
+    // Trash: the module bins, the index is physically gone,
+    // and the undo refuses whole naming the index.
+    let snap = store
+        .snapshot_folder_delete(&mid.id, FolderDeleteMode::Trash)
+        .unwrap();
+    assert!(snap
+        .contents
+        .iter()
+        .any(|c| c.kind == "module" && c.object_id == module.id && !c.had_trash_row));
+    assert!(snap
+        .contents
+        .iter()
+        .any(|c| c.kind == "module_index" && c.object_id == index.id));
+    store
+        .delete_folder(&mid.id, FolderDeleteMode::Trash, "tester")
+        .unwrap();
+    assert!(store.get_module_index(&index.id).unwrap().is_none());
+    assert!(store
+        .list_module_records()
+        .unwrap()
+        .iter()
+        .all(|m| m.id != module.id));
+    let err = store.restore_folder_delete(&snap).unwrap_err();
+    assert!(err.contains("索引"), "undo refusal names the index: {err}");
+
+    // Without an index in the subtree the trash undo
+    // restores the binned module and re-files it.
+    let root2 = temp_root("canon2");
+    let store = Store::open(&root2).unwrap();
+    let top = store.create_folder("T", None, "content", None).unwrap();
+    let module = store.create_module_record("模块二", "").unwrap();
+    store.update_module_folder(&module.id, &top.id).unwrap();
+    let snap = store
+        .snapshot_folder_delete(&top.id, FolderDeleteMode::Trash)
+        .unwrap();
+    store
+        .delete_folder(&top.id, FolderDeleteMode::Trash, "tester")
+        .unwrap();
+    assert!(store
+        .list_module_records()
+        .unwrap()
+        .iter()
+        .all(|m| m.id != module.id));
+    store.restore_folder_delete(&snap).unwrap();
+    let back = store.get_module_record(&module.id).unwrap().unwrap();
+    assert_eq!(back.folder_id, top.id);
+    assert!(store
+        .list_module_records()
+        .unwrap()
+        .iter()
+        .any(|m| m.id == module.id));
+}

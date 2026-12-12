@@ -341,10 +341,13 @@ pub(crate) struct DeleteFolderReq {
 /// contents move up to the folder's parent); mode "trash"
 /// deletes the folder subtree and moves its contents to the
 /// trash. The trash mode's permission sweep below reads the
-/// canonical contents (modules / module-indexes, retire
-/// batch 4); core's `delete_folder` mechanics still move only
-/// the legacy tables and products — canonical rows keep their
-/// folder_id and present as unfiled once the folder is gone.
+/// canonical contents (modules / module-indexes), and core's
+/// `delete_folder` mechanics now take exactly those contents
+/// (retire batch 5: modules into the module bin, indexes
+/// physically deleted, anchored showroom items trashed) —
+/// sweep and deletion name the same set. Already-binned
+/// modules are in neither: the sweep's list excludes them
+/// and the delete leaves them binned as they were.
 pub(crate) async fn delete_folder_mode(
     State(st): State<St>,
     headers: HeaderMap,

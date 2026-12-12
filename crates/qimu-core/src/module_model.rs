@@ -5575,6 +5575,17 @@ pub fn create_import_auto_index(
 /// and the public `delete_index` below.
 fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    delete_index_rows_in_tx(&tx, index_id)?;
+    tx.commit()
+}
+
+/// The cascade itself, inside the caller's transaction —
+/// `delete_folder`'s trash arm deletes canonical indexes in
+/// the same transaction as the folder rows (retire batch 5).
+pub(crate) fn delete_index_rows_in_tx(
+    tx: &Connection,
+    index_id: &str,
+) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM module_index_entries WHERE commit_id IN
          (SELECT id FROM module_index_commits WHERE index_id=?1)",
@@ -5593,7 +5604,7 @@ fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqlite::Result<
         params![index_id],
     )?;
     tx.execute("DELETE FROM module_indexes WHERE id=?1", params![index_id])?;
-    tx.commit()
+    Ok(())
 }
 
 /// Delete an index outright (line DF4, gap G4): the public
@@ -8326,8 +8337,21 @@ pub fn list_trashed_modules(conn: &Connection) -> rusqlite::Result<Vec<TrashedMo
 /// trashed one by one.
 pub fn delete_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if is_module_trashed(&tx, module_id)? {
+    delete_module_in_tx(&tx, module_id)?;
+    tx.commit()
+}
+
+/// The module-bin move itself, inside the caller's
+/// transaction — `delete_folder`'s trash arm bins canonical
+/// modules in the same transaction as the folder rows
+/// (retire batch 5). The caller decides the already-binned
+/// case: this refuses it, exactly as `delete_module` does.
+pub(crate) fn delete_module_in_tx(
+    tx: &Connection,
+    module_id: &str,
+) -> rusqlite::Result<()> {
+    get_module(tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if is_module_trashed(tx, module_id)? {
         return Err(rusqlite::Error::InvalidParameterName("module is already in the recycle bin".into()));
     }
     let mut stmt = tx.prepare(
@@ -8352,13 +8376,13 @@ pub fn delete_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result
             params![version_id, trashed_ms, batch_id],
         )?;
     }
-    convert_fixed_head_entries_to_latest_on_trash(&tx, &version_ids)?;
+    convert_fixed_head_entries_to_latest_on_trash(tx, &version_ids)?;
     // Every version of the module just went into the bin,
     // the pinned one with them: the pin clears here (line
     // YC), and a later module restore does not pull it
     // back.
-    refresh_in_use_pin_tx(&tx, module_id)?;
-    tx.commit()
+    refresh_in_use_pin_tx(tx, module_id)?;
+    Ok(())
 }
 
 /// Restore a whole module from the recycle bin. Exactly the
@@ -8370,6 +8394,19 @@ pub fn delete_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result
 /// never changed, so it returns exactly as it left.
 pub fn restore_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<ModuleRestoreOutcome> {
     let tx = conn.transaction()?;
+    let outcome = restore_module_in_tx(&tx, module_id)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// The module-bin restore itself, inside the caller's
+/// transaction — the folder-delete undo restores binned
+/// modules in the same transaction as the folder rows
+/// (retire batch 5).
+pub(crate) fn restore_module_in_tx(
+    tx: &Connection,
+    module_id: &str,
+) -> rusqlite::Result<ModuleRestoreOutcome> {
     let batch_id: Option<String> = tx.query_row(
         "SELECT batch_id FROM module_trash WHERE module_id=?1",
         params![module_id],
@@ -8390,11 +8427,10 @@ pub fn restore_module(conn: &mut Connection, module_id: &str) -> rusqlite::Resul
     drop(stmt);
     let mut versions = Vec::with_capacity(version_ids.len());
     for version_id in &version_ids {
-        versions.push(restore_version_in_tx(&tx, version_id)?);
+        versions.push(restore_version_in_tx(tx, version_id)?);
     }
     tx.execute("DELETE FROM module_trash WHERE module_id=?1", params![module_id])?;
-    tx.commit()?;
-    let module = get_module(conn, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let module = get_module(tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     Ok(ModuleRestoreOutcome { module, versions })
 }
 
