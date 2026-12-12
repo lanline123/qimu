@@ -129,19 +129,45 @@ impl App {
         // else.
         //
         // The build-an-index session (line XN-1, ruling
-        // 2026-12-07 03:32) widens the exception to the
-        // Content tree: the session lives on #30 and drills
-        // into #31, where the Content arm's landing would
-        // pop the very frame being drilled in and lose the
-        // session's context (gap G9). While it stands, both
-        // folder trees are inert; both resume the moment it
-        // is spent or cancelled.
+        // 2026-12-07 03:32) widened the exception to the
+        // Content tree wholesale. That overshot once the
+        // four sessions (build / reselect / insert /
+        // replace, user rulings 2026-12-11) came to live ON
+        // the #30 wall itself: on the wall the Content
+        // landing pops nothing — a plain click clears the
+        // anchor and registers the scroll intent the wall
+        // spends the same frame, a double-click anchors
+        // the filter — and the session's picks are never
+        // touched, so the left tree controls the picking
+        // wall exactly as it controls the plain wall (user
+        // report 2026-12-12: from 重选页面 the tree had
+        // gone dead). The exception now covers only the
+        // seats where a landing would actually tear the
+        // session's context: drilled into #31 (the landing
+        // would pop the very frame being drilled in, gap
+        // G9 — the change-version session stands there
+        // outright), the thumbnail sort face standing in
+        // the wall's place (a scroll intent registered
+        // there would fire stale on return), and the Index
+        // tree while any session stands (its landing folds
+        // the open index the session returns to).
+        let session_standing = self.build_index.is_some()
+            || self.insert_pick.is_some()
+            || self.change_version.is_some();
+        let sort_face_open = self
+            .build_index
+            .as_ref()
+            .is_some_and(|sess| sess.sort_draft.is_some())
+            || self
+                .insert_pick
+                .as_ref()
+                .is_some_and(|sess| sess.sort_draft.is_some());
         if gestured
-            && ((domain == TreeDomain::Index && self.index.canonical_pick_open)
-                || ((self.build_index.is_some()
-                    || self.insert_pick.is_some()
-                    || self.change_version.is_some())
-                    && matches!(domain, TreeDomain::Content | TreeDomain::Index)))
+            && ((domain == TreeDomain::Index
+                && (self.index.canonical_pick_open || session_standing))
+                || (domain == TreeDomain::Content
+                    && session_standing
+                    && (self.content.stack.depth() > 1 || sort_face_open)))
         {
             return;
         }
