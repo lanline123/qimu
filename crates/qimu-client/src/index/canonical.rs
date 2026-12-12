@@ -2121,7 +2121,7 @@ impl App {
                                         ui,
                                         wall_w,
                                         tr("新建索引"),
-                                        tr("导入 PPT"),
+                                        Some(tr("导入 PPT")),
                                     );
                                     wall_content_rects.push(rect);
                                     sec_bottom = sec_bottom.max(rect.bottom());

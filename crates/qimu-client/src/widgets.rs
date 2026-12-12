@@ -393,15 +393,18 @@ pub(super) fn empty_note(ui: &mut egui::Ui, text: &str) {
 /// — a standard-card-sized frame (one grid column of the
 /// shared 280 minimum, the 16:9 cover + standard body
 /// height, CARD_BG fill, 1.5 CARD_BORDER stroke, radius 6)
-/// carrying the folder's two create entries, centred as a
-/// measured pair. Returns the painted rect (callers keep
-/// their own rect bookkeeping) and which entry was
-/// clicked, in (new, import) order.
+/// carrying the folder's create entries, centred as a
+/// measured row. The import entry is optional: a face
+/// with no import seat of its own (the #40 product wall)
+/// passes None and the create entry centres alone.
+/// Returns the painted rect (callers keep their own rect
+/// bookkeeping) and which entry was clicked, in (new,
+/// import) order.
 pub(super) fn empty_placeholder_card(
     ui: &mut egui::Ui,
     wall_w: f32,
     new_label: &str,
-    import_label: &str,
+    import_label: Option<&str>,
 ) -> (egui::Rect, bool, bool) {
     let prior_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
@@ -433,22 +436,30 @@ pub(super) fn empty_placeholder_card(
                 egui::Color32::WHITE,
             );
             let new_w = new_galley.size().x + 20.0;
-            let import_galley = ui.painter().layout_no_wrap(
-                import_label.to_string(),
-                egui::FontId::proportional(12.5),
-                egui::Color32::WHITE,
-            );
-            let import_w = import_galley.size().x + 20.0;
+            let import_w = import_label.map_or(0.0, |label| {
+                ui.painter()
+                    .layout_no_wrap(
+                        label.to_string(),
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                    + 20.0
+            });
+            let pair_gap = if import_label.is_some() { 8.0 } else { 0.0 };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let w = ui.available_width();
-                ui.add_space((w - new_w - 8.0 - import_w).max(0.0) / 2.0);
+                ui.add_space((w - new_w - pair_gap - import_w).max(0.0) / 2.0);
                 if btn_primary(ui, new_label).clicked() {
                     want_new = true;
                 }
-                ui.add_space(8.0);
-                if btn_default(ui, import_label).clicked() {
-                    want_import = true;
+                if let Some(label) = import_label {
+                    ui.add_space(pair_gap);
+                    if btn_default(ui, label).clicked() {
+                        want_import = true;
+                    }
                 }
             });
         });

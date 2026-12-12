@@ -1950,7 +1950,7 @@ impl App {
                                     ui,
                                     wall_w,
                                     tr("新建模块"),
-                                    tr("导入 PPT"),
+                                    Some(tr("导入 PPT")),
                                 );
                                 content_rects.push(rect);
                                 ctx.empty_rects.push((sec_folder.clone(), rect));

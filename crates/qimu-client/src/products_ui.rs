@@ -476,8 +476,8 @@ impl App {
         if want_probe {
             self.probe_product_lang();
         }
-        body_frame().show(ui, |ui| {
-            if matches!(self.products.stack.top(), ProductsFrame::Detail(_)) {
+        if matches!(self.products.stack.top(), ProductsFrame::Detail(_)) {
+            body_frame().show(ui, |ui| {
                 // Frame-state take-out (the NavStack discipline):
                 // render the taken frame, then swap it back or
                 // pop it when its back action fired.
@@ -489,10 +489,15 @@ impl App {
                         self.products.stack.replace_top(ProductsFrame::Detail(st));
                     }
                 }
-            } else {
-                self.pd_wall(ui);
-            }
-        });
+            });
+        } else {
+            // The wall takes the #20 index wall's posture
+            // (user ruling 2026-12-12: 做 #40 参照索引页):
+            // no body_frame, no title bar — pd_wall carries
+            // the uniform 20px frame itself and the wall
+            // starts straight at its folder sections.
+            self.pd_wall(ui);
+        }
         // The wall delete's standard confirm stands on this
         // face (line XT-6, gap G10): the bottom bar armed
         // it, the face renders and answers it.
@@ -678,12 +683,17 @@ impl App {
                 ordered.push(f.clone());
             }
         }
+        // The group header's label is the folder's
+        // ancestor chain (一级/二级), the #20 wall's
+        // caliber through the shared helper — not the
+        // folder's bare name.
+        let priority = self.lang_priority_codes();
         ordered
             .iter()
             .map(|f| {
                 (
                     s(f, "id"),
-                    self.obj_name(f, "name", None),
+                    crate::index_controls::folder_chain_label(&self.folders, f, &priority),
                     s(f, "note"),
                     depth_of(&folders, f),
                 )
@@ -727,50 +737,35 @@ impl App {
         self.products
             .card_rects
             .retain(|id, _| items.iter().any(|p| s(p, "id") == *id));
-        page_title_bar(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(title_text(tr("产品")));
-                ui.label(title_note_text(format!("{} 个产品", items.len())));
-            });
-        });
-        ui.add_space(12.0);
-        if self.products.create_open {
-            self.pd_create_form(ui);
-            ui.add_space(12.0);
-        }
-        if items.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("暂无产品。点左下角「新建产品」创建第一个产品。"))
-                    .size(12.5)
-                    .color(palette_color(TEXT_WEAK)),
-            );
-            return;
-        }
         let order: Vec<String> = items.iter().map(|p| s(p, "id")).collect();
-        // Folder-grouped flow (user ruling 2026-12-01): the
-        // wall takes the page board's content-box form — each
-        // folder's products render as one block under its
-        // group header, instead of one flat grid. With no
-        // filter anchor, every non-empty folder group renders
-        // in the shared tree's order (depth-first, subfolders
-        // at their depth) plus the unfiled products as one
-        // closing group under the shared 「未分组」 group
-        // header (the tree's sentinel is a filing bucket
-        // alongside the real folders, and its group heads
-        // itself the same way — user ruling 2026-12-05); a
-        // folder anchor shows its subtree's folders as one
-        // block each (the #30 filter caliber), and the
-        // 未分组 anchor shows that same header over its
-        // group alone. Under the dual-state tree (user ruling
-        // 2026-12-04) the grouping keys on the filter anchor,
-        // not the selection — the selection stays the create
-        // target only. A product whose folder_id points at a
-        // folder the list no longer holds joins the unfiled
-        // group, so the unfiltered wall never drops a card
-        // the flat grid showed. Each group carries its folder
-        // id (None for the unfiled group), its note and its
-        // tree depth, so the scroll landing can find its
-        // group and the shared header can draw it.
+        // Folder-grouped flow (user ruling 2026-12-01), in
+        // the #20 index wall's form (user ruling
+        // 2026-12-12: 做 #40 参照索引页 — the 「产品 N 个
+        // 产品」 title row is gone, the wall starts
+        // straight at its folder sections inside the
+        // uniform 20px frame): each folder's products
+        // render as one block under its group header,
+        // empty folders head a section too and carry the
+        // empty-folder placeholder, and the unfiled
+        // products close the wall under the shared
+        // 「未分组」 header (the product domain's word for
+        // the folder-less seat, kept). A folder anchor
+        // shows its subtree's folders as one block each
+        // (the #30 filter caliber, empty ones included,
+        // placeholder suppressed under the anchor as on
+        // #20), and the 未分组 anchor shows that same
+        // header over its group alone. Under the
+        // dual-state tree (user ruling 2026-12-04) the
+        // grouping keys on the filter anchor, not the
+        // selection — the selection stays the create
+        // target only. A product whose folder_id points
+        // at a folder the list no longer holds joins the
+        // unfiled group, so the unfiltered wall never
+        // drops a card the flat grid showed. Each group
+        // carries its folder id (None for the unfiled
+        // group), its note and its tree depth, so the
+        // scroll landing can find its group and the
+        // shared header can draw it.
         let walk = self.pd_folder_walk();
         let groups: Vec<(
             Option<String>,
@@ -787,15 +782,13 @@ impl App {
                         .filter(|p| s(p, "folder_id") == *fid)
                         .cloned()
                         .collect();
-                    if !group.is_empty() {
-                        out.push((
-                            Some(fid.clone()),
-                            Some(name.clone()),
-                            Some(note.clone()),
-                            *depth,
-                            group,
-                        ));
-                    }
+                    out.push((
+                        Some(fid.clone()),
+                        Some(name.clone()),
+                        Some(note.clone()),
+                        *depth,
+                        group,
+                    ));
                 }
                 let unfiled: Vec<Value> = items
                     .iter()
@@ -810,7 +803,13 @@ impl App {
                 }
                 out
             }
-            Some(fid) if fid.is_empty() => vec![(None, Some(tr("未分组").to_string()), None, 0, items.clone())],
+            Some(fid) if fid.is_empty() => {
+                if items.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(None, Some(tr("未分组").to_string()), None, 0, items.clone())]
+                }
+            }
             Some(fid) => {
                 let set = self.folder_subtree_set("products", fid);
                 let mut out = Vec::new();
@@ -823,74 +822,170 @@ impl App {
                         .filter(|p| s(p, "folder_id") == *id)
                         .cloned()
                         .collect();
-                    if !group.is_empty() {
-                        out.push((
-                            Some(id.clone()),
-                            Some(name.clone()),
-                            Some(note.clone()),
-                            *depth,
-                            group,
-                        ));
-                    }
+                    out.push((
+                        Some(id.clone()),
+                        Some(name.clone()),
+                        Some(note.clone()),
+                        *depth,
+                        group,
+                    ));
                 }
                 out
             }
         };
-        // Wall width measured outside the scroll area
-        // (the #30 wrap discipline, 2026-12-11): inside,
-        // available_width can ratchet wider than the
-        // screen and the grid stops wrapping; the count
-        // reads this width and the content is pinned to it.
-        let wall_w = ui.available_width().max(1.0);
-        egui::ScrollArea::vertical()
-            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
-            .auto_shrink([false, true])
+        // The empty-folder placeholder's create intent,
+        // spent after the render (the #20 discipline: the
+        // intent seats the create form's folder, which
+        // does not belong inside the scroll render).
+        let mut empty_new: Option<String> = None;
+        // The wall's content margin (the #20 posture):
+        // the folder sections scroll inside a uniform
+        // 20px frame, so the group headers, the card
+        // grid and the empty-folder placeholders never
+        // touch the page edges. The create form, when
+        // open, stands at the frame's head above the
+        // sections — its one seat, as before.
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
-            ui.set_max_width(wall_w);
-            let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
-            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-            if matches!(scroll_target, Some(None)) {
-                ui.scroll_to_cursor(Some(egui::Align::TOP));
-            }
-            for (gi, (gfid, name, note, depth, group)) in groups.iter().enumerate() {
-                if gi > 0 {
-                    ui.add_space(14.0);
+                if self.products.create_open {
+                    self.pd_create_form(ui);
+                    ui.add_space(12.0);
                 }
-                if let Some(name) = name {
-                    // The shared group header (user ruling
-                    // 2026-12-05): the folder's name at its
-                    // tree depth, its note beside it, then
-                    // the full-width rule — the one form
-                    // every wall shares. The hand-rolled
-                    // title row it replaces predated product
-                    // folders carrying notes or depth.
-                    let hdr = group_header(ui, name, note.as_deref(), *depth, |_| {});
-                    // The click's landing: this group is
-                    // the one the sidebar click named — a
-                    // folder group by its folder id, the
-                    // unfiled group (no folder id) by the
-                    // sentinel's empty id, landing on its
-                    // header like a folder block's.
-                    if matches!(&scroll_target, Some(Some(want))
-                        if Some(want) == gfid.as_ref()
-                            || (gfid.is_none() && want.is_empty()))
-                    {
-                        ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
-                    }
-                }
-                for row in group.chunks(columns.max(1)) {
-                    ui.horizontal_top(|ui| {
-                        for p in row {
-                            self.pd_product_card(ui, p, width, &order);
+                // Wall width measured outside the scroll
+                // area (the #30 wrap discipline,
+                // 2026-12-11): inside, available_width can
+                // ratchet wider than the screen and the
+                // grid stops wrapping; the count reads
+                // this width and the content is pinned to
+                // it.
+                let wall_w = ui.available_width().max(1.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("products-wall")
+                    // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_max_width(wall_w);
+                        let (columns, width) =
+                            showroom_columns_for_width(wall_w, 280.0);
+                        if matches!(scroll_target, Some(None)) {
+                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                        }
+                        if groups.is_empty() {
+                            // The #20 empty line: a filter or
+                            // search that admits nothing says
+                            // so; a truly empty wall keeps
+                            // the create guidance (the
+                            // toolbar / sidebar 新建产品
+                            // seats are this face's create
+                            // entries).
+                            if self.products.folder_filter.is_some()
+                                || !self.products.search.trim().is_empty()
+                            {
+                                empty_note(ui, tr("当前筛选下没有产品"));
+                            } else {
+                                empty_note(
+                                    ui,
+                                    tr("暂无产品。点「新建产品」创建第一个产品。"),
+                                );
+                            }
+                        }
+                        for (gi, (gfid, name, note, depth, group)) in
+                            groups.iter().enumerate()
+                        {
+                            if gi > 0 {
+                                // 8 here plus the 4 after
+                                // each section totals the
+                                // walls' 12px block gap (the
+                                // #20 spacing).
+                                ui.add_space(8.0);
+                            }
+                            if let Some(name) = name {
+                                // The shared group header
+                                // (user ruling 2026-12-05):
+                                // the folder's ancestor
+                                // chain, its note beside
+                                // it, then the full-width
+                                // rule — the one form every
+                                // wall shares.
+                                let hdr =
+                                    group_header(ui, name, note.as_deref(), *depth, |_| {});
+                                // The click's landing: this
+                                // group is the one the
+                                // sidebar click named — a
+                                // folder group by its
+                                // folder id, the unfiled
+                                // group (no folder id) by
+                                // the sentinel's empty id,
+                                // landing on its header
+                                // like a folder block's.
+                                if matches!(&scroll_target, Some(Some(want))
+                                    if Some(want) == gfid.as_ref()
+                                        || (gfid.is_none() && want.is_empty()))
+                                {
+                                    ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
+                                }
+                            }
+                            // An empty real folder's
+                            // placeholder (the #20 form):
+                            // the shared placeholder card
+                            // carrying this folder's create
+                            // entry — 新建产品 alone, the
+                            // product face has no import
+                            // seat. Only the standing
+                            // grouped list shows it: never
+                            // under a filter anchor, never
+                            // while a search narrows the
+                            // list (a folder whose
+                            // products the search hid is
+                            // not empty), never for the
+                            // unfiled group.
+                            if self.products.folder_filter.is_none()
+                                && self.products.search.trim().is_empty()
+                                && gfid.is_some()
+                                && group.is_empty()
+                            {
+                                let (_rect, want_new, _want_import) =
+                                    empty_placeholder_card(
+                                        ui,
+                                        wall_w,
+                                        tr("新建产品"),
+                                        None,
+                                    );
+                                if want_new {
+                                    empty_new = gfid.clone();
+                                }
+                            }
+                            // The 12px grid spacing is
+                            // scoped to the grid (the #20
+                            // posture): the group header
+                            // above and the section gap
+                            // below keep the list's
+                            // standing spacing.
+                            let prev_spacing = ui.spacing().item_spacing;
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                            for row in group.chunks(columns.max(1)) {
+                                ui.horizontal_top(|ui| {
+                                    for p in row {
+                                        self.pd_product_card(ui, p, width, &order);
+                                    }
+                                });
+                            }
+                            ui.spacing_mut().item_spacing = prev_spacing;
+                        }
+                        if blank_click_clear(ui, &self.products.frame_rects) {
+                            self.products.selected = None;
+                            self.products.multi.clear();
                         }
                     });
-                }
-            }
-            if blank_click_clear(ui, &self.products.frame_rects) {
-                self.products.selected = None;
-                self.products.multi.clear();
-            }
-        });
+            });
+        if let Some(fid) = empty_new {
+            // Seat the create form in this folder (the
+            // form reads folder_sel as its landing) and
+            // open it at the wall's head.
+            self.products.folder_sel = Some(fid);
+            self.products.create_open = true;
+        }
     }
 
     fn pd_create_form(&mut self, ui: &mut egui::Ui) {
