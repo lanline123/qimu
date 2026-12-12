@@ -140,6 +140,8 @@ impl App {
                             current,
                             false,
                             slot + 1,
+                            11.0,
+                            0.0,
                         );
                         if response.clicked() {
                             st.selected_page = Some(slot);

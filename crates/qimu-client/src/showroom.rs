@@ -3285,6 +3285,8 @@ impl App {
                                     st.selected_page == Some(index),
                                     missing == Some(false),
                                     index + 1,
+                                    11.0,
+                                    0.0,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -3571,6 +3573,14 @@ impl App {
                             let tile_w = rail_w - 14.0;
                             let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                             for (index, page) in st.pages.iter().enumerate() {
+                                // Caption a notch larger and set
+                                // further under the thumbnail
+                                // (user ruling 2026-12-12): the
+                                // rail's item spacing is zeroed,
+                                // so the caption used to sit
+                                // flush against the tile at
+                                // 11px; it now reads 12.5px with
+                                // a 4px gap above it.
                                 let response = self.page_tile_captioned(
                                     ui,
                                     page,
@@ -3578,6 +3588,8 @@ impl App {
                                     index == sel,
                                     false,
                                     index + 1,
+                                    12.5,
+                                    4.0,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -3991,14 +4003,19 @@ impl App {
     /// bare showroom_page_thumbnail at the given width —
     /// full column width, full 16:9 height, the selection
     /// outline in the tile's own outer band — over the
-    /// 第 N 页 caption in this wall's form (11px,
-    /// TEXT_FAINT). The deck page wall and its normal-view
-    /// rail, the native 100 slot wall (seq_thumbs) and the
-    /// in-unit thumbnails view (31.2) all draw their tiles
-    /// through this one function; the hosts differ only in
-    /// the pages they feed it (their SeqSrc-style data
-    /// adapters), never in the tile. Returns the tile's
-    /// response (the caption is not part of it).
+    /// 第 N 页 caption in this wall's form (TEXT_FAINT).
+    /// The deck page wall and its normal-view rail, the
+    /// native 100 slot wall (seq_thumbs) and the in-unit
+    /// thumbnails view (31.2) all draw their tiles through
+    /// this one function; the hosts differ only in the
+    /// pages they feed it (their SeqSrc-style data
+    /// adapters) and in the caption's size and the gap
+    /// above it: the walls keep the standing 11px caption
+    /// riding the host's own item spacing, while the
+    /// normal view's left rail (#104) takes a larger
+    /// caption set further under its thumbnail (user
+    /// ruling 2026-12-12). Returns the tile's response
+    /// (the caption is not part of it).
     pub(super) fn page_tile_captioned(
         &mut self,
         ui: &mut egui::Ui,
@@ -4007,14 +4024,19 @@ impl App {
         selected: bool,
         alert: bool,
         no: usize,
+        caption_size: f32,
+        caption_gap: f32,
     ) -> egui::Response {
         let response = self.showroom_page_thumbnail(ui, page, width, selected, alert);
+        if caption_gap > 0.0 {
+            ui.add_space(caption_gap);
+        }
         ui.label(
             egui::RichText::new(craft_i18n::fmt(
                 tr("第 {n} 页"),
                 &[("n", &no.to_string())],
             ))
-            .size(11.0)
+            .size(caption_size)
             .color(palette_color(TEXT_FAINT)),
         );
         response

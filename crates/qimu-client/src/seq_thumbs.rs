@@ -521,6 +521,8 @@ impl App {
                                 selected,
                                 false,
                                 idx + 1,
+                                11.0,
+                                0.0,
                             );
                             if response.clicked() {
                                 st.selected = Some(idx);
