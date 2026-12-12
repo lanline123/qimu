@@ -3662,6 +3662,63 @@ impl App {
                     );
                 }
             }
+            // The insertion-seam seat (user rulings
+            // 2026-12-11 / 2026-12-12, the shared grid
+            // seat in drag.rs): clicking the gap between
+            // two page cards shows and locates the seam
+            // there — it becomes the activation target,
+            // its line stays lit, and a later paste lands
+            // at that position (page_ref_paste's AtSeam
+            // arm). Hovering a gap previews the seam
+            // line; the located seam repaints from the
+            // shared target every frame. The seat lives
+            // only inside the page wall's band, and never
+            // while a page drag is armed (the drag owns
+            // the seam then).
+            if cu.page_drag.is_none() && !page_rects.is_empty() {
+                let card_rects: Vec<egui::Rect> =
+                    page_rects.iter().map(|(_, r)| *r).collect();
+                let band_top = page_rects.first().map(|(_, r)| r.top() - 12.0);
+                let band_bottom =
+                    page_rects.last().map(|(_, r)| r.bottom() + 12.0);
+                let in_band = |pos: egui::Pos2| {
+                    band_top.is_some_and(|t| pos.y >= t)
+                        && band_bottom.is_some_and(|b| pos.y <= b)
+                };
+                if let Some(pos) = gap_click_pos(ui, &card_rects) {
+                    if in_band(pos) {
+                        if let Some(list) = cu.page_list_id() {
+                            let seam = deck_drag_target(&page_rects, pos);
+                            self.page_ref.target.activate_seam(
+                                crate::page_ref_state::SeamAnchor {
+                                    list,
+                                    before: seam
+                                        .checked_sub(1)
+                                        .and_then(|i| refs.get(i).cloned()),
+                                    after: refs.get(seam).cloned(),
+                                },
+                            );
+                        }
+                    }
+                }
+                let clip = ui.clip_rect();
+                let located = match self.page_ref.target.current() {
+                    crate::page_ref_state::ActivationTarget::Seam(anchor)
+                        if cu.page_list_id().as_ref() == Some(&anchor.list) =>
+                    {
+                        Some(seam_slot_of(&refs, &anchor.before, &anchor.after))
+                    }
+                    _ => None,
+                };
+                if let Some(seam) = located {
+                    paint_grid_seam(ui.painter(), &page_rects, seam, clip);
+                } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
+                    if in_band(pos) {
+                        let seam = deck_drag_target(&page_rects, pos);
+                        paint_grid_seam(ui.painter(), &page_rects, seam, clip);
+                    }
+                }
+            }
             // Apply the card toggles (membership only,
             // line YA) and the target activation that
             // rides each click (§3.2).

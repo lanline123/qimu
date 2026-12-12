@@ -723,7 +723,25 @@ impl App {
                 // per-page plan (user ruling 2026-12-02):
                 // pasted decks land page by page, never
                 // folded or adopted into earlier blocks.
-                let folder = self.content.folder_filter.clone();
+                // A located insertion seam on the #30
+                // wall names the landing folder (user
+                // rulings 2026-12-11 / 2026-12-12: click
+                // the seam to locate it, paste lands
+                // there); without one, the wall's folder
+                // filter stands as before.
+                let folder = match self.page_ref.target.current() {
+                    crate::page_ref_state::ActivationTarget::Seam(anchor)
+                        if anchor.list.kind
+                            == crate::page_ref_state::WorkspaceKind::ContentWall =>
+                    {
+                        if anchor.list.key.is_empty() {
+                            None
+                        } else {
+                            Some(anchor.list.key.clone())
+                        }
+                    }
+                    _ => self.content.folder_filter.clone(),
+                };
                 self.paste_import_files(files, folder, true);
             }
             PasteLanding::Unit | PasteLanding::DeckWall | PasteLanding::LocalWall { .. } => {

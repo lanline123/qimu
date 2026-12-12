@@ -701,3 +701,103 @@ pub(super) fn paint_seam_line_after(
         );
     }
 }
+
+/// The shared insertion-seam seat for card-grid walls
+/// (user rulings 2026-12-11 / 2026-12-12): clicking the
+/// gap between two cards shows and locates the seam
+/// there — the seam becomes the activation target, its
+/// line stays lit, and a later paste lands at that
+/// position. One behaviour site-wide: the #20.1.1 entry
+/// wall carries it as seam strips between its list
+/// cards; the grid walls (#30 module wall, #31 page
+/// wall, demo deck page wall) carry it as this gap
+/// click over their collected card rects, resolving the
+/// seat with the same target functions their drags use
+/// and painting the same seam line. This helper is the
+/// click half every grid wall shares: a primary click
+/// (press and release within click travel) inside the
+/// wall's clip that lands on no card. Returns the
+/// release position for the wall's own seam resolution.
+pub(super) fn gap_click_pos(
+    ui: &egui::Ui,
+    content: &[egui::Rect],
+) -> Option<egui::Pos2> {
+    if !ui.input(|i| i.pointer.primary_released()) {
+        return None;
+    }
+    let origin = ui.input(|i| i.pointer.press_origin())?;
+    let release = ui.input(|i| i.pointer.interact_pos())?;
+    let clip = ui.clip_rect();
+    if !clip.contains(origin) || !clip.contains(release) {
+        return None;
+    }
+    if origin.distance(release) > 6.0 {
+        return None;
+    }
+    if content.iter().any(|r| r.contains(origin) || r.contains(release)) {
+        return None;
+    }
+    Some(release)
+}
+
+/// Whether the pointer currently hovers a card-grid gap
+/// (the seam seat's hover half): inside the wall's clip,
+/// on no card. The wall paints the seam line the hover
+/// indicates, so the seam shows before it is clicked.
+pub(super) fn gap_hover_pos(
+    ui: &egui::Ui,
+    content: &[egui::Rect],
+) -> Option<egui::Pos2> {
+    let pos = ui.input(|i| i.pointer.hover_pos())?;
+    if !ui.clip_rect().contains(pos) {
+        return None;
+    }
+    if content.iter().any(|r| r.contains(pos)) {
+        return None;
+    }
+    Some(pos)
+}
+
+/// Paint a grid wall's insertion seam by slot index:
+/// in front of the card at `seam`, or after the last
+/// card at the list's end — the one seam line every
+/// grid wall shows for hover, drag and the located
+/// (active) seam alike.
+pub(super) fn paint_grid_seam(
+    painter: &egui::Painter,
+    slots: &[(usize, egui::Rect)],
+    seam: usize,
+    clip: egui::Rect,
+) {
+    if let Some((_, r)) = slots.get(seam) {
+        paint_seam_line_before(painter, *r, clip);
+    } else if let Some((_, r)) = slots.last() {
+        paint_seam_line_after(painter, *r, clip);
+    }
+}
+
+/// The seam slot a located anchor names in a grid
+/// wall's current order: the position of its `after`
+/// neighbour, else just past its `before` neighbour,
+/// else the list head. Lets a wall repaint its located
+/// seam from the shared activation target each frame.
+pub(super) fn seam_slot_of(
+    ids: &[String],
+    before: &Option<String>,
+    after: &Option<String>,
+) -> usize {
+    if let Some(a) = after {
+        if let Some(p) = ids.iter().position(|id| id == a) {
+            return p;
+        }
+    }
+    if let Some(b) = before {
+        if let Some(p) = ids.iter().position(|id| id == b) {
+            return p + 1;
+        }
+    }
+    if after.is_none() && before.is_some() {
+        return ids.len();
+    }
+    0
+}

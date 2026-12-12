@@ -3521,6 +3521,71 @@ impl App {
                     st.page_press = None;
                     st.page_drag = None;
                 }
+                // The insertion-seam seat (user rulings
+                // 2026-12-11 / 2026-12-12, the shared grid
+                // seat in drag.rs): clicking the gap
+                // between two page cards shows and locates
+                // the seam there — it becomes the
+                // activation target and its line stays
+                // lit; hovering a gap previews the line.
+                // The seat resolution is the page drag's
+                // own deck_drag_target over the collected
+                // rects, inside the wall's band, and never
+                // while a page drag is armed.
+                if st.page_drag.is_none() && !rects.is_empty() {
+                    let card_rects: Vec<egui::Rect> =
+                        rects.iter().map(|(_, r)| *r).collect();
+                    let band_top = rects.first().map(|(_, r)| r.top() - 12.0);
+                    let band_bottom =
+                        rects.last().map(|(_, r)| r.bottom() + 12.0);
+                    let in_band = |pos: egui::Pos2| {
+                        band_top.is_some_and(|t| pos.y >= t)
+                            && band_bottom.is_some_and(|b| pos.y <= b)
+                    };
+                    let page_ids: Vec<String> = pages
+                        .iter()
+                        .map(|pg| format!("{}:{}", pg.version_id, pg.slot))
+                        .collect();
+                    let list = crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::Other,
+                        format!("deck:{}", item["id"].as_str().unwrap_or_default()),
+                    );
+                    if let Some(pos) = gap_click_pos(ui, &card_rects) {
+                        if in_band(pos) {
+                            let seam = deck_drag_target(&rects, pos);
+                            self.page_ref.target.activate_seam(
+                                crate::page_ref_state::SeamAnchor {
+                                    list: list.clone(),
+                                    before: seam
+                                        .checked_sub(1)
+                                        .and_then(|i| page_ids.get(i).cloned()),
+                                    after: page_ids.get(seam).cloned(),
+                                },
+                            );
+                        }
+                    }
+                    let clip = ui.clip_rect();
+                    let located = match self.page_ref.target.current() {
+                        crate::page_ref_state::ActivationTarget::Seam(anchor)
+                            if anchor.list == list =>
+                        {
+                            Some(seam_slot_of(
+                                &page_ids,
+                                &anchor.before,
+                                &anchor.after,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some(seam) = located {
+                        paint_grid_seam(ui.painter(), &rects, seam, clip);
+                    } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
+                        if in_band(pos) {
+                            let seam = deck_drag_target(&rects, pos);
+                            paint_grid_seam(ui.painter(), &rects, seam, clip);
+                        }
+                    }
+                }
                 if open {
                     st.preview_request = Some(st.selected_page.unwrap_or(0));
                 }

@@ -858,6 +858,110 @@ impl App {
         };
         self.module_wall_body(ui, &mut ctx);
 
+        // The insertion-seam seat (user rulings
+        // 2026-12-11 / 2026-12-12, the shared grid seat
+        // in drag.rs): clicking the gap between two
+        // module cards shows and locates the seam there
+        // — it becomes the activation target, its line
+        // stays lit, and a later paste lands in that
+        // seam's folder (host_capture's wall landing
+        // reads the located seam). Hovering a gap
+        // previews the seam line; the located seam
+        // repaints from the shared target every frame.
+        // The seat resolution and painting are the card
+        // drag's own (drag_seam_target / paint_drag_seam)
+        // over the geometry the body just collected.
+        // Picking sessions keep their click semantics
+        // whole — the seat stands on the standing wall
+        // only, and never while a card drag is armed.
+        if self.build_index.is_none()
+            && self.insert_pick.is_none()
+            && drag_source.is_none()
+            && !card_rects.is_empty()
+        {
+            let rects_only: Vec<egui::Rect> =
+                card_rects.iter().map(|(_, _, r)| *r).collect();
+            let in_block = |pos: egui::Pos2| {
+                block_rects.iter().any(|(_, r)| r.contains(pos))
+            };
+            if let Some(pos) = gap_click_pos(ui, &rects_only) {
+                if in_block(pos) {
+                    if let Some((folder, before)) =
+                        drag_seam_target(&card_rects, &block_rects, pos, None)
+                    {
+                        let prev = match &before {
+                            Some(bid) => card_rects
+                                .iter()
+                                .take_while(|(id, _, _)| id != bid)
+                                .filter(|(_, f, _)| *f == folder)
+                                .last()
+                                .map(|(id, _, _)| id.clone()),
+                            None => card_rects
+                                .iter()
+                                .filter(|(_, f, _)| *f == folder)
+                                .last()
+                                .map(|(id, _, _)| id.clone()),
+                        };
+                        self.page_ref.target.activate_seam(
+                            crate::page_ref_state::SeamAnchor {
+                                list: crate::page_ref_state::ListId::new(
+                                    crate::page_ref_state::WorkspaceKind::ContentWall,
+                                    folder.clone().unwrap_or_default(),
+                                ),
+                                before: prev,
+                                after: before,
+                            },
+                        );
+                        // The seam click is not a blank
+                        // click: it locates, it does not
+                        // clear the standing selection.
+                        blank_clear = false;
+                    }
+                }
+            }
+            let located = match self.page_ref.target.current() {
+                crate::page_ref_state::ActivationTarget::Seam(anchor)
+                    if anchor.list.kind
+                        == crate::page_ref_state::WorkspaceKind::ContentWall =>
+                {
+                    Some((
+                        if anchor.list.key.is_empty() {
+                            None
+                        } else {
+                            Some(anchor.list.key.clone())
+                        },
+                        anchor.after.clone(),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((folder, before)) = located {
+                paint_drag_seam(
+                    ui.painter(),
+                    &card_rects,
+                    &empty_rects,
+                    ui.clip_rect(),
+                    &folder,
+                    &before,
+                );
+            } else if let Some(pos) = gap_hover_pos(ui, &rects_only) {
+                if in_block(pos) {
+                    if let Some((folder, before)) =
+                        drag_seam_target(&card_rects, &block_rects, pos, None)
+                    {
+                        paint_drag_seam(
+                            ui.painter(),
+                            &card_rects,
+                            &empty_rects,
+                            ui.clip_rect(),
+                            &folder,
+                            &before,
+                        );
+                    }
+                }
+            }
+        }
+
         // The drag state outlives the render only while the
         // drag does.
         self.content.module_card_drag = if released { None } else { drag_source };
