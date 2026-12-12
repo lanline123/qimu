@@ -4416,8 +4416,9 @@ impl App {
     /// The history face (#20.1.1 历史版本）, rebuilt on the
     /// original HTML prototype's version band （版本带 ·
     /// 发布版本（tag)): a grid of version cards — big version
-    /// chip, state badge, the snapshot's first three entry
-    /// minis, and a caption block — each card opening that
+    /// chip, state badge, one big thumbnail (the snapshot's
+    /// first entry's cover page, user ruling 2026-12-12),
+    /// and a caption block — each card opening that
     /// commit's read-only snapshot wall under the prototype's
     /// amber old-page banner. Canonical commits carry no
     /// release tag, so the card's big chip is the commit's
@@ -4477,35 +4478,34 @@ impl App {
                 return;
             }
             // Each card's snapshot facts (entry count and
-            // the first three entry names for the minis)
+            // the cover version — the snapshot's first
+            // entry as resolved for the presentation
+            // language, the wall card's cover derivation)
             // are read ahead of the render, like the
             // snapshot wall's rows.
-            let mut cards: Vec<(String, String, String, usize, Vec<String>)> = Vec::new();
+            let mut cards: Vec<(String, String, String, usize, String)> = Vec::new();
             for commit in &commits {
                 let commit_id = s(commit, "id");
+                let mut path =
+                    format!("/v1/module-indexes/{index_id}/commits/{commit_id}");
+                if !lang.is_empty() {
+                    path.push_str(&format!("?language={lang}"));
+                }
                 let entries = self
-                    .call_work(
-                        "GET",
-                        &format!("/v1/module-indexes/{index_id}/commits/{commit_id}"),
-                        None,
-                    )
+                    .call_work("GET", &path, None)
                     .ok()
                     .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
                     .unwrap_or_default();
-                let minis = entries
-                    .iter()
-                    .take(3)
-                    .map(|entry| {
-                        let module_id = canonical_entry_module_id(entry);
-                        module_names.get(&module_id).cloned().unwrap_or(module_id)
-                    })
-                    .collect();
+                let cover = entries
+                    .first()
+                    .map(|entry| s(entry, "version_id"))
+                    .unwrap_or_default();
                 cards.push((
                     commit_id,
                     s(commit, "message"),
                     fmt_time(i(commit, "created_ms")),
                     entries.len(),
-                    minis,
+                    cover,
                 ));
             }
             let body_w = ui.available_width() - 10.0;
@@ -4531,7 +4531,7 @@ impl App {
                     let (columns, card_w) = showroom_columns_for_width(body_w, 280.0);
                     for (row_no, row) in cards.chunks(columns).enumerate() {
                         ui.horizontal_top(|ui| {
-                            for (col_no, (commit_id, message, time, entry_count, minis)) in
+                            for (col_no, (commit_id, message, time, entry_count, cover)) in
                                 row.iter().enumerate()
                             {
                                 let is_current = row_no == 0 && col_no == 0;
@@ -4595,54 +4595,64 @@ impl App {
                                                     );
                                                 }
                                             });
-                                            // The snapshot's first
-                                            // three entry minis
-                                            // (the prototype's
-                                            // alt-thumbs row).
+                                            // One big thumbnail:
+                                            // the snapshot's first
+                                            // entry's cover page
+                                            // at the card's full
+                                            // inner width (user
+                                            // ruling 2026-12-12,
+                                            // replacing the
+                                            // prototype's three
+                                            // entry minis). An
+                                            // empty snapshot
+                                            // keeps the same
+                                            // 16:9 seat as a
+                                            // placeholder ground
+                                            // naming itself; a
+                                            // cover not yet
+                                            // rendered paints
+                                            // thumb_response's
+                                            // ground until the
+                                            // texture lands.
                                             ui.add_space(9.0);
-                                            if minis.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new("（无条目）")
-                                                        .size(11.5)
-                                                        .color(palette_color(TEXT_WEAK)),
+                                            if cover.is_empty() {
+                                                let w = card_w - 20.0;
+                                                let (rect, _) = ui
+                                                    .allocate_exact_size(
+                                                        egui::vec2(w, w * 9.0 / 16.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                let painter = ui.painter();
+                                                painter.rect_filled(
+                                                    rect,
+                                                    6.0,
+                                                    palette_color(HOVER_BG),
+                                                );
+                                                let font = egui::TextStyle::Body
+                                                    .resolve(ui.style());
+                                                let g = painter.layout_no_wrap(
+                                                    "（无条目）".to_string(),
+                                                    font,
+                                                    palette_color(TEXT_WEAK),
+                                                );
+                                                painter.galley(
+                                                    egui::pos2(
+                                                        rect.center().x
+                                                            - g.size().x / 2.0,
+                                                        rect.center().y
+                                                            - g.size().y / 2.0,
+                                                    ),
+                                                    g,
+                                                    palette_color(TEXT_WEAK),
                                                 );
                                             } else {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    let mini_w = ((card_w - 20.0 - 12.0)
-                                                        / 3.0)
-                                                        .max(0.0);
-                                                    for name in minis {
-                                                        egui::Frame::new()
-                                                            .fill(palette_color(HOVER_BG))
-                                                            .corner_radius(6.0)
-                                                            .inner_margin(egui::Margin {
-                                                                left: 6,
-                                                                right: 6,
-                                                                top: 6,
-                                                                bottom: 6,
-                                                            })
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(mini_w - 12.0);
-                                                                ui.set_min_height(44.0);
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(
-                                                                            name,
-                                                                        )
-                                                                        .size(11.0)
-                                                                        .color(palette_color(
-                                                                            TEXT_MAIN,
-                                                                        )),
-                                                                    )
-                                                                    .truncate()
-                                                                    .halign(
-                                                                        egui::Align::LEFT,
-                                                                    ),
-                                                                );
-                                                            });
-                                                    }
-                                                });
+                                                let _ = self.thumb_response(
+                                                    ui,
+                                                    cover,
+                                                    0,
+                                                    card_w - 20.0,
+                                                    false,
+                                                );
                                             }
                                             // The prototype's
                                             // vh-caption block.
