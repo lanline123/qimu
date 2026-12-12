@@ -424,7 +424,6 @@ impl App {
                             ui,
                             &["本地存储", "云存储"],
                             type_idx,
-                            SegStyle::Soft,
                         ) {
                             self.settings.obj_type =
                                 if sel == 1 { "cloud" } else { "local" }.into();
@@ -436,7 +435,6 @@ impl App {
                             ui,
                             &["经服务器转发", "签名直链"],
                             rm_idx,
-                            SegStyle::Soft,
                         ) {
                             self.settings.obj_read_mode =
                                 if sel == 1 { "direct" } else { "proxy" }.into();
@@ -539,19 +537,46 @@ impl App {
                         if btn_default(ui, tr("测试连通")).clicked() {
                             act = Some((idx, ObjRowAct::Test));
                         }
-                        if self.settings.obj_confirm_delete == Some(idx) {
-                            if btn_danger(ui, tr("确认删除？")).clicked() {
-                                act = Some((idx, ObjRowAct::Delete));
-                            }
-                            if btn_weak(ui, tr("取消")).clicked() {
-                                act = Some((idx, ObjRowAct::CancelDelete));
-                            }
-                        } else if btn_default(ui, tr("删除")).clicked() {
+                        // Converge batch 3 (user ruling
+                        // 2026-12-12): the row button only
+                        // arms the standard confirm modal
+                        // below; the inline two-step
+                        // confirm/cancel pair is gone.
+                        if btn_default(ui, tr("删除")).clicked() {
                             act = Some((idx, ObjRowAct::AskDelete));
                         }
                     });
                 }
                 ui.add_space(8.0);
+            }
+            // The armed bucket delete's standard
+            // confirmation (converge batch 3): cancel /
+            // close mark / backdrop / Esc disarm, the
+            // confirm runs the same row delete the
+            // second click used to.
+            if !read_only {
+                if let Some(idx) = self.settings.obj_confirm_delete {
+                    if let Some(bucket) = self.settings.obj_buckets.get(idx) {
+                        let title = format!("{}「{}」？", tr("删除存储桶"), bucket.label());
+                        match crate::modal_kit::confirm(
+                            ui.ctx(),
+                            egui::Id::new("obj-bucket-delete"),
+                            crate::modal_kit::ConfirmSpec::danger(
+                                &title,
+                                tr("该桶将从列表移除，保存对象存储设置后生效；桶内已有文件不会被删除。"),
+                                tr("删除"),
+                            ),
+                        ) {
+                            crate::modal_kit::ConfirmOutcome::Confirmed => {
+                                act = Some((idx, ObjRowAct::Delete));
+                            }
+                            crate::modal_kit::ConfirmOutcome::Cancelled => {
+                                act = Some((idx, ObjRowAct::CancelDelete));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             if let Some((idx, a)) = act {
                 self.obj_row_act(idx, a);

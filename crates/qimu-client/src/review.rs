@@ -706,7 +706,7 @@ impl App {
             self.review_records_load();
         }
         let mut new_tab: Option<usize> = None;
-        if let Some(t) = segmented(ui, &[tr("待审批"), tr("已处理记录")], tab, SegStyle::Soft)
+        if let Some(t) = segmented(ui, &[tr("待审批"), tr("已处理记录")], tab)
         {
             new_tab = Some(t);
         }

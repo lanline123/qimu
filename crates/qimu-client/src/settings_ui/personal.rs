@@ -18,7 +18,7 @@ impl App {
                     );
                     let cur_theme = usize::from(LIGHT_THEME.get());
                     if let Some(sel) =
-                        segmented(ui, &["深色模式", "浅色模式"], cur_theme, SegStyle::Soft)
+                        segmented(ui, &["深色模式", "浅色模式"], cur_theme)
                     {
                         let light = sel == 1;
                         LIGHT_THEME.set(light);
@@ -42,7 +42,7 @@ impl App {
                     );
                     let cur_lang = usize::from(ENGLISH_UI.get());
                     if let Some(sel) =
-                        segmented(ui, &["中文", "English"], cur_lang, SegStyle::Soft)
+                        segmented(ui, &["中文", "English"], cur_lang)
                     {
                         let english = sel == 1;
                         ENGLISH_UI.set(english);

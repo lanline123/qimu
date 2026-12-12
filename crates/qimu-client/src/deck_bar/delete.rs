@@ -517,10 +517,10 @@ impl App {
             }
         }
         // Product targets (line WC): arm the detail face's
-        // own two-step delete confirm — the face renders
-        // the armed 确认删除产品 step in its danger zone,
-        // and its confirm runs the delete. Nothing is
-        // deleted from the bar itself.
+        // delete confirm — the face renders the standard
+        // confirm modal over its danger zone (converge
+        // batch 3), and its confirm runs the delete.
+        // Nothing is deleted from the bar itself.
         let (product_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
             targets.into_iter().partition(|t| t.kind == "product");
         for t in &product_targets {

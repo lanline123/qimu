@@ -1175,7 +1175,7 @@ impl App {
                         .size(12.5)
                         .color(palette_color(TEXT_WEAK)),
                 );
-                if let Some(sel) = segmented(ui, &tier_labels, self.media.tier, SegStyle::Soft) {
+                if let Some(sel) = segmented(ui, &tier_labels, self.media.tier) {
                     self.media.tier = sel;
                 }
                 ui.add_space(14.0);
@@ -1184,7 +1184,7 @@ impl App {
                         .size(12.5)
                         .color(palette_color(TEXT_WEAK)),
                 );
-                if let Some(sel) = segmented(ui, &sort_labels, self.media.sort, SegStyle::Soft) {
+                if let Some(sel) = segmented(ui, &sort_labels, self.media.sort) {
                     self.media.sort = sel;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1720,7 +1720,7 @@ impl App {
             |ui| {
                 super::modal_kit::section_label(ui, tr("压缩档位"));
                 ui.add_space(6.0);
-                if let Some(sel) = segmented(ui, &tier_labels, dlg.tier, SegStyle::Soft) {
+                if let Some(sel) = segmented(ui, &tier_labels, dlg.tier) {
                     dlg.tier = sel;
                 }
                 ui.add_space(14.0);

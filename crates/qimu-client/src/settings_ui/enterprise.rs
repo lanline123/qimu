@@ -368,24 +368,15 @@ impl App {
                 let fid = s(f, "id");
                 ui.horizontal(|ui| {
                     ui.label(s(f, "name"));
-                    let key = format!("folder:{fid}");
-                    if self.settings.pd_admin_confirm == key {
-                        if btn_danger(ui, tr("确认删除文件夹")).clicked()
-                            && self.require_org_online("删除下发文件夹")
-                        {
-                            self.settings.pd_admin_confirm.clear();
-                            self.org_write_submit(
-                                OrgChannel::Rest,
-                                "POST",
-                                format!("/v1/admin/product-folders/{fid}/delete"),
-                                None,
-                                OrgWriteCtx::new("pd-admin")
-                                    .say("下发文件夹已删除（其中产品已移出分组）")
-                                    .refresh(OrgRefresh::PdReload),
-                            );
-                        }
-                    } else if ui.button(tr("删除")).clicked() {
-                        self.settings.pd_admin_confirm = key;
+                    // Converge batch 3 (user ruling
+                    // 2026-12-12): delete confirmation is
+                    // the standard confirm modal for
+                    // every seat; the row button only
+                    // arms it (pd_admin_confirm names the
+                    // row), the modal at the card's end
+                    // asks and runs the delete.
+                    if ui.button(tr("删除")).clicked() {
+                        self.settings.pd_admin_confirm = format!("folder:{fid}");
                     }
                 });
             }
@@ -493,22 +484,7 @@ impl App {
                         self.settings.pd_admin_mat_title.clear();
                         self.settings.pd_admin_mat_ref.clear();
                     }
-                    if self.settings.pd_admin_confirm == pid {
-                        if btn_danger(ui, tr("确认删除")).clicked()
-                            && self.require_org_online("删除下发产品")
-                        {
-                            self.settings.pd_admin_confirm.clear();
-                            self.org_write_submit(
-                                OrgChannel::Rest,
-                                "POST",
-                                format!("/v1/admin/products/{pid}/delete"),
-                                None,
-                                OrgWriteCtx::new("pd-admin")
-                                    .say("下发产品已删除")
-                                    .refresh(OrgRefresh::PdReload),
-                            );
-                        }
-                    } else if ui.button(tr("删除")).clicked() {
+                    if ui.button(tr("删除")).clicked() {
                         self.settings.pd_admin_confirm = pid.clone();
                     }
                 });
@@ -714,6 +690,72 @@ impl App {
                     }
                 }
                 ui.add_space(8.0);
+            }
+
+            // The armed delete's standard confirmation
+            // (converge batch 3): one modal for the
+            // folder and product rows above, replacing
+            // their inline two-step buttons. Cancel /
+            // close mark / backdrop / Esc disarm; the
+            // confirm runs the same write the second
+            // click used to.
+            let armed = self.settings.pd_admin_confirm.clone();
+            if !armed.is_empty() {
+                let (title, body, confirm_label) =
+                    if let Some(fid) = armed.strip_prefix("folder:") {
+                        (
+                            format!("{}「{}」？", tr("删除下发文件夹"), folder_name(fid)),
+                            tr("其中的产品将移出分组，不会被删除。"),
+                            tr("删除文件夹"),
+                        )
+                    } else {
+                        let name = items
+                            .iter()
+                            .find(|item| s(item, "id") == armed)
+                            .map(|item| s(item, "name"))
+                            .unwrap_or_default();
+                        (
+                            format!("{}「{}」？", tr("删除下发产品"), name),
+                            tr("该下发产品将被删除。"),
+                            tr("删除"),
+                        )
+                    };
+                match crate::modal_kit::confirm(
+                    ui.ctx(),
+                    egui::Id::new("pd-admin-delete"),
+                    crate::modal_kit::ConfirmSpec::danger(&title, body, confirm_label),
+                ) {
+                    crate::modal_kit::ConfirmOutcome::Confirmed => {
+                        self.settings.pd_admin_confirm.clear();
+                        if let Some(fid) = armed.strip_prefix("folder:") {
+                            if self.require_org_online("删除下发文件夹") {
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
+                                    "POST",
+                                    format!("/v1/admin/product-folders/{fid}/delete"),
+                                    None,
+                                    OrgWriteCtx::new("pd-admin")
+                                        .say("下发文件夹已删除（其中产品已移出分组）")
+                                        .refresh(OrgRefresh::PdReload),
+                                );
+                            }
+                        } else if self.require_org_online("删除下发产品") {
+                            self.org_write_submit(
+                                OrgChannel::Rest,
+                                "POST",
+                                format!("/v1/admin/products/{armed}/delete"),
+                                None,
+                                OrgWriteCtx::new("pd-admin")
+                                    .say("下发产品已删除")
+                                    .refresh(OrgRefresh::PdReload),
+                            );
+                        }
+                    }
+                    crate::modal_kit::ConfirmOutcome::Cancelled => {
+                        self.settings.pd_admin_confirm.clear();
+                    }
+                    _ => {}
+                }
             }
         });
     }

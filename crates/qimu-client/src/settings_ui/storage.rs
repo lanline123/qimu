@@ -707,7 +707,7 @@ impl App {
                 ui.label(tr("默认公开方式"));
                 let mode_idx = usize::from(self.settings.pub_default_mode == "auto");
                 if let Some(sel) =
-                    segmented(ui, &["需要审批", "免审直发"], mode_idx, SegStyle::Soft)
+                    segmented(ui, &["需要审批", "免审直发"], mode_idx)
                 {
                     self.settings.pub_default_mode =
                         if sel == 1 { "auto" } else { "review" }.into();
@@ -716,7 +716,7 @@ impl App {
                 ui.label(tr("非实质修改"));
                 let minor_idx = usize::from(self.settings.pub_minor_mode == "direct");
                 if let Some(sel) =
-                    segmented(ui, &["跟随审批", "免审直改"], minor_idx, SegStyle::Soft)
+                    segmented(ui, &["跟随审批", "免审直改"], minor_idx)
                 {
                     self.settings.pub_minor_mode =
                         if sel == 1 { "direct" } else { "follow" }.into();

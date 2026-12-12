@@ -129,7 +129,7 @@ impl App {
             tr("群组"),
         ];
         ui.horizontal(|ui| {
-            if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
+            if let Some(next) = segmented(ui, &labels, active) {
                 self.showroom.zone = zones[next].to_string();
                 self.showroom.inbox_unsaved_only = false;
                 self.showroom.selected_card = None;

@@ -662,77 +662,66 @@ pub(super) fn std_confirm_bar(
     act
 }
 
-/// Segmented selected-state styles (A6), following the
-/// prototype's own division of labour: Soft is the segctl form
+/// The segmented control: the prototype's segctl form
 /// （视图/页签切换 — a --panel2 container, neutral --panel3
-/// selected fill); Solid is the accent-filled pill （筛选激活，
-/// the .idx-toolbar filter form) through q_seg_pills. The third
-/// paradigm (accent-soft) belongs to .show-seg, which the
-/// showroom sidebar draws directly.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum SegStyle {
-    Solid,
-    Soft,
-}
-
+/// selected fill). Converge batch 3 (user ruling
+/// 2026-12-12): the accent-filled Solid pill style had
+/// zero seats and is deleted with its q_seg_pills
+/// painter; this soft form is the one segmented control.
+/// The accent-soft paradigm belongs to .show-seg, which
+/// the showroom sidebar draws directly.
 pub(super) fn segmented(
     ui: &mut egui::Ui,
     labels: &[&str],
     selected: usize,
-    style: SegStyle,
 ) -> Option<usize> {
-    match style {
-        SegStyle::Solid => q_seg_pills(ui, labels, selected),
-        SegStyle::Soft => {
-            // The prototype's segctl: a --panel2 container with a
-            // 1px --line border and a 2px inset; buttons at 6px
-            // radius / 26px min height, selected = --panel3 fill
-            // with ink text, resting = transparent with muted text.
-            let mut changed = None;
-            egui::Frame::NONE
-                .fill(palette_color(HOVER_BG))
-                .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(2))
-                .show(ui, |ui| {
-                    // Pin the row reservation before the
-                    // horizontal call: unpinned, the content
-                    // Ui inherits the global interact height
-                    // (28) and the row commits it in full,
-                    // painting 28 + 2×2 margin + 2×1 stroke
-                    // = 34 instead of the intended
-                    // 26 + 4 + 2 = 32 below (the menu-bar
-                    // language tray's height bug, same
-                    // skeleton — see workspace_controls.rs).
-                    ui.spacing_mut().interact_size.y = 26.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (i, label) in labels.iter().enumerate() {
-                            let active = i == selected;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(tr(*label)).size(12.5).color(if active {
-                                    palette_color(TEXT_MAIN)
-                                } else {
-                                    palette_color(TEXT_WEAK)
-                                }),
-                            )
-                            .fill(if active {
-                                palette_color(PRESSED_BG)
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::NONE)
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .min_size(egui::vec2(0.0, 26.0));
-                            if ui.add(btn).clicked() && !active {
-                                changed = Some(i);
-                            }
-                        }
-                    });
-                });
-            changed
-        }
-    }
+    // The prototype's segctl: a --panel2 container with a
+    // 1px --line border and a 2px inset; buttons at 6px
+    // radius / 26px min height, selected = --panel3 fill
+    // with ink text, resting = transparent with muted text.
+    let mut changed = None;
+    egui::Frame::NONE
+        .fill(palette_color(HOVER_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            // Pin the row reservation before the
+            // horizontal call: unpinned, the content
+            // Ui inherits the global interact height
+            // (28) and the row commits it in full,
+            // painting 28 + 2×2 margin + 2×1 stroke
+            // = 34 instead of the intended
+            // 26 + 4 + 2 = 32 below (the menu-bar
+            // language tray's height bug, same
+            // skeleton — see workspace_controls.rs).
+            ui.spacing_mut().interact_size.y = 26.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (i, label) in labels.iter().enumerate() {
+                    let active = i == selected;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(tr(*label)).size(12.5).color(if active {
+                            palette_color(TEXT_MAIN)
+                        } else {
+                            palette_color(TEXT_WEAK)
+                        }),
+                    )
+                    .fill(if active {
+                        palette_color(PRESSED_BG)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .min_size(egui::vec2(0.0, 26.0));
+                    if ui.add(btn).clicked() && !active {
+                        changed = Some(i);
+                    }
+                }
+            });
+        });
+    changed
 }
 
 /// Badge (A7): the semantic tone table — one place decides what
@@ -777,7 +766,7 @@ pub(super) fn dashed_rule(ui: &mut egui::Ui) {
 /// === Phase-1 unified components (2026-11-23) ===
 /// The HTML prototype grew five button flavours and four segmented
 /// controls; the client standardises on ONE primary button, ONE
-/// ghost button and ONE segmented-pills control. New surfaces (Home,
+/// ghost button and ONE segmented control. New surfaces (Home,
 /// Trash) are built only from these plus `card_frame()`; the four
 /// legacy pages migrate onto them page by page (see phase-1 report).
 pub(super) fn q_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -792,34 +781,6 @@ pub(super) fn q_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response
         .min_size(egui::vec2(0.0, 28.0)),
     )
 }
-
-/// Segmented pills: returns the newly selected index when changed.
-pub(super) fn q_seg_pills(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
-    let mut changed = None;
-    ui.horizontal(|ui| {
-        for (i, label) in labels.iter().enumerate() {
-            let active = i == selected;
-            let btn =
-                egui::Button::new(egui::RichText::new(tr(*label)).size(12.0).color(if active {
-                    egui::Color32::WHITE
-                } else {
-                    palette_color(TEXT_WEAK)
-                }))
-                .fill(if active {
-                    ACCENT
-                } else {
-                    palette_color(BTN_BG)
-                })
-                .corner_radius(255)
-                .min_size(egui::vec2(0.0, 26.0));
-            if ui.add(btn).clicked() && !active {
-                changed = Some(i);
-            }
-        }
-    });
-    changed
-}
-
 
 /// Breadcrumb bar: renders the whole stack as a location
 /// display — no crumb is clickable. The fold back to a

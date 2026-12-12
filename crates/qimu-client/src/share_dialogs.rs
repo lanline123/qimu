@@ -572,7 +572,6 @@ impl App {
                         ShareMode::Link => 3,
                         ShareMode::Lan => 4,
                     },
-                    SegStyle::Soft,
                 ) {
                     state.mode = match view {
                         0 => ShareMode::Person,

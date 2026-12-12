@@ -52,10 +52,13 @@ fn cap_label(cap: &str) -> &'static str {
 }
 
 fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(palette_color(CARD_BG))
-        .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER)))
-        .corner_radius(egui::CornerRadius::same(10))
+    // Converge batch 3 (user ruling 2026-12-12): the
+    // settings card wears the standard card's tokens --
+    // it IS card_frame (CARD_BG / CARD_BORDER, CARD_RADIUS,
+    // CARD_STROKE_W) with the settings face's own 16px
+    // padding, where it used to hand-roll radius 10 and a
+    // 1.0 stroke beside the tokens.
+    card_frame()
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             // Fill the content area edge to edge (user ruling

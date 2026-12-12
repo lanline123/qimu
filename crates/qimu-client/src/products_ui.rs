@@ -1955,7 +1955,6 @@ impl App {
                     ui,
                     &["演示 / 索引", "PDF 文档", "链接"],
                     st.mat_tab,
-                    SegStyle::Soft,
                 ) {
                     st.mat_tab = next;
                 }
@@ -1967,9 +1966,32 @@ impl App {
                 }
                 ui.add_space(18.0);
                 // ---- danger zone ----
+                // Converge batch 3 (user ruling
+                // 2026-12-12): delete confirmation is the
+                // standard confirm modal; the danger
+                // button (and the bottom bar's delete,
+                // which arms the same flag) only arms
+                // it, the modal asks and runs the delete.
+                if btn_danger(ui, tr("删除产品")).clicked() {
+                    st.confirm_delete_product = true;
+                }
                 if st.confirm_delete_product {
-                    ui.horizontal(|ui| {
-                        if btn_danger(ui, tr("确认删除产品")).clicked() {
+                    let title = format!(
+                        "{}「{}」？",
+                        tr("删除产品"),
+                        s(&product, "name")
+                    );
+                    match crate::modal_kit::confirm(
+                        ui.ctx(),
+                        egui::Id::new("product-delete"),
+                        crate::modal_kit::ConfirmSpec::danger(
+                            &title,
+                            tr("该产品将被删除，不可恢复。"),
+                            tr("删除"),
+                        ),
+                    ) {
+                        crate::modal_kit::ConfirmOutcome::Confirmed => {
+                            st.confirm_delete_product = false;
                             match self.call_work(
                                 "POST",
                                 &format!("/v1/products/{pid}/delete"),
@@ -1983,12 +2005,11 @@ impl App {
                                 Err(e) => self.msg = format!("删除产品失败：{e}"),
                             }
                         }
-                        if btn_default(ui, tr("取消")).clicked() {
+                        crate::modal_kit::ConfirmOutcome::Cancelled => {
                             st.confirm_delete_product = false;
                         }
-                    });
-                } else if btn_danger(ui, tr("删除产品")).clicked() {
-                    st.confirm_delete_product = true;
+                        _ => {}
+                    }
                 }
             }
         });
@@ -2205,27 +2226,10 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if editable {
-                            if st.confirm_delete_material.as_deref() == Some(mid.as_str()) {
-                                if btn_danger(ui, tr("确认删除")).clicked() {
-                                    match self.call_work(
-                                        "POST",
-                                        &format!("/v1/products/{pid}/materials/{mid}/delete"),
-                                        Some(json!({})),
-                                    ) {
-                                        Ok(_) => {
-                                            st.confirm_delete_material = None;
-                                            self.pd_reload_detail(st);
-                                        }
-                                        Err(e) => self.msg = format!("删除材料失败：{e}"),
-                                    }
-                                }
-                                if btn_default(ui, tr("取消")).clicked() {
-                                    st.confirm_delete_material = None;
-                                }
-                            } else if btn_default(ui, tr("删除")).clicked() {
-                                st.confirm_delete_material = Some(mid.clone());
-                            }
+                        if editable
+                            && btn_default(ui, tr("删除")).clicked()
+                        {
+                            st.confirm_delete_material = Some(mid.clone());
                         }
                         if q_primary_button(ui, tr("打开")).clicked() {
                             self.pd_open_material(m);
@@ -2233,6 +2237,40 @@ impl App {
                     });
                 });
             });
+        // The armed material delete's standard
+        // confirmation (converge batch 3, user ruling
+        // 2026-12-12), replacing the row's inline
+        // two-step buttons.
+        if editable && st.confirm_delete_material.as_deref() == Some(mid.as_str()) {
+            let title = format!("{}「{}」？", tr("删除材料"), title);
+            match crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("product-material-delete"),
+                crate::modal_kit::ConfirmSpec::danger(
+                    &title,
+                    tr("只移除材料引用，不删除被引用的内容。"),
+                    tr("删除"),
+                ),
+            ) {
+                crate::modal_kit::ConfirmOutcome::Confirmed => {
+                    st.confirm_delete_material = None;
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/products/{pid}/materials/{mid}/delete"),
+                        Some(json!({})),
+                    ) {
+                        Ok(_) => {
+                            self.pd_reload_detail(st);
+                        }
+                        Err(e) => self.msg = format!("删除材料失败：{e}"),
+                    }
+                }
+                crate::modal_kit::ConfirmOutcome::Cancelled => {
+                    st.confirm_delete_material = None;
+                }
+                _ => {}
+            }
+        }
     }
 
     fn pd_add_material(&mut self, st: &mut ProductDetailState, body: Value) {
