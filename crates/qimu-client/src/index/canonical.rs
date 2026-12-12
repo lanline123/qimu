@@ -6577,6 +6577,27 @@ impl App {
         self.index.canonical_import_insert = None;
     }
 
+    /// Open the branch-merge face on the open index
+    /// (line YU), clearing the sibling sub-faces so the
+    /// merge face is the one standing. Shared by the
+    /// branch menu's 合并分支 and the toolbar's 发起合并
+    /// seat (toolbar fix 2026-12-12) — one clearing list,
+    /// no drift.
+    pub(crate) fn open_canonical_merge_face(&mut self) {
+        self.index.canonical_merge = Some(CanonicalIndexMerge {
+            source_branch: String::new(),
+            plan: None,
+            resolutions: std::collections::HashMap::new(),
+        });
+        self.index.canonical_history = None;
+        self.index.canonical_pins_open = false;
+        self.index.canonical_submissions_open = false;
+        self.index.canonical_exports_open = false;
+        self.index.canonical_lineage_open = false;
+        self.index.canonical_compare = None;
+        self.index.canonical_compare_picks.clear();
+    }
+
     pub(super) fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
@@ -6674,18 +6695,7 @@ impl App {
                     self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::OpenMergeFace => {
-                    self.index.canonical_merge = Some(CanonicalIndexMerge {
-                        source_branch: String::new(),
-                        plan: None,
-                        resolutions: std::collections::HashMap::new(),
-                    });
-                    self.index.canonical_history = None;
-                    self.index.canonical_pins_open = false;
-                    self.index.canonical_submissions_open = false;
-                    self.index.canonical_exports_open = false;
-                    self.index.canonical_lineage_open = false;
-                    self.index.canonical_compare = None;
-                    self.index.canonical_compare_picks.clear();
+                    self.open_canonical_merge_face();
                 }
                 CanonicalAction::MergePickSource(source) => {
                     if let Some(merge) = &mut self.index.canonical_merge {

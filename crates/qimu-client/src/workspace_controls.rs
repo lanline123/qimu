@@ -961,7 +961,7 @@ impl App {
                 match action {
                     ServerMenuAction::AddServer => {
                         self.navigate_to(Page::Settings);
-                        self.settings.section = 0;
+                        self.select_settings_section("服务器");
                     }
                     ServerMenuAction::Select(index) => self.activate(index),
                     ServerMenuAction::Disconnect(index) => self.disconnect_conn(index),

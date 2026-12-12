@@ -1252,6 +1252,29 @@ impl App {
     /// undo / redo gestures funnel through the sibling
     /// runner `run_canonical_ref_act`, which never touches
     /// this face's dialog state.
+    /// Merge `consumed_id` into `subject_id` (the subject
+    /// survives, the consumed version is spent) — the one
+    /// POST behind the version card's 合并到 menu, the
+    /// card drag, and the toolbar's 发起合并 seat (toolbar
+    /// fix 2026-12-12). Returns the receipt line; the
+    /// caller reloads its face.
+    pub(crate) fn merge_version_into(
+        &mut self,
+        subject_id: &str,
+        consumed_id: &str,
+    ) -> Result<String, String> {
+        self.call_work(
+            "POST",
+            "/v1/module-versions/merge",
+            Some(json!({
+                "subject_version_id": subject_id,
+                "consumed_version_ids": [consumed_id],
+            })),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(tr("已合并，被合并版本已消耗").to_string())
+    }
+
     pub(crate) fn run_canonical_act(
         &mut self,
         unit_id: &str,
@@ -1370,18 +1393,9 @@ impl App {
                 CanonicalAct::Merge {
                     subject_id,
                     consumed_id,
-                } => {
-                    self.call_work(
-                        "POST",
-                        "/v1/module-versions/merge",
-                        Some(json!({
-                            "subject_version_id": subject_id,
-                            "consumed_version_ids": [consumed_id],
-                        })),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(Some(tr("已合并，被合并版本已消耗").to_string()))
-                }
+                } => self
+                    .merge_version_into(&subject_id, &consumed_id)
+                    .map(Some),
                 CanonicalAct::MergePages {
                     winner_id,
                     loser_id,

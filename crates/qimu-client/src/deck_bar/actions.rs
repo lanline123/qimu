@@ -1955,8 +1955,14 @@ impl App {
         {
             if let Some(it) = land_item.clone() {
                 self.land_presentation(&it);
-            } else if item.is_some() {
+            } else if held {
                 self.say("该演示已在本地库");
+            } else if item.is_some() {
+                // Unheld but the organization is offline:
+                // land_item stood down on reachability, so
+                // say that, not 已在本地库 (toolbar fix
+                // 2026-12-12).
+                self.say("组织离线，暂不可落地到本地库");
             }
         }
         // sdShare (user ruling 2026-11-30): the target is

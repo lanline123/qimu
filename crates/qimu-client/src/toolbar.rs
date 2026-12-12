@@ -120,18 +120,8 @@ impl App {
                             self.showroom_detail_toolbar(ui);
                         }
                         Page::Content => {
-                            // 智能分块导入 is the AI-analysis split
-                            // (user ruling 2026-11-24): not wired
-                            // yet, so the slot renders greyed and
-                            // inert until the AI proposer lands;
-                            // when it does, it builds on the
-                            // canonical import plan.
-                            self.tool_slot_placeholder(
-                                ui,
-                                tr("智能分块导入（AI 即将上线）"),
-                                ChromeIcon::Split,
-                            );
-                            ui.add_space(2.0);
+                            // 智能分块导入 placeholder deleted
+                            // (user ruling 2026-12-12: 不要).
                             // Single click imports in the
                             // default language (Chinese), exactly
                             // as before; a right-click offers

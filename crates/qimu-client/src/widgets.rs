@@ -1015,22 +1015,6 @@ impl App {
         resp.on_hover_text(label).on_disabled_hover_text(label)
     }
 
-    /// Toolbar placeholder slot: a tool whose feature is not
-    /// built yet, rendered in the tool row's disabled form
-    /// (muted glyph at half strength, no fill, no click) with a
-    /// hover tooltip that says so — the toolbar counterpart of
-    /// shell.rs's deckbar_placeholder, at tool-slot geometry
-    /// (24x24, 14px glyph). Painted by hand rather than through
-    /// a disabled scope because a disabled scope swallows
-    /// hover and the tooltip must still work.
-    pub(super) fn tool_slot_placeholder(&mut self, ui: &mut egui::Ui, label: &str, icon: ChromeIcon) {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-        let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
-        ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
-        resp.on_hover_text(label);
-    }
-
     /// Panel-footer icon button: 28×28 craft-ui IconButton with a
     /// 15px glyph — the prototype's .sp-foot action scale (28px
     /// rows, 15px glyphs, 6px radius).

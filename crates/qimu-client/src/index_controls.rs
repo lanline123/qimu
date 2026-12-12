@@ -46,13 +46,6 @@ enum SubmitObject {
 impl App {
     pub(super) fn index_toolbar(&mut self, ui: &mut egui::Ui) {
         let on_index = self.page == Page::Index;
-        // Line I-2 (phase 6 batch 2): the legacy index detail
-        // face is deleted — no index frame can stand in the
-        // editor seat any more, so the seat's index-detail
-        // state is a standing false. The canonical face's
-        // language seat is the global-preference arm at the
-        // bottom of this function (line L1's design).
-        let editor = false;
         // Toolbar Swap seat, deck-detail mode (user ruling
         // 2026-12-04, 乙案): the seat is a standing toolbar
         // resident like 主页 — on a deck detail it renders
@@ -202,10 +195,158 @@ impl App {
         } else {
             None
         };
-        let (merge_ready, merge_reason) = if on_index {
-            (false, "先打开一个索引")
+        // 发起合并 seat (toolbar fix 2026-12-12, user
+        // ruling: 接通）: one seat, the current face's
+        // merge — the open index's branch merge on #20,
+        // module merge arming on the #30 wall, version
+        // merge on #31. Direction is uniform: the
+        // selected object is the source / consumed side.
+        // Every arm spends an existing flow; nothing here
+        // merges by itself.
+        enum MergeSeat {
+            Index,
+            Module(String),
+            Version {
+                unit_id: String,
+                consumed_id: String,
+                others: Vec<(String, String)>,
+            },
+            None(&'static str),
+        }
+        let merge_seat = if on_index {
+            if self.index.canonical_selected_id.is_some() {
+                MergeSeat::Index
+            } else {
+                MergeSeat::None("先打开一个索引")
+            }
+        } else if self.page == Page::Content {
+            match self.content.stack.top() {
+                ContentFrame::Wall(_) => {
+                    if self.build_index.is_some() {
+                        MergeSeat::None("选择会话中暂不可合并")
+                    } else {
+                        let picked: Vec<String> =
+                            if !self.content.module_multi.is_empty() {
+                                self.content.module_multi.clone()
+                            } else {
+                                self.content
+                                    .module_selected_id
+                                    .clone()
+                                    .into_iter()
+                                    .collect()
+                            };
+                        match picked.len() {
+                            1 => MergeSeat::Module(picked[0].clone()),
+                            0 => MergeSeat::None("先选中一个模块"),
+                            _ => MergeSeat::None("合并一次只选一个来源模块"),
+                        }
+                    }
+                }
+                ContentFrame::Unit(st) => match st
+                    .canonical
+                    .as_ref()
+                    .filter(|cu| cu.found)
+                    .and_then(|cu| cu.selected().map(|v| (cu, v)))
+                {
+                    Some((cu, version)) if cu.versions.len() > 1 => {
+                        MergeSeat::Version {
+                            unit_id: st.unit_id.clone(),
+                            consumed_id: version.id.clone(),
+                            others: cu
+                                .versions
+                                .iter()
+                                .filter(|v| v.id != version.id)
+                                .map(|v| {
+                                    let label = if v.name.trim().is_empty() {
+                                        v.label()
+                                    } else {
+                                        format!("{} · {}", v.display_name(), v.label())
+                                    };
+                                    (v.id.clone(), label)
+                                })
+                                .collect(),
+                        }
+                    }
+                    Some(_) => MergeSeat::None("该模块只有一个版本"),
+                    None => MergeSeat::None("先选中一个版本"),
+                },
+            }
         } else {
-            (false, "")
+            MergeSeat::None("")
+        };
+        let merge_active = match &merge_seat {
+            MergeSeat::Index => self.index.canonical_merge.is_some(),
+            MergeSeat::Module(id) => {
+                self.content.module_merge_module_source.as_deref() == Some(id.as_str())
+            }
+            _ => false,
+        };
+        // 更多操作 seat (toolbar fix 2026-12-12, user
+        // ruling: 接通）: the legacy index-detail menu died
+        // with its face (line I-2); the seat now carries
+        // the current context's existing operations — the
+        // index manage four on #20, the module wall's
+        // open / rename on #30/#31, the deck detail
+        // toolbar's save / land / copy on the showroom.
+        // No new capability: every item spends the same
+        // state or helper its home face spends.
+        enum MoreSeat {
+            Index(String),
+            Module { id: String, wall: bool },
+            Deck(Value),
+            None(&'static str),
+        }
+        let more_seat = if on_index {
+            match self
+                .index
+                .canonical_selected_id
+                .clone()
+                .or_else(|| self.index.canonical_wall_selected_id.clone())
+            {
+                Some(id) => MoreSeat::Index(id),
+                None => MoreSeat::None("先选中一个索引"),
+            }
+        } else if self.page == Page::Content {
+            match self.content.stack.top() {
+                ContentFrame::Wall(_) => {
+                    if self.build_index.is_some() {
+                        MoreSeat::None("选择会话中暂不可用")
+                    } else if self.content.module_multi.len() > 1 {
+                        MoreSeat::None("先只选中一个模块")
+                    } else {
+                        match self
+                            .content
+                            .module_multi
+                            .first()
+                            .cloned()
+                            .or_else(|| self.content.module_selected_id.clone())
+                        {
+                            Some(id) => MoreSeat::Module { id, wall: true },
+                            None => MoreSeat::None("先选中一个模块"),
+                        }
+                    }
+                }
+                ContentFrame::Unit(st) => MoreSeat::Module {
+                    id: st.unit_id.clone(),
+                    wall: false,
+                },
+            }
+        } else if self.page == Page::Showroom {
+            let item = match self.showroom.stack.top() {
+                SrFrame::Deck(d) => Some(d.item.clone()),
+                _ => self.showroom.selected_card.as_ref().and_then(|id| {
+                    self.local_showroom
+                        .iter()
+                        .find(|row| s(row, "id") == *id)
+                        .cloned()
+                }),
+            };
+            match item {
+                Some(item) => MoreSeat::Deck(item),
+                None => MoreSeat::None("先选中一个演示"),
+            }
+        } else {
+            MoreSeat::None("")
         };
         // Submission seat (line XM1; the Publish seat's
         // successor — publish retired wholesale, user ruling
@@ -331,47 +472,290 @@ impl App {
             None
         };
         let fix_ready = fix_target.is_some();
-        // Whole-index language switch (langswitch line B):
-        // the legacy detail's probe / view state fed this
-        // seat until the face's deletion (line I-2) — the
-        // values below are the standing no-detail values the
-        // computation always produced on the canonical face.
-        let switch_switched = false;
-        let switch_current = String::new();
-        let switch_tip: Option<&'static str> = Some("先打开一个索引");
         let icons = ChromeIcons;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // The More seat's menu was the legacy detail's
-            // （移动到其他文件夹 / 转为历史 / 删除索引）: it died
-            // with the face (line I-2); the canonical face
-            // carries its own management dialog. The seat
-            // itself renders disabled, as it already did on
-            // every non-detail page.
-            let _more = icons.tool(ui, ChromeIcon::More, "更多操作", false, false, true);
-            let merge = if switch_switched {
-                icons.tool_with_tip(
+            // 更多操作 (toolbar fix 2026-12-12): the menu
+            // is the current context's existing operations
+            // (see more_seat above); off-context it stands
+            // greyed with the reason, the toolbar's
+            // standing three-state rule.
+            enum MorePick {
+                IndexManage(crate::index::CanonicalIndexManageKind),
+                ModuleOpen,
+                ModuleRename,
+                DeckSave,
+                DeckLand,
+                DeckCopy,
+            }
+            let mut more_pick: Option<MorePick> = None;
+            match &more_seat {
+                MoreSeat::None(reason) if !reason.is_empty() => {
+                    icons.tool_with_tip(
+                        ui,
+                        ChromeIcon::More,
+                        "更多操作",
+                        reason,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                MoreSeat::None(_) => {
+                    icons.tool(ui, ChromeIcon::More, "更多操作", false, false, true);
+                }
+                MoreSeat::Index(_) => {
+                    let resp =
+                        icons.tool(ui, ChromeIcon::More, "更多操作", true, false, true);
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.set_min_width(160.0);
+                        use crate::index::CanonicalIndexManageKind as Kind;
+                        for (label, kind) in [
+                            ("重命名", Kind::Rename),
+                            ("编辑备注", Kind::Note),
+                            ("移动到文件夹", Kind::MoveFolder),
+                            ("删除索引", Kind::Delete),
+                        ] {
+                            if ui.button(label).clicked() {
+                                more_pick = Some(MorePick::IndexManage(kind));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                MoreSeat::Module { wall, .. } => {
+                    let resp =
+                        icons.tool(ui, ChromeIcon::More, "更多操作", true, false, true);
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.set_min_width(160.0);
+                        if *wall && ui.button("打开详情").clicked() {
+                            more_pick = Some(MorePick::ModuleOpen);
+                            ui.close();
+                        }
+                        if ui.button("重命名…").clicked() {
+                            more_pick = Some(MorePick::ModuleRename);
+                            ui.close();
+                        }
+                    });
+                }
+                MoreSeat::Deck(item) => {
+                    // The deck detail toolbar's gates,
+                    // verbatim: save-to-library and landing
+                    // are organization-deck roads, copy
+                    // needs a local deck or the organization.
+                    let item_id = s(item, "id");
+                    let in_library = self.library_refs.iter().any(|e| {
+                        s(e, "item_kind") == "showroom" && s(e, "item_id") == item_id
+                    });
+                    let from_org = self.org_online()
+                        && !item_id.is_empty()
+                        && !self
+                            .local_showroom
+                            .iter()
+                            .any(|row| s(row, "id") == item_id);
+                    let local_deck = self.showroom_is_local(&item_id);
+                    let resp =
+                        icons.tool(ui, ChromeIcon::More, "更多操作", true, false, true);
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.set_min_width(160.0);
+                        if ui
+                            .add_enabled(
+                                from_org && !in_library,
+                                egui::Button::new("保存到我的库"),
+                            )
+                            .clicked()
+                        {
+                            more_pick = Some(MorePick::DeckSave);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                !local_deck && from_org,
+                                egui::Button::new("落地到本地库"),
+                            )
+                            .clicked()
+                        {
+                            more_pick = Some(MorePick::DeckLand);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                local_deck || self.org_online(),
+                                egui::Button::new("复制为新演示"),
+                            )
+                            .clicked()
+                        {
+                            more_pick = Some(MorePick::DeckCopy);
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            if let Some(pick) = more_pick {
+                match (pick, &more_seat) {
+                    (MorePick::IndexManage(kind), MoreSeat::Index(index_id)) => {
+                        // The manage dialog snapshots the
+                        // index's stored fields at open
+                        // time (line DF4) — the same list
+                        // read the canonical face opens it
+                        // from, spent on the pick.
+                        let record = self
+                            .call_work("GET", "/v1/module-indexes", None)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("indexes")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                            })
+                            .and_then(|indexes| {
+                                indexes
+                                    .into_iter()
+                                    .find(|ix| s(ix, "id") == *index_id)
+                            });
+                        match record {
+                            Some(record) => {
+                                self.index.canonical_index_manage =
+                                    Some(crate::index::CanonicalIndexManage {
+                                        index_id: index_id.clone(),
+                                        kind,
+                                        name: s(&record, "name"),
+                                        folder_id: s(&record, "folder_id"),
+                                        note: s(&record, "note"),
+                                    });
+                            }
+                            None => {
+                                self.msg = "索引已不存在".to_string();
+                            }
+                        }
+                    }
+                    (MorePick::ModuleOpen, MoreSeat::Module { id, .. }) => {
+                        self.content.module_selected_id = Some(id.clone());
+                        self.open_unit_detail(id);
+                    }
+                    (MorePick::ModuleRename, MoreSeat::Module { id, .. }) => {
+                        // The wall rename dialog's snapshot
+                        // (id + name draft + the description
+                        // the write carries back), read off
+                        // the module list like the wall's
+                        // own menu pick.
+                        let record = self
+                            .call_work("GET", "/v1/modules", None)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("modules")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                            })
+                            .and_then(|modules| {
+                                modules.into_iter().find(|m| s(m, "id") == *id)
+                            });
+                        match record {
+                            Some(record) => {
+                                self.content.module_rename = Some((
+                                    id.clone(),
+                                    s(&record, "name"),
+                                    s(&record, "description"),
+                                ));
+                            }
+                            None => {
+                                self.msg = "模块已不存在".to_string();
+                            }
+                        }
+                    }
+                    (MorePick::DeckSave, MoreSeat::Deck(item)) => {
+                        self.save_showroom_to_library(item);
+                    }
+                    (MorePick::DeckLand, MoreSeat::Deck(item)) => {
+                        self.land_presentation(item);
+                    }
+                    (MorePick::DeckCopy, MoreSeat::Deck(item)) => {
+                        self.copy_presentation(item);
+                    }
+                    _ => {}
+                }
+            }
+            let mut merge_version_pick: Option<String> = None;
+            let merge = match &merge_seat {
+                MergeSeat::None(reason) if !reason.is_empty() => icons.tool_with_tip(
                     ui,
                     ChromeIcon::Merge,
                     "发起合并",
-                    "语言切换查看中，请先切回原文",
+                    reason,
                     false,
                     false,
                     true,
-                )
-            } else if merge_ready || !on_index {
-                icons.tool(ui, ChromeIcon::Merge, "发起合并", merge_ready, false, true)
-            } else {
-                icons.tool_with_tip(
+                ),
+                MergeSeat::None(_) => {
+                    icons.tool(ui, ChromeIcon::Merge, "发起合并", false, false, true)
+                }
+                MergeSeat::Version { others, .. } => {
+                    let resp =
+                        icons.tool(ui, ChromeIcon::Merge, "发起合并", true, false, true);
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.set_min_width(180.0);
+                        ui.label(tr("将当前版本合并到…"));
+                        ui.separator();
+                        for (id, label) in others {
+                            if ui.button(label).clicked() {
+                                merge_version_pick = Some(id.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                    resp
+                }
+                _ => icons.tool(
                     ui,
                     ChromeIcon::Merge,
                     "发起合并",
-                    merge_reason,
-                    false,
-                    false,
                     true,
-                )
+                    merge_active,
+                    true,
+                ),
             }
             .clicked();
+            if merge {
+                match &merge_seat {
+                    MergeSeat::Index => {
+                        // Already on the merge face: leave
+                        // the picked source / resolutions
+                        // standing.
+                        if self.index.canonical_merge.is_none() {
+                            self.open_canonical_merge_face();
+                        }
+                    }
+                    MergeSeat::Module(id) => {
+                        // Arm / disarm the wall's merge
+                        // source; the wall banner and the
+                        // target card's 合并到此模块 (or a
+                        // card drag) finish the flow.
+                        if self.content.module_merge_module_source.as_deref()
+                            == Some(id.as_str())
+                        {
+                            self.content.module_merge_module_source = None;
+                        } else {
+                            self.content.module_merge_module_source =
+                                Some(id.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(subject_id), MergeSeat::Version {
+                unit_id,
+                consumed_id,
+                ..
+            }) = (merge_version_pick, &merge_seat)
+            {
+                match self.merge_version_into(&subject_id, consumed_id) {
+                    Ok(msg) => {
+                        self.msg = msg;
+                        self.reload_canonical_frame(unit_id);
+                    }
+                    Err(e) => {
+                        self.msg = format!("{}：{e}", tr("合并失败"));
+                    }
+                }
+            }
             // The submission seat (line XM1): the retired
             // Publish seat's place and icon, renamed and wired
             // — the click is collected here and spent with the
@@ -382,17 +766,7 @@ impl App {
             // YH: an index, a presentation, a module, or one
             // version of a module) to the organization for
             // review.
-            let submit = if switch_switched {
-                icons.tool_with_tip(
-                    ui,
-                    ChromeIcon::Publish,
-                    "投稿",
-                    "语言切换查看中，请先切回原文",
-                    false,
-                    false,
-                    true,
-                )
-            } else if submit_ready || !on_submit_face {
+            let submit = if submit_ready || !on_submit_face {
                 icons.tool(ui, ChromeIcon::Publish, "投稿", submit_ready, false, true)
             } else {
                 icons.tool_with_tip(
@@ -416,17 +790,7 @@ impl App {
             // org gate stands on it. The seat moved here
             // from the #20.1.1 header pill cluster, where
             // line YH first landed it.
-            let fix = if switch_switched {
-                icons.tool_with_tip(
-                    ui,
-                    ChromeIcon::Fix,
-                    "固定到演示",
-                    "语言切换查看中，请先切回原文",
-                    false,
-                    false,
-                    true,
-                )
-            } else if fix_ready || !on_index {
+            let fix = if fix_ready || !on_index {
                 icons.tool(ui, ChromeIcon::Fix, "固定到演示", fix_ready, false, true)
             } else {
                 icons.tool_with_tip(
