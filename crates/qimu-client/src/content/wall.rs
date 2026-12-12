@@ -1249,20 +1249,32 @@ impl App {
         if self.content.module_pending_create.is_some() {
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("新建模块")
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
+            // Converge batch 3: the bare Window (no frame,
+            // no title row of its own) is the standard
+            // modal now; the footer's cancel, the header
+            // close mark, backdrop and Esc all land on
+            // the same cancel the old button produced.
+            let dialog = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("module-create"),
+                    "新建模块",
+                    ChromeIcon::Bell,
+                )
+                .no_icon()
+                .width(300.0),
+                |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.content.module_new_name)
                             .hint_text("输入模块名称")
                             .desired_width(260.0),
                     );
-                    ui.horizontal(|ui| {
-                        confirm = ui.button("创建模块").clicked();
-                        cancel = ui.button("取消").clicked();
-                    });
-                });
+                    confirm = crate::modal_kit::footer(ui, "创建模块", true);
+                },
+            );
+            if dialog.should_close() && !confirm {
+                cancel = true;
+            }
             if confirm {
                 let name = self.content.module_new_name.trim().to_string();
                 if name.is_empty() {
@@ -1305,18 +1317,28 @@ impl App {
         if self.content.module_rename.is_some() {
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("重命名模块")
-                .collapsible(false).resizable(false)
-                .show(ui.ctx(), |ui| {
+            // Converge batch 3: same standard-modal seat
+            // as the create dialog above.
+            let dialog = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("module-rename"),
+                    "重命名模块",
+                    ChromeIcon::Bell,
+                )
+                .no_icon()
+                .width(300.0),
+                |ui| {
                     if let Some((_, draft, _)) = &mut self.content.module_rename {
                         ui.add(egui::TextEdit::singleline(draft)
                             .hint_text("模块名称").desired_width(260.0));
                     }
-                    ui.horizontal(|ui| {
-                        confirm = ui.button("确认").clicked();
-                        cancel = ui.button("取消").clicked();
-                    });
-                });
+                    confirm = crate::modal_kit::footer(ui, "确认", true);
+                },
+            );
+            if dialog.should_close() && !confirm {
+                cancel = true;
+            }
             if confirm {
                 if let Some((mid, name, description)) = self.content.module_rename.take() {
                     let name = name.trim().to_string();

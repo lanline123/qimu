@@ -32,7 +32,6 @@ enum AsmAct {
     Delete,
 }
 
-#[derive(Default)]
 pub(super) struct AssemblyPanelState {
     loaded: bool,
     assemblies: Vec<Value>,
@@ -41,6 +40,27 @@ pub(super) struct AssemblyPanelState {
     rename_buf: String,
     confirm_delete: bool,
     msg: String,
+    /// The panel modal's content size (converge batch
+    /// 3): the resizable Window's default 620x430
+    /// carried over as the modal content box, owned
+    /// here so a dragged size survives the overlay's
+    /// take / put-back across frames.
+    modal_size: egui::Vec2,
+}
+
+impl Default for AssemblyPanelState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            assemblies: Vec::new(),
+            selected: String::new(),
+            detail: None,
+            rename_buf: String::new(),
+            confirm_delete: false,
+            msg: String::new(),
+            modal_size: egui::vec2(620.0, 390.0),
+        }
+    }
 }
 
 impl AssemblyPanelState {
@@ -141,36 +161,33 @@ impl App {
         if !st.loaded {
             self.assembly_reload(&mut st);
         }
-        let mut open = true;
         let mut close = false;
         let mut act: Option<AsmAct> = None;
-        egui::Window::new(tr("拼装"))
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(true)
-            .default_size([620.0, 430.0])
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                // The standard dialog title row (line ZJ,
-                // C30): the shared title kit on the left,
-                // the dialog × on the right. The egui
-                // title bar this window drew before is gone
-                // with title_bar(false), so the row carries
-                // the close path the Window open semantic
-                // used to provide; the frame is the C30
-                // dialog frame (panel fill, 1px stroke,
-                // 10px radius, 20px padding).
-                ui.horizontal(|ui| {
-                    ui.label(dialog_title_text(tr("拼装")));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+        // Converge batch 3: the resizable dlg_frame
+        // Window is the standard modal's resizable
+        // form now -- the header carries line ZJ's
+        // title row and close mark, the grip at the
+        // content corner carries the Window's resize,
+        // and backdrop / Esc land on the same close
+        // (the overlay Esc chain still pops the panel
+        // first while no delete confirmation is up, so
+        // one press closes exactly one layer either
+        // way). The size rides a local through the
+        // draw and lands back in the state after it,
+        // because the content closure borrows the
+        // state itself.
+        let delete_confirm_was_open = st.confirm_delete;
+        let mut modal_size = st.modal_size;
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("assemblies"),
+                tr("拼装"),
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .resizable(&mut modal_size),
+            |ui| {
                 ui.horizontal_top(|ui| {
                     // The assembly list.
                     ui.vertical(|ui| {
@@ -297,7 +314,17 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(&st.msg);
                 }
-            });
+            },
+        );
+        st.modal_size = modal_size;
+        // Esc is broadcast to both modals in the frame
+        // the delete confirmation is up; that press is
+        // the confirmation's alone (one press, one
+        // layer), so the panel only takes should_close
+        // when no confirmation stood over it.
+        if dialog.should_close() && !delete_confirm_was_open {
+            close = true;
+        }
         // The delete confirmation is the standard
         // confirmation dialog (line ZJ, user ruling
         // 2026-12-06 21:43 via line US): the danger
@@ -404,7 +431,7 @@ impl App {
             }
             None => {}
         }
-        if !open || close {
+        if close {
             None
         } else {
             Some(Overlay::Assemblies(st))

@@ -1,4 +1,4 @@
-//! Shared chrome widgets: dialog frames, the page title bar,
+//! Shared chrome widgets: the page title bar,
 //! tree rows, frame helpers, the button family and the
 //! segmented controls.
 //!
@@ -6,51 +6,16 @@
 
 use super::*;
 
-/// Native-dialog frame (component C30): the prototype's <dialog>
-/// surface — --panel fill, 1px --line stroke, 10px radius (the
-/// 18 → 14 → 10 cascade), the shared --shadow token, and
-/// .modal-body's 20px padding on all four sides. The global style
-/// already resolves radius/shadow for the default window frame;
-/// dialogs that draw their own title row (title_bar(false)) pass
-/// this frame explicitly so the surface tier is --panel rather
-/// than the generic window CARD_BG. Shadow values mirror
-/// apply_modern_style's window_shadow per theme.
-pub(super) fn dlg_frame() -> egui::Frame {
-    let shadow_color = if LIGHT_THEME.get() {
-        egui::Color32::from_rgba_unmultiplied(20, 25, 40, 26)
-    } else {
-        egui::Color32::from_black_alpha(128)
-    };
-    egui::Frame::NONE
-        .fill(palette_color(PANEL_BG))
-        .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(20))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 14],
-            blur: 34,
-            spread: 0,
-            color: shadow_color,
-        })
-}
-
-/// The ✕ for dialogs that draw their own title row: it keeps the
-/// close path the egui title-bar X used to provide (dismiss, no
-/// action taken). Wire it to the same flag the X fed — the
-/// dialog's cancel/dismissed flag — never to a confirm action.
-pub(super) fn dlg_close_x(ui: &mut egui::Ui) -> bool {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new("✕")
-                .size(13.0)
-                .color(palette_color(TEXT_WEAK)),
-        )
-        .frame(false)
-        .min_size(egui::vec2(28.0, 28.0)),
-    )
-    .clicked()
-}
-
+// Converge batch 3: the C30 native-dialog frame
+// (dlg_frame) and its hand-drawn title-row close mark
+// (dlg_close_x) retired here. Every seat that drew its
+// own title row over that frame -- assemblies, folder
+// sync, the import plan / page-merge / suspected-pair
+// prompts, the template picker, message clearing and
+// the editor-opening status face -- renders through
+// modal_kit now, whose header and frame are the one
+// dialog surface; a second frame-and-close-mark pair
+// beside it was the un-converged remainder.
 
 /// Ink compensation for the hand-painted #7c title-bar name
 /// (diagnosis 2026-11-30): the name's layout box already sits
@@ -117,8 +82,7 @@ pub(super) fn title_text(text: impl Into<String>) -> egui::RichText {
 /// A dialog title: the title kit's strong / TEXT_MAIN form
 /// at the user-set dialog title size (standard 18, see
 /// `load_dialog_title_size`). Dialogs only — modal_kit's
-/// header and the hand-rolled dialog windows' in-body
-/// titles render through here; content-page titles keep
+/// header renders through here; content-page titles keep
 /// `title_text`'s fixed 18 and never follow the setting.
 pub(super) fn dialog_title_text(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into())

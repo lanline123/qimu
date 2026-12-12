@@ -1355,35 +1355,25 @@ impl App {
             return;
         }
         let mut prompt = self.module_import_plan_prompt.take().unwrap();
-        let mut open = true;
         let mut act: Option<&'static str> = None;
         let mut remove_at: Option<usize> = None;
         let mut merge_at: Option<usize> = None;
-        egui::Window::new("确认导入计划")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(660.0);
+        // Converge batch 3: standard modal in place of
+        // the dlg_frame three-piece seat; backdrop and
+        // Esc land on the same cancel as the close
+        // mark and the cancel button (nothing written
+        // yet, so cancelling still just drops it).
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("module-import-plan"),
+                "确认导入计划",
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(660.0),
+            |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(620.0);
-                        ui.label(dialog_title_text("确认导入计划"));
-                    });
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Min),
-                        |ui| {
-                            if dlg_close_x(ui) {
-                                act = Some("cancel");
-                            }
-                        },
-                    );
-                });
-                ui.add_space(8.0);
                 let target_note = match &prompt.target {
                     ModulePlanTarget::ExistingModule(_) => {
                         "每一块将成为该模块的一个新正式版"
@@ -1451,8 +1441,9 @@ impl App {
                         },
                     );
                 });
-            });
-        if !open {
+            },
+        );
+        if dialog.should_close() && act.is_none() {
             act = Some("cancel");
         }
         if let Some(i) = remove_at {
@@ -1512,26 +1503,34 @@ impl App {
             d.page_count,
             d.published,
         );
+        // Converge batch 3: the bare three-button
+        // Window is the standard confirmation with its
+        // alt slot -- open-existing confirms, import-
+        // anyway is the third answer, and cancel /
+        // close mark / backdrop / Esc all land on the
+        // same abandon the old cancel button produced.
+        let body = format!(
+            "「{filename}」的整份页面顺序与已有索引「{index_name}」（{}，共 {pages} 页）完全一致{}。\n重复导入不会新增任何页面（页面已全部在库中），只会多出一份内容相同的导入结果。",
+            fmt_time(created),
+            if published { "，命中的是它的发布钉板" } else { "" }
+        );
         let mut act: Option<&'static str> = None;
-        egui::Window::new("这份 PPT 已经导入过了")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ui.ctx(), |ui| {
-                ui.set_width(430.0);
-                ui.label(format!(
-                    "「{filename}」的整份页面顺序与已有索引「{index_name}」（{}，共 {pages} 页）完全一致{}。",
-                    fmt_time(created),
-                    if published { "，命中的是它的发布钉板" } else { "" }
-                ));
-                ui.label("重复导入不会新增任何页面（页面已全部在库中），只会多出一份内容相同的导入结果。");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("打开已有索引").clicked() { act = Some("open"); }
-                    if ui.button("仍要导入一份新的").clicked() { act = Some("proceed"); }
-                    if ui.button("取消").clicked() { act = Some("cancel"); }
-                });
-            });
+        match crate::modal_kit::confirm(
+            ui.ctx(),
+            egui::Id::new("module-import-dup"),
+            crate::modal_kit::ConfirmSpec::new(
+                "这份 PPT 已经导入过了",
+                &body,
+                "打开已有索引",
+            )
+            .alt("仍要导入一份新的")
+            .width(430.0),
+        ) {
+            crate::modal_kit::ConfirmOutcome::Confirmed => act = Some("open"),
+            crate::modal_kit::ConfirmOutcome::Alt => act = Some("proceed"),
+            crate::modal_kit::ConfirmOutcome::Cancelled => act = Some("cancel"),
+            crate::modal_kit::ConfirmOutcome::Pending => {}
+        }
         match act {
             Some("open") => {
                 self.module_dup_prompt = None;
@@ -1702,27 +1701,22 @@ impl App {
         let Some(d) = self.page_merge.clone() else {
             return;
         };
-        let mut open = true;
         let mut act: Option<&'static str> = None;
         let mut flip: Option<String> = None;
-        egui::Window::new("将两页合并为同一页")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(700.0);
-                ui.horizontal(|ui| {
-                    ui.label(dialog_title_text("将两页合并为同一页"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            act = Some("cancel");
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+        // Converge batch 3: standard modal in place of
+        // the dlg_frame three-piece seat; backdrop and
+        // Esc land on the same cancel as the close
+        // mark and the cancel button.
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("page-merge"),
+                "将两页合并为同一页",
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(700.0),
+            |ui| {
                 ui.horizontal_top(|ui| {
                     for side in [&d.a, &d.b] {
                         ui.vertical(|ui| {
@@ -1807,8 +1801,9 @@ impl App {
                         act = Some("cancel");
                     }
                 });
-            });
-        if !open {
+            },
+        );
+        if dialog.should_close() && act.is_none() {
             act = Some("cancel");
         }
         if let Some(w) = flip {
@@ -1906,27 +1901,22 @@ impl App {
         let Some(pairs) = self.suspected_prompt.clone() else {
             return;
         };
-        let mut open = true;
         let mut close = false;
         let mut merge: Option<(String, String)> = None;
-        egui::Window::new("发现疑似重复的页面")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(640.0);
-                ui.horizontal(|ui| {
-                    ui.label(dialog_title_text("发现疑似重复的页面"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+        // Converge batch 3: standard modal in place of
+        // the dlg_frame three-piece seat; backdrop and
+        // Esc land on the same close as the close mark
+        // and the close button.
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("suspected-pages"),
+                "发现疑似重复的页面",
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(640.0),
+            |ui| {
                 ui.label(
                     egui::RichText::new(format!(
                         "发现 {} 组疑似同一页的不同版本：内容高度相似（文字、版式或画面相近），但并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",
@@ -1975,8 +1965,9 @@ impl App {
                         close = true;
                     }
                 });
-            });
-        if !open {
+            },
+        );
+        if dialog.should_close() && merge.is_none() {
             close = true;
         }
         if close {

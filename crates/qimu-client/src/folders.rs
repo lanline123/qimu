@@ -1938,7 +1938,6 @@ impl App {
         if !self.folder_sync_open {
             return;
         }
-        let mut open = true;
         let mut act: Option<bool> = None;
         let mut cancel = false;
         let mut toggles: Vec<(String, bool)> = Vec::new();
@@ -1956,25 +1955,22 @@ impl App {
         let decks_checked = self.folder_sync_decks_checked.clone();
         let decks_err = self.folder_sync_decks_err.clone();
         let shadowed = self.org_shadowed.clone();
-        egui::Window::new("同步服务器目录")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(520.0);
+        // Converge batch 3: the dlg_frame three-piece
+        // seat (own title row + close mark + dialog
+        // frame) is the standard modal now; backdrop
+        // and Esc join the close mark and the cancel
+        // button on the same cancel path.
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("folder-sync"),
+                "同步服务器目录",
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(520.0),
+            |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.label(dialog_title_text("同步服务器目录"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            cancel = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("勾选要同步到本地的服务器目录。同步后它们会一直保存在本机：可以改名，断开服务器也能用；删除本地副本不影响服务器，需要时可在这里重新勾选同步。")
                         .size(13.5)
@@ -2154,7 +2150,11 @@ impl App {
                         }
                     });
                 });
-            });
+            },
+        );
+        if dialog.should_close() && act.is_none() {
+            cancel = true;
+        }
         for (id, on) in toggles {
             if on {
                 self.folder_sync_checked.insert(id);
@@ -2186,7 +2186,7 @@ impl App {
                 self.msg = m;
             }
         }
-        if cancel || !open {
+        if cancel {
             self.folder_sync_open = false;
         }
     }

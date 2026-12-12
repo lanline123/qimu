@@ -4016,18 +4016,23 @@ impl App {
     /// sdInfo panel (T5): the four metadata fields of the
     /// user's definition — page count, version, submitter,
     /// visible scope — as a read-only overlay in the
-    /// Confirm form (centered Window; closes
-    /// via its X, the close button, or Esc, like its siblings).
+    /// Confirm form. Converge batch 3: the centered
+    /// Window is the standard modal now; it closes via
+    /// the header close mark, the close button, the
+    /// backdrop, or Esc (the overlay Esc chain still
+    /// pops it first), like its siblings.
     pub(super) fn deck_info_ui(&mut self, ui: &mut egui::Ui, st: DeckInfoState) -> Option<Overlay> {
-        let mut open = true;
         let mut close = false;
-        egui::Window::new(tr("演示稿信息"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(340.0);
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("deck-info"),
+                tr("演示稿信息"),
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(340.0),
+            |ui| {
                 ui.label(
                     egui::RichText::new(&st.title)
                         .size(13.5)
@@ -4071,8 +4076,9 @@ impl App {
                         close = true;
                     }
                 });
-            });
-        if !open || close {
+            },
+        );
+        if dialog.should_close() || close {
             return None;
         }
         Some(Overlay::DeckInfo(st))
@@ -4323,22 +4329,25 @@ impl App {
 
     /// The module panel (line XT-7, gap G11): the deck
     /// panel's form — a read-only overlay in the same
-    /// shape (centered Window; closes via its X, the close
-    /// button, or Esc, like its sibling).
+    /// shape (standard modal since converge batch 3;
+    /// closes via the header close mark, the close
+    /// button, the backdrop, or Esc, like its sibling).
     pub(super) fn module_info_ui(
         &mut self,
         ui: &mut egui::Ui,
         st: ModuleInfoState,
     ) -> Option<Overlay> {
-        let mut open = true;
         let mut close = false;
-        egui::Window::new(tr("模块信息"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(340.0);
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("module-info"),
+                tr("模块信息"),
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(340.0),
+            |ui| {
                 ui.label(
                     egui::RichText::new(&st.name)
                         .size(13.5)
@@ -4375,8 +4384,9 @@ impl App {
                         close = true;
                     }
                 });
-            });
-        if !open || close {
+            },
+        );
+        if dialog.should_close() || close {
             return None;
         }
         Some(Overlay::ModuleInfo(st))

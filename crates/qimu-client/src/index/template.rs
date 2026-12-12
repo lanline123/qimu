@@ -64,31 +64,22 @@ impl App {
     pub(super) fn canonical_template_pick_panel(&mut self, ui: &mut egui::Ui, indexes: &[Value]) {
         let mut cancel = false;
         let mut chosen: Option<Value> = None;
-        egui::Window::new("canonical-template-pick")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(dlg_frame())
-            .show(ui.ctx(), |ui| {
-                ui.set_min_width(380.0);
-                // The standard dialog title row (line ZJ,
-                // C30): the shared title kit on the left,
-                // the dialog × on the right — the picker
-                // drew no title row before (a bare strong
-                // label), so it had no × dismiss path. The
-                // frame is the C30 dialog frame in place of
-                // the popup frame; the cancel button below
-                // was already the shared weak button.
-                ui.horizontal(|ui| {
-                    ui.label(dialog_title_text(tr("从模板新建")));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            cancel = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+        // Converge batch 3: standard modal in place of
+        // the dlg_frame three-piece seat (line ZJ's
+        // title row and close mark are the modal
+        // header's now); backdrop and Esc land on the
+        // same cancel as the close mark and the cancel
+        // button below.
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("canonical-template-pick"),
+                tr("从模板新建"),
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(380.0),
+            |ui| {
                 ui.label(tr(
                     "选择一个索引作模板，新索引将复制它的条目结构，再在挑选会话里增删。",
                 ));
@@ -121,7 +112,11 @@ impl App {
                 if btn_weak(ui, tr("取消")).clicked() {
                     cancel = true;
                 }
-            });
+            },
+        );
+        if dialog.should_close() && chosen.is_none() {
+            cancel = true;
+        }
         if cancel {
             self.index.canonical_template_pick_open = false;
         }

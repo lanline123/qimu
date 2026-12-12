@@ -6251,15 +6251,31 @@ impl App {
             return;
         }
         let mut actions: Vec<CanonicalAction> = Vec::new();
-        egui::Window::new("canonical-submission-overlay")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::popup(&*ctx.global_style()))
-            .show(ctx, |ui| {
+        // Converge batch 3: the bare popup-frame Window
+        // is the standard modal's no-header form (the
+        // panel carries its own title, as it does on
+        // the index face); backdrop and Esc land on
+        // the panel's own cancel action.
+        let dialog = crate::modal_kit::show(
+            ctx,
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("canonical-submission-overlay"),
+                "",
+                ChromeIcon::Bell,
+            )
+            .no_header()
+            .width(420.0),
+            |ui| {
                 self.canonical_submission_panel(ui, &mut actions);
-            });
+            },
+        );
+        if dialog.should_close()
+            && !actions
+                .iter()
+                .any(|a| matches!(a, CanonicalAction::ConfirmSubmission))
+        {
+            actions.push(CanonicalAction::CancelSubmission);
+        }
         if !actions.is_empty() {
             self.canonical_apply_actions(actions, &[], &[]);
         }

@@ -349,31 +349,29 @@ impl App {
         if !self.msg_clear_open {
             return;
         }
-        let mut open = true;
         let mut act = false;
         let mut cancel = false;
         let mut mode = self.msg_clear_mode;
         let mut kind = self.msg_clear_kind.clone();
         let mut days = self.msg_clear_days.clone();
-        egui::Window::new("清除消息")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
+        // Converge batch 3: standard modal in place of
+        // the dlg_frame three-piece seat; backdrop and
+        // Esc land on the same cancel as the close
+        // mark and the cancel button. The clear itself
+        // keeps its in-dialog danger button -- the
+        // delete-confirmation caliber question stays
+        // with the user, only the shell converged.
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("msg-clear"),
+                "清除消息",
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(420.0),
+            |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.label(dialog_title_text("清除消息"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            cancel = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("清理只删除本机保存的这一份，服务器上的记录保留；已读和未读一并清理。")
                         .size(13.5)
@@ -441,14 +439,18 @@ impl App {
                         }
                     });
                 });
-            });
+            },
+        );
+        if dialog.should_close() && !act {
+            cancel = true;
+        }
         self.msg_clear_mode = mode;
         self.msg_clear_kind = kind;
         self.msg_clear_days = days;
         if act {
             self.run_msg_clear();
         }
-        if cancel || !open {
+        if cancel {
             self.msg_clear_open = false;
         }
     }

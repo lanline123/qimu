@@ -1781,9 +1781,12 @@ impl App {
 
     /// Forced password change (G2 contract): while the active
     /// account is flagged `must_change_password`, this modal
-    /// covers the app and cannot be dismissed — no close button,
-    /// and backdrop clicks / Escape are simply never acted on;
-    /// only a successful change releases it. The change goes to
+    /// covers the app and cannot be dismissed — converge
+    /// batch 3 seats it on the standard modal's
+    /// non-dismissible form (no close mark drawn, Escape
+    /// consumed in the kit, backdrop clicks land only in
+    /// a should_close this seat never reads); only a
+    /// successful change releases it. The change goes to
     /// POST /v1/me/password with
     /// {current_password, new_password} (G2's implemented
     /// endpoint; aligned at merge time from the G4-side assumed
@@ -1796,53 +1799,64 @@ impl App {
             return;
         }
         let mut submit = false;
-        egui::Modal::new(egui::Id::new("force-change-password")).show(ui.ctx(), |ui| {
-            ui.set_width(360.0);
-            ui.label(dialog_title_text(tr("修改密码")));
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(tr(
-                    "当前账号仍在使用初始或临时密码，必须先修改密码才能继续使用。",
-                ))
-                .size(13.5)
-                .color(palette_color(TEXT_MAIN)),
-            );
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new(tr("当前密码")).size(12.5));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.pw_change_old)
-                    .password(true)
-                    .desired_width(360.0),
-            );
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(tr("新密码")).size(12.5));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.pw_change_new)
-                    .password(true)
-                    .desired_width(360.0),
-            );
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(tr("再次输入新密码")).size(12.5));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.pw_change_new2)
-                    .password(true)
-                    .desired_width(360.0),
-            );
-            if !self.pw_change_error.is_empty() {
-                ui.add_space(8.0);
+        // The response is deliberately unread: acting on
+        // should_close here would be the bypass the
+        // non-dismissible form exists to prevent.
+        let _ = modal_kit::show(
+            ui.ctx(),
+            modal_kit::ModalSpec::new(
+                egui::Id::new("force-change-password"),
+                tr("修改密码"),
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .non_dismissible()
+            .width(360.0),
+            |ui| {
                 ui.label(
-                    egui::RichText::new(&self.pw_change_error)
-                        .size(12.5)
-                        .color(palette_color(DANGER_BG)),
+                    egui::RichText::new(tr(
+                        "当前账号仍在使用初始或临时密码，必须先修改密码才能继续使用。",
+                    ))
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
                 );
-            }
-            ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if q_primary_button(ui, tr("确认修改")).clicked() {
-                    submit = true;
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new(tr("当前密码")).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pw_change_old)
+                        .password(true)
+                        .desired_width(360.0),
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(tr("新密码")).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pw_change_new)
+                        .password(true)
+                        .desired_width(360.0),
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(tr("再次输入新密码")).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pw_change_new2)
+                        .password(true)
+                        .desired_width(360.0),
+                );
+                if !self.pw_change_error.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(&self.pw_change_error)
+                            .size(12.5)
+                            .color(palette_color(DANGER_BG)),
+                    );
                 }
-            });
-        });
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if q_primary_button(ui, tr("确认修改")).clicked() {
+                        submit = true;
+                    }
+                });
+            },
+        );
         if submit {
             self.submit_change_pw();
         }
@@ -2841,13 +2855,22 @@ impl App {
         // the job, replacing this face with the PageEdit
         // overlay. Drawn last so nothing covers it.
         if self.editor_opening.is_some() {
-            egui::Window::new("editor_opening")
-                .title_bar(false)
-                .frame(dlg_frame())
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ui.ctx(), |ui| {
+            // Converge batch 3: the dlg_frame status face
+            // is the standard modal's no-header,
+            // non-dismissible form -- it is a status,
+            // not a dialog, and ends only when the
+            // editor lands (or the open fails).
+            let _ = modal_kit::show(
+                ui.ctx(),
+                modal_kit::ModalSpec::new(
+                    egui::Id::new("editor_opening"),
+                    "",
+                    ChromeIcon::Bell,
+                )
+                .no_header()
+                .non_dismissible()
+                .width(260.0),
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(tr("正在打开编辑器…"))
@@ -2855,7 +2878,8 @@ impl App {
                                 .color(palette_color(TEXT_MAIN)),
                         );
                     });
-                });
+                },
+            );
         }
     }
 

@@ -6,6 +6,9 @@ pub(super) struct ModalSpec<'a> {
     subtitle: Option<&'a str>,
     icon: Option<ChromeIcon>,
     width: f32,
+    dismissible: bool,
+    header: bool,
+    size: Option<&'a mut egui::Vec2>,
 }
 
 impl<'a> ModalSpec<'a> {
@@ -16,6 +19,9 @@ impl<'a> ModalSpec<'a> {
             subtitle: None,
             icon: Some(icon),
             width: 560.0,
+            dismissible: true,
+            header: true,
+            size: None,
         }
     }
 
@@ -36,13 +42,65 @@ impl<'a> ModalSpec<'a> {
         self.width = width;
         self
     }
+
+    /// The non-dismissible form (converge batch 3): no
+    /// header close mark is drawn, Escape is consumed
+    /// inside `show`, and a backdrop click reaches
+    /// nobody but the Modal's own `should_close` --
+    /// which a caller of this form must never act on.
+    /// The dialog then ends only through its own
+    /// content (the forced password change is the
+    /// standing seat: it must not be bypassable).
+    /// Pairing this with `modal_kit::footer` would
+    /// re-open a cancel path through `ui.close()`;
+    /// do not.
+    pub(super) fn non_dismissible(mut self) -> Self {
+        self.dismissible = false;
+        self
+    }
+
+    /// Drop the header row whole (title, icon chip and
+    /// close mark): the content carries its own
+    /// title, or none at all (the submission panel's
+    /// off-face seat, the editor-opening status face).
+    /// Dismissal still rides `should_close` unless
+    /// `non_dismissible` is also set.
+    pub(super) fn no_header(mut self) -> Self {
+        self.header = false;
+        self
+    }
+
+    /// The resizable form (converge batch 3): the
+    /// caller owns the content size the way it owns
+    /// the open state, seeded with the dialog's
+    /// default size; `show` draws a drag grip at the
+    /// content's bottom-right corner and writes the
+    /// dragged size back through this reference, so
+    /// the size survives across frames in the
+    /// caller's own state. The width half overrides
+    /// `width` while set.
+    pub(super) fn resizable(mut self, size: &'a mut egui::Vec2) -> Self {
+        self.size = Some(size);
+        self
+    }
 }
 
 pub(super) fn show<T>(
     ctx: &egui::Context,
-    spec: ModalSpec<'_>,
+    mut spec: ModalSpec<'_>,
     content: impl FnOnce(&mut egui::Ui) -> T,
 ) -> egui::ModalResponse<T> {
+    if !spec.dismissible {
+        // The non-dismissible form eats Escape here so
+        // the press cannot fall through to whatever
+        // layer renders after this dialog in the same
+        // frame; the backdrop click is already the
+        // Modal's own and lands only in should_close,
+        // which this form's callers never act on.
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+    }
     egui::Modal::new(spec.id)
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .frame(
@@ -59,43 +117,96 @@ pub(super) fn show<T>(
                 }),
         )
         .show(ctx, |ui| {
-            ui.set_width(spec.width);
-            ui.horizontal(|ui| {
-                if let Some(icon) = spec.icon {
-                    let (icon_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(icon_rect, 10, palette_color(ACCENT_SOFT));
-                    ChromeIcons.paint(ui, icon, icon_rect.center(), 20.0, ACCENT_DEEP);
-                    ui.add_space(12.0);
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(dialog_title_text(spec.title));
-                    if let Some(subtitle) = spec.subtitle {
-                        ui.add(egui::Label::new(title_note_text(subtitle)).wrap());
+            if let Some(size) = spec.size.as_deref() {
+                ui.set_width(size.x);
+                ui.set_min_height(size.y);
+            } else {
+                ui.set_width(spec.width);
+            }
+            if spec.header {
+                ui.horizontal(|ui| {
+                    if let Some(icon) = spec.icon {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(icon_rect, 10, palette_color(ACCENT_SOFT));
+                        ChromeIcons.paint(ui, icon, icon_rect.center(), 20.0, ACCENT_DEEP);
+                        ui.add_space(12.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(dialog_title_text(spec.title));
+                        if let Some(subtitle) = spec.subtitle {
+                            ui.add(egui::Label::new(title_note_text(subtitle)).wrap());
+                        }
+                    });
+                    if spec.dismissible {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(30.0, 30.0),
+                                    egui::Sense::click(),
+                                );
+                                if response.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        7,
+                                        palette_color(ICON_HOVER),
+                                    );
+                                }
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "×",
+                                    egui::FontId::proportional(20.0),
+                                    palette_color(TEXT_WEAK),
+                                );
+                                if response.clicked() {
+                                    ui.close();
+                                }
+                            },
+                        );
                     }
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                    if response.hovered() {
-                        ui.painter().rect_filled(rect, 7, palette_color(ICON_HOVER));
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "×",
-                        egui::FontId::proportional(20.0),
-                        palette_color(TEXT_WEAK),
+                ui.add_space(16.0);
+            }
+            let inner = content(ui);
+            if let Some(size) = spec.size.as_deref_mut() {
+                // The resize grip: painted over the
+                // content's bottom-right corner, no
+                // layout row of its own (the Window form
+                // this replaces gripped the frame corner
+                // the same way). The dragged size lands
+                // in the caller's state and takes effect
+                // next frame.
+                let corner = ui.min_rect().max;
+                let grip = egui::Rect::from_min_size(
+                    corner - egui::vec2(18.0, 18.0),
+                    egui::vec2(18.0, 18.0),
+                );
+                let response = ui.interact(
+                    grip,
+                    spec.id.with("modal-kit-resize-grip"),
+                    egui::Sense::drag(),
+                );
+                let stroke = egui::Stroke::new(1.5, palette_color(TEXT_WEAK));
+                for inset in [4.0, 8.0, 12.0] {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(corner.x - inset, corner.y - 2.0),
+                            egui::pos2(corner.x - 2.0, corner.y - inset),
+                        ],
+                        stroke,
                     );
-                    if response.clicked() {
-                        ui.close();
-                    }
-                });
-            });
-            ui.add_space(16.0);
-            content(ui)
+                }
+                if response.dragged() {
+                    let delta = response.drag_delta();
+                    size.x = (size.x + delta.x).clamp(360.0, 1600.0);
+                    size.y = (size.y + delta.y).clamp(240.0, 1200.0);
+                }
+            }
+            inner
         })
 }
 
