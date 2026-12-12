@@ -39,17 +39,6 @@ pub(super) enum ShareSubject {
         title: String,
         meta: String,
         pages: Vec<ShowroomPage>,
-        /// The unit this sequence is exactly one block of
-        /// (a single-block #6 wall selection): the server
-        /// forms can share that unit by reference. A
-        /// sequence spanning anything else has no referent.
-        unit_id: Option<String>,
-    },
-    Index {
-        title: String,
-        meta: String,
-        index_id: String,
-        branch: String,
     },
     /// A canonical (module) index, shared from the
     /// canonical #20 face (line SR3-d): the server forms
@@ -62,16 +51,6 @@ pub(super) enum ShareSubject {
         title: String,
         meta: String,
         index_id: String,
-    },
-    Version {
-        title: String,
-        meta: String,
-        /// The unit the version belongs to: the server
-        /// forms share the unit by reference (the share
-        /// follows the unit, not this one version).
-        unit_id: String,
-        version: Value,
-        only_page: Option<usize>,
     },
     /// A product (product module phase 1): like the showroom
     /// item it has a server-side referent, so the server forms
@@ -132,12 +111,8 @@ impl ShareSubject {
     pub(super) fn server_share_kind(&self) -> Option<&'static str> {
         match self {
             ShareSubject::Item(_) => Some("showroom"),
-            ShareSubject::Index { .. } => Some("index"),
             ShareSubject::ModuleIndex { .. } => Some("module_index"),
-            ShareSubject::Version { only_page, .. } => {
-                only_page.is_none().then_some("unit")
-            }
-            ShareSubject::Pages { unit_id, .. } => unit_id.as_ref().map(|_| "unit"),
+            ShareSubject::Pages { .. } => None,
             ShareSubject::Product { .. } => Some("product"),
             // Canonical module subjects (line XT-4): a
             // module never leaves this machine as a server
@@ -1595,15 +1570,9 @@ Err(error) => {
         let acquired = match &state.subject {
             ShareSubject::Item(_) => self.share_link_bytes(&state.item_id),
             ShareSubject::Pages { pages, .. } => self.share_pages_bytes(pages),
-            ShareSubject::Index {
-                index_id, branch, ..
-            } => self.share_index_bytes(index_id, branch),
             ShareSubject::ModuleIndex { index_id, .. } => {
                 self.share_module_index_bytes(index_id)
             }
-            ShareSubject::Version {
-                version, only_page, ..
-            } => self.share_version_bytes(version, *only_page),
             ShareSubject::Product { product_id, .. } => self.share_product_bytes(product_id),
             ShareSubject::ModuleVersion { version_id, .. } => {
                 self.canon_version_deck_bytes(version_id)
@@ -1648,9 +1617,7 @@ Err(error) => {
         let kind_label = match &state.subject {
             ShareSubject::Item(_) => "演示稿",
             ShareSubject::Pages { .. } => "演示稿",
-            ShareSubject::Index { .. } => "索引",
             ShareSubject::ModuleIndex { .. } => "索引",
-            ShareSubject::Version { .. } => "模块",
             ShareSubject::ModuleVersion { .. }
             | ShareSubject::ModuleVersions { .. }
             | ShareSubject::ModulePages { .. } => "模块",
@@ -1905,8 +1872,7 @@ Err(error) => {
         let mut singles = Vec::with_capacity(pages.len());
         for page in pages {
             if !decks.contains_key(&page.version_id) {
-                let version = json!({ "id": page.version_id });
-                let (bytes, _) = self.load_unit_version_deck(&version)?;
+                let bytes = self.canon_version_deck_bytes(&page.version_id)?;
                 let pkg = qimu_core::pptx::Package::load(&bytes)
                     .map_err(|e| format!("无法读取模块版本：{e}"))?;
                 decks.insert(page.version_id.clone(), pkg);
@@ -1923,65 +1889,6 @@ Err(error) => {
             }
         }
         assembled.to_bytes().map_err(|e| format!("{e}"))
-    }
-
-    /// The PPTX bytes behind the link form for a whole
-    /// index subject: present_index_id_views' acquisition
-    /// without opening a view — the local library
-    /// assembles in-process, an organization-side index
-    /// takes the REST export (notes included, kind
-    /// "personal", the export the views open).
-    fn share_index_bytes(&mut self, index_id: &str, branch: &str) -> Result<Vec<u8>, String> {
-        let local_outcome = self
-            .local
-            .as_ref()
-            .and_then(|l| l.assemble_index_deck(index_id, branch));
-        match local_outcome {
-            Some(Ok((bytes, _))) => Ok(bytes),
-            Some(Err(e)) => Err(e),
-            None => {
-                let resp = self
-                    .call_work(
-                        "POST",
-                        &format!("/v1/indexes/{index_id}/export"),
-                        Some(json!({
-                            "branch": branch,
-                            "kind": "personal",
-                            "include_notes": true,
-                        })),
-                    )
-                    .map_err(|e| e.to_string())?;
-                let data = resp
-                    .get("data_base64")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| "导出响应缺少稿件数据".to_string())?;
-                b64d(data).map_err(|_| "导出数据损坏".to_string())
-            }
-        }
-    }
-
-    /// The PPTX bytes behind the link form for a
-    /// content-block version subject: the version's whole
-    /// deck via load_unit_version_deck, or the one
-    /// selected page split out of it —
-    /// present_unit_version_impl's acquisition, minus
-    /// the views.
-    fn share_version_bytes(
-        &mut self,
-        version: &Value,
-        only_page: Option<usize>,
-    ) -> Result<Vec<u8>, String> {
-        let (bytes, _) = self.load_unit_version_deck(version)?;
-        match only_page {
-            None => Ok(bytes),
-            Some(page) => {
-                let pkg = qimu_core::pptx::Package::load(&bytes)
-                    .map_err(|e| format!("无法读取单页：{e}"))?;
-                let single = qimu_core::pptx::split_one(&pkg, page)
-                    .map_err(|e| format!("无法提取第 {} 页：{e}", page + 1))?;
-                single.to_bytes().map_err(|e| format!("{e}"))
-            }
-        }
     }
 
     /// A canonical product material's deck bytes (line

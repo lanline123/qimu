@@ -17,7 +17,6 @@ mod state;
 mod wall_data;
 mod meta;
 mod open;
-mod create;
 mod wall;
 mod cache;
 

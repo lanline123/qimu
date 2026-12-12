@@ -306,23 +306,6 @@ pub(super) enum RemoteKind {
     /// Single showroom PDF export (`export_showroom_pdf` /
     /// `try_pdf_local` production): res_key = the item id.
     ProduceShowroomPdf,
-    /// Index detail-page PPTX export (`export_index_file`):
-    /// res_key = the index id.
-    ProduceIndexFile,
-    /// #20 overview-bar index PPTX export: res_key = index id.
-    ProduceIndexBarPptx,
-    /// Index PDF export (bar + detail faces share the
-    /// producer): res_key = the index id.
-    ProduceIndexPdf,
-    /// Unit page-selection PPTX export: res_key = "" (the
-    /// specs ride the produce context).
-    ProduceUnitPagesPptx,
-    /// Unit page-selection PDF export.
-    ProduceUnitPagesPdf,
-    /// Entry-set PPTX export (switched views).
-    ProduceEntrySetPptx,
-    /// Entry-set PDF export.
-    ProduceEntrySetPdf,
     /// One wall batch-export step's production
     /// (deck_bar/export.rs `export_batch_step`): the batch
     /// state itself is the slot — the fill-in writes the file
@@ -393,13 +376,6 @@ pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
         kind,
         RemoteKind::ProduceShowroomPptx
             | RemoteKind::ProduceShowroomPdf
-            | RemoteKind::ProduceIndexFile
-            | RemoteKind::ProduceIndexBarPptx
-            | RemoteKind::ProduceIndexPdf
-            | RemoteKind::ProduceUnitPagesPptx
-            | RemoteKind::ProduceUnitPagesPdf
-            | RemoteKind::ProduceEntrySetPptx
-            | RemoteKind::ProduceEntrySetPdf
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen
             | RemoteKind::ShareExtOpen
@@ -1833,13 +1809,6 @@ impl App {
             // ---- async P3: pipelines and sensitive chains ----
             RemoteKind::ProduceShowroomPptx
             | RemoteKind::ProduceShowroomPdf
-            | RemoteKind::ProduceIndexFile
-            | RemoteKind::ProduceIndexBarPptx
-            | RemoteKind::ProduceIndexPdf
-            | RemoteKind::ProduceUnitPagesPptx
-            | RemoteKind::ProduceUnitPagesPdf
-            | RemoteKind::ProduceEntrySetPptx
-            | RemoteKind::ProduceEntrySetPdf
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen
             | RemoteKind::ShareExtOpen

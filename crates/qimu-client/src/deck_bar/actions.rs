@@ -747,7 +747,6 @@ impl App {
                         title: format!("{} · 第 {} 页", s(&it, "title"), st.selected_page + 1),
                         meta: "演示稿所选页面 · 1 页".to_string(),
                         pages: vec![pg.clone()],
-                        unit_id: None,
                     }),
                     None => Some(crate::share_dialogs::ShareSubject::Item(it)),
                 }
@@ -760,8 +759,7 @@ impl App {
                             title: format!("{} · 第 {} 页", s(&it, "title"), p + 1),
                             meta: "演示稿所选页面 · 1 页".to_string(),
                             pages: vec![pg],
-                            unit_id: None,
-                        }),
+                            }),
                         None => Some(crate::share_dialogs::ShareSubject::Item(it)),
                     },
                     _ => Some(crate::share_dialogs::ShareSubject::Item(it)),
@@ -1997,33 +1995,14 @@ impl App {
                         // sequence has none and rides the link
                         // form only.
                         let (item_id, title, meta) = match &subject {
-                            ShareSubject::Pages {
-                                title,
-                                meta,
-                                unit_id,
-                                ..
-                            } => (
-                                unit_id.clone().unwrap_or_default(),
-                                title.clone(),
-                                meta.clone(),
-                            ),
-                            ShareSubject::Index {
-                                title,
-                                meta,
-                                index_id,
-                                ..
-                            } => (index_id.clone(), title.clone(), meta.clone()),
+                            ShareSubject::Pages { title, meta, .. } => {
+                                (String::new(), title.clone(), meta.clone())
+                            }
                             ShareSubject::ModuleIndex {
                                 title,
                                 meta,
                                 index_id,
                             } => (index_id.clone(), title.clone(), meta.clone()),
-                            ShareSubject::Version {
-                                title,
-                                meta,
-                                unit_id,
-                                ..
-                            } => (unit_id.clone(), title.clone(), meta.clone()),
                             ShareSubject::Product {
                                 title,
                                 meta,

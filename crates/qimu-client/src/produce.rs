@@ -47,33 +47,6 @@ pub(super) enum ProduceJob {
         page: Option<usize>,
         text_layer: bool,
     },
-    /// index_pptx_bytes / export_index_file's leg: the index
-    /// export POST through the Work channel.
-    IndexBytes {
-        index_id: String,
-        branch: String,
-        kind: String,
-        include_notes: bool,
-    },
-    /// index_pdf_bytes: the index export leg, then the
-    /// in-process render (the render verdict rides the
-    /// report so the entrance can raise its raster prompt).
-    IndexPdf {
-        index_id: String,
-        branch: String,
-        include_notes: bool,
-    },
-    /// unit_pages_pptx_bytes (+ its PDF render stage).
-    UnitPages {
-        specs: Vec<crate::local_dispatch::UnitPagesSpec>,
-        pdf: bool,
-    },
-    /// entry_set_pptx_bytes (+ its PDF render stage).
-    EntrySet {
-        pages: Vec<crate::local_dispatch::EntrySetPage>,
-        include_notes: bool,
-        pdf: bool,
-    },
     /// The share family's acquisition (the link form and the
     /// external-open doors share it): the acquirers ported
     /// leg for leg. With `upload`, a named session also posts
@@ -121,15 +94,6 @@ pub(super) enum ProduceCtx {
         /// actually written. None for every other seat.
         ledger: Option<(String, i64)>,
     },
-    IndexFile {
-        index_id: String,
-        kind: String,
-        path: std::path::PathBuf,
-    },
-    IndexBarPptx { path: std::path::PathBuf },
-    IndexBarPdf { name: String },
-    UnitPages { stem: String, pdf: bool },
-    EntrySet { stem: String, pdf: bool },
     BatchStep {
         item: crate::deck_bar::WallExportItem,
         dest: std::path::PathBuf,
@@ -222,19 +186,8 @@ impl App {
         for ctx in self.produce_ctx.values() {
             match ctx {
                 ProduceCtx::ShowroomPdfServer { .. }
-                | ProduceCtx::ShowroomPdfRender { .. }
-                | ProduceCtx::IndexBarPdf { .. } => pdf = true,
-                ProduceCtx::ShowroomExport { .. }
-                | ProduceCtx::IndexBarPptx { .. }
-                | ProduceCtx::IndexFile { .. } => pptx = true,
-                ProduceCtx::UnitPages { pdf: p, .. }
-                | ProduceCtx::EntrySet { pdf: p, .. } => {
-                    if *p {
-                        pdf = true;
-                    } else {
-                        pptx = true;
-                    }
-                }
+                | ProduceCtx::ShowroomPdfRender { .. } => pdf = true,
+                ProduceCtx::ShowroomExport { .. } => pptx = true,
                 _ => {}
             }
         }
@@ -312,75 +265,6 @@ impl App {
             } => {
                 self.finish_showroom_pdf_render(&report, &stem, text_layer, &form, page, ledger);
             }
-            ProduceCtx::IndexFile {
-                index_id: _,
-                kind,
-                path,
-            } => {
-                if let Some(e) = err {
-                    self.msg = format!("导出失败：{e}");
-                    return;
-                }
-                let Some(bytes) = bytes else { return };
-                let pages = i(&report, "page_count");
-                self.msg = match std::fs::write(&path, bytes) {
-                    Ok(()) => format!(
-                        "已导出 {} 页（{}）",
-                        pages,
-                        if kind == "company" {
-                            "公用版"
-                        } else {
-                            "个人版"
-                        }
-                    ),
-                    Err(e) => format!("导出失败：{e}"),
-                };
-            }
-            ProduceCtx::IndexBarPptx { path } => {
-                self.msg = match (err, bytes) {
-                    (Some(e), _) => format!("导出失败：{e}"),
-                    (None, Some(bytes)) => {
-                        let pages = i(&report, "page_count");
-                        match std::fs::write(&path, bytes) {
-                            Ok(()) => craft_i18n::fmt(
-                                tr("已导出 {pages} 页（个人版）"),
-                                &[("pages", &pages.to_string())],
-                            ),
-                            Err(e) => format!("导出失败：{e}"),
-                        }
-                    }
-                    (None, None) => format!("导出失败：{}", tr("服务端未返回导出数据")),
-                };
-            }
-            ProduceCtx::IndexBarPdf { name } => {
-                if let Some(e) = err {
-                    self.msg = format!("导出 PDF 失败：{e}");
-                    return;
-                }
-                self.finish_pdf_render(&report, &name, true, "index");
-            }
-            ProduceCtx::UnitPages { stem, pdf } => {
-                if pdf {
-                    if let Some(e) = err {
-                        self.msg = format!("导出 PDF 失败：{e}");
-                        return;
-                    }
-                    self.finish_pdf_render(&report, &stem, true, "deck");
-                } else {
-                    self.finish_pptx_bytes(&report, &stem);
-                }
-            }
-            ProduceCtx::EntrySet { stem, pdf } => {
-                if pdf {
-                    if let Some(e) = err {
-                        self.msg = format!("导出 PDF 失败：{e}");
-                        return;
-                    }
-                    self.finish_pdf_render(&report, &stem, true, "deck");
-                } else {
-                    self.finish_pptx_bytes(&report, &stem);
-                }
-            }
             ProduceCtx::BatchStep { item, dest } => {
                 let label = item.label();
                 let result = match (err, bytes) {
@@ -446,42 +330,6 @@ impl App {
             }
         }
         let _ = kind;
-    }
-
-    /// The shared PPTX finish of the unit-pages / entry-set
-    /// exports (their sync seats, verbatim): producer failure
-    /// is 导出失败：{e}, the gate sits on the exact bytes,
-    /// then the dialog + write with the page-count line.
-    fn finish_pptx_bytes(&mut self, report: &Value, stem: &str) {
-        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
-            self.msg = format!("导出失败：{e}");
-            return;
-        }
-        let Some(bytes) = report
-            .get("bytes_b64")
-            .and_then(|v| v.as_str())
-            .and_then(|d| b64d(d).ok())
-        else {
-            self.msg = format!("导出失败：{}", tr("服务端未返回导出数据"));
-            return;
-        };
-        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
-            self.msg = format!("导出失败：{e}");
-            return;
-        }
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.pptx"))
-            .save_file()
-        {
-            let pages = i(report, "page_count");
-            self.msg = match std::fs::write(path, bytes) {
-                Ok(()) => craft_i18n::fmt(
-                    tr("已导出 {pages} 页（个人版）"),
-                    &[("pages", &pages.to_string())],
-                ),
-                Err(e) => format!("导出失败：{e}"),
-            };
-        }
     }
 
     /// try_pdf_local's render finish (its sync seats,
@@ -563,86 +411,6 @@ impl App {
                         "导出 PDF 失败：{count} 个字没有覆盖字体（首个：{sample}），纯图片导出也保留不了这些文字，已取消导出"
                     );
                 }
-            }
-            _ => {}
-        }
-    }
-
-    /// The shared PDF-render finish for the unit-pages /
-    /// entry-set / index-bar seats: Ok → the dialog + write
-    /// （已保存）; TextLoss → the raster-fallback Confirm (the
-    /// deck bytes ride it; `flavor` picks the 这份稿件 /
-    /// 这份索引 wording, both seats' bodies verbatim).
-    fn finish_pdf_render(
-        &mut self,
-        report: &Value,
-        stem: &str,
-        text_layer: bool,
-        flavor: &str,
-    ) {
-        match report.get("render").and_then(|v| v.as_str()) {
-            Some("ok") => {
-                let Some(bytes) = report
-                    .get("bytes_b64")
-                    .and_then(|v| v.as_str())
-                    .and_then(|d| b64d(d).ok())
-                else {
-                    return;
-                };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{stem}.pdf"))
-                    .save_file()
-                {
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => {
-                            if flavor == "slides-check" && !text_layer {
-                                "已保存（纯图片版：文字不可搜索、复制）".into()
-                            } else {
-                                tr("已保存").to_string()
-                            }
-                        }
-                        Err(e) => format!("保存 PDF 失败：{e}"),
-                    };
-                }
-            }
-            Some("text_loss") => {
-                let count = i(report, "count");
-                let sample = s(report, "sample");
-                if !text_layer {
-                    self.msg = format!(
-                        "导出 PDF 失败：{count} 个字没有覆盖字体（首个：{sample}），纯图片导出也保留不了这些文字，已取消导出"
-                    );
-                    return;
-                }
-                let deck = report
-                    .get("deck_b64")
-                    .and_then(|v| v.as_str())
-                    .and_then(|d| b64d(d).ok())
-                    .unwrap_or_default();
-                let body = if flavor == "index" {
-                    craft_i18n::fmt(
-                        tr("这份索引有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
-                        &[("count", &count.to_string()), ("sample", &sample)],
-                    )
-                } else {
-                    craft_i18n::fmt(
-                        tr("这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
-                        &[("count", &count.to_string()), ("sample", &sample)],
-                    )
-                };
-                self.overlays.push(Overlay::Confirm(ConfirmState {
-                    title: "导出 PDF".into(),
-                    body,
-                    confirm_label: "纯图片导出".into(),
-                    danger: false,
-                    action: ConfirmAction::PdfRasterFallback {
-                        deck,
-                        form: "slides".to_string(),
-                        page: None,
-                        stem: stem.to_string(),
-                        ledger: None,
-                    },
-                }));
             }
             _ => {}
         }
@@ -793,62 +561,6 @@ pub(super) async fn exec_produce(
             page,
             text_layer,
         } => render_report(&deck, &form, page, text_layer),
-        ProduceJob::IndexBytes {
-            index_id,
-            branch,
-            kind,
-            include_notes,
-        } => {
-            match index_bytes(&client, &snap, &index_id, &branch, &kind, include_notes, &mut knocked)
-                .await
-            {
-                Ok((v, bytes, pages)) => {
-                    let _ = v;
-                    json!({ "bytes_b64": b64e(&bytes), "page_count": pages })
-                }
-                Err(e) => json!({ "error": e }),
-            }
-        }
-        ProduceJob::IndexPdf {
-            index_id,
-            branch,
-            include_notes,
-        } => {
-            match index_bytes(&client, &snap, &index_id, &branch, "personal", include_notes, &mut knocked)
-                .await
-            {
-                Ok((_, bytes, _)) => render_report(&bytes, "slides", None, true),
-                Err(e) => json!({ "error": e }),
-            }
-        }
-        ProduceJob::UnitPages { specs, pdf } => {
-            match unit_pages_bytes(&client, &snap, &specs, &mut knocked).await {
-                Ok((bytes, pages)) => {
-                    if pdf {
-                        render_report(&bytes, "slides", None, true)
-                    } else {
-                        json!({ "bytes_b64": b64e(&bytes), "page_count": pages })
-                    }
-                }
-                Err(e) => json!({ "error": e }),
-            }
-        }
-        ProduceJob::EntrySet {
-            pages,
-            include_notes,
-            pdf,
-        } => {
-            match entry_set_bytes(&client, &snap, &pages, include_notes, &mut knocked).await {
-                Ok((bytes, pages_n)) => {
-                    if pdf {
-                        render_report(&bytes, "slides", None, true)
-                    } else {
-                        json!({ "bytes_b64": b64e(&bytes), "page_count": pages_n })
-                    }
-                }
-                Err(e) => json!({ "error": e }),
-            }
-        }
         ProduceJob::ShareAcquire {
             subject,
             upload,
@@ -865,11 +577,9 @@ pub(super) async fn exec_produce(
                         let kind = match &subject {
                             crate::share_dialogs::ShareSubject::Item(_) => "deck",
                             crate::share_dialogs::ShareSubject::Pages { .. } => "pages",
-                            crate::share_dialogs::ShareSubject::Index { .. } => "index",
                             crate::share_dialogs::ShareSubject::ModuleIndex { .. } => {
                                 "index"
                             }
-                            crate::share_dialogs::ShareSubject::Version { .. } => "version",
                             crate::share_dialogs::ShareSubject::Product { .. } => "product",
                             // Canonical module subjects (line
                             // XT-4) ride the link form too; the
@@ -1084,186 +794,6 @@ async fn deck_pdf(
     b64d(data)
 }
 
-/// index_pptx_bytes' port (the Work leg through
-/// exec_work_once). Returns the raw response beside the
-/// decoded pair (the IndexFile finish reads page_count).
-async fn index_bytes(
-    client: &RemoteClient,
-    snap: &RouteSnap,
-    index_id: &str,
-    branch: &str,
-    kind: &str,
-    include_notes: bool,
-    knocked: &mut bool,
-) -> Result<(Value, Vec<u8>, i64), String> {
-    let body = json!({
-        "branch": branch,
-        "kind": kind,
-        "include_notes": include_notes,
-    });
-    let (k, r) = exec_work_once(
-        client,
-        snap,
-        "POST",
-        &format!("/v1/indexes/{index_id}/export"),
-        Some(&body),
-    )
-    .await;
-    *knocked |= k;
-    let v = r.map_err(|f| f.into_string())?;
-    let data = v
-        .get("data_base64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-    let bytes = b64d(data)?;
-    let pages = v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0);
-    Ok((v, bytes, pages))
-}
-
-/// unit_pages_pptx_bytes' port.
-async fn unit_pages_bytes(
-    client: &RemoteClient,
-    snap: &RouteSnap,
-    specs: &[crate::local_dispatch::UnitPagesSpec],
-    knocked: &mut bool,
-) -> Result<(Vec<u8>, i64), String> {
-    if let Some(local) = &snap.local {
-        match local.assemble_unit_pages_deck(specs) {
-            Some(Ok(pair)) => return Ok(pair),
-            Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装选页稿件失败，回退导出通道：{e}");
-            }
-            None => {}
-        }
-    }
-    let targets: Vec<Value> = specs
-        .iter()
-        .map(|sp| {
-            json!({
-                "unit_id": sp.unit_id,
-                "rendition_id": sp.rendition_id,
-                "version_id": sp.version_id,
-                "slots": sp.slots,
-            })
-        })
-        .collect();
-    let body = json!({
-        "targets": targets,
-        "kind": "personal",
-        "include_notes": true,
-    });
-    let (k, r) = exec_work_once(client, snap, "POST", "/v1/units/export-pages", Some(&body)).await;
-    *knocked |= k;
-    let v = r.map_err(|f| f.into_string())?;
-    let data = v
-        .get("data_base64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-    let bytes = b64d(data)?;
-    let pages = v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0);
-    Ok((bytes, pages))
-}
-
-/// entry_set_pptx_bytes' port.
-async fn entry_set_bytes(
-    client: &RemoteClient,
-    snap: &RouteSnap,
-    pages: &[crate::local_dispatch::EntrySetPage],
-    include_notes: bool,
-    knocked: &mut bool,
-) -> Result<(Vec<u8>, i64), String> {
-    if let Some(local) = &snap.local {
-        match local.assemble_entry_set_deck(pages, include_notes) {
-            Some(Ok(pair)) => return Ok(pair),
-            Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装切换页集失败，回退导出通道：{e}");
-            }
-            None => {}
-        }
-    }
-    let entries: Vec<Value> = pages
-        .iter()
-        .map(|p| {
-            json!({
-                "unit_id": p.unit_id,
-                "version_id": p.version_id,
-                "page_idx": p.page_idx,
-            })
-        })
-        .collect();
-    let body = json!({
-        "entries": entries,
-        "kind": "personal",
-        "include_notes": include_notes,
-    });
-    let (k, r) = exec_work_once(client, snap, "POST", "/v1/units/export-entries", Some(&body)).await;
-    *knocked |= k;
-    let v = r.map_err(|f| f.into_string())?;
-    let data = v
-        .get("data_base64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-    let bytes = b64d(data)?;
-    let pages_n = v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0);
-    Ok((bytes, pages_n))
-}
-
-/// load_unit_version_deck's port (the share family's
-/// version loader): the LocalStore assembly, else the Work
-/// fragment leg with the payload's scripts written back.
-async fn version_deck(
-    client: &RemoteClient,
-    snap: &RouteSnap,
-    version: &Value,
-    knocked: &mut bool,
-) -> Result<(Vec<u8>, i64), String> {
-    let version_id = s(version, "id");
-    let local_outcome = snap
-        .local
-        .as_ref()
-        .and_then(|l| l.assemble_version_deck(&version_id));
-    match local_outcome {
-        Some(Ok(v)) => Ok(v),
-        Some(Err(e)) => Err(e),
-        None => {
-            let path = format!("/v1/versions/{version_id}/fragment");
-            let (k, r) = exec_work_once(client, snap, "GET", &path, None).await;
-            *knocked |= k;
-            let resp = r.map_err(|f| f.into_string())?;
-            let data = resp
-                .get("data_base64")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| "片段响应缺少数据".to_string())?;
-            let raw = b64d(data).map_err(|_| "片段数据损坏".to_string())?;
-            let scripts: Vec<String> = version
-                .get("scripts")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|t| t.as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let bytes = if scripts.iter().any(|t| !t.is_empty()) {
-                match qimu_core::pptx::Package::load(&raw) {
-                    Ok(mut pkg) => {
-                        for (slot, script) in scripts.iter().enumerate() {
-                            if !script.is_empty() {
-                                qimu_core::pptx::set_notes_text(&mut pkg, slot, script);
-                            }
-                        }
-                        pkg.to_bytes().unwrap_or(raw)
-                    }
-                    Err(_) => raw,
-                }
-            } else {
-                raw
-            };
-            Ok((bytes, i(version, "page_count")))
-        }
-    }
-}
-
 /// share_link_bytes' port (Item subjects): the LocalStore
 /// assembly, else the server export.
 async fn share_item_bytes(
@@ -1386,48 +916,6 @@ async fn share_module_pages_bytes_w(
     let assembled = qimu_core::assemble::assemble(&singles)
         .map_err(|e| format!("组装演示失败：{e}"))?;
     assembled.to_bytes().map_err(|e| format!("{e}"))
-}
-
-/// share_index_bytes' port: the LocalStore assembly (its
-/// failure is terminal, the sync seat's discipline), else
-/// the Work export leg.
-async fn share_index_bytes_w(
-    client: &RemoteClient,
-    snap: &RouteSnap,
-    index_id: &str,
-    branch: &str,
-    knocked: &mut bool,
-) -> Result<Vec<u8>, String> {
-    let local_outcome = snap
-        .local
-        .as_ref()
-        .and_then(|l| l.assemble_index_deck(index_id, branch));
-    match local_outcome {
-        Some(Ok((bytes, _))) => Ok(bytes),
-        Some(Err(e)) => Err(e),
-        None => {
-            let body = json!({
-                "branch": branch,
-                "kind": "personal",
-                "include_notes": true,
-            });
-            let (k, r) = exec_work_once(
-                client,
-                snap,
-                "POST",
-                &format!("/v1/indexes/{index_id}/export"),
-                Some(&body),
-            )
-            .await;
-            *knocked |= k;
-            let resp = r.map_err(|f| f.into_string())?;
-            let data = resp
-                .get("data_base64")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| "导出响应缺少稿件数据".to_string())?;
-            b64d(data).map_err(|_| "导出数据损坏".to_string())
-        }
-    }
 }
 
 /// A canonical product material's deck bytes (line
@@ -1574,8 +1062,8 @@ async fn acquire_subject_unchecked(
             let mut singles = Vec::with_capacity(pages.len());
             for page in pages {
                 if !decks.contains_key(&page.version_id) {
-                    let version = json!({ "id": page.version_id });
-                    let (bytes, _) = version_deck(client, snap, &version, knocked).await?;
+                    let bytes =
+                        share_module_version_bytes_w(snap, &page.version_id).await?;
                     let pkg = qimu_core::pptx::Package::load(&bytes)
                         .map_err(|e| format!("无法读取模块版本：{e}"))?;
                     decks.insert(page.version_id.clone(), pkg);
@@ -1594,40 +1082,11 @@ async fn acquire_subject_unchecked(
             let bytes = assembled.to_bytes().map_err(|e| format!("{e}"))?;
             Ok((bytes, title.clone()))
         }
-        ShareSubject::Index {
-            title,
-            index_id,
-            branch,
-            ..
-        } => {
-            let bytes =
-                share_index_bytes_w(client, snap, index_id, branch, knocked).await?;
-            Ok((bytes, title.clone()))
-        }
         ShareSubject::ModuleIndex {
             title, index_id, ..
         } => {
             let bytes =
                 share_module_index_bytes_w(client, snap, index_id, knocked).await?;
-            Ok((bytes, title.clone()))
-        }
-        ShareSubject::Version {
-            title,
-            version,
-            only_page,
-            ..
-        } => {
-            let (bytes, _) = version_deck(client, snap, version, knocked).await?;
-            let bytes = match only_page {
-                None => bytes,
-                Some(page) => {
-                    let pkg = qimu_core::pptx::Package::load(&bytes)
-                        .map_err(|e| format!("无法读取单页：{e}"))?;
-                    let single = qimu_core::pptx::split_one(&pkg, *page)
-                        .map_err(|e| format!("无法提取第 {} 页：{e}", page + 1))?;
-                    single.to_bytes().map_err(|e| format!("{e}"))?
-                }
-            };
             Ok((bytes, title.clone()))
         }
         ShareSubject::Product {

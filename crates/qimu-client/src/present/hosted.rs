@@ -673,28 +673,6 @@ impl App {
         }
     }
 
-    /// The version-deck acquisition of the present/share
-    /// family: local assembly only. The Work fragment leg
-    /// that used to fetch a version this library does not
-    /// hold from the server was retired (line XK, rulings
-    /// 2026-12-06 23:28 + 2026-12-07 01:06) — such a version
-    /// refuses here in local words. produce.rs's
-    /// `version_deck` keeps its own acquisition for the
-    /// produce family; the P4 leg-for-leg sync note is
-    /// retired with this leg.
-    pub(crate) fn load_unit_version_deck(&mut self, version: &Value) -> Result<(Vec<u8>, i64), String> {
-        let version_id = s(version, "id");
-        let local_outcome = self
-            .local
-            .as_ref()
-            .and_then(|l| l.assemble_version_deck(&version_id));
-        match local_outcome {
-            Some(Ok(v)) => Ok(v),
-            Some(Err(e)) => Err(e),
-            None => Err("本地库未持有该版本".to_string()),
-        }
-    }
-
     pub(crate) fn open_bar_view(&mut self, ui: &mut egui::Ui, target: &BarViewTarget, mode: DcMode) {
         if mode == DcMode::Notes {
             // The 备注视图 is a native slot now (view slots,

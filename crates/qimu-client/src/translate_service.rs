@@ -89,8 +89,6 @@ pub(crate) struct TranslatePlan {
 struct TranslateAsk {
     /// (unit id, version id, display name)
     direct: Vec<(String, String, String)>,
-    /// (index id, branch)
-    indexes: Vec<(String, String)>,
     /// (version id, unit display name) out of deck payloads
     /// the client already holds (an open deck, wall items).
     version_refs: Vec<(String, String)>,
@@ -100,7 +98,6 @@ struct TranslateAsk {
 impl TranslateAsk {
     fn is_empty(&self) -> bool {
         self.direct.is_empty()
-            && self.indexes.is_empty()
             && self.version_refs.is_empty()
             && self.products.is_empty()
     }
@@ -259,31 +256,16 @@ impl App {
         let store = local.store.lock().unwrap();
         let mut codes: Vec<String> = Vec::new();
         for (_, vid, _) in &cands {
-            let Ok(v) = store.get_version(vid) else {
-                // A canonical candidate (line UT): its
-                // source language is the group the version
-                // presents — the same resolution the prep
-                // classifies by, so menu and prep agree.
-                if let Some(code) = canonical_source_language(&store, vid) {
-                    if !codes.contains(&code) {
-                        codes.push(code);
-                    }
+            // Canonical candidates only (batch 5): the
+            // source language is the group the version
+            // presents — the same resolution the prep
+            // classifies by, so menu and prep agree. A
+            // legacy version id resolves nothing here; the
+            // prep refuses it.
+            if let Some(code) = canonical_source_language(&store, vid) {
+                if !codes.contains(&code) {
+                    codes.push(code);
                 }
-                continue;
-            };
-            let code = {
-                let own = lang_code_of(&v.lang);
-                if own.is_empty() {
-                    store
-                        .get_rendition(&v.rendition_id)
-                        .map(|r| lang_code_of(&r.lang))
-                        .unwrap_or_default()
-                } else {
-                    own
-                }
-            };
-            if !code.is_empty() && !codes.contains(&code) {
-                codes.push(code);
             }
         }
         codes
@@ -647,7 +629,7 @@ impl App {
         self.translating = Some((unit_id.clone(), 0, 0));
         std::thread::spawn(move || {
             let res =
-                run_local_translate(&local, &unit_id, &version_id, &target, &tx, gen);
+                run_local_translate_canonical(&local, &unit_id, &version_id, &target, &tx, gen);
             let _ = tx.send(TranslateEvent::Done(gen, res));
         });
     }
@@ -842,14 +824,6 @@ impl App {
 /// entry's resolved version id, the version its reference
 /// resolves to — the same target the deck face presents.
 fn push_entry_refs(refs: &mut Vec<(String, String)>, payload: &Value) {
-    if let Some(rows) = payload["resolved_entries"].as_array() {
-        for row in rows {
-            let vid = s(&row["resolved"], "id");
-            if !vid.is_empty() {
-                refs.push((vid, s(row, "unit_name")));
-            }
-        }
-    }
     if let Some(rows) = payload["canon_entries"].as_array() {
         for row in rows {
             let vid = s(row, "version_id");
@@ -857,21 +831,6 @@ fn push_entry_refs(refs: &mut Vec<(String, String)>, payload: &Value) {
                 refs.push((vid, String::new()));
             }
         }
-    }
-}
-
-/// The prep worker's candidate-side twin of
-/// `push_entry_refs`: the rows a container resolution adds
-/// carry no unit hint — the classification resolves the
-/// unit from the version itself.
-fn push_cand_refs(
-    cands: &mut Vec<(String, String, String)>,
-    payload: &Value,
-) {
-    let mut refs: Vec<(String, String)> = Vec::new();
-    push_entry_refs(&mut refs, payload);
-    for (vid, name) in refs {
-        cands.push((String::new(), vid, name));
     }
 }
 
@@ -897,12 +856,6 @@ fn collect_translate_candidates(
     }
     for (vid, name) in &ask.version_refs {
         cands.push((String::new(), vid.clone(), name.clone()));
-    }
-    for (index_id, branch) in &ask.indexes {
-        match local.index_detail(index_id, branch) {
-            Some(detail) => push_cand_refs(&mut cands, &detail),
-            None => refused += 1,
-        }
     }
     // Products contribute no candidates: their legacy
     // deck / index materials' translation targets are
@@ -961,311 +914,27 @@ fn run_translate_prep(
         target_name: target_name.clone(),
     };
     let store = local.store.lock().unwrap();
-    let mut bound_cache: std::collections::HashMap<
-        String,
-        Vec<(String, Vec<String>)>,
-    > = std::collections::HashMap::new();
-    for (hint, vid, name) in cands {
-        let Ok(v) = store.get_version(&vid) else {
-            // Not a legacy version: a canonical module
-            // version classifies against the canonical
-            // model instead (line UT) and enters the same
-            // queues — only a version NEITHER model holds
-            // is a refusal.
-            match classify_canonical_candidate(
-                &store,
-                &vid,
-                &name,
-                target_code,
-                &target_name,
-            ) {
-                CanonicalClass::Missing(job) => plan.missing.push(job),
-                CanonicalClass::Existing(job) => plan.existing.push(job),
-                CanonicalClass::SameLang => plan.same_lang += 1,
-                CanonicalClass::Refused => plan.refused += 1,
-            }
-            continue;
-        };
-        let Ok(rend) = store.get_rendition(&v.rendition_id) else {
-            plan.refused += 1;
-            continue;
-        };
-        let uid = if !hint.is_empty() {
-            hint.clone()
-        } else {
-            rend.unit_id.clone()
-        };
-        let Ok(unit) = store.get_unit(&uid) else {
-            plan.refused += 1;
-            continue;
-        };
-        let name = if name.is_empty() {
-            unit.name.clone()
-        } else {
-            name
-        };
-        let src_code = {
-            let own = lang_code_of(&v.lang);
-            if own.is_empty() {
-                lang_code_of(&rend.lang)
-            } else {
-                own
-            }
-        };
-        if src_code == target_code {
-            plan.same_lang += 1;
-            continue;
-        }
-        let bound = bound_cache
-            .entry(uid.clone())
-            .or_insert_with(|| {
-                store.bound_langs_by_version(&uid).unwrap_or_default()
-            });
-        let has = bound.iter().any(|(id, langs)| {
-            id == &vid && langs.iter().any(|c| lang_code_of(c) == target_code)
-        });
-        let job = TranslateJob {
-            unit_id: uid,
-            version_id: vid,
-            unit_name: name,
-            target_name: target_name.clone(),
-        };
-        if has {
-            plan.existing.push(job);
-        } else {
-            plan.missing.push(job);
+    for (_hint, vid, name) in cands {
+        // Canonical classification only (batch 5): a
+        // legacy version id is held by neither the
+        // canonical model nor this channel any more, so
+        // it classifies Refused and is skipped — counted
+        // in the batch summary's refused tally, never
+        // translated through the retired legacy road.
+        match classify_canonical_candidate(
+            &store,
+            &vid,
+            &name,
+            target_code,
+            &target_name,
+        ) {
+            CanonicalClass::Missing(job) => plan.missing.push(job),
+            CanonicalClass::Existing(job) => plan.existing.push(job),
+            CanonicalClass::SameLang => plan.same_lang += 1,
+            CanonicalClass::Refused => plan.refused += 1,
         }
     }
     plan
-}
-
-/// The worker body: the server's prepare + run pair
-/// (qimu-server routes_ai) re-homed onto the local library.
-/// One lock takes the prep snapshot (source version +
-/// fragment bytes + glossary + provider configuration +
-/// language whitelist), the translation itself runs
-/// unlocked against the provider, and a second lock lands
-/// the draft. The result payload is the server endpoint's
-/// shape verbatim, so the standing drain in main.rs speaks
-/// it unchanged.
-fn run_local_translate(
-    local: &crate::local_store::LocalStore,
-    unit_id: &str,
-    version_id: &str,
-    target_raw: &str,
-    tx: &std::sync::mpsc::Sender<TranslateEvent>,
-    gen: u64,
-) -> Result<Value, String> {
-    use qimu_core::pptx::Package;
-    use qimu_core::translate::{
-        GlossaryPair, OpenAiCompat, StubTranslator, Translator,
-    };
-    // A canonical (new-foundation) version does not stand
-    // in the legacy store at all: it lands through the
-    // canonical channel (line UT), which shares this
-    // worker's provider pipeline and result shape.
-    let canonical = {
-        let store = local.store.lock().unwrap();
-        store.get_version(version_id).is_err()
-            && matches!(store.get_module_version(version_id), Ok(Some(_)))
-    };
-    if canonical {
-        return run_local_translate_canonical(local, unit_id, version_id, target_raw, tx, gen);
-    }
-    let (src_version, src_rendition, frag_bytes, glossary, provider_cfg, codes) = {
-        let store = local.store.lock().unwrap();
-        store
-            .get_unit(unit_id)
-            .map_err(|_| tr("该模块不在本地库中：本地翻译只处理本地对象，服务器对象请先保存到本地").to_string())?;
-        let v = store
-            .get_version(version_id)
-            .map_err(|_| tr("源版本不在本地库中").to_string())?;
-        let r = store.get_rendition(&v.rendition_id)?;
-        if r.unit_id != unit_id {
-            return Err(tr("版本不属于该内容块").into());
-        }
-        let bytes = store.version_fragment_bytes(&v)?;
-        let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
-        let glossary: Vec<GlossaryPair> = store
-            .get_setting("glossary")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        // The target whitelist is THIS library's own
-        // language list (localization 口径）: the same names
-        // the local dispatcher's languages arm serves, with
-        // the same default.
-        let names: Vec<String> = store
-            .get_setting("languages")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
-        let mut codes: Vec<String> = Vec::new();
-        for name in &names {
-            let code = lang_code_of(name);
-            if !code.is_empty() && !codes.contains(&code) {
-                codes.push(code);
-            }
-        }
-        (
-            v,
-            r,
-            bytes,
-            glossary,
-            (
-                get("ai_provider"),
-                get("ai_endpoint"),
-                get("ai_model"),
-                get("ai_api_key"),
-            ),
-            codes,
-        )
-    };
-    let target_lang = lang_code_of(target_raw);
-    if !codes.contains(&target_lang) {
-        return Err(craft_i18n::fmt(
-            tr("目标语言「{target}」不在内容语言清单中（当前清单：{list}），请先在设置中维护内容语言"),
-            &[
-                ("target", &target_raw.to_string()),
-                ("list", &codes.join("、")),
-            ],
-        ));
-    }
-    let (provider_raw, endpoint, model, api_key) = provider_cfg;
-    let translator: Box<dyn Translator + Send> = match provider_raw.as_str() {
-        "openai-compat" => {
-            if endpoint.is_empty() || api_key.is_empty() || model.is_empty() {
-                return Err(tr("本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方").into());
-            }
-            Box::new(OpenAiCompat::new(endpoint, api_key, model))
-        }
-        "" | "stub" => Box::new(StubTranslator),
-        other => {
-            return Err(craft_i18n::fmt(
-                tr("未知的 AI 提供方「{provider}」，请在设置中选择 stub 或 openai-compat"),
-                &[("provider", &other.to_string())],
-            ))
-        }
-    };
-    let provider_name = if provider_raw.is_empty() {
-        "stub".to_string()
-    } else {
-        provider_raw
-    };
-    let author = local.owner.display_name.clone();
-
-    let pkg = Package::load(&frag_bytes)?;
-    let src_scripts: Vec<String> = src_version.scripts.clone();
-    let non_empty: Vec<String> = src_scripts
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
-        .collect();
-    let pkg_total = qimu_core::translate::count_translatable_runs(&pkg)?;
-    let grand_total = pkg_total + non_empty.len();
-    let (mut new_pkg, run_count, mut gloss) = {
-        let mut cb = |d: usize, _t: usize| {
-            let _ = tx.send(TranslateEvent::Progress(gen, d, grand_total));
-        };
-        qimu_core::translate::translate_package_chunked(
-            &pkg,
-            translator.as_ref(),
-            &target_lang,
-            &glossary,
-            &mut cb,
-        )?
-    };
-    // Translate the speaker scripts too, and write them
-    // into the notes (the server run's own discipline).
-    let mut translated_scripts = src_scripts.clone();
-    if !non_empty.is_empty() {
-        let (out, rep) = {
-            let mut cb = |d: usize, _t: usize| {
-                let _ = tx.send(TranslateEvent::Progress(gen, pkg_total + d, grand_total));
-            };
-            qimu_core::translate::translate_texts_chunked(
-                translator.as_ref(),
-                &non_empty,
-                &target_lang,
-                &glossary,
-                &mut cb,
-            )?
-        };
-        gloss.merge(rep);
-        let mut it = out.into_iter();
-        for s in translated_scripts.iter_mut() {
-            if !s.trim().is_empty() {
-                *s = it.next().unwrap_or_default();
-            }
-        }
-        for (i, s) in translated_scripts.iter().enumerate() {
-            if !s.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut new_pkg, i, s);
-            }
-        }
-    }
-    let new_bytes = new_pkg.to_bytes()?;
-    let store = local.store.lock().unwrap();
-    let rend = store.get_or_create_rendition(unit_id, &src_rendition.form, &target_lang)?;
-    let version = store.insert_version(
-        &rend.id,
-        qimu_core::semver::SemVer::new(1, 0, 0),
-        src_version.basis_revision,
-        &author,
-        &craft_i18n::fmt(
-            tr("AI 翻译草稿（待校对）· 源 {lang} v{ver} · {count} 个文本run"),
-            &[
-                ("lang", &src_rendition.lang),
-                ("ver", &src_version.semver.to_string()),
-                ("count", &run_count.to_string()),
-            ],
-        ),
-        &new_bytes,
-        "draft",
-    )?;
-    // No pairing rows are written at a translation's
-    // birth (version-set model, user ruling 2026-12-05
-    // 15:56): the retired loop filed one positional "ai"
-    // row per page, but rows no longer define membership
-    // anywhere. The draft joins the source's set only
-    // when it formalizes through the matched channel
-    // (taking the set's number); until then it stands as
-    // its own unnumbered draft, and its provenance lives
-    // in its note above.
-    // Review mark (user ruling 2026-12-04): a version born
-    // from AI translation carries the machine mark from
-    // birth — the pure reminder bit the 人工复核 seat later
-    // clears once a human has reviewed the version.
-    // Do not swallow persistence failures: remove the draft
-    // so callers never receive a successful, unmarked translation.
-    if let Err(mark_err) = store.set_review_mark(&version.id, "machine") {
-        if let Err(cleanup_err) = store.delete_version(&version.id) {
-            return Err(craft_i18n::fmt(
-                tr("译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）"),
-                &[
-                    ("mark_err", &mark_err.to_string()),
-                    ("cleanup_err", &cleanup_err.to_string()),
-                ],
-            ));
-        }
-        return Err(craft_i18n::fmt(
-            tr("机翻标记写入失败，已回滚译文草稿：{mark_err}"),
-            &[("mark_err", &mark_err.to_string())],
-        ));
-    }
-    Ok(json!({
-        "version": version,
-        "rendition_id": rend.id,
-        "provider": provider_name,
-        "translated_runs": run_count,
-        "glossary": {
-            "checked": gloss.checked,
-            "repaired": gloss.repaired,
-            "unresolved": gloss.unresolved,
-        },
-    }))
 }
 
 /// The presented language of a canonical module version:
