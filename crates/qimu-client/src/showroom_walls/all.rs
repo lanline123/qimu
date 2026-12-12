@@ -56,17 +56,15 @@ impl App {
     /// practice — the seats stay as the wall's own seam.
     pub(crate) fn all_wall_items(&self) -> Vec<Value> {
         let filter = self.showroom.all_filter;
-        let query = self.showroom.all_search.trim().to_lowercase();
-        self.all_zone_entries_cached()
-            .iter()
-            .filter(|e| match filter {
+        merged_wall_items(
+            &self.all_zone_entries_cached(),
+            &self.showroom.all_search,
+            |e| match filter {
                 1 => s(e, "_face") == "org",
                 2 => s(e, "_face") == "dept" && s(e, "_zone") == "plaza",
                 _ => true,
-            })
-            .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
-            .cloned()
-            .collect()
+            },
+        )
     }
 
     /// Resolve a wall selection id to the deck the deck
@@ -111,15 +109,11 @@ impl App {
     /// The cached merge itself, shared by Rc: see
     /// `all_zone_entries`.
     pub(crate) fn all_zone_entries_cached(&self) -> std::rc::Rc<Vec<Value>> {
-        let fingerprint = self.all_zone_sources_fingerprint();
-        if let Some((cached_fingerprint, entries)) = &*self.all_zone_cache.borrow() {
-            if *cached_fingerprint == fingerprint {
-                return entries.clone();
-            }
-        }
-        let entries = std::rc::Rc::new(self.compute_all_zone_entries());
-        *self.all_zone_cache.borrow_mut() = Some((fingerprint, entries.clone()));
-        entries
+        cached_merged_entries(
+            &self.all_zone_cache,
+            self.all_zone_sources_fingerprint(),
+            || self.compute_all_zone_entries(),
+        )
     }
 
     /// Content fingerprint of the org visible set's
@@ -130,72 +124,7 @@ impl App {
     /// it guards (the list cloned, stamped, deduped and
     /// sorted).
     pub(crate) fn all_zone_sources_fingerprint(&self) -> u64 {
-        fn byte(hash: &mut u64, b: u8) {
-            *hash ^= u64::from(b);
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        fn bytes(hash: &mut u64, bs: &[u8]) {
-            for &b in bs {
-                byte(hash, b);
-            }
-        }
-        fn num(hash: &mut u64, n: u64) {
-            bytes(hash, &n.to_le_bytes());
-        }
-        fn value(hash: &mut u64, v: &Value) {
-            match v {
-                Value::Null => byte(hash, 0),
-                Value::Bool(b) => {
-                    byte(hash, 1);
-                    byte(hash, u8::from(*b));
-                }
-                Value::Number(n) => {
-                    byte(hash, 2);
-                    bytes(hash, n.to_string().as_bytes());
-                    byte(hash, 0xff);
-                }
-                Value::String(t) => {
-                    byte(hash, 3);
-                    num(hash, t.len() as u64);
-                    bytes(hash, t.as_bytes());
-                }
-                Value::Array(items) => {
-                    byte(hash, 4);
-                    num(hash, items.len() as u64);
-                    for item in items {
-                        value(hash, item);
-                    }
-                }
-                Value::Object(map) => {
-                    byte(hash, 5);
-                    num(hash, map.len() as u64);
-                    for (k, item) in map {
-                        num(hash, k.len() as u64);
-                        bytes(hash, k.as_bytes());
-                        value(hash, item);
-                    }
-                }
-            }
-        }
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for list in [&self.showroom_live] {
-            num(&mut hash, list.len() as u64);
-            for item in list {
-                value(&mut hash, item);
-            }
-            num(&mut hash, 0x9e37_79b9_7f4a_7c15);
-        }
-        // The manual seat list is an input of the merge
-        // (compute_all_zone_entries applies it), so it is
-        // part of the fingerprint: a drag on #10 must
-        // recompute the cached merge on the next read.
-        num(&mut hash, self.all_wall_seats.len() as u64);
-        for id in &self.all_wall_seats {
-            num(&mut hash, id.len() as u64);
-            bytes(&mut hash, id.as_bytes());
-        }
-        num(&mut hash, 0x9e37_79b9_7f4a_7c15);
-        hash
+        merged_sources_fingerprint(&[&self.showroom_live], &self.all_wall_seats)
     }
 
     /// The org wall's derived visible set (org slice
@@ -225,54 +154,22 @@ impl App {
     pub(crate) fn compute_all_zone_entries(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Value> = Vec::new();
-        let mut push = |item: &Value, id: String, zone: &str, face: &str, label: &str| {
-            if id.is_empty() || !seen.insert(id) {
-                return;
-            }
-            let mut entry = item.clone();
-            entry["_zone"] = json!(zone);
-            entry["_face"] = json!(face);
-            entry["_src"] = json!(label);
-            out.push(entry);
-        };
         for item in &self.showroom_live {
             let id = s(item, "id");
             let face = Self::org_face_of(item);
             let label = if face == "org" { "全组织" } else { "部门" };
-            push(item, id, "plaza", face, label);
+            stamp_merged_entry(
+                &mut seen,
+                &mut out,
+                item,
+                id,
+                "plaza",
+                Some(face),
+                label,
+            );
         }
-        out.sort_by(|a, b| {
-            let key = |e: &Value| {
-                let updated = i(e, "updated_ms");
-                if updated > 0 {
-                    updated
-                } else {
-                    i(e, "created_ms")
-                }
-            };
-            key(b).cmp(&key(a))
-        });
-        // Manual seats (user ruling 2026-12-02: #30's drag,
-        // wired to #10): entries the seat list names lead
-        // in seat order; the rest keep the newest-first
-        // order behind them. A seat naming an entry the
-        // wall no longer carries is inert — the next drop
-        // rewrites the list from the live order and prunes
-        // it.
-        if !self.all_wall_seats.is_empty() {
-            let mut seated: Vec<Value> = Vec::new();
-            for id in &self.all_wall_seats {
-                if let Some(pos) = out
-                    .iter()
-                    .position(|e| &Self::sr_entry_sel_id(e) == id)
-                {
-                    seated.push(out.remove(pos));
-                }
-            }
-            seated.extend(out);
-            return seated;
-        }
-        out
+        sort_merged_newest_first(&mut out);
+        apply_manual_seats(out, &self.all_wall_seats)
     }
 
     /// The org wall's merged mode: the derived visible
@@ -291,37 +188,14 @@ impl App {
         // the grouped presentation first.
         let to_top = matches!(self.showroom.folder_scroll.take(), Some(None));
         let items = self.showroom_wall_search_filter(self.all_wall_items());
-        // Wall width measured outside the scroll area
-        // (the #30 wrap discipline, 2026-12-11): inside,
-        // available_width can ratchet wider than the
-        // screen and the grid stops wrapping; the count
-        // reads this width and the content is pinned to it.
-        let wall_w = ui.available_width().max(1.0);
-        egui::ScrollArea::vertical()
-            .id_salt("showroom-all")
-            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-            ui.set_max_width(wall_w);
-                if to_top {
-                    ui.scroll_to_cursor(Some(egui::Align::TOP));
-                }
-                self.showroom_cards(ui, wall_w, &items, Self::showroom_org_card);
-                // Blank click clears the selection (the
-                // shared wall model).
-                if blank_click_clear(ui, &self.showroom.frame_rects) {
-                    self.showroom.selected_card = None;
-                    self.showroom.multi.clear();
-                }
-                // The order drag's drop resolution, run with
-                // this frame's card geometry (the content
-                // wall's post-render shape); the press watch
-                // then ends with the gesture.
-                self.all_order_resolve(ui);
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    self.showroom.order_press = None;
-                }
-            });
+        merged_wall_render(
+            self,
+            ui,
+            "showroom-all",
+            to_top,
+            &items,
+            Self::showroom_org_card,
+        );
     }
 
     /// One card on the org wall: the merged set's single
@@ -330,18 +204,8 @@ impl App {
     /// user ruling 2026-11-30, carried over the
     /// convergence).
     pub(crate) fn showroom_org_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
-        // The order drag's geometry: showroom_card files
-        // every card it builds into frame_rects, so the
-        // first rect this dispatch adds is this entry's —
-        // pair it with the entry's selection id for the
-        // resolve.
-        let built = self.showroom.frame_rects.len();
-        self.showroom_plaza_card(ui, item, width);
-        if self.showroom.frame_rects.len() > built {
-            let rect = self.showroom.frame_rects[built];
-            self.showroom
-                .order_rects
-                .push((Self::sr_entry_sel_id(item), rect));
-        }
+        merged_card_with_order_rect(self, ui, item, width, |app, ui, item, width| {
+            app.showroom_plaza_card(ui, item, width)
+        });
     }
 }

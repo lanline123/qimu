@@ -5,6 +5,7 @@
 //!
 //! 子模块划分（2026-12-03 拆分；2026-12-04 中转模型收敛改组）：
 //! - `org` — 组织墙：可见集的摆法分发（文件夹分组 / 合并平铺）。
+//! - `merged` — 全部墙×组织墙的共享纯函数层（状态/缓存/座位仍各墙自有）。
 //! - `all` — 组织墙的合并集机器：可见集推导与组织卡片（命名沿革见文件头）。
 //! - `allwall` — 全部墙（2026-12-04 恢复）：五源合并集、计数与聚合卡片（uni_* 一族）。
 //! - `plaza` — 服务器列表墙面形态（文件夹平铺/分组）与广场卡片。
@@ -17,6 +18,7 @@
 use super::*;
 
 mod org;
+mod merged;
 mod all;
 mod allwall;
 mod plaza;
@@ -25,6 +27,7 @@ mod inbox;
 mod groups;
 mod review;
 pub(crate) use org::*;
+pub(crate) use merged::*;
 pub(crate) use all::*;
 pub(crate) use allwall::*;
 pub(crate) use plaza::*;
@@ -1364,13 +1367,7 @@ impl App {
     /// so a write can never disagree with a drop about
     /// where the order lives).
     pub(super) fn set_all_wall_seats(&mut self, seats: Vec<String>) {
-        if seats == self.all_wall_seats {
-            return;
-        }
-        self.all_wall_seats = seats;
-        save_client_settings(json!({
-            "all_wall_seats": self.all_wall_seats.clone(),
-        }));
+        persist_merged_seats(&mut self.all_wall_seats, "all_wall_seats", seats);
     }
 
     /// Perform a #10 order drag's drop (user ruling
@@ -1483,13 +1480,7 @@ impl App {
     /// here, so a write can never disagree with a drop
     /// about where the order lives).
     pub(super) fn set_uni_seats(&mut self, seats: Vec<String>) {
-        if seats == self.uni_seats {
-            return;
-        }
-        self.uni_seats = seats;
-        save_client_settings(json!({
-            "uni_wall_seats": self.uni_seats.clone(),
-        }));
+        persist_merged_seats(&mut self.uni_seats, "uni_wall_seats", seats);
     }
 
     /// Perform the restored 全部 wall's order-drag drop:
