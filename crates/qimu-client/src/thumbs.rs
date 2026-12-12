@@ -665,7 +665,7 @@ impl App {
         let bucket_px = (target_px_w.div_ceil(256) * 256).clamp(1280, 2560);
         // Content-version segment (render-fix 2026-12-03):
         // for a version in the local library the key carries
-        // its fragment content hash, so a lookup can only
+        // the page's content hash, so a lookup can only
         // ever hit pixels of the exact content it asked for.
         // An overwrite save keeps the version id but lands a
         // new fragment under a new hash — post-save lookups
@@ -683,7 +683,7 @@ impl App {
         let key = match self
             .local
             .as_ref()
-            .and_then(|l| l.version_fragment_hash(version_id))
+            .and_then(|l| l.version_fragment_hash(version_id, page, lang))
             .filter(|h| !h.is_empty())
         {
             Some(h) => match lang {

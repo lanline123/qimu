@@ -1,28 +1,16 @@
-//! trash-delete fix regression coverage (2026-12-03):
-//! trash rows that used to be undeletable forever.
-//!
-//! * A version sat in the bin as a version row while its
-//!   unit was purged (or dissolved by a merge): the
-//!   unit cascade deleted the version but never the
-//!   version's own trash row, leaving an orphan. The
-//!   orphan's own purge then hit "版本不存在", rolled
-//!   back, and kept the row — every later attempt, by
-//!   any route, failed the same way. `delete_unit_rows`
-//!   now clears the unit's version rows along with the
-//!   unit.
-//! * A bin already carrying such an orphan (written
-//!   before the fix) must still heal: the version-arm
-//!   purge treats a missing version as the state a
-//!   purge wants anyway and drops the row instead of
-//!   refusing.
-//!
-//! Seeding follows the store.rs test pattern: the
-//! first open builds the schema, rows go in through
-//! raw SQL, the Store API does the rest.
+//! Trash purge coverage for the one surviving overlay
+//! kind (retire batch 5): showroom items. The unit /
+//! index / version overlay kinds retired with the old
+//! model — canonical modules and versions purge through
+//! their own bins, canonical indexes have no bin — so a
+//! stock trash row of a retired kind refuses by name
+//! instead of cascading into tables that no longer
+//! exist, and the showroom cascade (library / share rows
+//! die with the item) is the purge that remains.
 
 use qimu_core::store::Store;
 use rusqlite::Connection;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -31,95 +19,61 @@ fn temp_root(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "qimu-trashfix-{tag}-{}-{stamp}",
+        "qimu-trashpurge-{tag}-{}-{stamp}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
     root
 }
 
-/// One unit with two versions (v1, v2) on one rendition.
-fn seed_store(root: &Path) {
-    let store = Store::open(root).unwrap();
-    drop(store);
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.execute_batch(
-        "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
-         INSERT INTO renditions(id, unit_id, form, lang) VALUES('r1', 'u1', 'std', 'zh');
-         INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang)
-           VALUES('v1', 'r1', '1.0.0', 1, 0, 0, 1, 'tester', '', 1, '', 1, '[{\"id\":\"pg1\",\"fp\":\"fp-1\",\"title\":\"P1\"}]', 'normal', 'zh');
-         INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang)
-           VALUES('v2', 'r1', '2.0.0', 2, 0, 0, 1, 'tester', '', 2, '', 1, '[{\"id\":\"pg2\",\"fp\":\"fp-2\",\"title\":\"P2\"}]', 'normal', 'zh');",
-    )
-    .unwrap();
-}
-
 #[test]
-fn unit_purge_takes_its_versions_trash_rows_along() {
-    let root = temp_root("unitpurge");
-    seed_store(&root);
+fn showroom_purge_takes_library_and_share_rows_along() {
+    let root = temp_root("showroom");
     let store = Store::open(&root).unwrap();
-    // v1 sits in the bin as a version row; then the unit
-    // itself is trashed and purged. The version row must
-    // not survive as an orphan.
-    store
-        .trash_add("version", "v1", "U1 1.0.0", "", "tester")
+    let item = store
+        .insert_showroom("演示", "", None, None, "tester", "live", None, "org_public")
         .unwrap();
-    let urow = store.trash_add("unit", "u1", "U1", "", "tester").unwrap();
-    store.trash_purge(&urow.id).unwrap();
-    assert!(store.trash_list().unwrap().is_empty());
-    // And the versions really are gone with the unit.
     let conn = Connection::open(root.join("qimu.db")).unwrap();
-    let left: i64 = conn
-        .query_row("SELECT COUNT(*) FROM versions", [], |r| r.get(0))
+    conn.execute_batch(&format!(
+        "INSERT INTO library_entries(id, user_id, item_kind, item_id, title, folder, added_ms)
+           VALUES('lib1', 'u1', 'showroom', '{0}', '演示', '', 1);
+         INSERT INTO shares(id, item_kind, item_id, title, from_user, target_kind, target_id, created_ms)
+           VALUES('shr1', 'showroom', '{0}', '演示', 'tester', 'user', 'u1', 1);",
+        item.id
+    ))
+    .unwrap();
+    drop(conn);
+    let row = store
+        .trash_add("showroom", &item.id, "演示", "演示厅", "tester")
         .unwrap();
-    assert_eq!(left, 0);
+    store.trash_purge(&row.id).unwrap();
+    assert!(store.trash_list().unwrap().is_empty());
+    assert!(store.get_showroom_any(&item.id).unwrap().is_none());
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    for table in ["library_entries", "shares"] {
+        let left: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table} rows die with the purged item");
+    }
     drop(conn);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn delete_unit_permanent_clears_version_trash_rows() {
-    let root = temp_root("dissolve");
-    seed_store(&root);
+fn retired_kind_trash_row_refuses_purge_by_name() {
+    let root = temp_root("retired");
     let store = Store::open(&root).unwrap();
-    // The merge-dissolve face of the same cascade: a
-    // version of the dissolved unit is in the bin.
-    store
-        .trash_add("version", "v1", "U1 1.0.0", "", "tester")
+    // A stock row from the old model: its kind's cascade
+    // is gone, so the purge refuses and the row stays —
+    // never a silent half-delete.
+    let row = store
+        .trash_add("unit", "u-gone", "旧模块", "", "tester")
         .unwrap();
-    store.delete_unit_permanent("u1").unwrap();
-    assert!(store.trash_list().unwrap().is_empty());
-    drop(store);
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
-fn pre_existing_orphan_version_row_purges() {
-    let root = temp_root("orphan");
-    seed_store(&root);
-    let store = Store::open(&root).unwrap();
-    let vrow = store
-        .trash_add("version", "v1", "U1 1.0.0", "", "tester")
-        .unwrap();
-    drop(store);
-    // Recreate the pre-fix orphan by hand: the unit and
-    // its versions vanish without touching the trash row
-    // (exactly what the old cascade left behind).
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.execute_batch(
-        "DELETE FROM versions WHERE rendition_id IN (SELECT id FROM renditions WHERE unit_id = 'u1');
-         DELETE FROM renditions WHERE unit_id = 'u1';
-         DELETE FROM units WHERE id = 'u1';",
-    )
-    .unwrap();
-    drop(conn);
-    let store = Store::open(&root).unwrap();
-    // Before the fix this was Err("版本不存在") with the
-    // row kept; now the purge succeeds and drops the row.
-    store.trash_purge(&vrow.id).unwrap();
-    assert!(store.trash_list().unwrap().is_empty());
+    let err = store.trash_purge(&row.id).unwrap_err();
+    assert!(err.contains("unit"), "refusal names the kind: {err}");
+    assert_eq!(store.trash_list().unwrap().len(), 1);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

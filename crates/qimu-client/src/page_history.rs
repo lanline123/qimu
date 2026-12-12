@@ -1294,11 +1294,11 @@ mod tests {
     fn trash_batch_undo_redo_undo_uses_the_fresh_rows() {
         let (mut store, _root) = test_store();
         let mut history = PageRefHistory::new();
-        let unit = store
-            .create_unit("U", None, "g1", "tester", "zh", "")
+        let item = store
+            .insert_showroom("U", "", None, None, "tester", "live", None, "org_public")
             .unwrap();
         let row = store
-            .trash_add("unit", &unit.id, "U", "页面", "tester")
+            .trash_add("showroom", &item.id, "U", "演示厅", "tester")
             .unwrap();
         history.record(RefOpRecord::TrashBatch { rows: vec![row] });
 
@@ -1307,7 +1307,7 @@ mod tests {
         assert!(history.redo(&mut store).unwrap());
         let fresh = store.trash_list().unwrap();
         assert_eq!(fresh.len(), 1);
-        assert_eq!(fresh[0].object_id, unit.id);
+        assert_eq!(fresh[0].object_id, item.id);
         // The second undo names the redo's fresh row (the
         // counter-record), not the original one.
         assert!(history.undo(&mut store).unwrap());

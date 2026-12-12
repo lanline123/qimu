@@ -1316,29 +1316,22 @@ impl Store {
     /// both):
     ///
     /// - Lift: only this folder's row goes away. Its child
-    ///   folders, content units, indexes, canonical modules
-    ///   and canonical module indexes are re-homed to the
-    ///   folder's parent; for a root folder that means
-    ///   parent_id / folder_id NULL (legacy tables) or empty
-    ///   folder_id (canonical tables, whose unfiled word is
-    ///   the empty string) — the root level, presented as
-    ///   未分类. Showroom items follow their index
-    ///   automatically (the plaza homes an item by its index's
-    ///   folder), so nothing else needs to move.
-    /// - Trash: the folder's whole subtree goes. Every content
-    ///   unit and index homed in the subtree, and every showroom
-    ///   item whose source index is homed there, gets a
-    ///   trash_items row (kind / origin follow the single-item
-    ///   trash paths: origin is the home folder's name).
-    ///   Canonical contents (retire batch 5): modules homed in
+    ///   folders, canonical modules and canonical module
+    ///   indexes are re-homed to the folder's parent; for a
+    ///   root folder that means parent_id NULL / empty
+    ///   folder_id (the canonical unfiled word) — the root
+    ///   level, presented as 未分类. Showroom items follow
+    ///   their index automatically (the plaza homes an item
+    ///   by its index's folder), so nothing else needs to move.
+    /// - Trash: the folder's whole subtree goes. Canonical
+    ///   contents (retire batch 5): modules homed in
     ///   the subtree move into the module bin (`delete_module`
     ///   semantics — versions binned under one batch, fixed
     ///   entries converted; a module already binned stays as
     ///   it was), canonical indexes are physically deleted
     ///   (indexes have no bin — the single-index delete's own
     ///   caliber), and showroom items anchored on those
-    ///   indexes get trash_items showroom rows like their
-    ///   legacy-anchored twins. Then the folder rows
+    ///   indexes get trash_items showroom rows. Then the folder rows
     ///   themselves are deleted. Trashed overlay objects keep
     ///   their (now dangling) folder_id, exactly like the trash
     ///   overlay treats every other field — restoring one brings
@@ -1370,19 +1363,9 @@ impl Store {
                     params![id, parent],
                 )
                 .map_err(db_err)?;
-                tx.execute(
-                    "UPDATE units SET folder_id=?2 WHERE folder_id=?1",
-                    params![id, parent],
-                )
-                .map_err(db_err)?;
-                tx.execute(
-                    "UPDATE indexes_tbl SET folder_id=?2 WHERE folder_id=?1",
-                    params![id, parent],
-                )
-                .map_err(db_err)?;
                 // Products homed in the folder lift with the
                 // other contents (products-scope folders hold
-                // products the way content folders hold units).
+                // products the way content folders hold modules).
                 tx.execute(
                     "UPDATE products SET folder_id=?2 WHERE folder_id=?1",
                     params![id, parent],
@@ -1432,42 +1415,8 @@ impl Store {
                         .unwrap_or_default()
                 };
                 // Contents, gathered before the transaction:
-                // (kind, object_id, title, origin).
+                // (kind, object_id, title, origin) trash rows.
                 let mut contents: Vec<(&str, String, String, String)> = Vec::new();
-                let mut index_ids: Vec<String> = Vec::new();
-                for fid in &subtree {
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, name FROM units WHERE folder_id=?1")
-                        .map_err(db_err)?;
-                    let units = stmt
-                        .query_map(params![fid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (uid, name) in units {
-                        contents.push(("unit", uid, name, folder_name(fid)));
-                    }
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, name FROM indexes_tbl WHERE folder_id=?1")
-                        .map_err(db_err)?;
-                    let indexes = stmt
-                        .query_map(params![fid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (xid, name) in indexes {
-                        contents.push(("index", xid.clone(), name, folder_name(fid)));
-                        index_ids.push(xid);
-                    }
-                }
                 // Canonical contents (retire batch 5):
                 // modules and module indexes homed in the
                 // subtree, gathered with their home folders.
@@ -1516,32 +1465,6 @@ impl Store {
                     let mut stmt = self
                         .conn
                         .prepare("SELECT id, title FROM showroom WHERE canon_index_id=?1")
-                        .map_err(db_err)?;
-                    let items = stmt
-                        .query_map(params![xid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (sid, title) in items {
-                        contents.push(("showroom", sid, title, origin.clone()));
-                    }
-                }
-                // Showroom items are homed by their source index:
-                // the items of every trashed index go too (their
-                // origin is the index's home folder).
-                for xid in &index_ids {
-                    let origin = self
-                        .get_index(xid)
-                        .ok()
-                        .and_then(|x| x.folder_id)
-                        .map(|fid| folder_name(&fid))
-                        .unwrap_or_else(|| "演示厅".to_string());
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, title FROM showroom WHERE source_index_id=?1")
                         .map_err(db_err)?;
                     let items = stmt
                         .query_map(params![xid], |r| {
@@ -1650,9 +1573,6 @@ impl Store {
     /// un-deleted, so its batch refuses whole).
     fn object_exists_on(conn: &rusqlite::Connection, kind: &str, id: &str) -> SResult<bool> {
         let table = match kind {
-            "unit" => "units",
-            "version" => "versions",
-            "index" => "indexes_tbl",
             "showroom" => "showroom",
             "module" => "modules",
             "module_index" => "module_indexes",
@@ -1736,8 +1656,8 @@ impl Store {
     }
 
     /// Whether a folder still holds anything (child folders,
-    /// units, indexes, canonical modules or canonical module
-    /// indexes homed in it — retire batch 5) — the
+    /// canonical modules or canonical module indexes homed
+    /// in it — retire batch 5) — the
     /// create-undo guard:
     /// un-creating a folder that has since gained content would
     /// have to move that content somewhere, which is a different
@@ -1746,7 +1666,7 @@ impl Store {
         let n: i64 = self
             .conn
             .query_row(
-                "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id=?1) + (SELECT COUNT(*) FROM units WHERE folder_id=?1) + (SELECT COUNT(*) FROM indexes_tbl WHERE folder_id=?1) + (SELECT COUNT(*) FROM modules WHERE folder_id=?1) + (SELECT COUNT(*) FROM module_indexes WHERE folder_id=?1)",
+                "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id=?1) + (SELECT COUNT(*) FROM modules WHERE folder_id=?1) + (SELECT COUNT(*) FROM module_indexes WHERE folder_id=?1)",
                 params![id],
                 |r| r.get(0),
             )
@@ -1833,26 +1753,6 @@ impl Store {
                     .collect();
                 let mut stmt = self
                     .conn
-                    .prepare("SELECT id FROM units WHERE folder_id=?1")
-                    .map_err(db_err)?;
-                let lifted_units = stmt
-                    .query_map(params![id], |r| r.get::<_, String>(0))
-                    .map_err(db_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(db_err)?;
-                drop(stmt);
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT id FROM indexes_tbl WHERE folder_id=?1")
-                    .map_err(db_err)?;
-                let lifted_indexes = stmt
-                    .query_map(params![id], |r| r.get::<_, String>(0))
-                    .map_err(db_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(db_err)?;
-                drop(stmt);
-                let mut stmt = self
-                    .conn
                     .prepare("SELECT id FROM products WHERE folder_id=?1")
                     .map_err(db_err)?;
                 let lifted_products = stmt
@@ -1888,8 +1788,6 @@ impl Store {
                     root,
                     subtree: Vec::new(),
                     lifted_children,
-                    lifted_units,
-                    lifted_indexes,
                     contents: Vec::new(),
                     lifted_products,
                     unfiled_products: Vec::new(),
@@ -1922,80 +1820,6 @@ impl Store {
                     .filter_map(|fid| all.iter().find(|f| &f.id == fid).cloned())
                     .collect();
                 let mut contents: Vec<FolderTrashContent> = Vec::new();
-                let mut index_ids: Vec<String> = Vec::new();
-                for fid in &subtree_ids {
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, name FROM units WHERE folder_id=?1")
-                        .map_err(db_err)?;
-                    let units = stmt
-                        .query_map(params![fid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (uid, name) in units {
-                        let had = self.trash_find("unit", &uid)?.is_some();
-                        contents.push(FolderTrashContent {
-                            kind: "unit".into(),
-                            object_id: uid,
-                            title: name,
-                            had_trash_row: had,
-                            home_folder_id: fid.clone(),
-                        });
-                    }
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, name FROM indexes_tbl WHERE folder_id=?1")
-                        .map_err(db_err)?;
-                    let indexes = stmt
-                        .query_map(params![fid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (xid, name) in indexes {
-                        let had = self.trash_find("index", &xid)?.is_some();
-                        contents.push(FolderTrashContent {
-                            kind: "index".into(),
-                            object_id: xid.clone(),
-                            title: name,
-                            had_trash_row: had,
-                            home_folder_id: fid.clone(),
-                        });
-                        index_ids.push(xid);
-                    }
-                }
-                // Showroom items homed by their source index,
-                // exactly as delete_folder gathers them.
-                for xid in &index_ids {
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, title FROM showroom WHERE source_index_id=?1")
-                        .map_err(db_err)?;
-                    let items = stmt
-                        .query_map(params![xid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (sid, title) in items {
-                        let had = self.trash_find("showroom", &sid)?.is_some();
-                        contents.push(FolderTrashContent {
-                            kind: "showroom".into(),
-                            object_id: sid,
-                            title,
-                            had_trash_row: had,
-                            home_folder_id: String::new(),
-                        });
-                    }
-                }
                 // Canonical contents (retire batch 5),
                 // gathered as delete_folder gathers them:
                 // modules (had_trash_row = already binned
@@ -2105,8 +1929,6 @@ impl Store {
                     root,
                     subtree,
                     lifted_children: Vec::new(),
-                    lifted_units: Vec::new(),
-                    lifted_indexes: Vec::new(),
                     contents,
                     lifted_products: Vec::new(),
                     unfiled_products,
@@ -2120,8 +1942,8 @@ impl Store {
     /// Undo a folder delete from its pre-image snapshot: the
     /// folder rows come back verbatim, then the delete's own
     /// writes reverse — Lift mode takes its lifted children /
-    /// units / indexes / products / canonical modules /
-    /// canonical indexes back from the parent they were
+    /// products / canonical modules / canonical indexes back
+    /// from the parent they were
     /// lifted to (guarded on each still sitting there), Trash
     /// mode drops the trash overlay rows the delete created
     /// (rows that predated the delete stay), restores the
@@ -2236,20 +2058,6 @@ impl Store {
                 tx.execute(
                     "UPDATE folders SET parent_id=?2 WHERE id=?1 AND parent_id IS ?3",
                     params![child, snap.root.id, lift_to],
-                )
-                .map_err(db_err)?;
-            }
-            for uid in &snap.lifted_units {
-                tx.execute(
-                    "UPDATE units SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
-                    params![uid, snap.root.id, lift_to],
-                )
-                .map_err(db_err)?;
-            }
-            for xid in &snap.lifted_indexes {
-                tx.execute(
-                    "UPDATE indexes_tbl SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
-                    params![xid, snap.root.id, lift_to],
                 )
                 .map_err(db_err)?;
             }

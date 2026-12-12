@@ -10,10 +10,10 @@
 //! generated independently of content -- the fingerprint is
 //! the import path's reuse key, never an identity. Since line
 //! C (audit S5) the import also writes each slide's content
-//! straight into the canonical content record: no legacy page
-//! row is created at all, so the assertions below read the
-//! canonical `module_page_contents` table and require the
-//! legacy `pages` table to stay empty.
+//! straight into the canonical content record, so the
+//! assertions below read the canonical
+//! `module_page_contents` table. (The legacy `pages`
+//! table retired in retire batch 5.)
 //!
 //! The deck is generated in-file (the file-layer scaffold's
 //! minimal-deck pattern): two slides carrying the exact same
@@ -59,16 +59,6 @@ fn version_number(root: &Path, version_id: &str) -> Option<String> {
         |r| r.get(0),
     )
     .unwrap()
-}
-
-/// All ids in the legacy page store.
-fn legacy_pages(root: &Path) -> Vec<(String, String)> {
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    let mut stmt = conn.prepare("SELECT id, fp FROM pages").unwrap();
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap();
-    rows.collect::<Result<Vec<_>, _>>().unwrap()
 }
 
 /// The fingerprints recorded in the canonical content records
@@ -129,16 +119,10 @@ fn canonical_import_gives_identical_slides_one_entity_two_references() {
     assert_eq!(pages[1].position, 1);
     assert_eq!(pages[0].reference_count, 2);
 
-    // DB final state (line C): the legacy page store stays
-    // completely empty, and exactly ONE canonical content
-    // record backs the shared entity.
+    // DB final state (line C): exactly ONE canonical
+    // content record backs the shared entity.
     let ids: HashSet<&str> = pages.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids.len(), 1);
-    assert_eq!(
-        legacy_pages(&root).len(),
-        0,
-        "canonical import must not create legacy page rows"
-    );
     let fps = canonical_fingerprints(&root, &ids);
     assert_eq!(fps.len(), 1, "the shared entity has exactly one content record");
     assert!(!fps[0].is_empty(), "the record carries the slide fingerprint");
@@ -181,9 +165,8 @@ fn canonical_reimport_creates_second_formal_version_sharing_entities() {
     );
 
     // DB final state (line C): one canonical content record
-    // backs both versions -- nothing was duplicated across the
-    // two imports -- and the legacy page store is still empty.
-    assert_eq!(legacy_pages(&root).len(), 0);
+    // backs both versions -- nothing was duplicated across
+    // the two imports.
     let all: HashSet<&str> = ids_first.iter().map(|s| s.as_str()).collect();
     assert_eq!(canonical_fingerprints(&root, &all).len(), 1);
     drop(store);

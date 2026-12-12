@@ -41,12 +41,6 @@ fn db_notes(root: &Path) -> Vec<(String, String)> {
     rows.collect::<Result<Vec<_>, _>>().unwrap()
 }
 
-fn legacy_page_count(root: &Path) -> i64 {
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0))
-        .unwrap()
-}
-
 #[test]
 fn canonical_import_records_speaker_notes_per_page() {
     let root = temp_root("notes");
@@ -86,11 +80,6 @@ fn canonical_import_records_speaker_notes_per_page() {
             .unwrap()
             .as_deref(),
         Some("第一段讲稿\n第二段讲稿")
-    );
-    assert_eq!(
-        legacy_page_count(&root),
-        0,
-        "canonical import must not create legacy page rows"
     );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();

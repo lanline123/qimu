@@ -5,7 +5,6 @@
 //! the move is byte-equivalent and no call site changes.
 
 use crate::auth::{new_id, now_ms};
-use crate::model::IndexEntry;
 use crate::store::*;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};

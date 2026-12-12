@@ -281,14 +281,15 @@ pub fn write_bootstrap(b: &Bootstrap) {
 // `Store::open` (which creates tables, seeds the owner and runs
 // backfills — a probe must not mutate the library it inspects).
 
-/// Core content counts of a library: (content blocks, versions,
+/// Core content counts of a library: (modules, versions,
 /// indexes) plus the page-entity and submission counts (audit
 /// P3: the verification must cover the tables a relocation can
-/// silently lose, not only the original three). The verification
-/// currency of every relocation.
+/// silently lose, not only the original three). The counts
+/// read the canonical tables since retire batch 5. The
+/// verification currency of every relocation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct LibraryCounts {
-    pub units: usize,
+    pub modules: usize,
     pub versions: usize,
     pub indexes: usize,
     pub pages: usize,
@@ -297,21 +298,22 @@ pub struct LibraryCounts {
 
 impl LibraryCounts {
     pub fn has_content(&self) -> bool {
-        self.units + self.versions + self.indexes > 0
+        self.modules + self.versions + self.indexes > 0
     }
 
-    /// "Fullest library" ranking key: blocks first, then versions,
+    /// "Fullest library" ranking key: modules first, then versions,
     /// then indexes; the caller breaks remaining ties by the
     /// database file's modification time.
     fn rank(&self) -> (usize, usize, usize) {
-        (self.units, self.versions, self.indexes)
+        (self.modules, self.versions, self.indexes)
     }
 }
 
 /// Recognize a library at `dir` and count its core content. A
 /// directory is a qimu library when it holds a `qimu.db` that opens
-/// as SQLite and carries the core tables (`units`, `versions`,
-/// `indexes_tbl`). `None` for anything else — including a database
+/// as SQLite and carries the canonical core tables (`modules`,
+/// `module_versions`, `module_indexes`). `None` for anything
+/// else — including a database
 /// a crashed writer left a hot journal on (a read-only open refuses
 /// it); such a candidate is skipped, never forced.
 pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
@@ -331,7 +333,7 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
     let tables: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
-             AND name IN ('units','versions','indexes_tbl')",
+             AND name IN ('modules','module_versions','module_indexes')",
             [],
             |r| r.get(0),
         )
@@ -343,9 +345,9 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
         conn.query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| r.get(0))
             .ok()
     };
-    // The page-entity and submission tables postdate the core
-    // three; a library from before them reads as 0 here (and so
-    // does its copy — the comparison stays apples-to-apples).
+    // The page-entity and submission counts read as 0 on a
+    // library from before those tables (and so does its copy
+    // — the comparison stays apples-to-apples).
     let count_or_zero = |t: &str| -> usize {
         conn.query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| {
             r.get::<_, i64>(0)
@@ -354,10 +356,10 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
         .unwrap_or(0)
     };
     Some(LibraryCounts {
-        units: count("units")? as usize,
-        versions: count("versions")? as usize,
-        indexes: count("indexes_tbl")? as usize,
-        pages: count_or_zero("pages"),
+        modules: count("modules")? as usize,
+        versions: count("module_versions")? as usize,
+        indexes: count("module_indexes")? as usize,
+        pages: count_or_zero("module_pages"),
         submissions: count_or_zero("submissions"),
     })
 }
@@ -445,12 +447,12 @@ pub fn relocate_library(
         Some(c) if c == src_counts => Ok(c),
         Some(c) => Err(format!(
             "搬迁后计数不一致（源：{} 模块 / {} 版本 / {} 索引 / {} 页面 / {} 投稿；目标：{} / {} / {} / {} / {}）",
-            src_counts.units,
+            src_counts.modules,
             src_counts.versions,
             src_counts.indexes,
             src_counts.pages,
             src_counts.submissions,
-            c.units,
+            c.modules,
             c.versions,
             c.indexes,
             c.pages,
@@ -778,7 +780,7 @@ fn candidate_db_mtime(dir: &std::path::Path) -> std::time::SystemTime {
 /// (plus a small absolute margin), with a floor so trivial
 /// libraries never trigger anything.
 fn rescue_dominates(candidate: LibraryCounts, current: LibraryCounts) -> bool {
-    let total = |c: LibraryCounts| c.units + c.versions + c.indexes;
+    let total = |c: LibraryCounts| c.modules + c.versions + c.indexes;
     candidate.rank() > current.rank()
         && total(candidate) >= 2 * total(current) + 8
         && total(candidate) >= 16
@@ -954,7 +956,7 @@ fn rescue_compare(res: LibraryResolution) -> LibraryResolution {
     let fingerprint = format!(
         "{}|{}|{}|{}|{}",
         cand_dir.display(),
-        cand_counts.units,
+        cand_counts.modules,
         cand_counts.versions,
         cand_counts.indexes,
         cand_mtime
@@ -1034,7 +1036,7 @@ fn execute_rescue_switch(
             nb.relocate_notice = Some(format!(
                 "已切换到旧库 {}（内容核对通过：{} 模块 / {} 版本 / {} 索引）；切换前的库完整保留在 {}，未删除——如需换回，在设置里把数据目录指到该目录即可",
                 candidate.display(),
-                counts.units,
+                counts.modules,
                 counts.versions,
                 counts.indexes,
                 backup.display()

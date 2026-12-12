@@ -331,16 +331,11 @@ impl Store {
         if user.role == "super" {
             return Ok(true);
         }
-        let source_visible = match &item.source_index_id {
-            Some(id) => match self.get_index(id) {
-                Ok(index) => self.can_see_group(user, &index.group_id)?,
-                Err(_) => false,
-            },
-            None => false,
-        } || match &item.canon_index_id {
-            // Canonical anchor (line SR1-a): the canonical
-            // index's group is the item's source for visibility,
-            // exactly as the legacy source index's group is.
+        // Canonical anchor (line SR1-a): the canonical
+        // index's group is the item's source for visibility.
+        // (The legacy source-index leg retired with the old
+        // index model in retire batch 5.)
+        let source_visible = match &item.canon_index_id {
             Some(id) => match self.get_module_index(id) {
                 Ok(Some(index)) => self.can_see_group(user, &index.group_id)?,
                 _ => false,
@@ -348,7 +343,7 @@ impl Store {
             None => false,
         };
         if item.submitted_by == user.id {
-            return Ok(item.source_index_id.is_none() || source_visible);
+            return Ok(item.canon_index_id.is_none() || source_visible);
         }
         if item.state != "live" {
             return Ok(false);

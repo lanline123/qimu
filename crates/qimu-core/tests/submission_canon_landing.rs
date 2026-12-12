@@ -5,8 +5,8 @@
 //! canonical objects in the database (modules / module
 //! versions / page entities / a canonical index with a
 //! frozen pin board / a canon-anchored showroom item), with
-//! zero new rows in the legacy object tables (units /
-//! renditions / versions / indexes_tbl / showroom_pins). A
+//! no legacy object tables at all (retired in retire
+//! batch 5). A
 //! repeat landing of the same source reuses the canonical
 //! index and the one showroom entry (new commit, re-frozen
 //! board), and the state machine's refusals (rejected /
@@ -366,17 +366,15 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(presented[1].version_id, bundle10);
     assert_eq!(presented[2].version_id, b20_id);
 
-    // Zero new rows in every legacy object table.
     // R14: the legacy showroom_pins table itself is retired —
     // a canonical landing runs against a schema without it.
+    // (The legacy object tables retired in retire batch 5;
+    // the guard test in store.rs pins their absence.)
     assert_eq!(
         table_count(&root, "sqlite_master WHERE type='table' AND name='showroom_pins'"),
         0,
         "the retired showroom_pins table must not exist"
     );
-    for table in ["units", "renditions", "versions", "indexes_tbl"] {
-        assert_eq!(table_count(&root, table), 0, "legacy table {table} gained rows");
-    }
 
     // ---- repeat landing of the same source ----
     // Package 2 adds 甲 zh 1.2; the follow-latest entry now
@@ -422,9 +420,6 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(board2.pins[0].version_id, entries2[0].version_id);
     let item2 = store.get_showroom_any(&item_id).unwrap().unwrap();
     assert_eq!(item2.canon_commit_id.as_deref(), Some(head2.as_str()));
-    for table in ["units", "renditions", "versions", "indexes_tbl"] {
-        assert_eq!(table_count(&root, table), 0, "legacy table {table} gained rows");
-    }
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

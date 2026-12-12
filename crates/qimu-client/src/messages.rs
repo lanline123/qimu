@@ -252,7 +252,7 @@ impl App {
             // land on the #30 wall with that block selected
             // and scrolled into view.
             Some(local_store::PageHome::Wall {
-                unit_id,
+                module_id: unit_id,
                 folder_id,
             }) => {
                 self.navigate_to(Page::Content);
@@ -278,7 +278,9 @@ impl App {
             // pick_version_dive write-back shape (the working
             // form mirrors the working card's own click:
             // unit_version_history.rs writes all three fields).
-            Some(local_store::PageHome::UnitVersion { unit_id, .. }) => {
+            Some(local_store::PageHome::ModuleVersion {
+                module_id: unit_id, ..
+            }) => {
                 self.navigate_to(Page::Content);
                 self.open_unit_detail(&unit_id);
                 let opened = matches!(

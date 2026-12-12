@@ -421,13 +421,15 @@ fn reset_gc_state(root: &Path) {
         .unwrap();
 }
 
-fn seed_unit_with_version(root: &Path, frag_hash: &str) {
+/// Register one canonical page entity whose content
+/// package is `hash` (the old unit/version seed retired
+/// with its tables in retire batch 5).
+fn seed_page_content(root: &Path, hash: &str) {
+    let id = format!("pg-{}", &hash[..12]);
     raw(root)
         .execute_batch(&format!(
-            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
-             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r1', 'u1', 'std', 'zh');
-             INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang)
-               VALUES('v1', 'r1', '1.0.0', 1, 0, 0, 1, 'tester', '', 1, '{frag_hash}', 1, '[]', 'normal', 'zh');"
+            "INSERT INTO module_pages(id, content_hash, title) VALUES('{id}', '{hash}', 'Seed page');
+             INSERT INTO module_page_contents(page_id, content_hash, fingerprint) VALUES('{id}', '{hash}', 'fp-{id}');"
         ))
         .unwrap();
 }
@@ -510,7 +512,7 @@ fn referenced_object_living_only_in_retired_bucket_is_kept() {
     // The object's only copy sits in the retired bucket
     // (written before the bucket left the pool).
     solo(&run, "br").put(&href, bytes).unwrap();
-    seed_unit_with_version(&root, &href);
+    seed_page_content(&root, &href);
     let r1 = store.sweep_orphan_files_at(T0).unwrap();
     // Non-vacuous: the pass enumerated exactly that one
     // object and counted the one reference.
@@ -563,7 +565,7 @@ fn member_orphan_deleted_member_referenced_kept() {
     let ref_bytes = b"member-referenced-fragment";
     let href = sha256_hex(ref_bytes);
     solo(&run, "ba").put(&href, ref_bytes).unwrap();
-    seed_unit_with_version(&root, &href);
+    seed_page_content(&root, &href);
     let orp_bytes = b"member-orphan-bytes";
     let horp = sha256_hex(orp_bytes);
     solo(&run, "bb").put(&horp, orp_bytes).unwrap();
@@ -590,7 +592,7 @@ fn cloud_candidate_rescued_by_late_reference() {
     assert_eq!(r1.new_candidates, 1);
     // The reference lands; the next pass rescues the
     // object no matter how much time has passed.
-    seed_unit_with_version(&root, &h);
+    seed_page_content(&root, &h);
     let r2 = store
         .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
         .unwrap();

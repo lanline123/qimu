@@ -1,44 +1,18 @@
-//! Content-library storage, split out of `store.rs` along its
-//! section banners (structure audit 2026-12-01): units and
-//! versions, publish governance, version tags, page bindings
-//! and search. Every item is an `impl Store` block; the move
-//! is byte-equivalent and no call site changes.
-//!
-//! Split into a directory module (long-file split S5a): one
-//! submodule per domain below, each holding its own
-//! `impl Store` block. New domains get their own submodule
-//! (or a `store_*` sibling), never a new heap in `mod.rs`.
+//! Content-library storage domains that survive the old
+//! model's retirement (retire batch 5): the page edit-lock
+//! lease, the language settings, the review marks and the
+//! module visibility derivation. The old unit / rendition /
+//! version / page-binding faces that used to live here are
+//! gone with their tables; canonical module storage lives
+//! in `module_model.rs`. Every item is an `impl Store`
+//! block; new domains get their own submodule, never a new
+//! heap in `mod.rs`.
 
-use crate::auth::{new_id, now_ms};
-use crate::pptx::Package;
-use crate::semver::SemVer;
+use crate::auth::now_ms;
 use crate::store::*;
-use crate::text::{slide_desc, slide_full_text, slide_title};
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashSet;
 
-// ==================== content library ====================
-
-mod bindings;
-mod draft_pages;
-mod lang;
+mod edit_locks;
 mod lang_settings;
-mod lifecycle;
-mod pages;
-mod publish;
 mod review;
-mod units;
-mod versions;
 mod visibility;
-
-/// The result of `Store::move_version_pages` (deferred cut,
-/// stage 1): how many pages moved, and the two version rows
-/// between which they moved (the same id twice for a
-/// within-version move). The client registers its undo and
-/// its summary off this report.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct MoveReport {
-    pub moved: usize,
-    pub src_version: String,
-    pub dst_version: String,
-}

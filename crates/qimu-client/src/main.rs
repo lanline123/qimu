@@ -124,11 +124,7 @@ use produce::{ExtDoor, ProduceCtx, ProduceJob};
 use share_dialogs::{DialogCtx, NameProbeSite};
 use menu_bar::*;
 use palette::*;
-use qimu_core::store::{
-    FolderDeleteSnapshot, FolderPosition, IndexPosition, MergeRebinds, PageBindingRec,
-    TrashRec, UnitPosition, UnitSnapshot,
-    VersionLineSnap, VersionRowSnap,
-};
+use qimu_core::store::{FolderDeleteSnapshot, FolderPosition, TrashRec};
 use refresh::*;
 use review::*;
 use select::*;
@@ -1583,10 +1579,10 @@ impl App {
                     body: format!(
                         "在旧位置 {} 找到一个旧版本数据库，内容明显多于当前库（旧库：{} 模块 / {} 版本 / {} 索引；当前库：{} / {} / {}）。切换不会删除当前库：下次启动切换时，它会被完整保留到同目录下的备份文件夹。要在下次启动时切换到旧库吗？",
                         offer.candidate.display(),
-                        offer.candidate_counts.units,
+                        offer.candidate_counts.modules,
                         offer.candidate_counts.versions,
                         offer.candidate_counts.indexes,
-                        offer.current_counts.units,
+                        offer.current_counts.modules,
                         offer.current_counts.versions,
                         offer.current_counts.indexes,
                     ),

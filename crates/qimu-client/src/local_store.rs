@@ -22,11 +22,7 @@
 
 use qimu_core::manifest::{Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
-use qimu_core::store::{
-    FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    MergeRebinds, PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot,
-    UserRec, VersionLineSnap, VersionRowSnap,
-};
+use qimu_core::store::{FolderRec, Store, UserRec};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -108,16 +104,15 @@ fn register_instance(root: &std::path::Path) -> PathBuf {
 }
 
 /// The preferred live home of a page entity, projected
-/// from core's `PageContainer` classification for the
+/// from the canonical reference graph for the
 /// duplicate-message jump (see `LocalStore::page_home`).
 pub enum PageHome {
     Wall {
-        unit_id: String,
+        module_id: String,
         folder_id: Option<String>,
     },
-    UnitVersion {
-        unit_id: String,
-        rendition_id: String,
+    ModuleVersion {
+        module_id: String,
         version_id: String,
         working: bool,
     },
@@ -475,70 +470,58 @@ impl LocalStore {
         matches!(store.get_showroom(id), Ok(Some(_)))
     }
 
-    /// Unit-level twin of the probe above: does THIS
-    /// library hold this content block? The #31 write
-    /// funnels' locality gate (content_detail.rs) reads the
-    /// store itself through here — the same fact the
-    /// dispatcher's ownership arms decide on
-    /// (Store::get_unit) — so the funnel and the dispatcher
-    /// can never disagree about which side owns a block.
-    pub fn has_local_unit(&self, id: &str) -> bool {
-        let store = self.store.lock().unwrap();
-        store.get_unit(id).is_ok()
-    }
-
-    /// Version-level twin: does THIS library hold this
-    /// version row? (Store::get_version — the ownership
-    /// fact of every version-keyed dispatch arm.)
-    pub fn has_local_version(&self, id: &str) -> bool {
-        let store = self.store.lock().unwrap();
-        store.get_version(id).is_ok()
-    }
-
-    /// Page-level duplicate lookup for the paste channels
-    /// (paste dedup, DESIGN §7 line 1): every live container
-    /// of one page entity — core filters out units sitting
-    /// in the recycle bin and non-active units (a page that
-    /// only exists there does not count as a duplicate),
-    /// and orders the rows by the §4 jump priority
-    /// (single-page wrapper in its using version, then any
-    /// using version, then the newest version), so the
-    /// FIRST row is the preferred target and an empty vec
-    /// means the page is not in this library at all.
-    pub fn page_containers(&self, page_id: &str) -> Vec<qimu_core::store::PageContainer> {
-        let store = self.store.lock().unwrap();
-        store.page_containers(page_id).unwrap_or_default()
-    }
-
     /// Duplicate classification for the message center
-    /// (paste dedup, user rulings 2026-12-02): the preferred
-    /// live home of one page entity — `Wall` when a block's
-    /// in-use version holds it (the #30 wall activates that
-    /// block), `UnitVersion` when only a not-in-use version
-    /// or the working draft does (the #31 dive activates
-    /// that version card). A page whose only containers are
-    /// trashed classifies as no home at all: from the user's
-    /// side it does not exist. MERGE ADAPTATION (batch15,
-    /// main chat): line 3 pre-wrote this wrapper against a
-    /// core `Store::page_home` that line 1 did not ship;
-    /// the projection below derives the same answer from
-    /// line 1's one shared classifier (`page_containers`,
-    /// first row = preferred target), so the classification
-    /// still exists exactly once, in core.
+    /// (paste dedup, user rulings 2026-12-02; canonical
+    /// rebuild retire batch 5): the preferred live home of
+    /// one page entity — `Wall` when a module's in-use
+    /// version holds it (the #30 wall activates that
+    /// module), `ModuleVersion` when only a not-in-use
+    /// version or a draft does (the #31 dive activates that
+    /// version card). A page whose only containers are
+    /// trashed versions classifies as no home at all: from
+    /// the user's side it does not exist. Preference order:
+    /// an in-use-version home first, then the newest formal
+    /// version, then a draft.
     pub fn page_home(&self, page_id: &str) -> Option<PageHome> {
-        let first = self.page_containers(page_id).into_iter().next()?;
-        match first.class {
-            qimu_core::store::PageDupClass::A => Some(PageHome::Wall {
-                unit_id: first.unit_id,
-                folder_id: first.unit_folder_id,
-            }),
-            qimu_core::store::PageDupClass::B => Some(PageHome::UnitVersion {
-                unit_id: first.unit_id,
-                rendition_id: first.rendition_id,
-                version_id: first.version_id,
-                working: first.is_working,
-            }),
+        let store = self.store.lock().unwrap();
+        let mut versions: Vec<_> = store
+            .get_module_versions_for_page(page_id)
+            .ok()?
+            .into_iter()
+            .filter(|v| v.trashed_ms.is_none())
+            .collect();
+        if versions.is_empty() {
+            return None;
         }
+        // In-use homes first.
+        for v in &versions {
+            if let Ok(Some(in_use)) = store.latest_active_formal_module_version(&v.module_id) {
+                if in_use.id == v.id {
+                    let folder_id = store
+                        .get_module_record(&v.module_id)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.folder_id)
+                        .filter(|f| !f.is_empty());
+                    return Some(PageHome::Wall {
+                        module_id: v.module_id.clone(),
+                        folder_id,
+                    });
+                }
+            }
+        }
+        versions.sort_by_key(|v| {
+            (
+                v.kind == qimu_core::module_model::VersionKind::Draft,
+                std::cmp::Reverse(v.created_ms),
+            )
+        });
+        let v = versions.into_iter().next()?;
+        Some(PageHome::ModuleVersion {
+            module_id: v.module_id,
+            working: v.kind == qimu_core::module_model::VersionKind::Draft,
+            version_id: v.id,
+        })
     }
 
     /// The canonical-born local copy (line SR3-a): a showroom
@@ -1033,13 +1016,8 @@ impl LocalStore {
 
     /// One version's review mark source ("machine" /
     /// "manual") straight from core's mark table — the
-    /// read the card faces fall back to for canonical
-    /// module versions, whose marks the legacy units
-    /// payload never carries (its `review_marks` map joins
-    /// the old versions/renditions tables, so a canonical
-    /// version id never appears in it and the chip never
-    /// painted: the 人工复核 seat flipped the mark and
-    /// only its toast showed). One primary-key lookup.
+    /// read the card faces paint the 人工复核 chip from.
+    /// One primary-key lookup.
     pub fn review_mark_source(&self, version_id: &str) -> Option<String> {
         let store = self.store.lock().unwrap();
         store
@@ -1063,15 +1041,6 @@ impl LocalStore {
             .ok()
             .flatten()
             .map(|mark| mark.source)
-    }
-
-    /// The version's fragment PPTX bytes from the local store
-    /// (the same read the server's thumb and edit-preview handlers
-    /// perform). None when the version is not in this library.
-    pub fn version_fragment(&self, version_id: &str) -> Option<Vec<u8>> {
-        let store = self.store.lock().unwrap();
-        let ver = store.get_version(version_id).ok()?;
-        store.version_fragment_bytes(&ver).ok()
     }
 
     /// An attachment's bytes from the local CAS (the read the
@@ -1567,39 +1536,25 @@ impl LocalStore {
         }
     }
 
-    /// The page entity id of one page of a version in this
-    /// library, or None when the version is not local or the page
-    /// carries no entity id (a legacy version the migration could
-    /// not split).
-    pub fn version_page_id(&self, version_id: &str, page: usize) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        let ver = store.get_version(version_id).ok()?;
-        let info = ver.pages.get(page)?;
-        if info.id.is_empty() {
-            None
-        } else {
-            Some(info.id.clone())
-        }
-    }
-
-    /// The version's fragment content hash (the stored
-    /// fragment's CAS key): the content-version segment of
-    /// the stage render cache key (render-fix 2026-12-03).
-    /// It changes exactly when the version's content
-    /// changes — an overwrite save keeps the version id but
-    /// lands a new fragment under a new hash — so a stage
-    /// key carrying it can never hit pre-change pixels.
-    /// None when the version is not in this library.
-    pub fn version_fragment_hash(&self, version_id: &str) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        store.version_fragment_hash(version_id).ok().flatten()
-    }
-
-    /// The stored single-page package bytes of a page entity.
-    pub fn page_package_bytes(&self, page_id: &str) -> Option<Vec<u8>> {
-        let store = self.store.lock().unwrap();
-        let rec = store.get_page(page_id).ok()??;
-        store.file_get(&rec.hash).ok()
+    /// The content hash of one page of a canonical module
+    /// version (the entity row's content pointer, which
+    /// every content edit moves): the content-version
+    /// segment of the stage render cache key (render-fix
+    /// 2026-12-03). It changes exactly when the page's
+    /// content changes, so a stage key carrying it can
+    /// never hit pre-change pixels. None when the version
+    /// or page is not in this library. (The legacy
+    /// fragment-hash read retired with the old version
+    /// tables in retire batch 5.)
+    pub fn version_fragment_hash(
+        &self,
+        version_id: &str,
+        page: usize,
+        language: Option<&str>,
+    ) -> Option<String> {
+        self.module_version_page(version_id, page, language)
+            .map(|(_, _, hash)| hash)
+            .filter(|h| !h.is_empty())
     }
 
     /// One page of a canonical module version, resolved for
@@ -2914,9 +2869,10 @@ mod tests {
         );
         let copy_id = copy["id"].as_str().unwrap().to_string();
         let store = local.store.lock().unwrap();
-        assert!(
-            store.list_indexes(None).unwrap().is_empty(),
-            "the local copy must not create legacy indexes"
+        assert_eq!(
+            store.list_module_indexes().unwrap().len(),
+            1,
+            "the local copy reuses the one canonical index"
         );
         let rec = store.get_showroom(&copy_id).unwrap().unwrap();
         assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));

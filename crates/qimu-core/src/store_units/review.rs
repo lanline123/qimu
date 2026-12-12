@@ -99,41 +99,6 @@ impl Store {
         }
     }
 
-    /// Every review mark on one module's versions, as
-    /// (version id, mark) pairs — the read the unit payload
-    /// assembly ships to the faces that draw the chips.
-    pub fn review_marks_by_version(
-        &self,
-        unit_id: &str,
-    ) -> SResult<Vec<(String, ReviewMarkRec)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT m.version_id, m.source, m.marked_ms FROM version_review_marks m \
-                 JOIN versions v ON v.id = m.version_id \
-                 JOIN renditions r ON r.id = v.rendition_id \
-                 WHERE r.unit_id = ?1",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![unit_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    ReviewMarkRec {
-                        version_id: r.get(0)?,
-                        source: r.get(1)?,
-                        marked_ms: r.get(2)?,
-                    },
-                ))
-            })
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(db_err)?);
-        }
-        Ok(out)
-    }
-
     /// One container's own review mark, if it carries one.
     pub fn get_object_review_mark(
         &self,

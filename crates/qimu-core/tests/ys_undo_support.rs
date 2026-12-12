@@ -87,143 +87,17 @@ fn folder_created_row_restore_round_trip() {
 }
 
 #[test]
-fn folder_delete_lift_restore_and_redo() {
-    let root = temp_root("lift");
-    let store = Store::open(&root).unwrap();
-    let parent = store.create_folder("P", None, "content", None).unwrap();
-    let mid = store
-        .create_folder("M", Some(&parent.id), "content", None)
-        .unwrap();
-    let child = store
-        .create_folder("K", Some(&mid.id), "content", None)
-        .unwrap();
-    let unit = store
-        .create_unit("U", Some(&mid.id), "g1", "tester", "zh", "")
-        .unwrap();
-
-    let snap = store
-        .snapshot_folder_delete(&mid.id, FolderDeleteMode::Lift)
-        .unwrap();
-    assert!(!snap.trash_mode);
-    assert_eq!(snap.lifted_children, vec![child.id.clone()]);
-    assert_eq!(snap.lifted_units, vec![unit.id.clone()]);
-
-    store
-        .delete_folder(&mid.id, FolderDeleteMode::Lift, "tester")
-        .unwrap();
-    // The child and the unit lifted to the parent.
-    let child_now = store.snapshot_folder_row(&child.id).unwrap().unwrap();
-    assert_eq!(child_now.parent_id.as_deref(), Some(parent.id.as_str()));
-    assert_eq!(
-        store.get_unit(&unit.id).unwrap().folder_id.as_deref(),
-        Some(parent.id.as_str())
-    );
-
-    // Undo: the folder returns and takes its contents back.
-    store.restore_folder_delete(&snap).unwrap();
-    let child_back = store.snapshot_folder_row(&child.id).unwrap().unwrap();
-    assert_eq!(child_back.parent_id.as_deref(), Some(mid.id.as_str()));
-    assert_eq!(
-        store.get_unit(&unit.id).unwrap().folder_id.as_deref(),
-        Some(mid.id.as_str())
-    );
-
-    // Redo: the delete re-runs and hands back a fresh snapshot
-    // naming the same lift.
-    let fresh = store.redo_folder_delete(&snap, "tester").unwrap();
-    assert!(store.snapshot_folder_row(&mid.id).unwrap().is_none());
-    assert_eq!(fresh.lifted_children, vec![child.id.clone()]);
-    // And the redo itself undoes.
-    store.restore_folder_delete(&fresh).unwrap();
-    assert!(store.snapshot_folder_row(&mid.id).unwrap().is_some());
-}
-
-#[test]
-fn folder_delete_trash_restore_and_redo() {
-    let root = temp_root("trash");
-    let store = Store::open(&root).unwrap();
-    let top = store.create_folder("T", None, "content", None).unwrap();
-    let sub = store
-        .create_folder("S", Some(&top.id), "content", None)
-        .unwrap();
-    let unit = store
-        .create_unit("U", Some(&sub.id), "g1", "tester", "zh", "")
-        .unwrap();
-
-    let snap = store
-        .snapshot_folder_delete(&top.id, FolderDeleteMode::Trash)
-        .unwrap();
-    assert!(snap.trash_mode);
-    assert_eq!(snap.subtree.len(), 1);
-    assert_eq!(snap.contents.len(), 1);
-    assert_eq!(snap.contents[0].object_id, unit.id);
-    assert!(!snap.contents[0].had_trash_row);
-
-    store
-        .delete_folder(&top.id, FolderDeleteMode::Trash, "tester")
-        .unwrap();
-    assert!(store.list_folders().unwrap().is_empty());
-    assert!(store.trash_find("unit", &unit.id).unwrap().is_some());
-
-    // Undo: both folder rows return, the trash row the delete
-    // created goes away, the unit keeps its (again live) home.
-    store.restore_folder_delete(&snap).unwrap();
-    assert_eq!(store.list_folders().unwrap().len(), 2);
-    assert!(store.trash_find("unit", &unit.id).unwrap().is_none());
-    assert_eq!(
-        store.get_unit(&unit.id).unwrap().folder_id.as_deref(),
-        Some(sub.id.as_str())
-    );
-
-    // Redo re-runs the trash delete; its fresh snapshot undoes
-    // the same way.
-    let fresh = store.redo_folder_delete(&snap, "tester").unwrap();
-    assert!(store.list_folders().unwrap().is_empty());
-    assert!(store.trash_find("unit", &unit.id).unwrap().is_some());
-    store.restore_folder_delete(&fresh).unwrap();
-    assert_eq!(store.list_folders().unwrap().len(), 2);
-    assert!(store.trash_find("unit", &unit.id).unwrap().is_none());
-}
-
-#[test]
-fn folder_delete_trash_keeps_preexisting_trash_rows() {
-    let root = temp_root("keep");
-    let store = Store::open(&root).unwrap();
-    let top = store.create_folder("T", None, "content", None).unwrap();
-    let unit = store
-        .create_unit("U", Some(&top.id), "g1", "tester", "zh", "")
-        .unwrap();
-    // The unit was ALREADY in the bin before the folder delete.
-    let own_row = store
-        .trash_add("unit", &unit.id, "U", "内容页", "tester")
-        .unwrap();
-
-    let snap = store
-        .snapshot_folder_delete(&top.id, FolderDeleteMode::Trash)
-        .unwrap();
-    assert!(snap.contents[0].had_trash_row);
-    store
-        .delete_folder(&top.id, FolderDeleteMode::Trash, "tester")
-        .unwrap();
-    // Undoing the folder delete must NOT lift the unit's own
-    // earlier trash row.
-    store.restore_folder_delete(&snap).unwrap();
-    let row = store.trash_find("unit", &unit.id).unwrap().unwrap();
-    assert_eq!(row.id, own_row.id);
-}
-
-#[test]
 fn trash_batch_undo_redo_round_trip() {
     let root = temp_root("batch");
     let store = Store::open(&root).unwrap();
     let u1 = store
-        .create_unit("U1", None, "g1", "tester", "zh", "")
+        .insert_showroom("U1", "", None, None, "tester", "live", None, "org_public")
         .unwrap();
     let u2 = store
-        .create_unit("U2", None, "g1", "tester", "zh", "")
+        .insert_showroom("U2", "", None, None, "tester", "live", None, "org_public")
         .unwrap();
-    let r1 = store.trash_add("unit", &u1.id, "U1", "页面", "tester").unwrap();
-    let r2 = store.trash_add("unit", &u2.id, "U2", "页面", "tester").unwrap();
+    let r1 = store.trash_add("showroom", &u1.id, "U1", "演示厅", "tester").unwrap();
+    let r2 = store.trash_add("showroom", &u2.id, "U2", "演示厅", "tester").unwrap();
     let rows = vec![r1, r2];
 
     // Undo: both overlay rows drop.
@@ -241,7 +115,7 @@ fn trash_batch_undo_redo_round_trip() {
 
     // A re-trashed object refuses the undo of its earlier
     // delete (the later delete owns the state now).
-    let _r = store.trash_add("unit", &u1.id, "U1", "页面", "tester").unwrap();
+    let _r = store.trash_add("showroom", &u1.id, "U1", "演示厅", "tester").unwrap();
     assert!(store.undo_trash_restore(&rows).is_err());
 }
 

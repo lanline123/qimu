@@ -36,7 +36,7 @@ pub use qimu_render::{
 use qimu_render::{epoch_dir, read_cached_png};
 
 /// Resolve one real high-resolution stage page from the local library
-/// (entity package or version fragment) — never returning a
+/// (canonical page package) — never returning a
 /// low-resolution thumbnail.
 pub fn local_stage_image(
     local: &crate::local_store::LocalStore,
@@ -49,12 +49,11 @@ pub fn local_stage_image(
 
 /// local_stage_image with the canonical language group
 /// named (the #105 rail's group switch): `page` indexes
-/// THAT group, so the canonical leg resolves inside it
-/// and a miss returns None — falling through to the
-/// legacy fragment would paint another language's page
-/// under this group's slot. None keeps the standing
-/// chain (legacy entity, canonical preference group,
-/// fragment) byte for byte.
+/// THAT group. None resolves through the unified
+/// preference chain. (The legacy entity/fragment legs
+/// retired with the old version tables in retire
+/// batch 5 — the canonical page package is the only
+/// local render source.)
 pub fn local_stage_image_lang(
     local: &crate::local_store::LocalStore,
     version_id: &str,
@@ -62,89 +61,26 @@ pub fn local_stage_image_lang(
     target_px_w: u32,
     language: Option<&str>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if let Some(language) = language {
-        let (page_id, _language, _content_hash) =
-            local.module_version_page(version_id, page, Some(language))?;
-        let bytes = local.module_page_package_bytes(&page_id)?;
-        return render_stage_image(&bytes, 0, target_px_w);
-    }
-    if let Some(page_id) = local.version_page_id(version_id, page) {
-        if let Some(bytes) = local.page_package_bytes(&page_id) {
-            if let Some(img) = render_stage_image(&bytes, 0, target_px_w) {
-                return Some(img);
-            }
-        }
-    }
-    // Canonical module versions (line UD, gap G-U7): an id
-    // the legacy tables do not hold may be a module version
-    // id — the same resolution the thumbnail channel's
-    // module_page_thumb performs (version id + group slot,
-    // through the unified language fallback), at stage
-    // resolution: the page entity's canonical content
-    // package rendered whole. A miss here (not a canonical
-    // version here, no resolvable page, no canonical
-    // content) falls through to the legacy fragment path
-    // below, unchanged.
-    if let Some((page_id, _language, _content_hash)) =
-        local.module_version_page(version_id, page, None)
-    {
-        if let Some(bytes) = local.module_page_package_bytes(&page_id) {
-            if let Some(img) = render_stage_image(&bytes, 0, target_px_w) {
-                return Some(img);
-            }
-        }
-    }
-    let frag = local.version_fragment(version_id)?;
-    render_stage_image(&frag, page, target_px_w)
+    let (page_id, _language, _content_hash) =
+        local.module_version_page(version_id, page, language)?;
+    let bytes = local.module_page_package_bytes(&page_id)?;
+    render_stage_image(&bytes, 0, target_px_w)
 }
 
-/// Resolve one thumbnail page for a version in the local library.
-/// Since the staged-import line (⑤) the disk cache is keyed by
-/// PAGE ENTITY id, not by version: a page that appears in a new
-/// version, another block, or a re-imported deck reuses the one
-/// render the library already paid for. Returns None when the
-/// version is not in the local library (or the local render
-/// failed) — the caller then falls back to the server path, whose
-/// renderer and cache layout are the same.
+/// Resolve one thumbnail page for a canonical module
+/// version in the local library, through the canonical
+/// thumbnail channel (`module_page_thumb`). None when the
+/// version is not in the local library (or the local
+/// render failed) — the caller then falls back to the
+/// server path, whose renderer and cache layout are the
+/// same. (The legacy entity/fragment legs retired with
+/// the old version tables in retire batch 5.)
 pub fn local_thumb(
     local: &crate::local_store::LocalStore,
     version_id: &str,
     page: usize,
 ) -> Option<Vec<u8>> {
-    if let Some(page_id) = local.version_page_id(version_id, page) {
-        if let Some(bytes) = page_thumb(local, &page_id) {
-            return Some(bytes);
-        }
-        // Audit2 E-N5: an entity-backed version whose entity package
-        // is missing or fails to render falls through to the legacy
-        // fragment path below — the version's own fragment is in the
-        // library, so the page must not go blank (and get pinned as
-        // failed) over a broken entity record.
-    }
-    // Canonical module versions (line UA): an id the legacy
-    // tables do not hold may be a module version id — the
-    // showroom and product walls feed exactly those as card
-    // covers. Resolve it through the canonical thumbnail
-    // channel; a miss there (not a canonical version here, no
-    // resolvable page, no canonical content) falls through to
-    // the legacy fragment path below, unchanged.
-    if let Some(bytes) = module_page_thumb(local, version_id, page, None) {
-        return Some(bytes);
-    }
-    // Legacy fallback: a version whose pages carry no entity ids
-    // (the page-entity migration could not split its fragment)
-    // keeps the version-keyed whole-fragment render it always had.
-    let cache_dir = local.thumb_cache_dir(version_id);
-    let cache_file = epoch_dir(&cache_dir).join(format!("{page}.png"));
-    if let Some(bytes) = read_cached_png(&cache_file) {
-        return Some(bytes);
-    }
-    let frag = local.version_fragment(version_id)?;
-    let out = cached_thumb(&frag, &cache_dir, page);
-    // A render may have just published into the disk cache:
-    // give it its (throttled) chance to stay in budget.
-    local.sweep_thumb_disk_cache(version_id);
-    out
+    module_page_thumb(local, version_id, page, None)
 }
 
 /// Resolve one page entity's thumbnail. The entity is a
@@ -160,10 +96,8 @@ pub fn page_thumb(local: &crate::local_store::LocalStore, page_id: &str) -> Opti
     if let Some(bytes) = read_cached_png(&cache_file) {
         return Some(bytes);
     }
-    let bytes = match local.page_package_bytes(page_id) {
-        // No entity package: nothing to render from — the
-        // whole-deck backing path retired with the legacy lazy
-        // import chain (phase 6 batch 1).
+    let bytes = match local.module_page_package_bytes(page_id) {
+        // No canonical content package: nothing to render.
         None => return None,
         Some(b) => b,
     };
@@ -193,8 +127,7 @@ pub fn page_thumb(local: &crate::local_store::LocalStore, page_id: &str) -> Opti
 /// canonical module version in this library, no language group
 /// resolves, the page does not exist, or the entity owns no
 /// canonical content — the caller keeps its placeholder and
-/// its other fallbacks, and a canonical id is never answered
-/// from the legacy version tables.
+/// its other fallbacks.
 pub fn module_page_thumb(
     local: &crate::local_store::LocalStore,
     version_id: &str,

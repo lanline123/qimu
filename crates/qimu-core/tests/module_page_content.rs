@@ -3,7 +3,7 @@
 //! bytes are owned by the canonical model — stored through the
 //! shared content-addressed file store and recorded in
 //! `module_page_contents` keyed by the page entity id. The legacy
-//! page store is out of the canonical read/write path entirely:
+//! page store retired with the old model (retire batch 5):
 //! stock entities born through the import bridge once kept their
 //! content in a legacy row served by a read fallback; the bridge
 //! was demolished in phase 6 (line R13, ruling D8 — the bridged
@@ -31,12 +31,6 @@ fn temp_root(tag: &str) -> PathBuf {
     root
 }
 
-fn legacy_page_count(root: &Path) -> i64 {
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0))
-        .unwrap()
-}
-
 /// (content_hash, fingerprint) of the canonical content record for
 /// one page entity, when the canonical model owns its content.
 fn canonical_content(root: &Path, page_id: &str) -> Option<(String, String)> {
@@ -58,23 +52,15 @@ fn slide_text_of(package_bytes: &[u8]) -> String {
 }
 
 #[test]
-fn import_lands_content_in_canonical_records_with_no_legacy_rows() {
+fn import_lands_content_in_canonical_records() {
     let root = temp_root("import");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("导入模块", "").unwrap();
-    assert_eq!(legacy_page_count(&root), 0);
     let bytes = deck_bytes_multi(&["第一页内容甲", "第二页内容乙"]);
     let (version, imported) = store
         .import_module_pptx(&module.id, "deck.pptx", &bytes, Some("zh"))
         .unwrap();
     assert_eq!(imported, 2);
-
-    // The canonical import writes zero legacy page rows.
-    assert_eq!(
-        legacy_page_count(&root),
-        0,
-        "canonical import must not create legacy page rows (line C)"
-    );
 
     let pages = store.list_module_pages(&version.id, "zh").unwrap();
     assert_eq!(pages.len(), 2);
@@ -197,16 +183,16 @@ fn bridged_stock_is_abandoned_until_an_edit_moves_it_to_canonical() {
     let version = store
         .create_module_version(&module.id, VersionKind::Draft, None)
         .unwrap();
-    // Build a stock entity exactly the way the pre-line-C import
-    // bridge did: a legacy page row whose id the canonical entity
-    // borrows, with no canonical content record. The bridge's
-    // append API is gone (line R13), so the shape is built with
-    // raw rows: a canonical page first (to stand the language
-    // group up), then the borrowed-id entity and its reference.
+    // Build a record-less stock entity: a canonical page
+    // entity with no canonical content record (the shape
+    // the pre-line-C import bridge left behind; its legacy
+    // page row retired with the old page store in retire
+    // batch 5). Raw rows: a canonical page first (to stand
+    // the language group up), then the record-less entity
+    // and its reference.
     let stock = deck_bytes_multi(&["存量页内容"]);
-    let legacy = store
-        .register_page_unique("fp-stock", "存量页", "", &stock)
-        .unwrap();
+    let legacy_id = "pg-stock-legacy".to_string();
+    let legacy_hash = store.file_put(&stock).unwrap();
     let anchor = store
         .append_module_page_content(&version.id, "zh", &stock, "fp-anchor", "锚点页", "")
         .unwrap();
@@ -222,49 +208,42 @@ fn bridged_stock_is_abandoned_until_an_edit_moves_it_to_canonical() {
         conn.execute(
             "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
              VALUES(?1,?2,'存量页','',1,1)",
-            params![legacy.id, legacy.hash],
+            params![legacy_id, legacy_hash],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
              VALUES('pref-bridged-stock',?1,?2,1,1,'auto')",
-            params![group_id, legacy.id],
+            params![group_id, legacy_id],
         )
         .unwrap();
     }
     assert!(
-        canonical_content(&root, &legacy.id).is_none(),
+        canonical_content(&root, &legacy_id).is_none(),
         "a bridged stock entity has no canonical content record"
     );
     // The entity and its reference survive; only the content is
     // abandoned.
     let listed = store.list_module_pages(&version.id, "zh").unwrap();
-    assert!(listed.iter().any(|p| p.id == legacy.id));
+    assert!(listed.iter().any(|p| p.id == legacy_id));
 
     // With the bridge demolished (ruling D8), the read path no
     // longer reaches the legacy row: the stock content reads as
     // absent, and no canonical record is fabricated by reading.
-    assert_eq!(store.get_module_page_content(&legacy.id).unwrap(), None);
-    assert!(canonical_content(&root, &legacy.id).is_none());
+    assert_eq!(store.get_module_page_content(&legacy_id).unwrap(), None);
+    assert!(canonical_content(&root, &legacy_id).is_none());
 
-    // Editing moves the entity's content into canonical ownership;
-    // the legacy row keeps its original hash (canonical writes
-    // never touch the legacy store).
+    // Editing moves the entity's content into canonical ownership.
     let edited = deck_bytes_multi(&["存量页改归 canonical"]);
     store
-        .update_module_page_content(&legacy.id, &edited, "", "存量页", "")
+        .update_module_page_content(&legacy_id, &edited, "", "存量页", "")
         .unwrap();
-    let (hash, _) = canonical_content(&root, &legacy.id)
+    let (hash, _) = canonical_content(&root, &legacy_id)
         .expect("after an edit the content must be canonical-owned");
     assert_eq!(store.file_get(&hash).unwrap(), edited);
     assert_eq!(
-        store.get_module_page_content(&legacy.id).unwrap().unwrap(),
+        store.get_module_page_content(&legacy_id).unwrap().unwrap(),
         edited
-    );
-    let legacy_after = store.get_page(&legacy.id).unwrap().unwrap();
-    assert_eq!(
-        legacy_after.hash, legacy.hash,
-        "the legacy row must stay untouched by canonical writes"
     );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();

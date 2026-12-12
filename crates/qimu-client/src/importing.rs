@@ -2294,12 +2294,6 @@ mod lan_save_import_tests {
             folder_id: String::new(),
             index_folder_id: String::new(),
         };
-        let legacy_tables = ["units", "versions", "renditions", "indexes_tbl", "pages"];
-        let legacy_before: Vec<i64> = legacy_tables
-            .iter()
-            .map(|t| db_count(&root, &format!("SELECT COUNT(*) FROM {t}")))
-            .collect();
-
         let bytes = deck_bytes(
             &["封面甲", "内容乙", "数据丙"],
             &[("第一章", vec![0, 1]), ("第二章", vec![2])],
@@ -2335,14 +2329,6 @@ mod lan_save_import_tests {
             3
         );
         assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), 1);
-        // The staged chain's tables gained nothing at all.
-        for (t, before) in legacy_tables.iter().zip(&legacy_before) {
-            assert_eq!(
-                db_count(&root, &format!("SELECT COUNT(*) FROM {t}")),
-                *before,
-                "the LAN save must not write legacy {t} rows"
-            );
-        }
         // The auto-index's head carries both modules.
         let index_id: String = {
             let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
@@ -2389,13 +2375,6 @@ mod lan_save_import_tests {
             6
         );
         assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), 2);
-        for (t, before) in legacy_tables.iter().zip(&legacy_before) {
-            assert_eq!(
-                db_count(&root, &format!("SELECT COUNT(*) FROM {t}")),
-                *before,
-                "the repeat LAN save must not write legacy {t} rows"
-            );
-        }
 
         drop(local_opt);
         drop(local);

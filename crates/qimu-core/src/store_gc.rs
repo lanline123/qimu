@@ -13,8 +13,7 @@
 //!
 //! * The mark set is the union of every database column
 //!   that registers a standalone file at birth:
-//!   `pages.hash`, `page_variants.hash`,
-//!   `versions.fragment_hash`, `exports.deck_hash`,
+//!   `exports.deck_hash`,
 //!   `attachments.hash`,
 //!   `link_shares.file_hash`,
 //!   `media_derivatives.derived_hash` and the canonical
@@ -45,13 +44,16 @@
 //! * `fragment_media` is deliberately NOT a reference
 //!   source: it is a derived scan cache over fragment
 //!   contents (its `fragment_hash` duplicates the
-//!   versions/pages domain, and its `media_hash` names
+//!   page-content domain, and its `media_hash` names
 //!   bytes embedded inside fragment packages, never a
 //!   standalone file). No file-store file is registered
 //!   only there, so excluding it cannot orphan a live
 //!   file — and including it would pin genuinely dead
 //!   derivative files forever once their bytes were
-//!   re-imported inside a fragment.
+//!   re-imported inside a fragment. (The old model's
+//!   `pages.hash` / `page_variants.hash` /
+//!   `versions.fragment_hash` sources left the mark set
+//!   with their tables in retire batch 5.)
 //! * A file is deleted only after it has been observed
 //!   unreferenced continuously for the grace window
 //!   (`FILE_GC_GRACE_MS`): the first sweep that finds it
@@ -142,9 +144,6 @@ impl Store {
     /// canonical fingerprint left out).
     pub fn referenced_file_hashes(&self) -> SResult<HashSet<String>> {
         const SOURCES: &[(&str, &str)] = &[
-            ("pages", "hash"),
-            ("page_variants", "hash"),
-            ("versions", "fragment_hash"),
             ("exports", "deck_hash"),
             ("attachments", "hash"),
             ("link_shares", "file_hash"),

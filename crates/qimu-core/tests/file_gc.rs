@@ -52,33 +52,31 @@ fn reset_gc_state(root: &Path) {
         .unwrap();
 }
 
-fn seed_unit_with_version(root: &Path, frag_hash: &str, status: &str) {
+/// Register one canonical page entity whose content
+/// package is `hash` (the mark set's canonical sources;
+/// the old unit/version seed retired with its tables in
+/// retire batch 5).
+fn seed_page_content(root: &Path, hash: &str) {
+    let id = format!("pg-{}", &hash[..12]);
     raw(root)
         .execute_batch(&format!(
-            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
-             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r1', 'u1', 'std', 'zh');
-             INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang)
-               VALUES('v1', 'r1', '1.0.0', 1, 0, 0, 1, 'tester', '', 1, '{frag_hash}', 1, '[]', '{status}', 'zh');"
+            "INSERT INTO module_pages(id, content_hash, title) VALUES('{id}', '{hash}', 'Seed page');
+             INSERT INTO module_page_contents(page_id, content_hash, fingerprint) VALUES('{id}', '{hash}', 'fp-{id}');"
         ))
         .unwrap();
 }
 
 #[test]
-fn history_version_reference_keeps_file() {
+fn page_content_reference_keeps_file() {
     let root = temp_root("history");
     let store = Store::open(&root).unwrap();
-    // v1 is history: superseded by v2 on the same line.
-    // Its fragment is reachable only through the old
-    // version row — that must be enough to keep it.
+    // Both packages are referenced only by their page
+    // entities' content records — that must be enough to
+    // keep them.
     let old = store.file_put(b"old-version-fragment").unwrap();
     let new = store.file_put(b"new-version-fragment").unwrap();
-    seed_unit_with_version(&root, &old, "normal");
-    raw(&root)
-        .execute_batch(&format!(
-            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang)
-               VALUES('v2', 'r1', '2.0.0', 2, 0, 0, 1, 'tester', '', 2, '{new}', 1, '[]', 'normal', 'zh');"
-        ))
-        .unwrap();
+    seed_page_content(&root, &old);
+    seed_page_content(&root, &new);
     reset_gc_state(&root);
     let r1 = store.sweep_orphan_files_at(T0).unwrap();
     assert_eq!(r1.deleted, 0);
@@ -93,21 +91,25 @@ fn history_version_reference_keeps_file() {
 }
 
 #[test]
-fn trash_held_reference_keeps_file() {
-    let root = temp_root("trash");
+fn export_ledger_reference_keeps_file() {
+    let root = temp_root("export");
     let store = Store::open(&root).unwrap();
-    let frag = store.file_put(b"trashed-unit-fragment").unwrap();
-    seed_unit_with_version(&root, &frag, "normal");
-    // Into the bin: the version row stays (trash is a
-    // marker), so the fragment must survive any sweep.
-    store.trash_add("unit", "u1", "U1", "", "tester").unwrap();
+    let deck = store.file_put(b"exported-deck-bytes").unwrap();
+    // The export ledger (retained, pending its own ruling)
+    // is a mark source: a deck it names survives any sweep.
+    raw(&root)
+        .execute_batch(&format!(
+            "INSERT INTO exports(id, index_id, branch, commit_id, user_id, created_ms, deck_hash, page_count)
+               VALUES('exp1', 'idx1', 'main', 'c1', 'tester', 1, '{deck}', 1);"
+        ))
+        .unwrap();
     reset_gc_state(&root);
     store.sweep_orphan_files_at(T0).unwrap();
     let r = store
         .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
         .unwrap();
     assert_eq!(r.deleted, 0);
-    assert!(store.file_path(&frag).exists());
+    assert!(store.file_path(&deck).exists());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -234,7 +236,7 @@ fn reference_appearing_rescues_candidate() {
     assert_eq!(r1.new_candidates, 1);
     // …then the reference lands. The next pass must
     // rescue the file no matter how much time passed.
-    seed_unit_with_version(&root, &frag, "normal");
+    seed_page_content(&root, &frag);
     let r2 = store
         .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
         .unwrap();
