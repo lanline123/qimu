@@ -1195,7 +1195,7 @@ impl App {
                     }
                     let primary = ui
                         .add_enabled_ui(!busy && !compress_targets.is_empty(), |ui| {
-                            btn_primary(ui, tr("压缩所选"))
+                            q_primary_button(ui, tr("压缩所选"))
                         })
                         .inner;
                     if primary.clicked() {

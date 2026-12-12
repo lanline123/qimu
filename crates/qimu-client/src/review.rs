@@ -2,6 +2,8 @@
 
 use super::*;
 
+use qimu_core::module_model::entry_policy_is_latest;
+
 /// Is this review-chain state word a waiting state? The
 /// two-gate chain (relay-model DESIGN §2.3) waits at
 /// `pending_dept` or `pending_admin`; the bare `pending`
@@ -9,22 +11,6 @@ use super::*;
 /// recognized so a new client keeps working against one.
 pub(super) fn review_state_is_pending(state: &str) -> bool {
     matches!(state, "pending" | "pending_dept" | "pending_admin")
-}
-
-/// Does an entry's pin policy keep it following the latest
-/// formal version? Read leniently, like the core's own
-/// policy reads: only a well-formed "latest" policy is
-/// latest — anything else (a fixed pin, an empty or damaged
-/// payload) is a lock. The review face cannot see the
-/// canonical face's own copy of this read (it is index-local),
-/// so the same lenient rule stands here beside the review
-/// helpers it feeds.
-pub(super) fn canon_policy_is_latest(policy_json: &str) -> bool {
-    serde_json::from_str::<Value>(policy_json)
-        .ok()
-        .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
-        .as_deref()
-        == Some("latest")
 }
 
 /// Approval-queue frames (prototype settings 审批 section). The
@@ -770,7 +756,7 @@ impl App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             ui.vertical(|ui| {
-                                if btn_primary(ui, tr("通过")).clicked() {
+                                if q_primary_button(ui, tr("通过")).clicked() {
                                     approve_sub = Some(sid.clone());
                                 }
                                 if btn_danger(ui, tr("驳回…")).clicked() {
@@ -1332,7 +1318,7 @@ impl App {
                 for (n, e) in entries.iter().enumerate() {
                     let ver = find_in(&manifest["versions"], &s(e, "version_id"));
                     let module = find_in(&manifest["modules"], &s(&ver, "module_id"));
-                    let policy = if canon_policy_is_latest(&s(e, "policy_json")) {
+                    let policy = if entry_policy_is_latest(&s(e, "policy_json")) {
                         tr("保持最新（落地钉为审核版本）")
                     } else {
                         tr("版本锁定")
@@ -1404,7 +1390,7 @@ impl App {
             }
             if review_state_is_pending(&state) {
                 ui.horizontal(|ui| {
-                    if btn_primary(ui, tr("通过")).clicked() {
+                    if q_primary_button(ui, tr("通过")).clicked() {
                         approve = true;
                     }
                     if !reject_open && btn_danger(ui, tr("驳回…")).clicked() {

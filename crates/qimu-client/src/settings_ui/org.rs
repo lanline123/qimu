@@ -422,7 +422,7 @@ impl App {
                                         );
                                     }
                                 });
-                            if btn_primary(ui, "保存调整").clicked()
+                            if q_primary_button(ui, "保存调整").clicked()
                                 && self.require_org_online("调整成员部门与角色")
                             {
                                 let uid = self.settings.edit_user_id.clone();
@@ -545,7 +545,7 @@ impl App {
             let can_create = !self.settings.user_name.trim().is_empty()
                 && !self.settings.user_display.trim().is_empty()
                 && self.settings.user_password.chars().count() >= 8;
-            if btn_primary(ui, tr("创建账号"))
+            if q_primary_button(ui, tr("创建账号"))
                 .on_disabled_hover_text("需填账号、姓名与至少 8 位密码")
                 .clicked()
             {

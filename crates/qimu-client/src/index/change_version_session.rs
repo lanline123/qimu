@@ -17,9 +17,11 @@
 
 use super::canonical::{
     canonical_entry_id, canonical_entry_module_id, canonical_latest_formal,
-    canonical_policy_is_latest, canonical_stored_entry_slot, CanonicalAction,
+    canonical_stored_entry_slot, CanonicalAction,
 };
 use super::*;
+
+use qimu_core::module_model::entry_policy_is_latest;
 
 impl App {
     /// Open the change-version session from #20.1.1's
@@ -52,7 +54,7 @@ impl App {
         if module_id.is_empty() {
             return;
         }
-        let seed_version = if canonical_policy_is_latest(&s(&entry, "policy_json")) {
+        let seed_version = if entry_policy_is_latest(&s(&entry, "policy_json")) {
             let detail = self
                 .call_work("GET", &format!("/v1/modules/{module_id}"), None)
                 .ok();

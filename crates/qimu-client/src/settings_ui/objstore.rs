@@ -581,7 +581,7 @@ impl App {
             ui.add_space(10.0);
             ui.add_enabled_ui(!read_only, |ui| {
                 ui.horizontal(|ui| {
-                    if btn_primary(ui, tr("保存对象存储设置")).clicked()
+                    if q_primary_button(ui, tr("保存对象存储设置")).clicked()
                         && self.require_org_online("保存对象存储设置")
                     {
                         self.obj_submit_save(false);
@@ -869,7 +869,7 @@ impl App {
                     {
                         self.obj_test_submit(&draft);
                     }
-                    if btn_primary(ui, tr("保存到列表")).clicked() {
+                    if q_primary_button(ui, tr("保存到列表")).clicked() {
                         if draft.bucket.trim().is_empty() || draft.region.trim().is_empty() {
                             self.msg = tr("Bucket 与 Region 必填").to_string();
                         } else {

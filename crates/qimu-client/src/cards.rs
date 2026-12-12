@@ -22,8 +22,7 @@ use super::*;
 /// every card in the client shares — one corner radius, one
 /// stroke width, the accent as the one selected-state colour,
 /// one grid gap. The walls' standard card below is built from
-/// them; the drill-in faces' cards take their frames from
-/// `detail_card_frame` (the #20.1.1 entry cards) or stand in
+/// them; the drill-in faces' cards stand in
 /// the same values by hand where a face's standing caliber
 /// fixes its own surface pairing (the #31 face: PANEL_BG fill
 /// / LINE_34 border / 10px padding — its old face's values,
@@ -67,29 +66,6 @@ pub(super) fn card_frame() -> egui::Frame {
             spread: 0,
             color: egui::Color32::TRANSPARENT,
         })
-}
-
-/// Index entry (PPT) card variant: the same 6px card tier as every
-/// other card under the prototype's tightening layer; kept as a
-/// named variant for its call site.
-pub(super) fn card_frame_square() -> egui::Frame {
-    card_frame().corner_radius(egui::CornerRadius::same(CARD_RADIUS))
-}
-
-/// The in-page card frame of the drill-in faces (line UV):
-/// the standard card's tokens — CARD_BG fill, a 1.5px
-/// CARD_BORDER stroke, the 6px radius, the standard padding,
-/// no shadow — with the accent stroke while `selected`. The
-/// #20.1.1 entry cards and the work face's session panels
-/// stand in it, in place of egui's default group frame, whose
-/// gray border and default radius read as a different
-/// component family next to the walls' standard cards.
-pub(super) fn detail_card_frame(selected: bool) -> egui::Frame {
-    let mut frame = card_frame();
-    if selected {
-        frame = frame.stroke(egui::Stroke::new(CARD_STROKE_W, ACCENT));
-    }
-    frame
 }
 
 /// Hand-drawn dashed rounded-rect border (the old #31 face's

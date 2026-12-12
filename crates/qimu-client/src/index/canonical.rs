@@ -19,26 +19,11 @@
 
 use super::*;
 
+use qimu_core::module_model::entry_policy_is_latest;
+
 // ---------------------------------------------------------------------------
 // Pure helpers on canonical entry values
 // ---------------------------------------------------------------------------
-
-/// The stored policy's mode, read leniently like the core: a
-/// `{"mode":"latest"}` object or a bare `"latest"` string is
-/// follow-latest; anything else is a fixed pin.
-pub(super) fn canonical_policy_is_latest(policy_json: &str) -> bool {
-    if policy_json.trim() == "latest" {
-        return true;
-    }
-    serde_json::from_str::<Value>(policy_json)
-        .ok()
-        .and_then(|v| {
-            v.get("mode")
-                .and_then(Value::as_str)
-                .map(|m| m.trim().eq_ignore_ascii_case("latest"))
-        })
-        .unwrap_or(false)
-}
 
 /// An entry's JSON payload object (entry identity lives here).
 pub(super) fn canonical_entry_payload(entry: &Value) -> Value {
@@ -82,7 +67,7 @@ pub(super) fn canonical_entry_slot(
     version_id: &str,
     policy_json: &str,
 ) -> (String, String) {
-    if canonical_policy_is_latest(policy_json) {
+    if entry_policy_is_latest(policy_json) {
         (module_id.to_string(), "latest".to_string())
     } else {
         (module_id.to_string(), format!("fixed:{version_id}"))
@@ -112,7 +97,7 @@ pub(super) fn canonical_reselect_seed_picks(entries: &[Value]) -> Vec<CanonicalP
         .iter()
         .map(|entry| CanonicalPick {
             module_id: canonical_entry_module_id(entry),
-            version_id: if canonical_policy_is_latest(&s(entry, "policy_json")) {
+            version_id: if entry_policy_is_latest(&s(entry, "policy_json")) {
                 None
             } else {
                 Some(s(entry, "version_id"))
@@ -521,7 +506,7 @@ pub(super) fn canonical_spliced_rows(rows: &[Value], at: usize, new_rows: &[Valu
 /// only the lock target comes from the resolved row.
 pub(super) fn canonical_toggled_entry(stored: &Value, resolved: &Value) -> Value {
     let mut row = canonical_commit_row(stored);
-    if canonical_policy_is_latest(&s(stored, "policy_json")) {
+    if entry_policy_is_latest(&s(stored, "policy_json")) {
         let pinned = s(resolved, "version_id");
         row["version_id"] = json!(pinned);
         row["policy_json"] = json!("{\"mode\":\"locked\"}");
@@ -575,7 +560,7 @@ pub(super) fn canonical_latest_formal(versions: &[Value]) -> Option<String> {
     versions
         .iter()
         .filter(|v| s(v, "kind") == "formal")
-        .max_by_key(|v| semver_key(&s(v, "number")))
+        .max_by_key(|v| qimu_core::semver::SemVer::parse_lenient(&s(v, "number")))
         .map(|v| s(v, "id"))
 }
 
@@ -671,7 +656,7 @@ pub(super) fn canonical_pick_default(
         .iter()
         .filter(|v| s(v, "kind") == "formal")
         .filter(|v| canonical_pick_block_reason(taken, module_id, Some(&s(v, "id"))).is_none())
-        .max_by_key(|v| semver_key(&s(v, "number")))
+        .max_by_key(|v| qimu_core::semver::SemVer::parse_lenient(&s(v, "number")))
         .map(|v| Some(s(v, "id")))
 }
 
@@ -797,79 +782,6 @@ pub(super) struct CanonicalIndexSection {
     pub(super) rows: Vec<Value>,
 }
 
-/// The folder set a filter anchor displays (the dual-state
-/// caliber, user ruling 2026-12-04): the anchor's whole
-/// subtree in the index scope — the folder itself plus
-/// every descendant — with each folder still sectioned
-/// separately downstream. The Some("") 未分类 anchor yields
-/// just the empty id, so folder-less indexes alone pass.
-/// An anchor whose folder has left the table degrades to
-/// the singleton set. The legacy wall computes the same
-/// set off the App (index_selection_folder_set); this is
-/// its pure form over the folder table, for this face.
-pub(super) fn canonical_folder_subtree(
-    folders: &[Value],
-    anchor: &str,
-) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    set.insert(anchor.to_string());
-    if anchor.is_empty() {
-        // 未分类: the sentinel names the folder-less bucket
-        // only — top-level folders carry parent_id "" too
-        // and are NOT its children.
-        return set;
-    }
-    let mut frontier = vec![anchor.to_string()];
-    while let Some(parent) = frontier.pop() {
-        for f in folders
-            .iter()
-            .filter(|f| s(f, "scope") == "index" && s(f, "parent_id") == parent)
-        {
-            let id = s(f, "id");
-            if set.insert(id.clone()) {
-                frontier.push(id);
-            }
-        }
-    }
-    set
-}
-
-/// Section order ranks over the folder table (the legacy
-/// partition's derivation, mirrored): index-scope folders
-/// in a stable `sort` order, walked depth-first down the
-/// parent chain; a folder the walk never reaches (a cyclic
-/// or orphaned parent chain) keeps its sorted place at the
-/// end.
-fn canonical_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, usize> {
-    let mut scoped: Vec<&Value> = folders
-        .iter()
-        .filter(|f| s(f, "scope") == "index")
-        .collect();
-    scoped.sort_by_key(|f| i(f, "sort"));
-    fn walk(folders: &[&Value], parent: &str, out: &mut Vec<String>) {
-        for f in folders {
-            if s(f, "parent_id") == parent {
-                out.push(s(f, "id"));
-                let id = s(f, "id");
-                walk(folders, &id, out);
-            }
-        }
-    }
-    let mut order: Vec<String> = Vec::new();
-    walk(&scoped, "", &mut order);
-    for f in &scoped {
-        let id = s(f, "id");
-        if !order.contains(&id) {
-            order.push(id);
-        }
-    }
-    order
-        .iter()
-        .enumerate()
-        .map(|(at, id)| (id.clone(), at))
-        .collect()
-}
-
 /// Group canonical indexes into folder sections for the
 /// list (line DF3, gap G1): the legacy wall's partition
 /// caliber (index_controls::partition_overview_indexes)
@@ -976,7 +888,7 @@ pub(super) fn canonical_index_sections(
             key: id,
         });
     }
-    let rank = canonical_folder_rank(folders);
+    let rank = index_controls::folder_rank(folders, "index");
     // The folder-less bucket heads the wall, mirroring the
     // sidebar tree （全部 / 未分类 above the user's own
     // folders — user ruling 2026-12-12); real folders
@@ -1877,7 +1789,7 @@ impl App {
         let canonical_filter = self.index.canonical_filter.clone();
         let folder_set = canonical_filter
             .as_ref()
-            .map(|anchor| canonical_folder_subtree(&self.folders, anchor));
+            .map(|anchor| index_controls::folder_subtree(&self.folders, "index", anchor));
         // The toolbar search's landing on this wall (line
         // XW, user ruling 2026-12-07 09:21): the term the
         // toolbar run left in `canonical_search` narrows
@@ -3575,7 +3487,10 @@ impl App {
                         .filter(|v| s(v, "kind") == "formal")
                         .map(|v| (s(v, "id"), s(v, "number")))
                         .collect();
-                    formals.sort_by(|a, b| semver_key(&b.1).cmp(&semver_key(&a.1)));
+                    formals.sort_by(|a, b| {
+                        qimu_core::semver::SemVer::parse_lenient(&b.1)
+                            .cmp(&qimu_core::semver::SemVer::parse_lenient(&a.1))
+                    });
                     formals
                 })
                 .unwrap_or_default();
@@ -3589,7 +3504,7 @@ impl App {
                 resolved_version_id: resolved_id,
                 page_count,
                 missing_translation,
-                is_latest: canonical_policy_is_latest(&s(&stored, "policy_json")),
+                is_latest: entry_policy_is_latest(&s(&stored, "policy_json")),
                 stored,
                 resolved,
                 strip_versions,
@@ -4005,7 +3920,7 @@ impl App {
             let max_w = (card_inner_width - column_gap - 240.0).max(240.0);
             want.clamp(240.0, max_w)
         };
-        let frame_resp = card_frame_square()
+        let frame_resp = card_frame()
             .inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
@@ -4424,7 +4339,7 @@ impl App {
             let max_w = (card_inner_width - column_gap - 240.0).max(240.0);
             want.clamp(240.0, max_w)
         };
-        card_frame_square()
+        card_frame()
             .inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
@@ -4676,7 +4591,7 @@ impl App {
                                 let pick_no =
                                     picks.iter().position(|pick| pick == commit_id);
                                 let mut blocked_rects: Vec<egui::Rect> = Vec::new();
-                                let frame_resp = card_frame_square()
+                                let frame_resp = card_frame()
                                     .inner_margin(egui::Margin {
                                         left: 10,
                                         right: 10,
@@ -4892,7 +4807,7 @@ impl App {
                 name,
                 version_id,
                 number,
-                canonical_policy_is_latest(&s(entry, "policy_json")),
+                entry_policy_is_latest(&s(entry, "policy_json")),
                 page_count,
             ));
         }
@@ -5290,7 +5205,7 @@ impl App {
                 name,
                 version_id,
                 number,
-                canonical_policy_is_latest(&s(entry, "policy_json")),
+                entry_policy_is_latest(&s(entry, "policy_json")),
                 page_count,
                 note,
             ));
@@ -5887,7 +5802,7 @@ impl App {
             .ok()
             .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
             .unwrap_or_default();
-        let strategy = if canonical_policy_is_latest(&s(view, "policy_json")) {
+        let strategy = if entry_policy_is_latest(&s(view, "policy_json")) {
             "保持最新".to_string()
         } else if number.is_empty() {
             "固定版本".to_string()
@@ -8925,18 +8840,18 @@ mod tests {
     #[test]
     fn subtree_set_covers_descendants_the_sentinel_and_a_missing_anchor() {
         let folders = section_folders();
-        let set = canonical_folder_subtree(&folders, "fa");
+        let set = index_controls::folder_subtree(&folders, "index", "fa");
         assert!(set.contains("fa") && set.contains("fb"));
         assert!(!set.contains("fc"), "a sibling subtree stays out");
         assert!(!set.contains(""), "the root bucket is not a descendant");
         // The 未分类 sentinel names the folder-less bucket
         // only — top-level folders are not its children.
-        let set = canonical_folder_subtree(&folders, "");
+        let set = index_controls::folder_subtree(&folders, "index", "");
         assert_eq!(set.len(), 1);
         assert!(set.contains(""));
         // An anchor whose folder left the table degrades to
         // the singleton set (its own strict behavior).
-        let set = canonical_folder_subtree(&folders, "f-gone");
+        let set = index_controls::folder_subtree(&folders, "index", "f-gone");
         assert_eq!(set.len(), 1);
         assert!(set.contains("f-gone"));
     }
@@ -8948,13 +8863,13 @@ mod tests {
         // separately; folders outside the subtree — and
         // their header-only sections — stay out entirely.
         let folders = section_folders();
-        let set = canonical_folder_subtree(&folders, "fa");
+        let set = index_controls::folder_subtree(&folders, "index", "fa");
         let sections =
             canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
         assert_eq!(section_keys(&sections), ["fa", "fb"]);
         // The sentinel filter passes folder-less indexes
         // alone.
-        let set = canonical_folder_subtree(&folders, "");
+        let set = index_controls::folder_subtree(&folders, "index", "");
         let sections =
             canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
         assert_eq!(section_keys(&sections), ["__root__"]);

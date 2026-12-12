@@ -589,7 +589,7 @@ impl App {
                         egui::TextEdit::singleline(&mut self.settings.lang_input)
                             .hint_text(tr("输入语言名称，如：越南语")),
                     );
-                    if btn_primary(ui, tr("添加到清单")).clicked() {
+                    if q_primary_button(ui, tr("添加到清单")).clicked() {
                         let nm = self.settings.lang_input.trim().to_string();
                         if nm.is_empty() {
                             self.say(tr("先输入要添加的语言名称"));
@@ -841,7 +841,7 @@ impl App {
                 .color(palette_color(TEXT_WEAK)),
             );
             ui.add_space(8.0);
-            if btn_primary(ui, tr("保存本地 AI 设置")).clicked() {
+            if q_primary_button(ui, tr("保存本地 AI 设置")).clicked() {
                 if self.local.is_none() {
                     // The architecture wall in its own words
                     // (the language manager's save carries the
@@ -941,7 +941,7 @@ impl App {
                 egui::TextEdit::multiline(&mut self.settings.loc_glossary_text),
             );
             ui.add_space(8.0);
-            if btn_primary(ui, tr("保存本地术语表")).clicked() {
+            if q_primary_button(ui, tr("保存本地术语表")).clicked() {
                 if self.local.is_none() {
                     self.msg = tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string();
                 } else {
@@ -1082,7 +1082,7 @@ impl App {
                     .color(palette_color(TEXT_WEAK)),
                 );
                 ui.add_space(8.0);
-                if btn_primary(ui, tr("保存 AI 设置")).clicked()
+                if q_primary_button(ui, tr("保存 AI 设置")).clicked()
                     && self.require_org_online("保存 AI 设置")
                 {
                     let mut body = json!({
@@ -1171,7 +1171,7 @@ impl App {
                     egui::TextEdit::multiline(&mut self.settings.glossary_text),
                 );
                 ui.add_space(8.0);
-                if btn_primary(ui, tr("保存术语表")).clicked()
+                if q_primary_button(ui, tr("保存术语表")).clicked()
                     && self.require_org_online("保存术语表")
                 {
                     let pairs: Vec<Value> = self

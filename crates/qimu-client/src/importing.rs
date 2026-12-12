@@ -1442,7 +1442,7 @@ impl App {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if btn_primary(ui, "确认导入").clicked() {
+                            if q_primary_button(ui, "确认导入").clicked() {
                                 act = Some("confirm");
                             }
                             if btn_weak(ui, "取消").clicked() {
@@ -1800,7 +1800,7 @@ impl App {
                 }
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if d.pinned_by.is_none() && btn_primary(ui, "合并为同一页").clicked() {
+                    if d.pinned_by.is_none() && q_primary_button(ui, "合并为同一页").clicked() {
                         act = Some("merge");
                     }
                     if btn_weak(ui, "取消").clicked() {
@@ -1963,7 +1963,7 @@ impl App {
                         }
                         ui.vertical(|ui| {
                             ui.add_space(30.0);
-                            if btn_primary(ui, "合并").clicked() {
+                            if q_primary_button(ui, "合并").clicked() {
                                 merge = Some((a.page_id.clone(), b.page_id.clone()));
                             }
                         });

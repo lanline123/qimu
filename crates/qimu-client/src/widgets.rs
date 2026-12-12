@@ -426,7 +426,7 @@ pub(super) fn empty_placeholder_card(
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let w = ui.available_width();
                 ui.add_space((w - new_w - pair_gap - import_w).max(0.0) / 2.0);
-                if btn_primary(ui, new_label).clicked() {
+                if q_primary_button(ui, new_label).clicked() {
                     want_new = true;
                 }
                 if let Some(label) = import_label {
@@ -542,11 +542,8 @@ pub(super) fn recent_items() -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Prototype primary, default and danger controls.
-pub(super) fn btn_primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    q_primary_button(ui, label)
-}
-
+/// Prototype default and danger controls (the primary
+/// control is `q_primary_button` below).
 pub(super) fn btn_default(ui: &mut egui::Ui, label: &str) -> egui::Response {
     btn_default_enabled(ui, true, label)
 }

@@ -1713,37 +1713,10 @@ impl App {
             .cloned()
             .collect();
         folders.sort_by_key(|f| i(f, "sort"));
-        fn depth_of(folders: &[Value], f: &Value) -> usize {
-            let mut d = 0;
-            let mut cur = s(f, "parent_id");
-            while !cur.is_empty() && d < 8 {
-                d += 1;
-                match folders.iter().find(|x| s(x, "id") == cur) {
-                    Some(p) => cur = s(p, "parent_id"),
-                    None => break,
-                }
-            }
-            d
-        }
-        let mut ordered: Vec<Value> = Vec::new();
-        fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
-            for f in folders {
-                if s(f, "parent_id") == parent {
-                    out.push(f.clone());
-                    let id = s(f, "id");
-                    walk(folders, &id, out);
-                }
-            }
-        }
-        walk(&folders, "", &mut ordered);
-        for f in &folders {
-            if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
-                ordered.push(f.clone());
-            }
-        }
+        let ordered = crate::index_controls::folder_walk_order(&folders);
         ordered
             .iter()
-            .map(|f| (s(f, "id"), s(f, "name"), depth_of(&folders, f)))
+            .map(|f| (s(f, "id"), s(f, "name"), crate::index_controls::folder_depth_of(&folders, f)))
             .collect()
     }
 

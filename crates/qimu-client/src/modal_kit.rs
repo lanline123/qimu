@@ -195,7 +195,7 @@ pub(super) fn footer(ui: &mut egui::Ui, primary_label: &str, primary_enabled: bo
         // keeps its greyed read from the enabled wrapper,
         // as btn_default_enabled's callers read theirs.
         let primary = ui
-            .add_enabled_ui(primary_enabled, |ui| btn_primary(ui, primary_label))
+            .add_enabled_ui(primary_enabled, |ui| q_primary_button(ui, primary_label))
             .inner;
         submitted = primary.clicked();
         if btn_weak(ui, tr("取消")).clicked() {
@@ -334,7 +334,7 @@ pub(super) fn confirm(ctx: &egui::Context, id: egui::Id, spec: ConfirmSpec<'_>) 
             let confirm_button = if spec.danger {
                 btn_danger_strong(ui, spec.confirm_label)
             } else {
-                btn_primary(ui, spec.confirm_label)
+                q_primary_button(ui, spec.confirm_label)
             };
             if confirm_button.clicked() {
                 outcome = ConfirmOutcome::Confirmed;

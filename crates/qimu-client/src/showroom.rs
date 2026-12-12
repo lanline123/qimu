@@ -2520,7 +2520,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_enabled_ui(!switched, |ui| {
                 if held_locally {
-                    if btn_primary(ui, "已在本地库").clicked() {
+                    if q_primary_button(ui, "已在本地库").clicked() {
                         act = Some("held");
                     }
                 } else if btn_default(ui, "落地到本地库").clicked() {

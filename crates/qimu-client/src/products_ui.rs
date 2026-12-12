@@ -52,7 +52,7 @@ fn pd_latest_formal(versions: &[Value]) -> Option<(String, String)> {
     versions
         .iter()
         .filter(|v| s(v, "kind") == "formal")
-        .max_by_key(|v| semver_key(&s(v, "number")))
+        .max_by_key(|v| qimu_core::semver::SemVer::parse_lenient(&s(v, "number")))
         .map(|v| (s(v, "id"), s(v, "number")))
 }
 
@@ -655,34 +655,7 @@ impl App {
             .cloned()
             .collect();
         folders.sort_by_key(|f| i(f, "sort"));
-        fn depth_of(folders: &[Value], f: &Value) -> usize {
-            let mut d = 0;
-            let mut cur = s(f, "parent_id");
-            while !cur.is_empty() && d < 8 {
-                d += 1;
-                match folders.iter().find(|x| s(x, "id") == cur) {
-                    Some(p) => cur = s(p, "parent_id"),
-                    None => break,
-                }
-            }
-            d
-        }
-        let mut ordered: Vec<Value> = Vec::new();
-        fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
-            for f in folders {
-                if s(f, "parent_id") == parent {
-                    out.push(f.clone());
-                    let id = s(f, "id");
-                    walk(folders, &id, out);
-                }
-            }
-        }
-        walk(&folders, "", &mut ordered);
-        for f in &folders {
-            if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
-                ordered.push(f.clone());
-            }
-        }
+        let ordered = crate::index_controls::folder_walk_order(&folders);
         // The group header's label is the folder's
         // ancestor chain (一级/二级), the #20 wall's
         // caliber through the shared helper — not the
@@ -695,7 +668,7 @@ impl App {
                     s(f, "id"),
                     crate::index_controls::folder_chain_label(&self.folders, f, &priority),
                     s(f, "note"),
-                    depth_of(&folders, f),
+                    crate::index_controls::folder_depth_of(&folders, f),
                 )
             })
             .collect()
@@ -1018,7 +991,7 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if btn_primary(ui, tr("创建产品")).clicked() {
+                    if q_primary_button(ui, tr("创建产品")).clicked() {
                         let name = self.products.create_name.trim().to_string();
                         if name.is_empty() {
                             self.msg = "产品名称不能为空".into();
@@ -1870,7 +1843,7 @@ impl App {
                         [ui.available_width() - 76.0, 28.0],
                         egui::TextEdit::singleline(&mut st.name_draft).hint_text(tr("产品名称")),
                     );
-                    if btn_primary(ui, tr("保存")).clicked() {
+                    if q_primary_button(ui, tr("保存")).clicked() {
                         let name = st.name_draft.trim().to_string();
                         if name.is_empty() {
                             self.msg = "产品名称不能为空".into();
@@ -2254,7 +2227,7 @@ impl App {
                                 st.confirm_delete_material = Some(mid.clone());
                             }
                         }
-                        if btn_primary(ui, tr("打开")).clicked() {
+                        if q_primary_button(ui, tr("打开")).clicked() {
                             self.pd_open_material(m);
                         }
                     });
@@ -2395,7 +2368,7 @@ impl App {
                 .desired_width(ui.available_width()),
         );
         ui.add_space(8.0);
-        if btn_primary(ui, tr("添加文档")).clicked() {
+        if q_primary_button(ui, tr("添加文档")).clicked() {
             if st.pdf_path.trim().is_empty() {
                 self.msg = "请先选择 PDF 文件".into();
             } else {
@@ -2424,7 +2397,7 @@ impl App {
                 .desired_width(ui.available_width()),
         );
         ui.add_space(8.0);
-        if btn_primary(ui, tr("添加链接")).clicked() {
+        if q_primary_button(ui, tr("添加链接")).clicked() {
             if st.link_url.trim().is_empty() {
                 self.msg = "请先填写链接地址".into();
             } else {

@@ -2,7 +2,7 @@ use super::*;
 
 // ---------------- AI translation (§3.13) ----------------
 
-use qimu_core::translate::{GlossaryPair, OpenAiCompat, Translator};
+use qimu_core::translate::GlossaryPair;
 
 pub(crate) fn load_glossary(store: &qimu_core::store::Store) -> Vec<GlossaryPair> {
     store
@@ -92,29 +92,11 @@ pub(crate) async fn put_ai_settings(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Map a `languages` setting entry to the rendition language code.
-/// The setting is edited as display names （中文 / 英语 / 日语）; entries
-/// that already are codes pass through unchanged.
-pub(crate) fn lang_code_of(raw: &str) -> String {
-    // The preset names carry real codes (language module D2,
-    // user ruling 2026-12-01); a custom name is its own code.
-    // The client's mirror of this table lives in
-    // qimu-client unit_text.rs — keep the two in step.
-    match raw.trim() {
-        "中文" | "简体中文" => "zh".to_string(),
-        "英语" | "英文" => "en".to_string(),
-        "日语" | "日文" => "ja".to_string(),
-        "法语" => "fr".to_string(),
-        "德语" => "de".to_string(),
-        "韩语" => "ko".to_string(),
-        "西班牙语" => "es".to_string(),
-        "葡萄牙语" => "pt".to_string(),
-        "俄语" => "ru".to_string(),
-        "阿拉伯语" => "ar".to_string(),
-        "越南语" => "vi".to_string(),
-        other => other.to_string(),
-    }
-}
+/// Map a `languages` setting entry to the rendition language
+/// code: core's one name-to-code table, re-exported under the
+/// server's standing name (convergence batch 1, 2026-12-12 —
+/// the hand-kept client/server mirrors are deleted).
+pub(crate) use qimu_core::store::lang_code_of;
 
 /// The server's configured content languages as rendition codes —
 /// the only legal translation targets.

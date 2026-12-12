@@ -203,7 +203,7 @@ impl App {
 
             if is_super {
                 ui.add_space(14.0);
-                if btn_primary(ui, tr("保存公司资料")).clicked()
+                if q_primary_button(ui, tr("保存公司资料")).clicked()
                     && self.require_org_online("保存公司资料")
                 {
                     let fields: Value = json!(self.settings.company);

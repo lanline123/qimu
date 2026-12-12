@@ -408,7 +408,7 @@ impl App {
                         .size(12.5)
                         .color(palette_color(TEXT_MAIN)),
                     );
-                    if btn_primary(ui, tr("重试")).clicked() {
+                    if q_primary_button(ui, tr("重试")).clicked() {
                         retry = true;
                     }
                 });
@@ -535,7 +535,7 @@ impl App {
                                     );
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        if btn_primary(ui, tr("恢复")).clicked() {
+                                        if q_primary_button(ui, tr("恢复")).clicked() {
                                             ask = Some(CanonTrashConfirm {
                                                 purge: false,
                                                 rows: vec![row_c.clone()],
@@ -681,7 +681,7 @@ impl App {
                                         );
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            if btn_primary(ui, tr("恢复")).clicked() {
+                                            if q_primary_button(ui, tr("恢复")).clicked() {
                                                 mask = Some(
                                                     CanonTrashModuleConfirm {
                                                         purge: false,

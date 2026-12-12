@@ -16,7 +16,9 @@
 
 use super::*;
 
-use super::canonical::{canonical_entry_module_id, canonical_policy_is_latest};
+use super::canonical::canonical_entry_module_id;
+
+use qimu_core::module_model::entry_policy_is_latest;
 
 impl App {
     /// Open the build session seeded from a template index
@@ -146,7 +148,7 @@ pub(super) fn canonical_template_picks(stored_entries: &[Value]) -> Vec<Canonica
         .iter()
         .map(|entry| CanonicalPick {
             module_id: canonical_entry_module_id(entry),
-            version_id: if canonical_policy_is_latest(&s(entry, "policy_json")) {
+            version_id: if entry_policy_is_latest(&s(entry, "policy_json")) {
                 None
             } else {
                 Some(s(entry, "version_id"))

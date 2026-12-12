@@ -169,16 +169,6 @@ fn spawn_open(path: &std::path::Path) -> std::io::Result<std::process::Child> {
     }
 }
 
-/// Short human label for one index entry's version policy (merge view).
-fn semver_key(v: &str) -> (u64, u64, u64) {
-    let mut it = v.split('.').map(|x| x.parse::<u64>().unwrap_or(0));
-    (
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-    )
-}
-
 /// Visible-scope label for a showroom item's scope value
 /// (org-model DESIGN §2.1 vocabulary). Only `org_public` is
 /// produced this phase; the reserved tiers are mapped too, so
@@ -1848,7 +1838,7 @@ impl App {
             }
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if btn_primary(ui, tr("确认修改")).clicked() {
+                if q_primary_button(ui, tr("确认修改")).clicked() {
                     submit = true;
                 }
             });

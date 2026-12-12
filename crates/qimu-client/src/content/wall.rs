@@ -786,7 +786,7 @@ impl App {
         let wall_anchor = self.content.folder_anchor.clone();
         let folder_set = wall_anchor
             .as_ref()
-            .map(|anchor| module_folder_subtree(&self.folders, anchor));
+            .map(|anchor| crate::index_controls::folder_subtree(&self.folders, "content", anchor));
         // The toolbar search's landing on this wall (line
         // XW, user ruling 2026-12-07 09:21): the term the
         // toolbar run left in `module_search` narrows the
@@ -3098,69 +3098,6 @@ fn simple_bind_block_reason(probe: &Value) -> String {
         _ => "源模块正式版本不唯一".to_string(),
     }
 }
-/// The folder set a filter anchor displays (the dual-state
-/// caliber, user ruling 2026-12-04): the anchor's whole
-/// subtree in the content scope. The Some("") 未分类 anchor
-/// yields just the empty id. The index wall's pure form is
-/// `canonical_folder_subtree`; this is its content-scope twin.
-fn module_folder_subtree(
-    folders: &[Value],
-    anchor: &str,
-) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    set.insert(anchor.to_string());
-    if anchor.is_empty() {
-        return set;
-    }
-    let mut frontier = vec![anchor.to_string()];
-    while let Some(parent) = frontier.pop() {
-        for f in folders
-            .iter()
-            .filter(|f| s(f, "scope") == "content" && s(f, "parent_id") == parent)
-        {
-            let id = s(f, "id");
-            if set.insert(id.clone()) {
-                frontier.push(id);
-            }
-        }
-    }
-    set
-}
-
-/// Section order ranks over the folder table: content-scope
-/// folders in a stable `sort` order, walked depth-first down
-/// the parent chain; a folder the walk never reaches keeps
-/// its sorted place at the end.
-fn module_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, usize> {
-    let mut scoped: Vec<&Value> = folders
-        .iter()
-        .filter(|f| s(f, "scope") == "content")
-        .collect();
-    scoped.sort_by_key(|f| i(f, "sort"));
-    fn walk(folders: &[&Value], parent: &str, out: &mut Vec<String>) {
-        for f in folders {
-            if s(f, "parent_id") == parent {
-                out.push(s(f, "id"));
-                let id = s(f, "id");
-                walk(folders, &id, out);
-            }
-        }
-    }
-    let mut order: Vec<String> = Vec::new();
-    walk(&scoped, "", &mut order);
-    for f in &scoped {
-        let id = s(f, "id");
-        if !order.contains(&id) {
-            order.push(id);
-        }
-    }
-    order
-        .iter()
-        .enumerate()
-        .map(|(at, id)| (id.clone(), at))
-        .collect()
-}
-
 /// Group canonical modules into folder sections for the
 /// wall: the folder-less bucket first (the sidebar tree's
 /// 未分类 seat — user ruling 2026-12-12), then the folder
@@ -3249,7 +3186,7 @@ fn module_wall_sections(
             });
         }
     }
-    let rank = module_folder_rank(folders);
+    let rank = crate::index_controls::folder_rank(folders, "content");
     // The folder-less bucket heads the wall, mirroring the
     // sidebar tree （全部 / 未分类 above the user's own
     // folders — user ruling 2026-12-12); real folders

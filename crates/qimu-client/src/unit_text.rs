@@ -128,13 +128,6 @@ pub(crate) fn lang_display_name(code: &str) -> String {
     }
 }
 
-/// The rendition code a content-language NAME addresses
-/// (language module D2, user ruling 2026-12-01): the preset
-/// names carry real codes, any custom name is its own code —
-/// the same table the server's `lang_code_of`
-/// (qimu-server routes_ai.rs) and the local dispatcher's
-/// languages route use, kept in step by hand. The settings
-/// list stores names; codes are always derived, never stored.
 /// Language priority resolution (user ruling 2026-12-02):
 /// given the global language list's codes IN LIST ORDER and
 /// the languages one block / page owns (raw stored strings,
@@ -152,22 +145,13 @@ pub(crate) fn resolve_priority_lang(order_codes: &[String], owned: &[String]) ->
         .cloned()
 }
 
-pub(crate) fn lang_code_of(name: &str) -> String {
-    match name.trim() {
-        "中文" | "简体中文" => "zh".to_string(),
-        "英语" | "英文" => "en".to_string(),
-        "日语" | "日文" => "ja".to_string(),
-        "法语" => "fr".to_string(),
-        "德语" => "de".to_string(),
-        "韩语" => "ko".to_string(),
-        "西班牙语" => "es".to_string(),
-        "葡萄牙语" => "pt".to_string(),
-        "俄语" => "ru".to_string(),
-        "阿拉伯语" => "ar".to_string(),
-        "越南语" => "vi".to_string(),
-        other => other.to_string(),
-    }
-}
+/// The rendition code a content-language NAME addresses:
+/// core's one name-to-code table, re-exported under the
+/// client's standing name (convergence batch 1,
+/// 2026-12-12 — the hand-kept client/server mirrors are
+/// deleted; the settings list stores names, codes are
+/// always derived, never stored).
+pub(crate) use qimu_core::store::lang_code_of;
 
 pub(crate) fn page_note(version: &Value, slot: usize) -> String {
     version

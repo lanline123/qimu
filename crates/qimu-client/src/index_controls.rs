@@ -1311,3 +1311,123 @@ pub(super) fn section_header_extras(folders: &[Value], key: &str) -> (Option<Str
         None => (None, 0),
     }
 }
+
+/// The folder set a filter anchor displays (the dual-state
+/// caliber, user ruling 2026-12-04): the anchor's whole
+/// subtree within one folder scope — the folder itself
+/// plus every descendant — with each folder still
+/// sectioned separately downstream. The "" 未分类 anchor
+/// yields just the empty id, so folder-less items alone
+/// pass (top-level folders carry parent_id "" too and are
+/// NOT its children). An anchor whose folder has left the
+/// table degrades to the singleton set. The one pure form
+/// every wall shares (convergence batch 1, 2026-12-12 —
+/// the index/content/App copies are deleted).
+pub(super) fn folder_subtree(
+    folders: &[Value],
+    scope: &str,
+    anchor: &str,
+) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    set.insert(anchor.to_string());
+    if anchor.is_empty() {
+        return set;
+    }
+    let mut frontier = vec![anchor.to_string()];
+    while let Some(parent) = frontier.pop() {
+        for f in folders
+            .iter()
+            .filter(|f| s(f, "scope") == scope && s(f, "parent_id") == parent)
+        {
+            let id = s(f, "id");
+            if set.insert(id.clone()) {
+                frontier.push(id);
+            }
+        }
+    }
+    set
+}
+
+/// Section order ranks over the folder table: one scope's
+/// folders in a stable `sort` order, walked depth-first
+/// down the parent chain; a folder the walk never reaches
+/// (a cyclic or orphaned parent chain) keeps its sorted
+/// place at the end. The one pure form the sectioned
+/// walls share (convergence batch 1, 2026-12-12).
+pub(super) fn folder_rank(
+    folders: &[Value],
+    scope: &str,
+) -> std::collections::HashMap<String, usize> {
+    let mut scoped: Vec<&Value> = folders
+        .iter()
+        .filter(|f| s(f, "scope") == scope)
+        .collect();
+    scoped.sort_by_key(|f| i(f, "sort"));
+    fn walk(folders: &[&Value], parent: &str, out: &mut Vec<String>) {
+        for f in folders {
+            if s(f, "parent_id") == parent {
+                out.push(s(f, "id"));
+                let id = s(f, "id");
+                walk(folders, &id, out);
+            }
+        }
+    }
+    let mut order: Vec<String> = Vec::new();
+    walk(&scoped, "", &mut order);
+    for f in &scoped {
+        let id = s(f, "id");
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    order
+        .iter()
+        .enumerate()
+        .map(|(at, id)| (id.clone(), at))
+        .collect()
+}
+
+/// Depth-first tree order over one scope's folder rows
+/// (already filtered to the scope and sorted by `sort`):
+/// children follow their parent, and a row the walk never
+/// reaches (a cyclic or orphaned parent chain) keeps its
+/// sorted place at the end. The one walk the sidebar
+/// tree, the product wall, the plaza options and the
+/// sync dialog share (convergence batch 1, 2026-12-12).
+pub(super) fn folder_walk_order(rows: &[Value]) -> Vec<Value> {
+    fn walk(rows: &[Value], parent: &str, out: &mut Vec<Value>) {
+        for f in rows {
+            if s(f, "parent_id") == parent {
+                out.push(f.clone());
+                let id = s(f, "id");
+                walk(rows, &id, out);
+            }
+        }
+    }
+    let mut ordered: Vec<Value> = Vec::new();
+    walk(rows, "", &mut ordered);
+    for f in rows {
+        if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
+            ordered.push(f.clone());
+        }
+    }
+    ordered
+}
+
+/// Tree depth of one folder row within its scope's rows
+/// (its ancestor count, capped at 8 against a cyclic
+/// parent chain) — the sidebar tree's standing caliber,
+/// shared with the product wall and the plaza options
+/// (convergence batch 1, 2026-12-12).
+pub(super) fn folder_depth_of(folders: &[Value], f: &Value) -> usize {
+    let mut d = 0;
+    let mut cur = s(f, "parent_id");
+    while !cur.is_empty() && d < 8 {
+        d += 1;
+        match folders.iter().find(|x| s(x, "id") == cur) {
+            Some(p) => cur = s(p, "parent_id"),
+            None => break,
+        }
+    }
+    d
+}

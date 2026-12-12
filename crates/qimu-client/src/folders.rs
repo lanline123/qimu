@@ -353,25 +353,7 @@ impl App {
         scope: &str,
         root: &str,
     ) -> std::collections::HashSet<String> {
-        let mut set = std::collections::HashSet::new();
-        set.insert(root.to_string());
-        if root.is_empty() {
-            return set;
-        }
-        let mut frontier = vec![root.to_string()];
-        while let Some(parent) = frontier.pop() {
-            for f in self
-                .folders
-                .iter()
-                .filter(|f| s(f, "scope") == scope && s(f, "parent_id") == parent)
-            {
-                let id = s(f, "id");
-                if set.insert(id.clone()) {
-                    frontier.push(id);
-                }
-            }
-        }
-        set
+        crate::index_controls::folder_subtree(&self.folders, scope, root)
     }
 
 }
@@ -581,34 +563,7 @@ impl App {
             .collect();
         folders.sort_by_key(|f| i(f, "sort"));
         // depth-first order by parent chain
-        fn depth_of(folders: &[Value], f: &Value) -> usize {
-            let mut d = 0;
-            let mut cur = s(f, "parent_id");
-            while !cur.is_empty() && d < 8 {
-                d += 1;
-                match folders.iter().find(|x| s(x, "id") == cur) {
-                    Some(p) => cur = s(p, "parent_id"),
-                    None => break,
-                }
-            }
-            d
-        }
-        let mut ordered: Vec<Value> = Vec::new();
-        fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
-            for f in folders {
-                if s(f, "parent_id") == parent {
-                    out.push(f.clone());
-                    let id = s(f, "id");
-                    walk(folders, &id, out);
-                }
-            }
-        }
-        walk(&folders, "", &mut ordered);
-        for f in &folders {
-            if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
-                ordered.push(f.clone());
-            }
-        }
+        let mut ordered = crate::index_controls::folder_walk_order(&folders);
         // Drag-and-drop (user ruling 2026-11-24; the prototype tree
         // behaves the same way): drag a folder ONTO another folder
         // to make it that folder's child, or into the SEAM between
@@ -683,7 +638,7 @@ impl App {
             let fid = s(f, "id");
             let fname = self.obj_name(f, "name", None);
             let fparent = s(f, "parent_id");
-            let d = depth_of(&folders, f);
+            let d = crate::index_controls::folder_depth_of(&folders, f);
             let editing_this =
                 matches!(&self.folder_edit, Some(e) if e.target.as_deref() == Some(fid.as_str()));
             if editing_this {
@@ -2054,22 +2009,7 @@ impl App {
                                 continue;
                             }
                             rows.sort_by_key(|f| i(f, "sort"));
-                            let mut ordered: Vec<Value> = Vec::new();
-                            fn walk(rows: &[Value], parent: &str, out: &mut Vec<Value>) {
-                                for f in rows {
-                                    if s(f, "parent_id") == parent {
-                                        out.push(f.clone());
-                                        let id = s(f, "id");
-                                        walk(rows, &id, out);
-                                    }
-                                }
-                            }
-                            walk(&rows, "", &mut ordered);
-                            for f in &rows {
-                                if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
-                                    ordered.push(f.clone());
-                                }
-                            }
+                            let ordered = crate::index_controls::folder_walk_order(&rows);
                             ui.label(
                                 egui::RichText::new(caption)
                                     .size(12.0)

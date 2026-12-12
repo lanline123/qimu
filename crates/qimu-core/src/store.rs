@@ -344,18 +344,28 @@ pub struct ObjectReviewMarkRec {
     pub marked_ms: i64,
 }
 
-/// Display name of a language for the header status badges.
 /// Language-code normalization for language values that may
-/// have been entered as display names （中文/英语/…） — the same
-/// table import.rs keeps privately and store_units.rs mirrors
-/// inline for the configured list; this shared copy serves
-/// the page-binding attribution writes and backfill. An
-/// already-code value passes through untouched (trimmed).
-pub(crate) fn lang_code_of(raw: &str) -> String {
+/// have been entered as display names （中文/英语/…）: the ONE
+/// name-to-code table (convergence batch 1, 2026-12-12 —
+/// the preset names carry real codes, language module D2,
+/// user ruling 2026-12-01; any custom name is its own
+/// code). Core, client and server all derive through this
+/// copy; the settings list stores names and codes are
+/// always derived, never stored. An already-code value
+/// passes through untouched (trimmed).
+pub fn lang_code_of(raw: &str) -> String {
     match raw.trim() {
         "中文" | "简体中文" => "zh".to_string(),
         "英语" | "英文" => "en".to_string(),
         "日语" | "日文" => "ja".to_string(),
+        "法语" => "fr".to_string(),
+        "德语" => "de".to_string(),
+        "韩语" => "ko".to_string(),
+        "西班牙语" => "es".to_string(),
+        "葡萄牙语" => "pt".to_string(),
+        "俄语" => "ru".to_string(),
+        "阿拉伯语" => "ar".to_string(),
+        "越南语" => "vi".to_string(),
         other => other.to_string(),
     }
 }

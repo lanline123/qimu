@@ -36,26 +36,7 @@ pub use crate::library_discovery::{
 };
 use crate::local_dispatch::{missing_placeholders, payload_with_names, personal_values};
 use crate::tr;
-
-/// Whether a canonical entry policy is follow-latest: the
-/// client's mirror of core's `entry_policy_is_latest` (a
-/// bare `latest` or `{"mode":"latest"}`), read off the
-/// stored policy_json the pin board and the commit entries
-/// carry.
-fn canon_policy_is_latest(policy_json: &str) -> bool {
-    if policy_json.trim() == "latest" {
-        return true;
-    }
-    serde_json::from_str::<Value>(policy_json)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("mode")
-                .and_then(|mode| mode.as_str())
-                .map(|mode| mode.trim().eq_ignore_ascii_case("latest"))
-        })
-        .unwrap_or(false)
-}
+use qimu_core::module_model::entry_policy_is_latest;
 
 /// Serialize a record list into the `Vec<Value>` shape the UI consumes
 /// (the REST list endpoints serialize the same core records).
@@ -440,7 +421,7 @@ impl LocalStore {
                 for entry in &entries {
                     slots.push((
                         entry.version_id.clone(),
-                        canon_policy_is_latest(&entry.policy_json),
+                        entry_policy_is_latest(&entry.policy_json),
                     ));
                 }
             }

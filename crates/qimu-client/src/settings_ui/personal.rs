@@ -473,7 +473,7 @@ impl App {
                                 ui.end_row();
                             }
                             ui.label("");
-                            if btn_primary(ui, tr("保存资料")).clicked() {
+                            if q_primary_button(ui, tr("保存资料")).clicked() {
                                 save_clicked = true;
                             }
                             ui.end_row();

@@ -148,7 +148,7 @@ impl App {
                 "把本机库（qimu.db 与内容文件）完整复制到选定目录作为离线冷备。",
             );
             ui.horizontal(|ui| {
-                if btn_primary(ui, tr("选择目录立即备份本地库…")).clicked() {
+                if q_primary_button(ui, tr("选择目录立即备份本地库…")).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         let ts = qimu_core::auth::now_ms();
                         let dest = dir.join(format!("qimu-local-backup-{ts}"));
@@ -262,7 +262,7 @@ impl App {
                 "查看本机库内全部图片的体积、引用与压缩状态，逐图选择压衍生（供导出使用，原件不变）或压原件。",
             );
             ui.horizontal(|ui| {
-                if btn_primary(ui, tr("打开媒体压缩")).clicked() {
+                if q_primary_button(ui, tr("打开媒体压缩")).clicked() {
                     self.open_media_page();
                 }
                 ui.add_space(8.0);
@@ -727,7 +727,7 @@ impl App {
                 ui.label(tr("待审投稿保留天数"));
                 ui.add(egui::DragValue::new(&mut self.settings.sub_ttl_days).range(0..=3650));
                 ui.label(tr("天"));
-                if btn_primary(ui, tr("保存全局与投稿设置")).clicked()
+                if q_primary_button(ui, tr("保存全局与投稿设置")).clicked()
                     && self.require_org_online("保存投稿设置")
                 {
                     self.org_write_submit(
@@ -857,7 +857,7 @@ impl App {
                 let changed_cap = dv.changed();
                 let mode_changed = next_mode != cur_mode;
                 if is_super
-                    && (btn_primary(ui, tr("保存策略")).clicked() || mode_changed)
+                    && (q_primary_button(ui, tr("保存策略")).clicked() || mode_changed)
                     && self.require_org_online("保存缓存策略")
                 {
                     let allowed = next_mode != "forbid";

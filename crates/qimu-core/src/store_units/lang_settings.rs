@@ -17,9 +17,8 @@ impl Store {
     /// The configured content-language codes: the `languages`
     /// setting stores display names (["中文", "英语", "日语"] by
     /// default); rendition `lang` values are codes, normalized
-    /// with the same table the import path uses (import.rs's
-    /// file-private `lang_code_of`, mirrored here the way the
-    /// server keeps its own copy in routes_ai.rs). This list is
+    /// through the one shared table (`crate::store::lang_code_of`).
+    /// This list is
     /// the ONLY legal target set for language marking — the
     /// same list #105's language modules are built from.
     pub(crate) fn configured_lang_codes(&self) -> Vec<String> {
@@ -31,12 +30,7 @@ impl Store {
             .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
         let mut codes: Vec<String> = Vec::new();
         for name in &raw {
-            let code = match name.trim() {
-                "中文" | "简体中文" => "zh".to_string(),
-                "英语" | "英文" => "en".to_string(),
-                "日语" | "日文" => "ja".to_string(),
-                other => other.to_string(),
-            };
+            let code = crate::store::lang_code_of(name);
             if !code.is_empty() && !codes.contains(&code) {
                 codes.push(code);
             }

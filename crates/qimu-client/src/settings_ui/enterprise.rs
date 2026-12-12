@@ -142,7 +142,7 @@ impl App {
                 ui.add_space(8.0);
             }
             ui.add_space(4.0);
-            if btn_primary(ui, tr("保存企业订阅设置")).clicked()
+            if q_primary_button(ui, tr("保存企业订阅设置")).clicked()
                 && self.require_org_online("保存企业订阅设置")
             {
                 let features = Value::Object(
@@ -298,7 +298,7 @@ impl App {
                             );
                         }
                     });
-                if btn_primary(ui, tr("创建下发产品")).clicked()
+                if q_primary_button(ui, tr("创建下发产品")).clicked()
                     && self.require_org_online("创建下发产品")
                 {
                     if self.settings.pd_admin_new_name.trim().is_empty() {
@@ -342,7 +342,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(
                     &mut self.settings.pd_admin_folder_name,
                 ));
-                if btn_primary(ui, tr("新建下发文件夹")).clicked()
+                if q_primary_button(ui, tr("新建下发文件夹")).clicked()
                     && self.require_org_online("新建下发文件夹")
                 {
                     if self.settings.pd_admin_folder_name.trim().is_empty() {
@@ -459,7 +459,7 @@ impl App {
                                     .refresh(OrgRefresh::PdReload),
                             );
                         }
-                    } else if btn_primary(ui, tr("重新上架")).clicked()
+                    } else if q_primary_button(ui, tr("重新上架")).clicked()
                         && self.require_org_online("上架产品")
                     {
                         self.org_write_submit(
@@ -547,7 +547,7 @@ impl App {
                                     );
                                 }
                             });
-                        if btn_primary(ui, tr("保存修改")).clicked()
+                        if q_primary_button(ui, tr("保存修改")).clicked()
                             && self.require_org_online("保存下发产品修改")
                         {
                             if self.settings.pd_admin_edit_name.trim().is_empty() {
@@ -675,7 +675,7 @@ impl App {
                             11.5,
                         ));
                     }
-                    if btn_primary(ui, tr("添加材料")).clicked()
+                    if q_primary_button(ui, tr("添加材料")).clicked()
                         && self.require_org_online("添加下发产品材料")
                     {
                         let kind = self.settings.pd_admin_mat_kind.clone();
@@ -745,7 +745,7 @@ impl App {
                         .color(palette_color(TEXT_MAIN)),
                 );
                 ui.add_space(8.0);
-                if btn_primary(ui, tr("去连接服务器")).clicked() {
+                if q_primary_button(ui, tr("去连接服务器")).clicked() {
                     self.select_settings_section("服务器");
                 }
             } else if self.user.is_none() {
@@ -839,7 +839,7 @@ impl App {
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if btn_primary(ui, tr("先备份再接收")).clicked() {
+                if q_primary_button(ui, tr("先备份再接收")).clicked() {
                     self.mig_decide(true);
                 }
                 if ui.button(tr("取消")).clicked() {
@@ -913,7 +913,7 @@ impl App {
             }
             ui.add_space(10.0);
         }
-        if btn_primary(ui, tr("发起迁移（生成链接）")).clicked() {
+        if q_primary_button(ui, tr("发起迁移（生成链接）")).clicked() {
             self.mig_start_source();
         }
         ui.add_space(10.0);
