@@ -88,13 +88,15 @@ impl App {
                 };
                 card_tag_row(ui, &tags, |ui| {
                     src_zone_chip(ui, item);
-                    // Review mark on the version the
-                    // card face presents (its cover
-                    // version): the version-level
-                    // reminder propagated up to the
-                    // deck card (user ruling
-                    // 2026-12-04 22:38).
-                    app.paint_review_chip_for(ui, &cover);
+                    // Bottom-to-top review chip (ruling
+                    // 2026-12-12): referenced versions, the
+                    // source index's own mark, the deck's
+                    // own mark.
+                    let mut deck_item = item.clone();
+                    if s(&deck_item, "id").is_empty() {
+                        deck_item["id"] = json!(id.clone());
+                    }
+                    app.paint_deck_review_chip(ui, &deck_item, &cover);
                     if offline {
                         // Offline with no complete local bundle
                         // (T3 ruling): a status chip instead of

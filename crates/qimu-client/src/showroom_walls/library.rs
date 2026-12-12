@@ -127,15 +127,21 @@ impl App {
                                     ..Default::default()
                                 };
                                 card_tag_row(ui, &tags, |ui| {
-                                    // Review mark on
-                                    // the cover
-                                    // version (user
-                                    // ruling
-                                    // 2026-12-04
-                                    // 22:38). The wall
-                                    // 缺译 mark rides
-                                    // the merged tags now.
-                                    app.paint_review_chip_for(ui, &cover);
+                                    // Bottom-to-top review
+                                    // chip (ruling
+                                    // 2026-12-12): referenced
+                                    // versions, the source
+                                    // index's own mark, the
+                                    // deck's own mark. The
+                                    // wall 缺译 mark rides
+                                    // the merged tags.
+                                    let deck_item = app
+                                        .showroom_live
+                                        .iter()
+                                        .find(|it| s(it, "id") == item_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({ "id": item_id.clone() }));
+                                    app.paint_deck_review_chip(ui, &deck_item, &cover);
                                     if s(&e, "item_kind") == "showroom"
                                         && !app.org_online()
                                         && !app.sr_bundle_cached(&item_id)
@@ -366,14 +372,12 @@ impl App {
                 };
                 card_tag_row(ui, &tags, |ui| {
                     src_zone_chip(ui, e);
-                    // Review mark on the version the
-                    // card face presents (its cover
-                    // version): the version-level
-                    // reminder propagated up to the
-                    // deck card (user ruling
-                    // 2026-12-04 22:38). The wall 缺译
-                    // mark rides the merged tags now.
-                    app.paint_review_chip_for(ui, &cover);
+                    // Bottom-to-top review chip (ruling
+                    // 2026-12-12): referenced versions, the
+                    // source index's own mark, the deck's
+                    // own mark. The wall 缺译 mark rides
+                    // the merged tags now.
+                    app.paint_deck_review_chip(ui, e, &cover);
                     match s(e, "state").as_str() {
                         "pending" => chip(
                             ui,

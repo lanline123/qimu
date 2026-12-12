@@ -19,42 +19,44 @@ use super::*;
 // No selection → the face shows, greyed, with the reason on
 // hover (the toolbar's standing three-state rule).
 //
-// The selection model is the translation seat's, twinned
-// here (the P3/P4 twin discipline — the two seats must keep
-// collecting the same targets): a selected module marks
-// ITSELF at its in-use version (the very version the #30
-// card's cover shows — the three-key derivation); a
-// selected index / deck / product marks the versions its
-// references resolve to (a locked entry's pinned version, a
-// follow-latest entry's current one).
+// The object model is the bottom-to-top ladder (user
+// ruling 2026-12-12, superseding the translation-twin
+// collection): a mark sits on ONE object and displays
+// upward through whoever references it, never downward.
+// A selected module / entry card marks that VERSION; a
+// selected index (no entry card active), deck or product
+// marks the CONTAINER ITSELF — the versions inside are
+// untouched. Display follows the same ladder: a version
+// mark shows wherever the version is referenced, an
+// index mark on the index and on decks referencing /
+// published from it, a deck or product mark on itself
+// alone. (The translation seat keeps its own collection;
+// the two seats no longer twin.)
 //
-// A click flips EVERY target individually: a marked
-// version (either wording) clears its mark — a human has
-// reviewed it; an unmarked version gains the manual mark
+// A click flips EVERY named object individually: a
+// marked object clears its mark — a human has reviewed
+// it; an unmarked object gains the manual mark
 // (「需复核」). The mark is a pure reminder: it gates no
 // publish, no export, no action anywhere. The flip itself
 // runs through the local dispatcher's review-mark-toggle
-// arm, which resolves index / product references against
-// the local store under one lock; versions this library
-// does not hold count as refused — marks are writable only
-// on locally held versions, server-held versions following
-// the standing materialize-first discipline (the same rule
-// the translation seat's 甲案 landing applies).
+// arm under one lock; objects this library does not hold
+// count as refused — marks are writable only on locally
+// held objects, server-held ones following the standing
+// materialize-first discipline (the same rule the
+// translation seat's 甲案 landing applies).
 // ------------------------------------------------------------
 
-/// The selection, in container terms, as the click collected
-/// it — the twin of translate_service.rs's `TranslateAsk` minus the
-/// display names (a flip needs no names): direct module
-/// versions are already resolved (the shown / in-use picks
-/// only the UI can see), deck references ride as the version
-/// ids their held payloads already carry, and indexes /
-/// products travel as ids for the dispatch arm to resolve
-/// against the local store.
+/// The selection as the click collected it, one list per
+/// ladder rung: `direct` version ids (already resolved —
+/// the shown / in-use picks only the UI can see), and
+/// container ids for the index / deck / product rungs.
+/// The dispatch arm flips each named object itself; it
+/// never resolves a container down to its versions.
 #[derive(Default)]
 struct ReviewAsk {
     direct: Vec<String>,
-    indexes: Vec<(String, String)>,
-    version_refs: Vec<String>,
+    indexes: Vec<String>,
+    decks: Vec<String>,
     products: Vec<String>,
 }
 
@@ -62,7 +64,7 @@ impl ReviewAsk {
     fn is_empty(&self) -> bool {
         self.direct.is_empty()
             && self.indexes.is_empty()
-            && self.version_refs.is_empty()
+            && self.decks.is_empty()
             && self.products.is_empty()
     }
 }
@@ -139,9 +141,7 @@ impl App {
                 }
             },
             Page::Index => {
-                self.index.canonical_selected_id.is_some()
-                    && self.index.canonical_history.is_none()
-                    && !self.index.canonical_pins_open
+                self.canonical_review_target().is_some()
             }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,
@@ -243,21 +243,35 @@ impl App {
                 }
             },
             Page::Index => {
-                // The canonical index face (line UB, gap
-                // G-U1): the active entry's resolved version,
-                // or the whole open index's.
-                for (_, vid, _) in self.canonical_seat_targets() {
-                    ask.direct.push(vid);
+                // The ladder on this face: an active entry
+                // card marks its resolved VERSION; no card
+                // active marks the INDEX itself (open detail
+                // or #20 wall selection alike).
+                if let Some((is_version, id)) = self.canonical_review_target() {
+                    if is_version {
+                        ask.direct.push(id);
+                    } else {
+                        ask.indexes.push(id);
+                    }
                 }
             }
             Page::Showroom => match self.showroom.stack.top() {
+                // A deck marks ITSELF (2026-12-12): the open
+                // deck, or each selected wall card's deck —
+                // never the versions inside it.
                 SrFrame::Deck(st) => {
-                    review_push_entry_refs(&mut ask.version_refs, &st.item);
+                    let id = s(&st.item, "id");
+                    if !id.is_empty() {
+                        ask.decks.push(id);
+                    }
                 }
                 SrFrame::Wall => {
                     for id in self.showroom.targets() {
                         if let Some(item) = self.review_find_showroom_item(&id) {
-                            review_push_entry_refs(&mut ask.version_refs, &item);
+                            let deck_id = s(&item, "id");
+                            if !deck_id.is_empty() && !ask.decks.contains(&deck_id) {
+                                ask.decks.push(deck_id);
+                            }
                         }
                     }
                 }
@@ -316,12 +330,8 @@ impl App {
         }
         let body = json!({
             "direct": ask.direct,
-            "version_refs": ask.version_refs,
-            "indexes": ask
-                .indexes
-                .iter()
-                .map(|(id, branch)| json!({ "id": id, "branch": branch }))
-                .collect::<Vec<_>>(),
+            "indexes": ask.indexes,
+            "decks": ask.decks,
             "products": ask.products,
         });
         match self.call_work("POST", "/v1/versions/review-mark-toggle", Some(body)) {
@@ -332,24 +342,24 @@ impl App {
                 let mut parts: Vec<String> = Vec::new();
                 if marked > 0 {
                     parts.push(craft_i18n::fmt(
-                        tr("已为 {n} 个版本打上需复核标记"),
+                        tr("已打上需复核标记（{n} 处）"),
                         &[("n", &marked.to_string())],
                     ));
                 }
                 if cleared > 0 {
                     parts.push(craft_i18n::fmt(
-                        tr("已取消 {n} 个版本的复核标记"),
+                        tr("已取消复核标记（{n} 处）"),
                         &[("n", &cleared.to_string())],
                     ));
                 }
                 if refused > 0 {
                     parts.push(craft_i18n::fmt(
-                        tr("另有 {n} 个版本不在本地库中，已跳过"),
+                        tr("另有 {n} 个对象不在本地库中，已跳过"),
                         &[("n", &refused.to_string())],
                     ));
                 }
                 if parts.is_empty() {
-                    parts.push(tr("未找到可标记的版本").to_string());
+                    parts.push(tr("未找到可标记的对象").to_string());
                 }
                 self.say(parts.join("；"));
                 self.changed(Change::Units);
@@ -439,28 +449,120 @@ impl App {
             None => false,
         }
     }
-}
 
-/// Flatten one payload's resolved entries into version ids
-/// — the twin of translate.rs's `push_entry_refs`, minus the
-/// display names. A canon-anchored payload contributes its
-/// canonical entries' resolved version ids (line UB, gap
-/// G-U1), exactly as its twin does.
-fn review_push_entry_refs(refs: &mut Vec<String>, payload: &Value) {
-    if let Some(rows) = payload["resolved_entries"].as_array() {
-        for row in rows {
-            let vid = s(&row["resolved"], "id");
-            if !vid.is_empty() {
-                refs.push(vid);
+    /// One container's own mark source (index / deck /
+    /// product), read from the local library — the upper
+    /// rungs of the ladder (2026-12-12).
+    pub(crate) fn object_review_mark_source(&self, kind: &str, id: &str) -> Option<String> {
+        if id.is_empty() {
+            return None;
+        }
+        self.local
+            .as_ref()
+            .and_then(|local| local.object_review_mark_source(kind, id))
+    }
+
+    /// Lookup + paint for one container's own mark.
+    pub(crate) fn paint_object_review_chip_for(
+        &self,
+        ui: &mut egui::Ui,
+        kind: &str,
+        id: &str,
+    ) -> bool {
+        match self.object_review_mark_source(kind, id) {
+            Some(source) => {
+                Self::paint_review_chip(ui, &source);
+                true
             }
+            None => false,
         }
     }
-    if let Some(rows) = payload["canon_entries"].as_array() {
-        for row in rows {
-            let vid = s(row, "version_id");
-            if !vid.is_empty() {
-                refs.push(vid);
+
+    /// The propagated chip for a container card (index /
+    /// deck / product wall cards and detail heads): ONE
+    /// chip when anything on the ladder under — or at —
+    /// this card carries a mark: any referenced version in
+    /// `version_ids`, the referencing index's own mark, the
+    /// deck's own, the product's own. Empty ids stand for
+    /// rungs the card does not have. A manual mark outranks
+    /// the machine wording when both stand (the human
+    /// reminder is the one asking for action). Returns
+    /// whether a chip was painted.
+    pub(crate) fn paint_propagated_review_chip(
+        &self,
+        ui: &mut egui::Ui,
+        version_ids: &[String],
+        index_id: &str,
+        deck_id: &str,
+        product_id: &str,
+    ) -> bool {
+        let mut found: Option<String> = None;
+        let mut consider = |source: Option<String>| {
+            if let Some(source) = source {
+                if found.as_deref() != Some("manual") {
+                    found = Some(source);
+                }
+            }
+        };
+        for vid in version_ids {
+            consider(self.review_mark_source(vid));
+            if found.as_deref() == Some("manual") {
+                break;
             }
         }
+        if found.as_deref() != Some("manual") {
+            consider(self.object_review_mark_source("index", index_id));
+            consider(self.object_review_mark_source("deck", deck_id));
+            consider(self.object_review_mark_source("product", product_id));
+        }
+        match found {
+            Some(source) => {
+                Self::paint_review_chip(ui, &source);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The propagated chip for one deck payload (wall card
+    /// or detail head): its referenced versions (canonical
+    /// entries / resolved entries / the cover the caller
+    /// presents), its source index's own mark, and the
+    /// deck's own mark.
+    pub(crate) fn paint_deck_review_chip(
+        &self,
+        ui: &mut egui::Ui,
+        item: &Value,
+        cover_vid: &str,
+    ) -> bool {
+        let mut vids: Vec<String> = Vec::new();
+        if !cover_vid.is_empty() {
+            vids.push(cover_vid.to_string());
+        }
+        if let Some(rows) = item["canon_entries"].as_array() {
+            for row in rows {
+                let vid = s(row, "version_id");
+                if !vid.is_empty() && !vids.contains(&vid) {
+                    vids.push(vid);
+                }
+            }
+        }
+        if let Some(rows) = item["resolved_entries"].as_array() {
+            for row in rows {
+                let vid = s(&row["resolved"], "id");
+                if !vid.is_empty() && !vids.contains(&vid) {
+                    vids.push(vid);
+                }
+            }
+        }
+        let index_id = {
+            let canon = s(item, "canon_index_id");
+            if canon.is_empty() {
+                s(item, "source_index_id")
+            } else {
+                canon
+            }
+        };
+        self.paint_propagated_review_chip(ui, &vids, &index_id, &s(item, "id"), "")
     }
 }

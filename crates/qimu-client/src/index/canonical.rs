@@ -1731,6 +1731,11 @@ impl App {
         let fact = CanonicalWallFact {
             head_commit_id: head_now,
             cover_version_id: first.map(|e| s(e, "version_id")).unwrap_or_default(),
+            entry_version_ids: entries
+                .iter()
+                .map(|e| s(e, "version_id"))
+                .filter(|v| !v.is_empty())
+                .collect(),
             entry_count: entries.len(),
             cover_fell_back: match first {
                 Some(e) if !lang.is_empty() => canonical_missing_translation(e, &lang),
@@ -2154,6 +2159,10 @@ impl App {
                                             let cover = fact
                                                 .map(|f| f.cover_version_id.as_str())
                                                 .unwrap_or_default();
+                                            let entry_vids: Vec<String> = fact
+                                                .map(|f| f.entry_version_ids.clone())
+                                                .unwrap_or_default();
+                                            let card_index_id = id.clone();
                                             let entry_count =
                                                 fact.map(|f| f.entry_count).unwrap_or(0);
                                             let fell_back =
@@ -2197,21 +2206,28 @@ impl App {
                                                         );
                                                     }
                                                     card_tag_row(ui, &tags, |ui| {
-                                                        // The cover
-                                                        // version's review
-                                                        // mark propagates
-                                                        // up to the card
+                                                        // Bottom-to-top
                                                         // (ruling
-                                                        // 2026-12-04
-                                                        // 22:38); the
+                                                        // 2026-12-12): any
+                                                        // referenced
+                                                        // entry version's
+                                                        // mark shows on
+                                                        // this index card,
+                                                        // and so does the
+                                                        // index's own
+                                                        // mark. The
                                                         // fell-back cover's
                                                         // 缺译 mark rides
                                                         // the merged tags
-                                                        // now (the tags'
-                                                        // `missing` field)
-                                                        // — the product
-                                                        // card's exact pair.
-                                                        app.paint_review_chip_for(ui, cover);
+                                                        // (the tags'
+                                                        // `missing` field).
+                                                        app.paint_propagated_review_chip(
+                                                            ui,
+                                                            &entry_vids,
+                                                            &card_index_id,
+                                                            "",
+                                                            "",
+                                                        );
                                                     });
                                                     std_list_card_meta(ui, |ui| {
                                                         ui.label(
@@ -2823,6 +2839,14 @@ impl App {
                         );
                     }
                 });
+            // The index's OWN review mark (bottom-to-top
+            // ruling 2026-12-12) stands under its title: the
+            // mark is the index's, so it shows on the index
+            // face itself — and on decks referencing it,
+            // never on the entry cards below.
+            if self.paint_object_review_chip_for(ui, "index", &index_id) {
+                ui.add_space(6.0);
+            }
             ui.add_space(15.0);
             match canonical_detail_face(
                 self.index.canonical_pins_open,
@@ -6237,6 +6261,53 @@ impl App {
         true
     }
 
+    /// The entry card currently active on the open index's
+    /// wall, if any — the activation read both toolbar
+    /// seats and the review ladder key on.
+    pub(crate) fn canonical_active_entry_id(&self) -> Option<String> {
+        let list = self.canonical_list_id();
+        match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
+                Some(card.reference_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The 人工复核 seat's object on this face, on the
+    /// bottom-to-top ladder (user ruling 2026-12-12): with
+    /// an entry card active the object is that entry's
+    /// resolved VERSION (the bottom rung — its mark then
+    /// shows wherever the version is referenced); with no
+    /// card active the object is the INDEX itself, open
+    /// detail or wall selection alike, and the mark lands
+    /// on the index row alone, never on the versions
+    /// inside. The history / pins faces are other objects:
+    /// no target while either stands. Returns
+    /// (is_version, id).
+    pub(crate) fn canonical_review_target(&self) -> Option<(bool, String)> {
+        if self.index.canonical_history.is_some() || self.index.canonical_pins_open {
+            return None;
+        }
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            // The #20 wall: a selected index card is the
+            // index object itself.
+            return self
+                .index
+                .canonical_wall_selected_id
+                .clone()
+                .map(|id| (false, id));
+        };
+        if self.canonical_active_entry_id().is_some() {
+            let targets = self.canonical_seat_targets();
+            if let Some((_, vid, _)) = targets.first() {
+                return Some((true, vid.clone()));
+            }
+            return None;
+        }
+        Some((false, index_id))
+    }
+
     /// The toolbar seats' targets on this face (line UB,
     /// gap G-U1): the (module id, resolved version id,
     /// module name) triples the 翻译 / 人工复核 seats act
@@ -6260,13 +6331,7 @@ impl App {
         if stored.is_empty() {
             return Vec::new();
         }
-        let list = self.canonical_list_id();
-        let active = match self.page_ref.target.current() {
-            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
-                Some(card.reference_id.clone())
-            }
-            _ => None,
-        };
+        let active = self.canonical_active_entry_id();
         let modules = self
             .call_work("GET", "/v1/modules", None)
             .ok()

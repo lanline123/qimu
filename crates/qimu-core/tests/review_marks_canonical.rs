@@ -323,3 +323,42 @@ fn machine_mark_and_rejections_on_canonical_versions() {
     assert!(store.toggle_review_mark("no-such-version").is_err());
     store.clear_review_mark(&formal_id).unwrap();
 }
+
+#[test]
+fn container_marks_flip_the_container_alone() {
+    // Bottom-to-top ladder (user ruling 2026-12-12): an
+    // index / product mark lives on the container row and
+    // flips without touching any version mark under it.
+    let (_root, mut store) = temp_store("container");
+    let (_draft_id, formal_id) = seed_canonical_versions(&mut store);
+    let index_id = store.create_module_index("标记索引").unwrap();
+
+    assert!(store
+        .get_object_review_mark("index", &index_id)
+        .unwrap()
+        .is_none());
+    let mark = store
+        .toggle_object_review_mark("index", &index_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mark.source, "manual");
+    // The versions inside the index gained nothing.
+    assert!(store.get_review_mark(&formal_id).unwrap().is_none());
+    assert!(store
+        .toggle_object_review_mark("index", &index_id)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_object_review_mark("index", &index_id)
+        .unwrap()
+        .is_none());
+
+    // Unknown kinds and objects this library does not hold
+    // are refused; clearing an unmarked container is fine.
+    assert!(store.toggle_object_review_mark("bogus", &index_id).is_err());
+    assert!(store.toggle_object_review_mark("deck", "no-such-deck").is_err());
+    assert!(store
+        .toggle_object_review_mark("product", "no-such-product")
+        .is_err());
+    store.clear_object_review_mark("index", &index_id).unwrap();
+}

@@ -757,6 +757,13 @@ pub(super) struct CanonicalIndexMerge {
 pub(super) struct CanonicalWallFact {
     pub(super) head_commit_id: String,
     pub(super) cover_version_id: String,
+    /// Every entry's resolved version id, in entry order —
+    /// the wall card's review chip reads the marks fresh
+    /// each frame over this list (a version mark shows on
+    /// the referencing index card, bottom-to-top ruling
+    /// 2026-12-12; the ids ride the memo, the marks never
+    /// do, so a flip shows at once).
+    pub(super) entry_version_ids: Vec<String>,
     pub(super) entry_count: usize,
     /// The cover entry's presentation fell back to another
     /// language than the preference asked for (the wall's

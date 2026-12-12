@@ -3186,6 +3186,26 @@ impl App {
             Some("cache") => self.cache_showroom_deck(&item),
             _ => {}
         }
+        // Bottom-to-top review chip (ruling 2026-12-12):
+        // the deck's own mark and its source index's mark
+        // stand under the title; version marks ride their
+        // segments in the page wall below.
+        if self.paint_propagated_review_chip(
+            ui,
+            &[],
+            &{
+                let canon = s(&item, "canon_index_id");
+                if canon.is_empty() {
+                    s(&item, "source_index_id")
+                } else {
+                    canon
+                }
+            },
+            &s(&item, "id"),
+            "",
+        ) {
+            ui.add_space(6.0);
+        }
         self.showroom_deck_pages(ui, st, &item);
     }
 

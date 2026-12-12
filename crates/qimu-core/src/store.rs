@@ -801,6 +801,26 @@ pub struct ReviewMarkRec {
     pub marked_ms: i64,
 }
 
+/// One container review mark (`object_review_marks`, user
+/// ruling 2026-12-12): the mark a human puts on an index,
+/// a deck （演示） or a product ITSELF. Display propagates
+/// bottom-to-top only — a marked index shows on the index
+/// and on decks referencing / published from it, never on
+/// the module versions inside it; a marked deck or product
+/// shows on itself alone. The version-level mark above is
+/// the bottom rung of the same ladder: it shows wherever
+/// the version is referenced. Container marks are always
+/// `manual` (the machine wording is a version's birth
+/// mark); the source column rides for symmetry with the
+/// version table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectReviewMarkRec {
+    pub kind: String, // index | deck | product
+    pub object_id: String,
+    pub source: String, // manual
+    pub marked_ms: i64,
+}
+
 /// Display name of a language for the header status badges.
 /// Language-code normalization for language values that may
 /// have been entered as display names （中文/英语/…） — the same
@@ -2097,6 +2117,7 @@ CREATE TABLE IF NOT EXISTS version_renumbers(id TEXT PRIMARY KEY, version_id TEX
 CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
 CREATE TABLE IF NOT EXISTS version_review_marks(version_id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS object_review_marks(kind TEXT NOT NULL, object_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind, object_id));
 CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', seat INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', PRIMARY KEY(index_id, name));
 CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, merge_parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);

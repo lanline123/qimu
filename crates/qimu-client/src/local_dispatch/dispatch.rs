@@ -1,7 +1,7 @@
 use super::*;
 use super::module_model;
 use super::deck::{
-    payload_with_names, query_param, resolved_entries, trash_cover,
+    payload_with_names, query_param, trash_cover,
     trash_origin, unit_detail_extras,
 };
 use super::lease::edit_lock_gate;
@@ -1803,174 +1803,115 @@ const UNHANDLED: &str = "\u{0}qimu-local-unhandled";
 const NOROUTE: &str = "\u{0}qimu-local-noroute";
 
 /// POST /v1/versions/review-mark-toggle — the toolbar
-/// 人工复核 seat's one write (user ruling 2026-12-04). The
-/// seat collects targets in the AI-translation seat's
-/// selection shape: module in-use versions ride `direct`,
-/// deck references ride `version_refs` (already resolved by
-/// the caller against the face it stands on), and index /
-/// product references resolve HERE against the local store
-/// — an index contributes the versions its branch head's
-/// commit resolves to (Locked entries their pinned version,
-/// FollowLatest entries the version resolved at this
-/// moment); a product contributes the versions its deck and
-/// index materials resolve to (a deck through its publish
-/// pins, the same rows its own face presents).
+/// 人工复核 seat's one write. The ladder is bottom-to-top
+/// (user ruling 2026-12-12): a mark sits on ONE object
+/// and displays upward through whoever references it,
+/// never downward. So the body names objects, not the
+/// versions under them:
 ///
-/// Every candidate version flips individually: a marked
-/// version's mark clears, an unmarked version gains a
-/// manual mark. A version this library does not hold counts
-/// as refused — the arm never falls through to REST
-/// (server-held versions follow the materialize-first
-/// discipline). "Held" spans both models (line UB, gap
-/// G-U1): since the seats read the canonical faces, a
-/// candidate may name a canonical module version — its
-/// existence is checked the way core's mark API checks it,
-/// and its mark lands in the same table. The reply carries
-/// the flip counts and the affected module ids so the
-/// caller can refresh the open faces.
+/// - `direct`: version ids — a module's shown / in-use
+///   version, an entry card's resolved version. The mark
+///   lands on the version and shows wherever that version
+///   is referenced.
+/// - `indexes` / `decks` / `products`: container ids.
+///   The mark lands on the container ITSELF (core's
+///   object_review_marks); the versions inside are
+///   untouched. A marked index shows on the index and on
+///   decks referencing / published from it; a marked deck
+///   or product shows on itself alone.
+///
+/// The pre-2026-12-12 arm resolved containers DOWN to
+/// their versions and flipped those — exactly the
+/// direction the ruling retired, so no such resolution
+/// remains here. Every named object flips individually;
+/// an object this library does not hold counts as refused
+/// (materialize-first, as with local translation) and the
+/// arm never falls through to REST. The reply carries the
+/// flip counts and the affected module ids so the caller
+/// can refresh the open faces.
 fn review_mark_toggle(
     store: &qimu_core::store::Store,
     body: &Value,
 ) -> Result<Value, String> {
-    let mut candidates: Vec<String> = Vec::new();
-    let mut refused: usize = 0;
-    let push_resolved = |rows: &[Value], candidates: &mut Vec<String>| {
-        for row in rows {
-            let vid = row["resolved"]["id"].as_str().unwrap_or("");
-            if !vid.is_empty() {
-                candidates.push(vid.to_string());
-            }
-        }
-    };
-    let push_index = |store: &qimu_core::store::Store,
-                      index_id: &str,
-                      branch: &str,
-                      candidates: &mut Vec<String>|
-     -> bool {
-        let commit = store
-            .branch_head(index_id, branch)
-            .ok()
-            .flatten()
-            .and_then(|head| store.get_commit(&head).ok());
-        match commit {
-            Some(commit) => {
-                push_resolved(&resolved_entries(store, &commit), candidates);
-                true
-            }
-            None => false,
-        }
-    };
-    for key in ["direct", "version_refs"] {
-        if let Some(arr) = body.get(key).and_then(Value::as_array) {
-            for v in arr {
-                if let Some(id) = v.as_str() {
-                    if !id.is_empty() {
-                        candidates.push(id.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Some(arr) = body.get("indexes").and_then(Value::as_array) {
-        for ix in arr {
-            let id = ix["id"].as_str().unwrap_or("");
-            let branch = ix["branch"].as_str().unwrap_or("main");
-            if id.is_empty() || !push_index(store, id, branch, &mut candidates) {
-                refused += 1;
-            }
-        }
-    }
-    if let Some(arr) = body.get("products").and_then(Value::as_array) {
-        for pv in arr {
-            let pid = pv.as_str().unwrap_or("");
-            let materials = if pid.is_empty() {
-                Err(())
-            } else {
-                store
-                    .get_product(pid)
-                    .map_err(|_| ())
-                    .and_then(|p| store.list_product_materials(&p.id).map_err(|_| ()))
-            };
-            let materials = match materials {
-                Ok(m) => m,
-                Err(()) => {
-                    refused += 1;
-                    continue;
-                }
-            };
-            for m in materials.iter().filter(|m| m.kind == "ppt") {
-                match m.ref_kind.as_str() {
-                    "deck" => {
-                        let commit = store
-                            .get_showroom(&m.ref_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|item| {
-                                let commit = match &item.commit_id {
-                                    Some(cid) => store.get_commit(cid).ok(),
-                                    None => item
-                                        .source_index_id
-                                        .as_ref()
-                                        .and_then(|id| {
-                                            store.branch_head(id, "main").ok().flatten()
-                                        })
-                                        .and_then(|head| store.get_commit(&head).ok()),
-                                };
-                                commit
-                            });
-                        match commit {
-                            Some(commit) => push_resolved(
-                                &resolved_entries(store, &commit),
-                                &mut candidates,
-                            ),
-                            None => refused += 1,
-                        }
-                    }
-                    "index" => {
-                        if !push_index(store, &m.ref_id, "main", &mut candidates) {
-                            refused += 1;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut marked: usize = 0;
     let mut cleared: usize = 0;
+    let mut refused: usize = 0;
     let mut units: Vec<String> = Vec::new();
-    for vid in candidates {
-        if !seen.insert(vid.clone()) {
-            continue;
-        }
-        // Existence accepts EITHER model — the same check
-        // core's own mark API runs (line UB, gap G-U1): a
-        // candidate may name a canonical module version,
-        // whose marks live in the same version_review_marks
-        // table (marks are keyed by version id alone). Only
-        // the legacy rendition-derived `units` refresh list
-        // stays legacy-only; canonical faces re-read their
-        // state every frame.
-        let version = store.get_version(&vid).ok();
-        let held = version.is_some()
-            || matches!(store.get_module_version(&vid), Ok(Some(_)));
-        if !held {
-            refused += 1;
-            continue;
-        }
-        match store.toggle_review_mark(&vid)? {
-            Some(_) => marked += 1,
-            None => cleared += 1,
-        }
-        if let Some(version) = version {
-            if let Ok(rend) = store.get_rendition(&version.rendition_id) {
-                if !units.contains(&rend.unit_id) {
-                    units.push(rend.unit_id);
+
+    // Version rung.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(arr) = body.get("direct").and_then(Value::as_array) {
+        for v in arr {
+            let Some(vid) = v.as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !seen.insert(vid.to_string()) {
+                continue;
+            }
+            // Existence accepts EITHER version model — the
+            // same check core's own mark API runs: a
+            // candidate may name a canonical module version,
+            // whose marks live in the same
+            // version_review_marks table (marks are keyed by
+            // version id alone). Only the legacy
+            // rendition-derived `units` refresh list stays
+            // legacy-only; canonical faces re-read their
+            // state every frame.
+            let version = store.get_version(vid).ok();
+            let held = version.is_some()
+                || matches!(store.get_module_version(vid), Ok(Some(_)));
+            if !held {
+                refused += 1;
+                continue;
+            }
+            match store.toggle_review_mark(vid)? {
+                Some(_) => marked += 1,
+                None => cleared += 1,
+            }
+            if let Some(version) = version {
+                if let Ok(rend) = store.get_rendition(&version.rendition_id) {
+                    if !units.contains(&rend.unit_id) {
+                        units.push(rend.unit_id);
+                    }
                 }
             }
         }
     }
+
+    // Container rungs: the flip touches the container row
+    // alone (core validates kind + local holding; an
+    // unheld container is a refusal, not a hard error, so
+    // one stale id never sinks the batch).
+    for (key, kind) in [
+        ("indexes", "index"),
+        ("decks", "deck"),
+        ("products", "product"),
+    ] {
+        let Some(arr) = body.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut seen_objects: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for v in arr {
+            // Index entries historically rode as
+            // {id, branch}; the mark is the index's own, so
+            // the branch no longer matters — accept both
+            // shapes.
+            let id = match v.as_str() {
+                Some(id) => id,
+                None => v["id"].as_str().unwrap_or(""),
+            };
+            if id.is_empty() || !seen_objects.insert(id.to_string()) {
+                continue;
+            }
+            match store.toggle_object_review_mark(kind, id) {
+                Ok(Some(_)) => marked += 1,
+                Ok(None) => cleared += 1,
+                Err(_) => refused += 1,
+            }
+        }
+    }
+
     Ok(json!({
         "marked": marked,
         "cleared": cleared,

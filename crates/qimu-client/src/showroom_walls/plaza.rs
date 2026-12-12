@@ -260,7 +260,7 @@ impl App {
                         // 缺译 mark rides the merged
                         // tags now (the tags' `missing`
                         // field).
-                        app.paint_review_chip_for(ui, &cover);
+                        app.paint_deck_review_chip(ui, item, &cover);
                         chip(
                             ui,
                             tr("离线不可用"),
@@ -274,7 +274,7 @@ impl App {
                     src_zone_chip(ui, item);
                     // Review mark on the cover version
                     // (user ruling 2026-12-04 22:38).
-                    app.paint_review_chip_for(ui, &cover);
+                    app.paint_deck_review_chip(ui, item, &cover);
                 });
                 // No visible button row (style
                 // convergence, user ruling 2026-12-07

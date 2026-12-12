@@ -1059,15 +1059,19 @@ impl App {
                         if !folder_name.is_empty() {
                             chip(ui, &folder_name, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
                         }
-                        // Review mark on the version the
-                        // card face presents (its cover
-                        // version, as resolved above): the
-                        // version-level reminder propagated
-                        // up to the product card (user
-                        // ruling 2026-12-04 22:38). The
-                        // 缺译 mark rides the merged tags
-                        // now (the tags' `missing` field).
-                        app.paint_review_chip_for(ui, &cover);
+                        // Bottom-to-top review chip
+                        // (ruling 2026-12-12): the cover
+                        // version's mark and the product's
+                        // own mark. The 缺译 mark rides the
+                        // merged tags now (the tags'
+                        // `missing` field).
+                        app.paint_propagated_review_chip(
+                            ui,
+                            std::slice::from_ref(&cover),
+                            "",
+                            "",
+                            &id,
+                        );
                     },
                 );
                 if origin == "admin" {
@@ -1735,6 +1739,10 @@ impl App {
         // segment (standing item_spacing 5 + 15).
         ui.horizontal(|ui| {
             ui.label(std_title_text(&s(&product, "name")));
+            // The product's own review mark (bottom-to-top
+            // ruling 2026-12-12) beside its title; material
+            // rows below carry their versions' marks.
+            self.paint_object_review_chip_for(ui, "product", &pid);
             if s(&product, "origin") == "admin" {
                 pd_cloud_tag(ui);
             }

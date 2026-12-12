@@ -1122,6 +1122,22 @@ impl LocalStore {
             .map(|mark| mark.source)
     }
 
+    /// One container's own review mark source (index /
+    /// deck / product, user ruling 2026-12-12) straight
+    /// from core's container mark table — the read the
+    /// propagated chip paints from. One primary-key lookup.
+    pub fn object_review_mark_source(&self, kind: &str, object_id: &str) -> Option<String> {
+        if object_id.is_empty() {
+            return None;
+        }
+        let store = self.store.lock().unwrap();
+        store
+            .get_object_review_mark(kind, object_id)
+            .ok()
+            .flatten()
+            .map(|mark| mark.source)
+    }
+
     /// The version's fragment PPTX bytes from the local store
     /// (the same read the server's thumb and edit-preview handlers
     /// perform). None when the version is not in this library.
