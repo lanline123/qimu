@@ -342,23 +342,6 @@ pub(crate) async fn list_notifications(
     Ok(Json(json!({ "items": items })))
 }
 
-/// Review-queue gates (relay-model convergence, audit gap
-/// G1 — the form only): every door that lists, reads or acts
-/// on the review queue goes through these two named checks
-/// instead of open-coded role comparisons, so the two-gate
-/// chain (dept head first, admin publishes) has exactly one
-/// place to land when the review-chain line widens them with
-/// the department scope. Today's semantics are unchanged:
-/// the queue is the admin's, and a submitter may read and
-/// retract their own submissions.
-pub(crate) fn require_reviewer(user: &UserRec) -> Result<(), (StatusCode, Json<Value>)> {
-    if user.role == "super" {
-        Ok(())
-    } else {
-        Err(forbidden())
-    }
-}
-
 pub(crate) fn require_reviewer_or_submitter(
     user: &UserRec,
     submitter_id: &str,
@@ -798,53 +781,9 @@ pub(crate) struct PageOpReq {
     ext: Option<String>,
 }
 
-/// Sniff an image format from magic bytes (None = unrecognized).
-pub(crate) fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        Some("png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("jpg")
-    } else if bytes.starts_with(b"GIF8") {
-        Some("gif")
-    } else if bytes.starts_with(b"BM") {
-        Some("bmp")
-    } else {
-        None
-    }
-}
-
 #[derive(Deserialize)]
 pub(crate) struct ReplaceContentReq {
     data_base64: String,
-}
-
-/// The normal view's overwrite save (publish governance): replace
-/// a draft / working version's whole content with the edited
-/// fragment, in place — the row keeps its identity, number and
-/// status. The store refuses closed versions (published /
-/// recalled / rejected), so a published version can never be
-/// rewritten through here; the client lands those edits on the
-/// working draft instead (seed-working, then this route).
-pub(crate) async fn replace_version_content(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ReplaceContentReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        let ver = store.get_version(&id).map_err(|_| not_found())?;
-        let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-        store.get_unit(&rend.unit_id).map_err(bad)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let frag = b64d(&req.data_base64)?;
-    // sanity: it must be a valid PPTX fragment
-    Package::load(&frag).map_err(bad)?;
-    let store = st.store.lock().unwrap();
-    let ver = store.replace_draft_content(&id, &frag).map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
 }
 
 pub(crate) fn render_page_edit_preview(pkg: &Package, page: usize) -> Result<Vec<u8>, String> {

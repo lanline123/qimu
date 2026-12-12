@@ -139,39 +139,6 @@ impl Store {
         Ok(rec)
     }
 
-    /// Every edit lock row in the library (page edit lock,
-    /// phase 2): the #31 version cards' 「编辑中」 badge reads
-    /// the live subset through the dispatcher's list arm,
-    /// which applies the same liveness rule the write gates
-    /// use — this method returns the raw rows.
-    pub fn list_edit_locks(&self) -> SResult<Vec<EditLockRec>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT lock_key, version_id, unit_id, rendition_id, entry_slot, entry_page_id, holder_pid, holder_boot, started_ms, beat_ms FROM edit_locks ORDER BY started_ms",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(EditLockRec {
-                    lock_key: r.get(0)?,
-                    version_id: r.get(1)?,
-                    unit_id: r.get(2)?,
-                    rendition_id: r.get(3)?,
-                    entry_slot: r.get(4)?,
-                    entry_page_id: r.get(5)?,
-                    holder_pid: r.get(6)?,
-                    holder_boot: r.get(7)?,
-                    started_ms: r.get(8)?,
-                    beat_ms: r.get(9)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
     /// Versions of a rendition, newest (highest semver) first.
     /// One version number per MODULE (user model 2026-12-05
     /// 13:31; the scope was the rendition until then — audit
@@ -360,12 +327,9 @@ impl Store {
     }
 
     fn delete_version_inner(&self, id: &str) -> SResult<()> {
-        // Cascade (audit L8): the version's tags and the page
+        // Cascade (audit L8): the page
         // bindings addressed at it die with it, instead of
         // lingering as orphans consumers trip over.
-        self.conn
-            .execute("DELETE FROM version_tags WHERE version_id=?1", params![id])
-            .map_err(db_err)?;
         self.conn
             .execute(
                 "DELETE FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",

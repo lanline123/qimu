@@ -32,9 +32,6 @@ fn heavy_arm(method: &str, path: &str) -> bool {
         && (p.ends_with("/reorder-pages")
             || p.ends_with("/remove-pages")
             || p.ends_with("/insert-pages")))
-        || (method == "POST"
-            && p.starts_with("/v1/renditions/")
-            && p.ends_with("/seed-working"))
         || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
         || (method == "POST" && p.starts_with("/v1/indexes/") && p.ends_with("/export"))
         || (method == "POST" && p == "/v1/units/export-pages")
@@ -270,41 +267,6 @@ impl LocalStore {
                     unit_detail_extras(&store, &mut payload, &unit);
                     Ok(payload)
                 }
-                ("PATCH", ["v1", "units", id]) => {
-                    // Header meta edits (rename / intro): mirrors
-                    // the server's patch_unit — absent fields keep
-                    // their values; folder_id keeps the server's
-                    // double-option semantics (absent = keep,
-                    // null = clear, string = set). A unit this
-                    // library does not hold falls through to
-                    // REST (the GET arm's discipline above): the
-                    // admin in-place path (relay model,
-                    // 2026-12-04) edits server unit headers
-                    // through here.
-                    let store = self.store.lock().unwrap();
-                    if store.get_unit(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let folder_id = match body.get("folder_id") {
-                        None => None,
-                        Some(Value::Null) => Some(None),
-                        Some(v) => Some(v.as_str()),
-                    };
-                    let u = store.update_unit(
-                        id,
-                        str_field(&body, "name").as_deref(),
-                        folder_id,
-                        str_field(&body, "maintainer").as_deref(),
-                        str_field(&body, "description").as_deref(),
-                        str_field(&body, "lang").as_deref(),
-                    )?;
-                    Ok(payload_with_names(
-                        &store,
-                        "unit",
-                        &u.id,
-                        serde_json::to_value(&u).unwrap_or(Value::Null),
-                    ))
-                }
                 ("POST", ["v1", "units", id, "split-out-line"]) => {
                     // Split one language line out of this
                     // unit into a NEW unit of its own (user
@@ -365,70 +327,6 @@ impl LocalStore {
                         "variants": serde_json::to_value(&variants).unwrap_or(Value::Null),
                     }))
                 }
-                ("POST", ["v1", "units", id, "publish"]) => {
-                    let store = self.store.lock().unwrap();
-                    let unit = store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let frag = b64_field(&body, "data_base64")?;
-                    // sanity: it must be a valid PPTX fragment
-                    qimu_core::pptx::Package::load(&frag)?;
-                    let basis = if body
-                        .get("new_revision")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        store.bump_unit_revision(id)?
-                    } else {
-                        unit.current_revision
-                    };
-                    let rend = store.get_or_create_rendition(
-                        id,
-                        &str_field(&body, "form").unwrap_or_else(|| "标准".to_string()),
-                        &str_field(&body, "lang").unwrap_or_else(|| "zh".to_string()),
-                    )?;
-                    // The next number bases on the highest
-                    // NUMBERED row (next_number_base): the
-                    // line's newest row may be an unnumbered
-                    // draft (drafts carry no number since
-                    // 2026-12-03), whose empty semver the old
-                    // latest-based computation failed to
-                    // parse.
-                    let base = store.next_number_base(&rend.id)?;
-                    let inc = match str_field(&body, "bump").as_deref() {
-                        Some("major") => qimu_core::Increment::Major,
-                        Some("patch") => qimu_core::Increment::Patch,
-                        _ => qimu_core::Increment::Minor,
-                    };
-                    let next = match base {
-                        Some(v) => qimu_core::SemVer::parse(&v.semver)?.bumped(inc),
-                        None => qimu_core::SemVer::new(1, 0, 0),
-                    };
-                    let status =
-                        str_field(&body, "status").unwrap_or_else(|| "normal".to_string());
-                    let ver = if status == "draft" {
-                        // A draft birth is UNNUMBERED (user
-                        // ruling 2026-12-03): the computed
-                        // next number is not reserved for it;
-                        // it takes a number only at publish.
-                        store.insert_unnumbered_draft(
-                            &rend.id,
-                            basis,
-                            &self.owner.display_name,
-                            &str_field(&body, "note").unwrap_or_default(),
-                            &frag,
-                        )?
-                    } else {
-                        store.insert_version(
-                            &rend.id,
-                            next,
-                            basis,
-                            &self.owner.display_name,
-                            &str_field(&body, "note").unwrap_or_default(),
-                            &frag,
-                            &status,
-                        )?
-                    };
-                    Ok(serde_json::to_value(&ver).unwrap_or(Value::Null))
-                }
                 // ---- versions (working-data reads/writes) ----
                 ("GET", ["v1", "versions", id, "fragment"]) => {
                     let store = self.store.lock().unwrap();
@@ -437,18 +335,6 @@ impl LocalStore {
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                         "data_base64": crate::b64e(&bytes),
-                    }))
-                }
-                ("POST", ["v1", "renditions", id, "seed-working"]) => {
-                    // Birth (or fetch) the rendition's unnumbered
-                    // working draft (server seed_working).
-                    let store = self.store.lock().unwrap();
-                    if store.get_rendition(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let ver = store.seed_working_draft(id, &self.owner.display_name)?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))
                 }
                 ("POST", ["v1", "versions", "review-mark-toggle"]) => {
@@ -499,110 +385,6 @@ impl LocalStore {
                         .unwrap_or_default();
                     edit_lock_gate(&store, id, "修改讲稿")?;
                     store.set_version_scripts(id, &scripts)?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "versions", id, "replace-content"]) => {
-                    // The normal view's overwrite save (publish
-                    // governance, server replace_version_content):
-                    // whole-fragment content replacement of a
-                    // draft / working version in place — the row
-                    // keeps its identity, number and status. The
-                    // store refuses closed versions; a version
-                    // this library does not hold falls through to
-                    // REST.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    edit_lock_gate(&store, id, "覆盖保存")?;
-                    let frag = b64_field(&body, "data_base64")?;
-                    // sanity: it must be a valid PPTX fragment
-                    qimu_core::pptx::Package::load(&frag)?;
-                    let ver = store.replace_draft_content(id, &frag)?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null)
-                    }))
-                }
-                ("POST", ["v1", "versions", id, "edit-lock"]) => {
-                    // Page edit lock claim / heartbeat (phase
-                    // 1, design ~/workspace/qimu-pagelock):
-                    // one conditional-UPDATE take-or-refresh
-                    // in core, mirroring the retired split
-                    // lease's claim arm. This arm NEVER falls
-                    // through to REST: a version this library
-                    // does not hold is answered `absent` here
-                    // and the caller proceeds unlocked — the
-                    // lock guards local-library versions only,
-                    // and a lock request shipped to the server
-                    // would guard nothing.
-                    let lock_key = str_field(&body, "lock_key").unwrap_or_default();
-                    if lock_key.is_empty() {
-                        return Err("编辑锁认领缺少锁键".to_string());
-                    }
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Ok(json!({ "claimed": false, "absent": true }));
-                    }
-                    let (pid, boot) = lazy_lease_id();
-                    let now = qimu_core::auth::now_ms();
-                    let entry_slot =
-                        body.get("entry_slot").and_then(|x| x.as_i64()).unwrap_or(-1);
-                    let claim = |stale_before: i64| {
-                        store.claim_edit_lock(
-                            &lock_key,
-                            id,
-                            &str_field(&body, "unit_id").unwrap_or_default(),
-                            &str_field(&body, "rendition_id").unwrap_or_default(),
-                            entry_slot,
-                            &str_field(&body, "entry_page_id").unwrap_or_default(),
-                            pid,
-                            &boot,
-                            now,
-                            stale_before,
-                        )
-                    };
-                    let mut outcome = claim(now - EDIT_LOCK_TTL_MS)?;
-                    // Dead-holder fast path (design §5.3): a
-                    // holder whose beat is still fresh normally
-                    // waits out the TTL — but on this machine a
-                    // pid is provable, and a holder process that
-                    // is demonstrably gone holds nothing,
-                    // whatever its last beat says. Retry the
-                    // claim with every beat counting as stale.
-                    // pid_alive is conservative (unprovable
-                    // reads as alive), so a live holder's lock
-                    // is never taken through here.
-                    if !outcome.0 {
-                        let holder_dead = outcome.1.as_ref().is_some_and(|h| {
-                            h.holder_pid > 0
-                                && h.holder_pid != pid
-                                && u32::try_from(h.holder_pid)
-                                    .is_ok_and(|p| !crate::local_store::pid_alive(p))
-                        });
-                        if holder_dead {
-                            outcome = claim(now)?;
-                        }
-                    }
-                    let (claimed, holder) = outcome;
-                    Ok(json!({
-                        "claimed": claimed,
-                        "holder": serde_json::to_value(&holder).unwrap_or(Value::Null),
-                    }))
-                }
-                ("POST", ["v1", "versions", _, "edit-unlock"]) => {
-                    // Page edit lock release (phase 1): the
-                    // core delete is identity-checked, so a
-                    // release can only ever drop the caller's
-                    // own row. A missing lock is fine — release
-                    // is idempotent, and the TTL plus the
-                    // dead-holder fast path backstop every
-                    // close path that never reaches here.
-                    let lock_key = str_field(&body, "lock_key").unwrap_or_default();
-                    if !lock_key.is_empty() {
-                        let store = self.store.lock().unwrap();
-                        let (pid, boot) = lazy_lease_id();
-                        store.release_edit_lock(&lock_key, pid, &boot)?;
-                    }
                     Ok(json!({ "ok": true }))
                 }
                 // ---- folders ----
@@ -1111,15 +893,6 @@ impl LocalStore {
                         Some(d) => Ok(d),
                         None => Err(NOT_FOUND.to_string()),
                     }
-                }
-                ("POST", ["v1", "indexes", id, "rename"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.rename_index(
-                        id,
-                        &str_field(&body, "name").unwrap_or_default(),
-                        str_field(&body, "lang").as_deref(),
-                    )?;
-                    Ok(json!({ "ok": true }))
                 }
                 // ---- showroom ----
                 ("POST", ["v1", "showroom", id, "rename"]) => {

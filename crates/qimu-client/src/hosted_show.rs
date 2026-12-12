@@ -87,9 +87,6 @@ impl DamageNote {
         }
     }
 
-    pub fn is_clean(&self) -> bool {
-        self.lost_slides == 0 && self.damaged_media == 0 && self.import_warnings == 0
-    }
 }
 
 /// The guest shell itself: services (audio out unless
@@ -179,11 +176,6 @@ impl HostedShow {
         self.app.set_show_presenter(on)
     }
 
-    /// The live show's current slide, read back from the
-    /// guest; `None` once its show has ended.
-    pub fn current_slide(&self) -> Option<usize> {
-        self.app.show_slide()
-    }
 }
 
 impl HostedShow {

@@ -224,22 +224,6 @@ pub(crate) struct NoteReq {
     note: String,
 }
 
-pub(crate) async fn rename_index(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<RenameReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
-    let store = st.store.lock().unwrap();
-    store
-        .rename_index(&id, &req.name, req.lang.as_deref())
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 /// POST /v1/showroom/:id/rename — retitle a showroom row in
 /// place (the std_title's double-click rename on the deck
 /// pages). Relay model (user ruling 2026-12-04): in-place
@@ -369,21 +353,6 @@ pub(crate) async fn page_unmerge(
     let store = st.store.lock().unwrap();
     let rec = store.undo_page_merge(&req.loser_id).map_err(bad)?;
     Ok(Json(json!({ "page": rec })))
-}
-
-/// GET /v1/pages/suspected-pairs — phase-3 suspected
-/// near-duplicates (design §6): different content
-/// fingerprints, same aspect ratio, and a shared loose
-/// signal (normalized text, canonical content, or near
-/// thumbnail perceptual hashes). Hint only; nothing merges
-/// from this list without the manual merge's own guards.
-pub(crate) async fn page_suspected_pairs(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let pairs = store.suspected_duplicate_pairs().map_err(bad)?;
-    Ok(Json(
-        json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }),
-    ))
 }
 
 /// GET /v1/pages/:id/variants — a page's historical
@@ -924,43 +893,6 @@ pub(crate) struct PatchUnitReq {
     lang: Option<String>,
 }
 
-pub(crate) async fn patch_unit(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<PatchUnitReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let u = store
-        .update_unit(
-            &id,
-            req.name.as_deref(),
-            req.folder_id.as_ref().map(|o| o.as_deref()),
-            req.maintainer.as_deref(),
-            req.description.as_deref(),
-            req.lang.as_deref(),
-        )
-        .map_err(bad)?;
-    // In-place admin writes leave an audit row (line
-    // ZG); a capability-holding member's own edit keeps
-    // its standing untraced behavior.
-    if user.role == "super" || user.role == "dept_admin" {
-        let _ = store.record_org_audit(
-            &user,
-            "unit.update",
-            &id,
-            req.name.as_deref().unwrap_or(""),
-        );
-    }
-    Ok(Json(payload_with_names(&store, "unit", &u.id, json!(u))))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct PublishReq {
     form: Option<String>,
@@ -970,88 +902,6 @@ pub(crate) struct PublishReq {
     note: Option<String>,
     status: Option<String>, // normal | draft
     new_revision: Option<bool>,
-}
-
-/// Publish a new version of a unit's rendition (clipboard publish and the
-/// external-editor loop both land here). The version number is a
-/// three-way click increment (§3.5); the new version becomes the latest
-/// automatically — there is no manual "set as latest".
-pub(crate) async fn publish(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(unit_id): Path<String>,
-    Json(req): Json<PublishReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&unit_id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let frag = b64d(&req.data_base64)?;
-    // sanity: it must be a valid PPTX fragment
-    Package::load(&frag).map_err(bad)?;
-    let store = st.store.lock().unwrap();
-    let basis = if req.new_revision.unwrap_or(false) {
-        store.bump_unit_revision(&unit_id).map_err(bad)?
-    } else {
-        unit.current_revision
-    };
-    let rend = store
-        .get_or_create_rendition(
-            &unit_id,
-            req.form.as_deref().unwrap_or("标准"),
-            req.lang.as_deref().unwrap_or("zh"),
-        )
-        .map_err(bad)?;
-    // The next number bases on the highest NUMBERED row
-    // (next_number_base): the line's newest row may be an
-    // unnumbered draft (drafts carry no number since
-    // 2026-12-03), whose empty semver the old latest-based
-    // computation failed to parse.
-    let base = store.next_number_base(&rend.id).map_err(bad)?;
-    let inc = match req.bump.as_deref() {
-        Some("major") => Increment::Major,
-        Some("patch") => Increment::Patch,
-        _ => Increment::Minor,
-    };
-    let next = match base {
-        Some(v) => SemVer::parse(&v.semver).map_err(bad)?.bumped(inc),
-        None => SemVer::new(1, 0, 0),
-    };
-    // Version status is a closed vocabulary (audit L2).
-    let status = req.status.as_deref().unwrap_or("normal");
-    if !matches!(status, "normal" | "draft") {
-        return Err(bad(format!("未知的版本状态：{status}")));
-    }
-    let ver = if status == "draft" {
-        // A draft birth is UNNUMBERED (user ruling
-        // 2026-12-03): the computed next number is not
-        // reserved for it; it takes a number only at
-        // publish.
-        store
-            .insert_unnumbered_draft(
-                &rend.id,
-                basis,
-                &user.display_name,
-                req.note.as_deref().unwrap_or(""),
-                &frag,
-            )
-            .map_err(bad)?
-    } else {
-        store
-            .insert_version(
-                &rend.id,
-                next,
-                basis,
-                &user.display_name,
-                req.note.as_deref().unwrap_or(""),
-                &frag,
-                status,
-            )
-            .map_err(bad)?
-    };
-    Ok(Json(json!(ver)))
 }
 
 #[derive(Deserialize)]
@@ -1071,27 +921,6 @@ pub(crate) struct PublishNoteReq {
     // binding counterpart whose number a publish-working
     // formalization takes verbatim, when present.
     match_version_id: Option<String>,
-}
-
-/// POST /v1/renditions/:id/seed-working — birth (or fetch) the
-/// rendition's unnumbered working draft (publish governance).
-pub(crate) async fn seed_working(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        let rend = store.get_rendition(&id).map_err(|_| not_found())?;
-        store.get_unit(&rend.unit_id).map_err(bad)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .seed_working_draft(&id, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
 }
 
 #[derive(Deserialize)]

@@ -74,32 +74,6 @@ pub(super) const TITLE_NAME_INK_DY: f32 = 1.5;
 /// reserve, so a long edit never grows under the cluster.
 pub(super) const IDX_BAR_CLUSTER_RESERVE: f32 = 470.0;
 
-/// Page title bar (standard part, user ruling 2026-11-30): the
-/// framed header row that tops a page — extracted from #7c's
-/// backbar so every page head shares ONE recipe: PANEL_BG
-/// fill, 1.0 FIELD_BORDER stroke, radius 8, inner margins
-/// 12 sides / 8 top-bottom. The content is forced to the
-/// frame's full inner width, so the bar always spans the
-/// body edge to edge — its left and right edges ride on the
-/// content box's edges even when the caller's row anchors
-/// only the left side; a caller whose row already anchors
-/// the right (the #7c backbar's right-to-left tab cluster)
-/// is unaffected. Callers add their own row inside.
-pub(super) fn page_title_bar<R>(
-    ui: &mut egui::Ui,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::InnerResponse<R> {
-    egui::Frame::new()
-        .fill(palette_color(PANEL_BG))
-        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-        .corner_radius(8)
-        .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add(ui)
-        })
-}
-
 /// ============================================================
 /// 标题组件（title kit）：全站内容页标题的唯一式样定义
 /// （用户 2026-12-06 定案：全站标题同一个样式，把式样抽

@@ -345,49 +345,6 @@ impl Store {
         Ok(())
     }
 
-    /// Move one version onto a new number, with the
-    /// renumber-ledger record every number change leaves
-    /// (the A+B ledger, user model 2026-12-05 13:31):
-    /// the row's semver and its major/minor/patch columns
-    /// move together, and one `version_renumbers` row
-    /// names the from/to and the reason. Callers judge
-    /// WHETHER a move is due; this is only the write.
-    fn renumber_version_to(
-        &self,
-        version_id: &str,
-        from_semver: &str,
-        cand: crate::semver::SemVer,
-        reason: &str,
-    ) -> SResult<()> {
-        self.conn
-            .execute(
-                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
-                params![
-                    version_id,
-                    cand.to_string(),
-                    semver_part(cand.major),
-                    semver_part(cand.minor),
-                    semver_part(cand.patch)
-                ],
-            )
-            .map_err(db_err)?;
-        self.conn
-            .execute(
-                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,'',?6)",
-                params![
-                    new_id("rnm"),
-                    version_id,
-                    from_semver,
-                    cand.to_string(),
-                    reason,
-                    now_ms()
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(())
-    }
-
-
     /// Re-file one binding under another language (the #105
     /// rebind, user ruling 2026-12-02): rewrite ONLY the
     /// row's language attribution. The bound pages, their
@@ -395,44 +352,6 @@ impl Store {
     /// — attribution is the module the binding is filed
     /// under, nothing more. The value is code-normalized the
     /// same way creation defaults are.
-
-    pub fn set_page_binding_lang(
-        &self,
-        unit_id: &str,
-        binding_id: &str,
-        lang: &str,
-    ) -> SResult<PageBindingRec> {
-        let code = crate::store::lang_code_of(lang);
-        if code.is_empty() {
-            return Err("语言归属不能为空".into());
-        }
-        let n = self
-            .conn
-            .execute(
-                "UPDATE page_bindings SET lang=?3 WHERE id=?1 AND unit_id=?2",
-                params![binding_id, unit_id, code],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("页绑定不存在".into());
-        }
-        self.list_page_bindings(unit_id)?
-            .into_iter()
-            .find(|b| b.id == binding_id)
-            .ok_or_else(|| "页绑定不存在".into())
-    }
-
-    /// One binding row by id, scoped to its owning unit.
-    pub fn get_page_binding(
-        &self,
-        unit_id: &str,
-        binding_id: &str,
-    ) -> SResult<PageBindingRec> {
-        self.list_page_bindings(unit_id)?
-            .into_iter()
-            .find(|b| b.id == binding_id)
-            .ok_or_else(|| "页绑定不存在".to_string())
-    }
 
     fn block_versions(&self, unit_id: &str) -> Vec<(VersionRec, String)> {
         if unit_id.is_empty() {

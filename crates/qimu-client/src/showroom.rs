@@ -1067,44 +1067,6 @@ pub(super) fn deck_page_unavailable(st: &DeckState, index: usize) -> bool {
     st.lang_unavail.get(entry).copied().unwrap_or(false)
 }
 
-/// The flattened page sequence of SELECTED resolved
-/// entries of an index detail payload (the #7c share
-/// resolution, user ruling 2026-11-30): showroom_pages'
-/// per-entry flattening — excerpt slots applied — over
-/// only the given entry positions, in the order given
-/// (callers pass entry_targets(), already ascending).
-pub(super) fn detail_entry_pages(detail: &Value, positions: &[usize]) -> Vec<ShowroomPage> {
-    let mut pages = Vec::new();
-    let Some(entries) = detail["resolved_entries"].as_array() else {
-        return pages;
-    };
-    for &pos in positions {
-        let Some(entry) = entries.get(pos) else {
-            continue;
-        };
-        let version = &entry["resolved"];
-        let version_id = s(version, "id");
-        if version_id.is_empty() {
-            continue;
-        }
-        let total = i(version, "page_count").max(0) as usize;
-        let slots = match entry["entry"]["excerpt_slots"].as_array() {
-            Some(slots) => excerpt_positions_json(version, slots),
-            None => (0..total).collect(),
-        };
-        pages.extend(slots.into_iter().map(|slot| ShowroomPage {
-            version_id: version_id.clone(),
-            slot,
-            note: version["scripts"]
-                .get(slot)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        }));
-    }
-    pages
-}
-
 /// One version's full page sequence as ShowroomPages
 /// (the content wall's share resolution, user ruling
 /// 2026-11-30): every slot in order, the version's own

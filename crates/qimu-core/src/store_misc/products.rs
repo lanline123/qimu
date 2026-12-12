@@ -363,37 +363,6 @@ impl Store {
         self.delete_folder(id, FolderDeleteMode::Lift, "")
     }
 
-    /// Carry the legacy product_folders rows into the
-    /// shared folders table (Store::open, idempotent).
-    /// Ids are preserved verbatim (the "prf" prefix never
-    /// collides with the shared table's "fld" ids), so
-    /// every product's folder_id reference stays valid
-    /// with no remapping; owner and origin ride along, so
-    /// the product faces' visibility rule reads the same
-    /// rows it read before. The legacy table is drained
-    /// by the move — a second open finds nothing to do.
-    pub fn migrate_product_folders(&self) -> SResult<()> {
-        let pending: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM product_folders", [], |r| r.get(0))
-            .map_err(db_err)?;
-        if pending == 0 {
-            return Ok(());
-        }
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        tx.execute(
-            "INSERT INTO folders(id, name, parent_id, sort, main_index_id, scope, color, note, origin, dept_id, owner_id) \
-             SELECT id, name, NULL, sort, NULL, 'products', NULL, '', origin, NULL, owner_id FROM product_folders \
-             WHERE NOT EXISTS (SELECT 1 FROM folders WHERE folders.id = product_folders.id)",
-            [],
-        )
-        .map_err(db_err)?;
-        tx.execute("DELETE FROM product_folders", [])
-            .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(())
-    }
-
     pub fn add_product_material(
         &self,
         product_id: &str,

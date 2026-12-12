@@ -171,27 +171,5 @@ impl Store {
 
     // ---------- version tags (collaborative tagging, spec §3.6) ----------
 
-    pub fn list_version_tags(&self, version_id: &str) -> SResult<Vec<VerTagRec>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, version_id, dim, value, strength, author FROM version_tags WHERE version_id=?1")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![version_id], |r| {
-                Ok(VerTagRec {
-                    id: r.get(0)?,
-                    version_id: r.get(1)?,
-                    dim: r.get(2)?,
-                    value: r.get(3)?,
-                    strength: r.get(4)?,
-                    author: r.get(5)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
     // ---------- page bindings (§3.12 language binding) ----------
 }

@@ -25,7 +25,7 @@ use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
     LangSwitchItem, MergeRebinds, PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot,
-    UserRec, VerTagRec, VersionLineSnap, VersionRowSnap,
+    UserRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -528,19 +528,6 @@ impl LocalStore {
         Some(rendition.unit_id)
     }
 
-    /// Whole-sequence duplicate lookup for the paste
-    /// channels (paste phase 2): the first existing index
-    /// whose branch head — or a published tag — resolves
-    /// to exactly this page-sequence fingerprint, if any.
-    pub fn find_index_by_seq_fp(&self, seq_fp: &str) -> Option<qimu_core::store::IndexSeqMatch> {
-        let store = self.store.lock().unwrap();
-        store
-            .find_indexes_by_seq_fp(seq_fp)
-            .ok()?
-            .into_iter()
-            .next()
-    }
-
     /// Page-level duplicate lookup for the paste channels
     /// (paste dedup, DESIGN §7 line 1): every live container
     /// of one page entity — core filters out units sitting
@@ -643,31 +630,6 @@ impl LocalStore {
     ) -> Result<qimu_core::import::PasteFragmentLanding, String> {
         let mut store = self.store.lock().unwrap();
         store.land_paste_fragment(&self.default_group_id, name, bytes, language)
-    }
-
-    /// The canonical presentation of a showroom item THIS
-    /// library holds (line VP): the item's anchor read
-    /// through core's unified resolution chain into the
-    /// entry/page sequence — the local seat of the same
-    /// object the server's member-side channel serves for
-    /// organization items. None when this library does not
-    /// hold the item or the item carries no canonical
-    /// anchor.
-    pub fn canon_presentation_of_item(
-        &self,
-        item_id: &str,
-        language: Option<&str>,
-    ) -> Option<qimu_core::canon_presentation::CanonPresentation> {
-        let store = self.store.lock().unwrap();
-        let item = store.get_showroom(item_id).ok()??;
-        let index_id = item.canon_index_id.as_ref()?;
-        store
-            .read_canon_presentation(
-                index_id,
-                item.canon_commit_id.as_deref(),
-                language,
-            )
-            .ok()
     }
 
     /// The fetch bundle of a presentation THIS library
@@ -1851,24 +1813,6 @@ impl LocalStore {
         Some(page)
     }
 
-    /// The name of the local folder this index lives under
-    /// (relay-model filing, user ruling 2026-12-04): a
-    /// submission carries it so the server can file the
-    /// landed content under its own same-name folder.
-    /// `None` when the index is unfiled locally or unknown.
-    pub fn index_folder_name(&self, index_id: &str) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        let index = store.get_index(index_id).ok()?;
-        let folder_id = index.folder_id?;
-        store
-            .list_folders_in("index")
-            .ok()?
-            .into_iter()
-            .find(|f| f.id == folder_id)
-            .map(|f| f.name)
-            .filter(|n| !n.trim().is_empty())
-    }
-
     /// Thumbnail cache directory for one cache key, in the
     /// shared layout (`<root>/thumbs/deckcraft-v2/<key>`). Since
     /// the staged-import line (⑤, analysis point on thumbnail
@@ -2154,13 +2098,6 @@ impl LocalStore {
             Ok((bytes, pages.len() as i64, resolved.language, base))
         };
         Some(run())
-    }
-
-    /// Raw file-store bytes by content hash (deck files among
-    /// the callers).
-    pub fn file_bytes(&self, hash: &str) -> Option<Vec<u8>> {
-        let store = self.store.lock().unwrap();
-        store.file_get(hash).ok()
     }
 
     /// The on-disk path a content hash lives at in this library's

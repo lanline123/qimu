@@ -1822,12 +1822,6 @@ impl App {
         }
     }
 
-    pub(super) fn mark_index_meta(&mut self, id: &str) {
-        if refresh_v2_enabled() {
-            self.dirty.mark_index(id);
-        }
-    }
-
     /// Consume everything marked so far, immediately (or, with
     /// the gray switch off, the legacy full refresh).
     pub(super) fn flush_dirty_now(&mut self) {

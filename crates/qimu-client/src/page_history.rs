@@ -403,20 +403,6 @@ impl PageRefHistory {
         self.undo_stack.len()
     }
 
-    pub fn redo_len(&self) -> usize {
-        self.redo_stack.len()
-    }
-
-    /// Summary of the operation the next undo would revert.
-    pub fn peek_undo(&self) -> Option<String> {
-        self.undo_stack.last().map(RefOpRecord::summary)
-    }
-
-    /// Summary of the operation the next redo would re-apply.
-    pub fn peek_redo(&self) -> Option<String> {
-        self.redo_stack.last().map(RefOpRecord::summary)
-    }
-
     /// Record a freshly executed operation (§7.3 step 7). Recording
     /// a new operation clears the redo stack (§9.4).
     pub fn record(&mut self, op: RefOpRecord) {

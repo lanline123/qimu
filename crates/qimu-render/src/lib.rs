@@ -312,18 +312,6 @@ pub fn thumb_and_phash(pkg_bytes: &[u8], cache_dir: &Path) -> Option<String> {
     phash_of_doc(&doc)
 }
 
-/// Render ONE page of a whole deck in memory (thumbnail scale,
-/// the same parameters as the batch path) — the lazy import's
-/// pre-split thumbnail source.
-pub fn render_deck_page(deck: &[u8], index: usize) -> Option<Vec<u8>> {
-    let doc = open(deck).ok()?;
-    if index >= doc.slides.len() {
-        return None;
-    }
-    let (png, _, _) = deckcraft_engine::cmd::file::render_png_with(&doc, index, 0.75, false, false);
-    valid_png(&png).then_some(png)
-}
-
 /// Render one thumbnail page from a fragment byte string into
 /// `cache_dir`, with the same publish discipline as the client's
 /// `local_thumb`. This is the resolver for fragments that live

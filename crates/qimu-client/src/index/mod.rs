@@ -1207,26 +1207,6 @@ pub(super) enum LangSwitchMark {
 }
 
 impl LangSwitchMark {
-    /// True when the row stayed because the target
-    /// language has no counterpart page for it — never
-    /// bound, or explicitly marked missing. This is the
-    /// same classification the detail chip row renders as
-    /// 缺译 / 已标缺译 (its match checks `scattered`
-    /// first): a scattered row HAS counterparts, just
-    /// spread over versions, and bound/kept rows have
-    /// one by definition, so neither counts here. The
-    /// entry card's orange missing-counterpart frame
-    /// (user ruling 2026-12-03) keys off this predicate
-    /// and nothing else.
-    pub(super) fn lacks_counterpart(&self) -> bool {
-        matches!(
-            self,
-            LangSwitchMark::Missing {
-                scattered: false,
-                ..
-            }
-        )
-    }
 }
 
 impl App {

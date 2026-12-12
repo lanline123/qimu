@@ -108,18 +108,6 @@ pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry]) -> Vec<Valu
         .collect()
 }
 
-pub(crate) fn showroom_commit(st: &St, item: &ShowroomRec) -> Option<CommitRec> {
-    let store = st.store.lock().unwrap();
-    let commit_id = match &item.commit_id {
-        Some(id) => Some(id.clone()),
-        None => item
-            .source_index_id
-            .as_ref()
-            .and_then(|id| store.branch_head(id, "main").ok().flatten()),
-    }?;
-    store.get_commit(&commit_id).ok()
-}
-
 pub(crate) fn latest_published_tag(
     store: &Store,
     index_id: &str,

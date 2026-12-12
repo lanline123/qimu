@@ -239,30 +239,6 @@ impl App {
         } else if crate::local_dispatch::claimed_write(method, path) {
             return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
         }
-        // The edit-lock claim is the one write shape whose
-        // REST fallthrough passes the backoff gate too
-        // (diagnosis Q3②): its heartbeat caller is a 30 s
-        // timer, not a user action, and against a dead server
-        // every beat would otherwise pay the same ~2 s frame
-        // freeze as an ungated read. The gate sits here, at
-        // the fallthrough, so a locally-held lock — Answered
-        // by the dispatch above — keeps beating untouched;
-        // only a claim that would really knock is answered
-        // from the cooldown. The save-time re-check shares
-        // this call shape and lands in the same gate: its
-        // outcome is unchanged (the claim fails as
-        // unreachable, exactly as a real knock against the
-        // dead server would fail), minus the freeze.
-        if method == "POST"
-            && path.starts_with("/v1/versions/")
-            && path.ends_with("/edit-lock")
-            && self.org_cooldown_active()
-        {
-            return Err(CallFail::Transport(format!(
-                "backoff gate: POST {path} not attempted while the org transport cooldown is running"
-            ))
-            .into_string());
-        }
         self.call(method, path, body)
     }
 

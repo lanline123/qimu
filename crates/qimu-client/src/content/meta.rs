@@ -32,25 +32,6 @@ pub(crate) enum EntryPolicyView {
     Locked { semver: String },
 }
 
-/// The header view of one index entry's stored policy
-/// (`"follow_latest"` | `{"locked": {"version_id": …}}`). The
-/// locked display number prefers the entry's captured
-/// `locked_semver`; the resolved version (which for a locked
-/// entry IS the locked version) backs it up.
-pub(crate) fn entry_policy_view(entry: &Value, resolved: &Value) -> EntryPolicyView {
-    if entry.get("policy").and_then(|p| p.get("locked")).is_some() {
-        let semver = entry
-            .get("locked_semver")
-            .and_then(|x| x.as_str())
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| s(resolved, "semver"));
-        EntryPolicyView::Locked { semver }
-    } else {
-        EntryPolicyView::FollowLatest
-    }
-}
-
 impl App {
     /// Inline header meta editor (prototype data-dbl-edit): a
     /// single-line field standing in for the header text while

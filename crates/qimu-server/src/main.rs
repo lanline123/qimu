@@ -975,15 +975,9 @@ async fn main() {
         .route("/v1/folders/:id/color", post(set_folder_color))
         .route("/v1/folders/:id/main-index", post(set_folder_main_index))
         .route("/v1/units", get(list_units))
-        .route("/v1/units/:id", get(get_unit).patch(patch_unit))
-        .route("/v1/units/:id/publish", post(publish))
+        .route("/v1/units/:id", get(get_unit))
         .route("/v1/pages/unmerge", post(page_unmerge))
-        .route("/v1/pages/suspected-pairs", get(page_suspected_pairs))
         .route("/v1/pages/:id/variants", get(page_variants))
-        .route(
-            "/v1/renditions/:id/seed-working",
-            post(seed_working),
-        )
         .route("/v1/versions/:id/fragment", get(version_fragment))
         .route("/v1/versions/:id/thumb/:page", get(version_thumb))
         .route(
@@ -991,7 +985,6 @@ async fn main() {
             axum::routing::put(put_version_scripts),
         )
         .route("/v1/indexes", get(list_indexes))
-        .route("/v1/indexes/:id/rename", post(rename_index))
         .route("/v1/indexes/:id", get(get_index))
         .route("/v1/indexes/:id/export", post(export_index))
         .route(
@@ -1008,7 +1001,6 @@ async fn main() {
         .route("/v1/submissions/:id/manifest", get(submission_manifest_view))
         .route("/v1/submissions/:id/files/:hash", get(submission_staged_file))
         .route("/v1/submissions/:id", delete(delete_submission))
-        .route("/v1/versions/:id/replace-content", post(replace_version_content))
         .route("/v1/showroom/:id/export", post(export_showroom))
         .route("/v1/showroom/:id/export-pdf", post(export_showroom_pdf))
         .route("/v1/presentations", get(list_presentations))

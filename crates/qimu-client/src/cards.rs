@@ -943,7 +943,6 @@ pub(super) fn std_title_text(text: &str) -> egui::RichText {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StdTitleRename {
     Deck,
-    Index,
     CanonicalIndex,
     None,
 }
@@ -1140,7 +1139,7 @@ impl App {
             None => return None,
         };
         if name.is_empty() {
-            self.say(if matches!(rename, StdTitleRename::Index | StdTitleRename::CanonicalIndex) {
+            self.say(if matches!(rename, StdTitleRename::CanonicalIndex) {
                 "索引名不能为空"
             } else {
                 "名称不能为空"
@@ -1257,27 +1256,6 @@ impl App {
                     }
                 }
             }
-            StdTitleRename::Index => {
-                let mut body = json!({ "name": name });
-                if let Some(l) = &edit_lang {
-                    body["lang"] = json!(l);
-                }
-                match self.call_work(
-                "POST",
-                &format!("/v1/indexes/{item_id}/rename"),
-                Some(body),
-            ) {
-                Ok(_) => {
-                    self.msg = "已重命名".into();
-                    self.apply_index_title(&item_id, &name);
-                    Some((item_id, name))
-                }
-                Err(e) => {
-                    self.msg = format!("重命名失败：{e}");
-                    None
-                }
-            }
-            },
             StdTitleRename::CanonicalIndex => {
                 // The canonical index channel (line YQ): the
                 // rename lands on the canonical store through
@@ -1445,39 +1423,4 @@ impl App {
         }
     }
 
-    /// Write a renamed index's name into every in-memory
-    /// copy the walls and pages render from (apply_deck_title's
-    /// index sibling): the overview list the #7 wall and the
-    /// sidebar tree render, the open detail frame's payload
-    /// (identity-checked — the notes fold-back's discipline),
-    /// the normal slot's own clone when it holds this index
-    /// under another opening, and the notes slot's
-    /// index-hosted opening (its payload clone and its
-    /// header title). The surface being renamed on writes
-    /// its own item clone back through std_title itself.
-    /// The sequence thumbnails slot carries no index
-    /// identity (a read-only projection, rebuilt on open),
-    /// so it is not written here.
-    pub(super) fn apply_index_title(&mut self, index_id: &str, name: &str) {
-        for it in self.indexes.iter_mut() {
-            if it.get("id").and_then(|v| v.as_str()) == Some(index_id) {
-                it["name"] = json!(name);
-            }
-        }
-        // The overview's partition cache holds cloned records:
-        // an in-place write-back moves the indexes generation
-        // like any other landing, so the cache re-reads.
-        self.indexes_gen += 1;
-        if let Some(st) = &mut self.view_slots.normal {
-            if st.item.get("id").and_then(|v| v.as_str()) == Some(index_id) {
-                st.item["title"] = json!(name);
-            }
-        }
-        if let Some(st) = &mut self.view_slots.notes {
-            if st.host == NotesHost::Index && s(&st.item["index"], "id") == index_id {
-                st.item["index"]["name"] = json!(name);
-                st.title = name.to_string();
-            }
-        }
-    }
 }

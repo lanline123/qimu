@@ -264,11 +264,6 @@ impl LibCtx {
         &self.owner.display_name
     }
 
-    /// 组参数缺省时落默认组「本机」（客户端 App 恒传当前组，本地
-    /// 语境即此组）。
-    fn group_or_default<'a>(&'a self, group: &'a Option<String>) -> &'a str {
-        group.as_deref().unwrap_or(&self.default_group_id)
-    }
 }
 
 // ---------------- 命令面 ----------------

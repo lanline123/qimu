@@ -333,19 +333,6 @@ impl App {
         }
     }
 
-    /// Whether a write for this lane is in flight (or
-    /// queued on it) under the current identity: the org
-    /// face's Pending probe. An entry older than every
-    /// timeout the engine carries is stale — its event can
-    /// no longer arrive — and stops counting (the content
-    /// writes' overdue rule, same bound).
-    pub(super) fn org_write_in_flight(&self, lane: &str) -> bool {
-        self.org_write_ctx.values().any(|c| {
-            c.lane == lane
-                && c.started.elapsed() < std::time::Duration::from_secs(150)
-        })
-    }
-
     /// Fill-in for an org/showroom write (async P2-C): the
     /// synchronous landing, replayed against the landed
     /// outcome — same words, same clears, same refresh.

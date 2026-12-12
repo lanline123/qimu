@@ -47,50 +47,6 @@ impl App {
         None
     }
 
-    pub(crate) fn unit_latest_version_id(&self, uid: &str) -> Option<String> {
-        self.unit_latest_version(uid).map(|v| s(&v, "id"))
-    }
-
-    /// Page count of a block's lead rendition's latest version,
-    /// from the wall list payload (the same `latest.page_count`
-    /// the wall cards print). None when the block or its version
-    /// is unknown.
-    pub(crate) fn unit_latest_page_count(&self, uid: &str) -> Option<i64> {
-        for item in &self.units {
-            let Some(unit) = item.get("unit") else {
-                continue;
-            };
-            if s(unit, "id") != uid {
-                continue;
-            }
-            let rends = item.get("renditions")?.as_array()?;
-            let latest = rends.first()?.get("latest")?;
-            if !latest.is_object() {
-                return None;
-            }
-            return Some(i(latest, "page_count"));
-        }
-        None
-    }
-
-    pub(crate) fn unit_lead_rendition(&self, uid: &str) -> Option<String> {
-        for item in &self.units {
-            let Some(unit) = item.get("unit") else {
-                continue;
-            };
-            if s(unit, "id") != uid {
-                continue;
-            }
-            let rends = item.get("renditions")?.as_array()?;
-            let id = s(rends.first()?.get("rendition")?, "id");
-            if id.is_empty() {
-                return None;
-            }
-            return Some(id);
-        }
-        None
-    }
-
     pub(crate) fn version_fragment_bytes(&mut self, vid: &str) -> Result<Vec<u8>, String> {
         let resp = self
             .call_work("GET", &format!("/v1/versions/{vid}/fragment"), None)

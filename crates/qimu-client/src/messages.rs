@@ -216,55 +216,6 @@ impl App {
         self.refresh_messages();
     }
 
-    /// Record one duplicate-page notice in the local
-    /// mirror: kind `duplicate`, ref pointing at the page
-    /// entity — the jumpable companion of the paste guard's
-    /// spoken summary (DESIGN §3's two-record rule: say()
-    /// keeps the immediate feedback and persists its own
-    /// system row; this row is the one #93 will jump from).
-    /// The kind/ref fields ride the local-messages route's
-    /// optional fields (DESIGN §3 step 2 — the line-1
-    /// contract).
-    ///
-    /// Anti-flood aggregation (DESIGN §6): one page keeps
-    /// ONE live record — a live row for the same page is
-    /// deleted first and the fresh insert replaces it,
-    /// which refreshes the record's timestamp and returns
-    /// it to unread, however many times the page is
-    /// re-pasted.
-    pub(super) fn persist_duplicate_message(
-        &mut self,
-        page_id: &str,
-        title: &str,
-        body: &str,
-    ) {
-        if self.local.is_none() || page_id.is_empty() {
-            return;
-        }
-        let stale = self
-            .messages
-            .iter()
-            .find(|m| s(m, "kind") == "duplicate" && s(m, "ref_id") == page_id)
-            .map(|m| s(m, "id"))
-            .filter(|id| !id.is_empty());
-        if let Some(old_id) = stale {
-            self.msg_delete(&old_id);
-        }
-        let _ = self.call_work(
-            "POST",
-            "/v1/local-messages/system",
-            Some(json!({
-                "title": title,
-                "body": body,
-                "user_id": self.user_id(),
-                "kind": "duplicate",
-                "ref_kind": "page",
-                "ref_id": page_id,
-            })),
-        );
-        self.refresh_messages();
-    }
-
     /// Per-card click: mark read in the mirror and drop the
     /// kind frame at once (the in-memory row flips with the
     /// stored one; the badge re-derives from the list).

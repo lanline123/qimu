@@ -1124,39 +1124,6 @@ impl App {
         )
     }
 
-    /// thumb_response_art without the flush-top frame fit: the
-    /// slide-art placeholder and the rendered texture paint the
-    /// FULL allocation with square corners — no 1.5 inset, no
-    /// top radius. Sole caller: the #101 version cards'
-    /// thumbnail strips (user rulings 2026-11-30, both rounds:
-    /// version-card thumbnails wear no rounded top corners and
-    /// no border of their own in ANY state — the strip paints
-    /// no frame around them, and the impl's current / hover
-    /// outlines are suppressed for this caller).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn thumb_response_art_flat(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-        eyebrow: &str,
-        title: &str,
-    ) -> egui::Response {
-        self.thumb_response_impl(
-            ui,
-            version_id,
-            page,
-            width,
-            current,
-            false,
-            Some((eyebrow, title)),
-            false,
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn thumb_response_impl(
         &mut self,

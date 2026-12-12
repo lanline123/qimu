@@ -84,10 +84,6 @@ impl Store {
                 .map_err(db_err)?;
             versions.extend(rows);
         }
-        let mut version_tags: Vec<VerTagRec> = Vec::new();
-        for ver in &versions {
-            version_tags.extend(self.list_version_tags(&ver.id)?);
-        }
         let bindings = self.list_page_bindings(unit_id)?;
         let attachments = self
             .list_attachments(unit_id)?
@@ -119,7 +115,6 @@ impl Store {
             unit,
             renditions,
             versions,
-            version_tags,
             bindings,
             attachments,
             trash_rows,

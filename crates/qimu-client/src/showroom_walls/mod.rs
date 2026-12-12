@@ -1183,14 +1183,6 @@ impl App {
         }
     }
 
-    pub(super) fn index_folder_of(&self, index_id: &str) -> String {
-        self.indexes
-            .iter()
-            .find(|x| s(x, "id") == index_id)
-            .map(|x| s(x, "folder_id"))
-            .unwrap_or_default()
-    }
-
     /// A showroom item's plaza folder home. The item's own server-side
     /// folder wins — that is the folder chosen in the publish dialog,
     /// and it is the same answer on every client; the local

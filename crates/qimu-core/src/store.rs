@@ -432,19 +432,6 @@ pub struct PageMergeSide {
     pub unit_name: String,
 }
 
-/// The merge confirmation's data (design §5.5): both sides,
-/// the recommended winner (more references wins; ties go to
-/// the earlier-registered page), and the live-showroom pin
-/// guard's verdict — the title of a live showroom whose
-/// pinned version references either page, when blocked.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PageMergePreview {
-    pub a: PageMergeSide,
-    pub b: PageMergeSide,
-    pub default_winner: String,
-    pub pinned_by: Option<String>,
-}
-
 /// One page of a suspected near-duplicate pair (phase 3,
 /// design §6), shaped for the pair list: identity, label and
 /// thumbnail source, plus its single-page wrapper unit when
@@ -526,19 +513,6 @@ pub struct PageContainer {
     /// draft — a jump to it activates the #31 working card.
     pub is_working: bool,
     pub class: PageDupClass,
-}
-
-/// A suspected same-page-different-version pair (phase 3):
-/// different content fingerprints, the same slide aspect
-/// ratio, and at least one shared loose signal — the same
-/// normalized text fingerprint, the same loose (canonical
-/// content) fingerprint, or thumbnail perceptual hashes
-/// within a few bits. A hint only — the pair becomes one
-/// page only through the manual merge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SuspectedPair {
-    pub a: PageBrief,
-    pub b: PageBrief,
 }
 
 /// The standing home of a page the library already held
@@ -761,22 +735,6 @@ pub struct EditLockRec {
     pub beat_ms: i64,
 }
 
-/// One entry of the renumber ledger (`version_renumbers`):
-/// every governance renumber — a super admin's manual renumber,
-/// a 定号插入 and each cascade shift it causes — leaves one of
-/// these, so a version's number history is auditable even
-/// though its identity (the row id) never changes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RenumberRec {
-    pub id: String,
-    pub version_id: String,
-    pub from_semver: String,
-    pub to_semver: String,
-    pub reason: String,
-    pub by: String,
-    pub at_ms: i64,
-}
-
 /// One explicit history language mount (`version_lang_mounts`):
 /// the state a user cycled a history card's language chip to.
 /// Absence of a row means the state is derived at render time.
@@ -922,18 +880,6 @@ pub fn excerpt_positions(version: &VersionRec, tokens: &[String]) -> Vec<usize> 
 }
 
 
-fn split_entry_key(key: &str) -> (String, String) {
-    key.split_once(':')
-        .map(|(u, rest)| {
-            (
-                u.to_string(),
-                rest.split('#').next().unwrap_or("").to_string(),
-            )
-        })
-        .unwrap_or_default()
-}
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitRec {
     pub id: String,
@@ -1040,16 +986,6 @@ pub struct AttachmentRec {
     pub size: i64,
     pub uploader: String,
     pub created_ms: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VerTagRec {
-    pub id: String,
-    pub version_id: String,
-    pub dim: String, // customer | scenario | free
-    pub value: String,
-    pub strength: String, // fits | exclusive (customer dim)
-    pub author: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1201,7 +1137,6 @@ pub struct UnitSnapshot {
     pub unit: UnitRec,
     pub renditions: Vec<RenditionRec>,
     pub versions: Vec<VersionRowSnap>,
-    pub version_tags: Vec<VerTagRec>,
     pub bindings: Vec<PageBindingRec>,
     pub attachments: Vec<AttachmentRec>,
     pub trash_rows: Vec<TrashRec>,
@@ -2113,7 +2048,6 @@ CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT N
 CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', description TEXT NOT NULL DEFAULT '', current_revision INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS renditions(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, form TEXT NOT NULL, lang TEXT NOT NULL, UNIQUE(unit_id, form, lang));
 CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT NULL, semver TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL, basis_revision INTEGER NOT NULL, author TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, published_ms INTEGER NOT NULL DEFAULT 0, fragment_hash TEXT NOT NULL, page_count INTEGER NOT NULL, pages_json TEXT NOT NULL, text_all TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'normal', scripts_json TEXT NOT NULL DEFAULT '[]', line_pos INTEGER, pub_reason TEXT NOT NULL DEFAULT '', pub_by TEXT NOT NULL DEFAULT '', pub_at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
 CREATE TABLE IF NOT EXISTS version_review_marks(version_id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0);
@@ -2124,7 +2058,6 @@ CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT 
 CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL, seq_fp TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT);
 CREATE TABLE IF NOT EXISTS unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '', page_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, owner_id TEXT NOT NULL, decided_by TEXT NOT NULL, decided_ms INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'live');
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
@@ -2147,7 +2080,6 @@ CREATE TABLE IF NOT EXISTS edit_locks(lock_key TEXT PRIMARY KEY, version_id TEXT
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'on');
-CREATE TABLE IF NOT EXISTS product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS product_materials(id TEXT PRIMARY KEY, product_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS fragment_media(fragment_hash TEXT NOT NULL, media_hash TEXT NOT NULL, part_name TEXT NOT NULL, format TEXT NOT NULL, bytes INTEGER NOT NULL, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, max_disp_w_emu INTEGER NOT NULL DEFAULT 0, max_disp_h_emu INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(fragment_hash, media_hash, part_name));
 CREATE TABLE IF NOT EXISTS media_derivatives(orig_hash TEXT NOT NULL, tier TEXT NOT NULL, derived_hash TEXT NOT NULL, format TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, derived_bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY(orig_hash, tier));
@@ -2247,7 +2179,9 @@ impl Store {
         .map_err(db_err)?;
 
         // Retired old-model tables, one-time DROP (batch 7,
-        // user ruling D10, 2026-12-06): assemblies (the R11
+        // user ruling D10, 2026-12-06; version_tags and
+        // version_renumbers joined in retire batch 1,
+        // 2026-12-12 — both write sides dead): assemblies (the R11
         // retirement left only its DDL), showroom_pins (the
         // legacy pin rows of the old showroom anchor — the
         // canonical publish path writes module-index pins,
@@ -2265,7 +2199,10 @@ impl Store {
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS assemblies;
              DROP TABLE IF EXISTS showroom_pins;
-             DROP TABLE IF EXISTS pending_imports;",
+             DROP TABLE IF EXISTS pending_imports;
+             DROP TABLE IF EXISTS version_tags;
+             DROP TABLE IF EXISTS version_renumbers;
+             DROP TABLE IF EXISTS product_folders;",
         );
         // Version-number uniqueness (audit L1), relaxed by
         // the binding same-number ruling (user, 2026-12-03):
@@ -2476,19 +2413,6 @@ impl Store {
             ))),
         };
         store.backfill_folder_scopes()?;
-        // Product folders move into the shared folders table
-        // (left-sidebar convergence, user ruling 2026-12-05):
-        // idempotent — the legacy table is drained by the move,
-        // so later opens find nothing to carry over.
-        store.migrate_product_folders()?;
-        // The page-entity migration is best-effort by design
-        // (audit N6): a content-layer failure in one version, or
-        // a transient DB error inside the migration, must never
-        // make the whole library unopenable — un-migrated
-        // versions keep reading through the fragment fallback.
-        if let Err(e) = store.migrate_page_entities() {
-            eprintln!("page entity migration skipped: {e}");
-        }
         // Index sequence fingerprints (fingerprint dedup phase
         // 1): the same best-effort posture — a library whose old
         // indexes cannot be resolved yet must still open; an
@@ -2503,22 +2427,6 @@ impl Store {
         // empty signals and simply stay out of pairing.
         if let Err(e) = store.backfill_page_loose_signals() {
             eprintln!("page loose-signal backfill skipped: {e}");
-        }
-        // Legacy provisional-mark migration (merge model
-        // rework, user ruling 2026-12-05 01:32): entries a
-        // pre-rework draft-route merge left FOLLOWING a
-        // survivor under a ProvisionalWait mark are
-        // converted to identity following — each now pins
-        // the very draft it waited for (or, when that draft
-        // is gone, simply loses the mark) — because the
-        // provisional mechanism itself is retired and
-        // nothing else will ever settle a mark again. The
-        // same best-effort posture as the passes around it:
-        // a library whose migration cannot run must still
-        // open; the migration is idempotent, so a later
-        // open finishes it.
-        if let Err(e) = store.migrate_legacy_provisional_marks("系统") {
-            eprintln!("legacy provisional migration skipped: {e}");
         }
         // Base-language table baseline (user ruling
         // 2026-12-05 01:37): a library with no stored table
@@ -3876,8 +3784,6 @@ mod version_management_tests {
         assert_eq!(published.id, "draft");
         assert_eq!(published.semver, "2.3.5");
         assert_eq!(published.status, "normal");
-        let ledger = store.list_renumbers("draft").unwrap();
-        assert_eq!(ledger.len(), 0);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4094,7 +4000,13 @@ mod version_management_tests {
                  CREATE TABLE showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
                  INSERT INTO showroom_pins VALUES('s1', 0, 'v1', 'c1');
                  CREATE TABLE pending_imports(id TEXT PRIMARY KEY, payload TEXT NOT NULL DEFAULT '');
-                 INSERT INTO pending_imports VALUES('p1', '{}');",
+                 INSERT INTO pending_imports VALUES('p1', '{}');
+                 CREATE TABLE version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
+                 INSERT INTO version_tags VALUES('t1', 'v1', 'free', 'x', 'fits', 'u1');
+                 CREATE TABLE version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO version_renumbers VALUES('r1', 'v1', '1.0.0', '2.0.0', '', '', 1);
+                 CREATE TABLE product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO product_folders VALUES('prf_a', 'x', 'u1', 'personal', 1, 10);",
             )
             .unwrap();
         }
@@ -4102,7 +4014,7 @@ mod version_management_tests {
             store
                 .conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assemblies', 'showroom_pins', 'pending_imports')",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assemblies', 'showroom_pins', 'pending_imports', 'version_tags', 'version_renumbers', 'product_folders')",
                     [],
                     |row| row.get(0),
                 )
@@ -4119,34 +4031,6 @@ mod version_management_tests {
         // on nothing.
         let store = Store::open(&root).unwrap();
         assert_eq!(table_count(&store), 0);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn drag_reassigns_numbers_without_changing_version_identity() {
-        let (store, root) = store();
-        insert_version(&store, "a", "r1", "3.0.0", "normal");
-        insert_version(&store, "b", "r1", "2.0.0", "normal");
-        insert_version(&store, "c", "r1", "1.0.0", "normal");
-        let order = vec!["b".to_string(), "c".to_string(), "a".to_string()];
-        let shifts = store
-            .reorder_versions_recorded("r1", &order, "tester")
-            .unwrap();
-        assert_eq!(shifts.len(), 3);
-        let line = store.version_line_order("r1").unwrap();
-        assert_eq!(
-            line.iter()
-                .map(|version| (version.id.as_str(), version.semver.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("b", "3.0.0"), ("c", "2.0.0"), ("a", "1.0.0")]
-        );
-        assert_eq!(store.get_version("a").unwrap().note, "original");
-        assert_eq!(store.list_renumbers("a").unwrap().len(), 1);
-        assert!(store
-            .reorder_versions_recorded("r1", &["a".to_string()], "tester")
-            .is_err());
-        assert_eq!(store.version_line_order("r1").unwrap().len(), 3);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4661,77 +4545,6 @@ mod product_tests {
         let on = store.set_product_status(&p.id, "on").unwrap();
         assert_eq!(on.status, "on");
 
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod product_folder_migration_tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_root(tag: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "qimu-product-folders-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    /// The 2026-12-05 convergence: legacy product_folders
-    /// rows land in the shared folders table with ids,
-    /// owners and origins intact, product references
-    /// unremapped, and the product faces' visibility rule
-    /// (own + admin catalog) reads the same set as before.
-    #[test]
-    fn product_folders_migrate_into_the_shared_table() {
-        let root = temp_root("mig");
-        let store = Store::open(&root).unwrap();
-        store
-            .conn
-            .execute_batch(
-                "INSERT INTO product_folders(id, name, owner_id, origin, sort, created_ms) VALUES('prf_a','甲','u1','personal',1,10),('prf_b','乙','','admin',2,20);
-                 INSERT INTO products(id, name, folder_id, created_ms) VALUES('prd_1','品','prf_a',1);",
-            )
-            .unwrap();
-        store.migrate_product_folders().unwrap();
-        let mine = store.list_product_folder_recs("u1").unwrap();
-        assert_eq!(mine.len(), 2);
-        let other = store.list_product_folder_recs("u2").unwrap();
-        assert_eq!(other.len(), 1);
-        assert_eq!(other[0].id, "prf_b");
-        assert_eq!(other[0].scope, "products");
-        let p = store.get_product("prd_1").unwrap();
-        assert_eq!(p.folder_id.as_deref(), Some("prf_a"));
-        let left: i64 = store
-            .conn
-            .query_row("SELECT COUNT(*) FROM product_folders", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(left, 0);
-        // Idempotent: a second run changes nothing.
-        store.migrate_product_folders().unwrap();
-        assert_eq!(store.list_product_folder_recs("u1").unwrap().len(), 2);
-        // The rerouted CRUD round-trips through the shared
-        // table, and the Lift delete unfiles the member
-        // product instead of deleting it.
-        let f = store.create_product_folder("丙", "u1", "personal").unwrap();
-        assert_eq!(store.get_product_folder(&f.id).unwrap().name, "丙");
-        store
-            .conn
-            .execute(
-                "UPDATE products SET folder_id=?1 WHERE id='prd_1'",
-                params![f.id],
-            )
-            .unwrap();
-        store.delete_product_folder(&f.id).unwrap();
-        assert!(store.get_product_folder(&f.id).is_err());
-        assert!(store.get_product("prd_1").unwrap().folder_id.is_none());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

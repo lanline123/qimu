@@ -8,12 +8,6 @@ impl App {
         self.open_unit_detail_with_stack(unit_id, false);
     }
 
-    /// Drill into an embedded child unit without clearing the parent
-    /// #101 frame so the bottom bar back button / Esc returns step by step.
-    pub(crate) fn push_unit_detail(&mut self, unit_id: &str) {
-        self.open_unit_detail_with_stack(unit_id, true);
-    }
-
     pub(crate) fn open_unit_detail_with_stack(&mut self, unit_id: &str, push: bool) {
         // A staged import's one-page wrappers are about to be
         // absorbed by grouping (audit N1): opening one now would
@@ -90,28 +84,6 @@ impl App {
         // else reopens. (The old-model TM reload leg retired
         // with the #31 old body, line R3.)
         self.open_unit_detail(unit_id);
-    }
-
-    /// reload_unit_detail for callers whose unit frame may not
-    /// be open at all — writes exercised from a #105 light
-    /// floating over another page (language module phase 1):
-    /// when the block's own detail frame is not the stack
-    /// top, a plain reload would NAVIGATE the content stack
-    /// to that block (open_unit_detail), resetting the user's
-    /// drill path behind the light. Those callers refresh
-    /// their own surface instead, so this variant simply
-    /// stands down. Frame-open callers see reload_unit_detail
-    /// verbatim.
-    pub(crate) fn reload_unit_detail_if_open(&mut self, unit_id: &str) {
-        if self.rendering_unit.as_deref() == Some(unit_id) {
-            self.pending_unit_reload = Some(unit_id.to_string());
-            return;
-        }
-        let same_unit =
-            matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id);
-        if same_unit {
-            self.reload_unit_detail(unit_id);
-        }
     }
 
     /// Close the block drill-down (the former detail = None):

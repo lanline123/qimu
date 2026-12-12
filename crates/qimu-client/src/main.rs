@@ -9,7 +9,6 @@ mod account_menu;
 mod assemblies;
 mod cards;
 mod cache_crypto;
-#[allow(dead_code)] // Line VP: object + channel laid; faces migrate onto it next wave
 mod canon_present;
 mod chrome_icons;
 mod community;
@@ -91,7 +90,6 @@ use messages::*;
 use migration::*;
 use remote::*;
 use full_editor::*;
-#[allow(dead_code)] // T2 spike: hosted-show shell, no call sites yet
 mod hosted_show;
 mod hosted_audio;
 mod local_render;
@@ -150,7 +148,7 @@ use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
     FolderDeleteSnapshot, FolderPosition, IndexPosition, MergeRebinds, PageBindingRec,
-    TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
+    TrashRec, UnitPosition, UnitSnapshot,
     VersionLineSnap, VersionRowSnap,
 };
 use refresh::*;
@@ -205,26 +203,6 @@ fn semver_key(v: &str) -> (u64, u64, u64) {
         it.next().unwrap_or(0),
         it.next().unwrap_or(0),
     )
-}
-
-fn entry_label(e: &Value) -> String {
-    if e.is_null() {
-        return "（无此条目）".into();
-    }
-    let pol = e.get("policy").cloned().unwrap_or(Value::Null);
-    let base = if pol.get("locked").is_some() {
-        format!(
-            "锁定 v{}",
-            e.get("locked_semver")
-                .and_then(|x| x.as_str())
-                .unwrap_or("?")
-        )
-    } else {
-        "跟随最新".to_string()
-    };
-    // 用户裁定 2026-12-01：不再拼「 · 摘录 N 页」后缀
-    // （excerpt_slots 仍决定条目实际播放的页，只是不打标签）。
-    base
 }
 
 /// Visible-scope label for a showroom item's scope value
