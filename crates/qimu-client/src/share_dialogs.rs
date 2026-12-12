@@ -617,6 +617,19 @@ impl App {
                 want_link_gen = state.mode == ShareMode::Link
                     && state.link.is_empty()
                     && state.link_error.is_empty();
+                // Fixed body height (user ruling 2026-12-12):
+                // the dialog height never changes across tabs;
+                // it is set by the tallest tab （群组： 220 list
+                // + 有效期 block + 附言）, shorter tabs leave
+                // blank space below their content instead of
+                // shrinking the dialog. The unsupported-subject
+                // note rides inside the fixed region too, so
+                // its appearing/disappearing cannot jump the
+                // height either.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 500.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
                 if state.subject.server_share_kind().is_none()
                     && state.mode != ShareMode::Link
                     && state.mode != ShareMode::Lan
@@ -992,6 +1005,8 @@ impl App {
                             .margin(egui::vec2(10.0, 8.0)),
                     );
                 }
+                    },
+                );
                 let can_send = if state.mode == ShareMode::Link {
                     !state.link.is_empty()
                 } else if state.mode == ShareMode::Lan {
