@@ -54,6 +54,23 @@ impl Store {
         Ok(rows)
     }
 
+    /// A cheap change stamp for read caches (perf batch
+    /// 2026-12-12): (rows changed by THIS connection since
+    /// open, SQLite data_version). The first moves on every
+    /// INSERT/UPDATE/DELETE this process commits — through
+    /// any seat, dispatch or direct store call alike — so a
+    /// cache keyed on it cannot miss a local write the way
+    /// hand-placed dirty marks can. The second moves when
+    /// ANOTHER connection (a second client, the CLI) commits
+    /// to the same database file. Reads move neither.
+    pub fn change_stamp(&self) -> (u64, i64) {
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        (self.conn.total_changes(), data_version)
+    }
+
     pub fn get_setting(&self, key: &str) -> SResult<Option<String>> {
         let v: Option<String> = self
             .conn

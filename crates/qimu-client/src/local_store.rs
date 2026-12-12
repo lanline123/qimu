@@ -82,6 +82,21 @@ pub struct LocalStore {
     /// library open" listing, removed on Drop. It gates nothing —
     /// any number of clients may register and open the library.
     registry_path: PathBuf,
+    /// Review-mark read cache (perf batch 2026-12-12):
+    /// (change stamp, version marks, container marks) as
+    /// last read by the card faces. Every wall card paints
+    /// its 人工复核 chip from a mark lookup, so the
+    /// uncached form paid a store lock + primary-key query
+    /// per card per frame. Keyed on the change stamp, the
+    /// cache cannot outlive a mark write (the toggle is a
+    /// committed write like any other and moves the
+    /// stamp), so a flip still shows the same frame the
+    /// wall next paints.
+    mark_cache: Mutex<Option<(
+        (u64, i64),
+        std::collections::HashMap<String, Option<String>>,
+        std::collections::HashMap<(String, String), Option<String>>,
+    )>>,
 }
 
 /// The pid-file reader and liveness probe live in
@@ -148,6 +163,17 @@ const THUMB_DISK_CAP_BYTES: u64 = 512 << 20;
 const THUMB_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl LocalStore {
+    /// The store's change stamp for wall read caches (perf
+    /// batch 2026-12-12), or None while another thread holds
+    /// the store lock (a background import mid-write): the
+    /// frame thread never queues behind that lock for a
+    /// cache check — a contended stamp reads as "unknown",
+    /// and the caller serves its standing cache (or the
+    /// uncached read, when it holds none) for that frame.
+    pub fn change_stamp(&self) -> Option<(u64, i64)> {
+        self.store.try_lock().ok().map(|store| store.change_stamp())
+    }
+
     /// Open the local library (P4: unconditional — the local face
     /// is the client's own capability, not a gray rollout). The
     /// failure reason rides along so the settings page can show
@@ -206,6 +232,7 @@ impl LocalStore {
                 default_group_id: default_group.id,
                 root: root.to_path_buf(),
                 registry_path: registry_path.clone(),
+                mark_cache: Mutex::new(None),
             })
         })();
         if opened.is_err() {
@@ -1019,12 +1046,43 @@ impl LocalStore {
     /// read the card faces paint the 人工复核 chip from.
     /// One primary-key lookup.
     pub fn review_mark_source(&self, version_id: &str) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        store
-            .get_review_mark(version_id)
-            .ok()
-            .flatten()
-            .map(|mark| mark.source)
+        // A contended stamp (background writer) falls back
+        // to the direct read below, never to a missing chip.
+        let stamp = self.change_stamp();
+        if let Some(stamp) = stamp {
+            if let Ok(cache) = self.mark_cache.lock() {
+                if let Some((cached_stamp, versions, _)) = &*cache {
+                    if *cached_stamp == stamp {
+                        if let Some(hit) = versions.get(version_id) {
+                            return hit.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let source = {
+            let store = self.store.lock().unwrap();
+            store
+                .get_review_mark(version_id)
+                .ok()
+                .flatten()
+                .map(|mark| mark.source)
+        };
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = self.mark_cache.lock() {
+                match &mut *cache {
+                    Some((cached_stamp, versions, _)) if *cached_stamp == stamp => {
+                        versions.insert(version_id.to_string(), source.clone());
+                    }
+                    _ => {
+                        let mut versions = std::collections::HashMap::new();
+                        versions.insert(version_id.to_string(), source.clone());
+                        *cache = Some((stamp, versions, std::collections::HashMap::new()));
+                    }
+                }
+            }
+        }
+        source
     }
 
     /// One container's own review mark source (index /
@@ -1035,12 +1093,42 @@ impl LocalStore {
         if object_id.is_empty() {
             return None;
         }
-        let store = self.store.lock().unwrap();
-        store
-            .get_object_review_mark(kind, object_id)
-            .ok()
-            .flatten()
-            .map(|mark| mark.source)
+        let stamp = self.change_stamp();
+        let key = (kind.to_string(), object_id.to_string());
+        if let Some(stamp) = stamp {
+            if let Ok(cache) = self.mark_cache.lock() {
+                if let Some((cached_stamp, _, objects)) = &*cache {
+                    if *cached_stamp == stamp {
+                        if let Some(hit) = objects.get(&key) {
+                            return hit.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let source = {
+            let store = self.store.lock().unwrap();
+            store
+                .get_object_review_mark(kind, object_id)
+                .ok()
+                .flatten()
+                .map(|mark| mark.source)
+        };
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = self.mark_cache.lock() {
+                match &mut *cache {
+                    Some((cached_stamp, _, objects)) if *cached_stamp == stamp => {
+                        objects.insert(key, source.clone());
+                    }
+                    _ => {
+                        let mut objects = std::collections::HashMap::new();
+                        objects.insert(key, source.clone());
+                        *cache = Some((stamp, std::collections::HashMap::new(), objects));
+                    }
+                }
+            }
+        }
+        source
     }
 
     /// An attachment's bytes from the local CAS (the read the

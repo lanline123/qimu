@@ -470,12 +470,46 @@ pub(super) fn exe_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+/// The parsed client-settings.json, cached behind the
+/// file's (mtime, len) stamp (perf batch 2026-12-12):
+/// `client_settings` is read on the frame path (sidebar
+/// width, dialog title size, wall seats, …), and the
+/// uncached form paid a file read plus a full JSON parse
+/// on every call. The stamp is one stat; the file is
+/// re-read and re-parsed only when it actually moved —
+/// our own saves (save_client_settings refreshes the
+/// cache in place) and an external edit alike. A missing
+/// file stamps as (None, 0) and reads as {} exactly as
+/// before; its later appearance moves the stamp.
+fn client_settings_cache(
+) -> &'static std::sync::RwLock<Option<((Option<std::time::SystemTime>, u64), Value)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<Option<((Option<std::time::SystemTime>, u64), Value)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+fn client_settings_stamp(path: &std::path::Path) -> (Option<std::time::SystemTime>, u64) {
+    match std::fs::metadata(path) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    }
+}
+
 pub(super) fn client_settings() -> Value {
     // Audit2 X10 (light): a corrupt settings file used to degrade
     // to {} silently — every preference "forgotten" with no trace.
     // Behavior is unchanged ({} fallback), but the loss is logged.
     let path = qimu_home().join("client-settings.json");
-    match std::fs::read_to_string(&path) {
+    let stamp = client_settings_stamp(&path);
+    if let Ok(cache) = client_settings_cache().read() {
+        if let Some((cached_stamp, value)) = &*cache {
+            if *cached_stamp == stamp {
+                return value.clone();
+            }
+        }
+    }
+    let value = match std::fs::read_to_string(&path) {
         Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
             startup_log(&format!(
                 "client-settings.json unreadable ({e}); defaults in use"
@@ -483,7 +517,11 @@ pub(super) fn client_settings() -> Value {
             json!({})
         }),
         Err(_) => json!({}),
+    };
+    if let Ok(mut cache) = client_settings_cache().write() {
+        *cache = Some((stamp, value.clone()));
     }
+    value
 }
 
 /// Merge `patch` keys into client-settings.json and write it back.
@@ -500,12 +538,20 @@ pub(super) fn save_client_settings(patch: Value) {
     }
     let dir = qimu_home();
     let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("client-settings.json");
     let _ = craft_atomic::atomic_write(
-        &dir.join("client-settings.json"),
+        &path,
         serde_json::to_string_pretty(&cur)
             .unwrap_or_default()
             .as_bytes(),
     );
+    // Keep the read cache on the value just written (perf
+    // batch 2026-12-12), stamped by the file as it now
+    // stands, so the next frame's reads hit the cache
+    // instead of re-parsing our own save.
+    if let Ok(mut cache) = client_settings_cache().write() {
+        *cache = Some((client_settings_stamp(&path), cur));
+    }
 }
 
 /// Probe that `dir` can serve as a cache root: create it, then write

@@ -252,6 +252,15 @@ impl App {
     /// canonical faces read it too). Empty when nothing is
     /// known (covers then resolve on their own line and
     /// never carry a fallback mark).
+    /// The local library's change stamp (perf batch
+    /// 2026-12-12): the invalidation key the #20/#30 wall
+    /// list caches stand on. None with no library open or
+    /// while the store lock is contended — both read as
+    /// "cannot prove unchanged", never as "unchanged".
+    pub(super) fn local_change_stamp(&self) -> Option<(u64, i64)> {
+        self.local.as_ref().and_then(|local| local.change_stamp())
+    }
+
     pub(super) fn pref_lang(&self) -> String {
         if let Some(code) = &self.content_lang_pref {
             return code.clone();

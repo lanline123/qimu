@@ -91,6 +91,24 @@ pub(crate) struct ContentState {
     /// start, spent by the drop resolve in the same render,
     /// cleared on release.
     pub(crate) module_card_drag: Option<ModuleCardDrag>,
+    /// The #30 wall's module list cache (perf batch
+    /// 2026-12-12): (change stamp, requested language,
+    /// modules) as last read by the wall render. The
+    /// language-enriched list dispatch is an N+1 query
+    /// fan-out in core; while the library's change stamp
+    /// and the presentation language stand, the wall
+    /// borrows this instead of re-running it every frame.
+    /// See `Store::change_stamp`.
+    pub(crate) module_wall_cache:
+        Option<((u64, i64), String, std::rc::Rc<Vec<Value>>)>,
+    /// The #30 sections partition cache (perf batch
+    /// 2026-12-12), memoized on its full input key:
+    /// (change stamp, language, folders generation,
+    /// filter anchor, search term, language priority).
+    pub(crate) module_sections_cache: Option<(
+        ((u64, i64), String, u64, Option<String>, String, Vec<String>),
+        std::rc::Rc<Vec<super::wall::ModuleSection>>,
+    )>,
     pub(crate) stack: NavStack<ContentFrame>,
 }
 
@@ -112,6 +130,8 @@ impl Default for ContentState {
             module_name_focus: false,
             module_delete_confirm: None,
             module_card_drag: None,
+            module_wall_cache: None,
+            module_sections_cache: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }

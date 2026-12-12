@@ -641,9 +641,51 @@ impl App {
         } else {
             pref
         };
-        let modules = self.call_work("GET", &format!("/v1/modules?language={requested_language}"), None)
-            .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        // The list read, cached on the library's change
+        // stamp + requested language (perf batch
+        // 2026-12-12): the enriched dispatch behind this
+        // GET fans out to per-module queries in core, and
+        // the wall paid it — plus the Value serialization
+        // and deep clones — every frame. While stamp and
+        // language stand, the cached list is the list; a
+        // committed write anywhere moves the stamp and the
+        // next frame re-reads once. A contended stamp
+        // (background writer) serves the standing cache
+        // for that frame; with no library open the read
+        // answers empty exactly as before.
+        let stamp = self.local_change_stamp();
+        let modules = match (&self.content.module_wall_cache, stamp) {
+            (Some((cached_stamp, cached_lang, modules)), Some(now))
+                if *cached_stamp == now && *cached_lang == requested_language =>
+            {
+                modules.clone()
+            }
+            (Some((_, cached_lang, modules)), None)
+                if self.local.is_some() && *cached_lang == requested_language =>
+            {
+                modules.clone()
+            }
+            _ => {
+                let modules = std::rc::Rc::new(
+                    self.call_work(
+                        "GET",
+                        &format!("/v1/modules?language={requested_language}"),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+                    .unwrap_or_default(),
+                );
+                if let Some(stamp) = stamp {
+                    self.content.module_wall_cache = Some((
+                        stamp,
+                        requested_language.clone(),
+                        modules.clone(),
+                    ));
+                }
+                modules
+            }
+        };
 
         // The 页面排序 sort face (user ruling 2026-12-11):
         // while a session's draft order stands — build,
@@ -750,27 +792,56 @@ impl App {
         // folders' placeholder sections do not render:
         // they are create/import entries, not matches.
         let searching = !self.content.module_search.trim().is_empty();
-        let shown_modules: Vec<Value> = if searching {
-            modules
-                .iter()
-                .filter(|m| {
-                    crate::workspace_controls::wall_search_hit(
-                        &self.content.module_search,
-                        &[&s(m, "name"), &s(m, "description")],
-                    )
-                })
-                .cloned()
-                .collect()
-        } else {
-            modules.clone()
+        // The sections partition, memoized on its full
+        // input key (perf batch 2026-12-12) — the #20
+        // wall's discipline carried to this wall. Without
+        // a stamp the partition computes directly.
+        let priority = self.lang_priority_codes();
+        let sections_key = stamp.map(|stamp| {
+            (
+                stamp,
+                requested_language.clone(),
+                self.folders_gen,
+                wall_anchor.clone(),
+                self.content.module_search.clone(),
+                priority.clone(),
+            )
+        });
+        let sections = match (&self.content.module_sections_cache, &sections_key) {
+            (Some((cached_key, sections)), Some(key)) if cached_key == key => {
+                sections.clone()
+            }
+            _ => {
+                let shown_owned: Vec<Value>;
+                let shown_modules: &[Value] = if searching {
+                    shown_owned = modules
+                        .iter()
+                        .filter(|m| {
+                            crate::workspace_controls::wall_search_hit(
+                                &self.content.module_search,
+                                &[&s(m, "name"), &s(m, "description")],
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    &shown_owned
+                } else {
+                    &modules
+                };
+                let sections = std::rc::Rc::new(module_wall_sections(
+                    shown_modules,
+                    &self.folders,
+                    &priority,
+                    folder_set.as_ref(),
+                    !searching,
+                ));
+                if let Some(key) = sections_key {
+                    self.content.module_sections_cache =
+                        Some((key, sections.clone()));
+                }
+                sections
+            }
         };
-        let sections = module_wall_sections(
-            &shown_modules,
-            &self.folders,
-            &self.lang_priority_codes(),
-            folder_set.as_ref(),
-            !searching,
-        );
         let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
 
         // Card intents, collected during the grid render and
@@ -2943,12 +3014,12 @@ struct ModuleWallRenderCtx<'a> {
 
 /// One folder section of the module wall: the modules filed
 /// under one content folder (or the folder-less bucket).
-struct ModuleSection {
-    key: String,
-    label: String,
-    note: Option<String>,
-    depth: usize,
-    rows: Vec<Value>,
+pub(crate) struct ModuleSection {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) note: Option<String>,
+    pub(crate) depth: usize,
+    pub(crate) rows: Vec<Value>,
 }
 
 /// Card intents collected during the wall's grid render and

@@ -920,6 +920,39 @@ pub(super) struct IndexState {
     /// context it was resolved in.
     pub(super) canonical_wall_facts: std::collections::HashMap<String, CanonicalWallFact>,
     pub(super) canonical_wall_facts_key: (String, String),
+    /// The #20 wall's list read cache (perf batch
+    /// 2026-12-12): (change stamp, indexes, modules,
+    /// module names) as last read by the workspace render.
+    /// While the local library's change stamp stands, the
+    /// render borrows these instead of re-running the two
+    /// full-list dispatches (and their SQL + Value
+    /// serialization) every frame; any committed write —
+    /// this process's or another's — moves the stamp and
+    /// the next frame re-reads. See
+    /// `Store::change_stamp` for why the stamp cannot miss
+    /// a write the way hand-placed dirty marks could.
+    pub(super) canonical_wall_cache: Option<(
+        (u64, i64),
+        std::rc::Rc<Vec<Value>>,
+        std::rc::Rc<Vec<Value>>,
+        std::rc::Rc<std::collections::HashMap<String, String>>,
+    )>,
+    /// The wall sections cache (perf batch 2026-12-12):
+    /// the folder partition is a pure function of (list
+    /// stamp, folders generation, search term, filter
+    /// anchor, language priority, wall-vs-drill mode), so
+    /// it is memoized on exactly that key instead of
+    /// rebuilt — rows cloned bucket by bucket — per frame.
+    pub(super) canonical_sections_cache: Option<(
+        ((u64, i64), u64, String, Option<String>, Vec<String>, bool),
+        std::rc::Rc<Vec<canonical::CanonicalIndexSection>>,
+    )>,
+    /// The change stamp the standing wall facts were
+    /// derived under (perf batch 2026-12-12): while it
+    /// stands, no branch head can have moved, so the
+    /// per-index branches probe read is skipped and the
+    /// memo serves directly.
+    pub(super) canonical_wall_facts_stamp: Option<(u64, i64)>,
     /// The wall card drag's press (line WJ): ONE press
     /// serves both of the wall's drags — the in-wall reseat
     /// and the move-to-folder filing the sidebar tree
@@ -965,6 +998,9 @@ impl Default for IndexState {
             canonical_branch_create: None,
             canonical_wall_facts: std::collections::HashMap::new(),
             canonical_wall_facts_key: (String::new(), String::new()),
+            canonical_wall_cache: None,
+            canonical_sections_cache: None,
+            canonical_wall_facts_stamp: None,
             canonical_wall_press: None,
             canonical_entry_press: None,
         }

@@ -1755,35 +1755,77 @@ impl App {
     }
 
     pub(super) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
-        let indexes = self
-            .call_work("GET", "/v1/module-indexes", None)
-            .ok()
-            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let modules = self
-            .call_work("GET", "/v1/modules", None)
-            .ok()
-            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let module_names: std::collections::HashMap<String, String> = modules
-            .iter()
-            .map(|m| (s(m, "id"), s(m, "name")))
-            .collect();
-        // The nav tree's selection derivation reads the open
-        // canonical index's home folder from this map (line
-        // DF3): refreshed with every list read, the way the
-        // legacy derivation read the Detail frame's index.
-        self.index.canonical_index_folders = indexes
-            .iter()
-            .map(|ix| (s(ix, "id"), s(ix, "folder_id")))
-            .collect();
-        // The drill page's identity name rides the same
-        // read (line YB): the shell's page chip names the
-        // open index from this memo.
-        self.index.canonical_index_names = indexes
-            .iter()
-            .map(|ix| (s(ix, "id"), s(ix, "name")))
-            .collect();
+        // The wall's list reads, cached on the library's
+        // change stamp (perf batch 2026-12-12): this face
+        // used to re-run both full-list dispatches — SQL,
+        // Value serialization, deep clones — on every
+        // frame, drill page included. While the stamp
+        // stands nothing committed anywhere, so the cached
+        // lists are the lists; a moved stamp re-reads once
+        // and re-caches. A contended stamp (background
+        // writer holding the store) serves the standing
+        // cache for that frame rather than queueing the
+        // frame thread; with no library open there is no
+        // cache to serve and the reads answer empty exactly
+        // as before.
+        let stamp = self.local_change_stamp();
+        let cached = match (&self.index.canonical_wall_cache, stamp) {
+            (Some((cached_stamp, indexes, modules, names)), Some(now))
+                if *cached_stamp == now =>
+            {
+                Some((indexes.clone(), modules.clone(), names.clone()))
+            }
+            (Some((_, indexes, modules, names)), None) if self.local.is_some() => {
+                Some((indexes.clone(), modules.clone(), names.clone()))
+            }
+            _ => None,
+        };
+        let (indexes, modules, module_names) = match cached {
+            Some(hit) => hit,
+            None => {
+                let indexes = self
+                    .call_work("GET", "/v1/module-indexes", None)
+                    .ok()
+                    .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let modules = self
+                    .call_work("GET", "/v1/modules", None)
+                    .ok()
+                    .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let module_names: std::collections::HashMap<String, String> = modules
+                    .iter()
+                    .map(|m| (s(m, "id"), s(m, "name")))
+                    .collect();
+                // The nav tree's selection derivation reads the open
+                // canonical index's home folder from this map (line
+                // DF3): refreshed with every list read, the way the
+                // legacy derivation read the Detail frame's index.
+                self.index.canonical_index_folders = indexes
+                    .iter()
+                    .map(|ix| (s(ix, "id"), s(ix, "folder_id")))
+                    .collect();
+                // The drill page's identity name rides the same
+                // read (line YB): the shell's page chip names the
+                // open index from this memo.
+                self.index.canonical_index_names = indexes
+                    .iter()
+                    .map(|ix| (s(ix, "id"), s(ix, "name")))
+                    .collect();
+                let indexes = std::rc::Rc::new(indexes);
+                let modules = std::rc::Rc::new(modules);
+                let module_names = std::rc::Rc::new(module_names);
+                if let Some(stamp) = stamp {
+                    self.index.canonical_wall_cache = Some((
+                        stamp,
+                        indexes.clone(),
+                        modules.clone(),
+                        module_names.clone(),
+                    ));
+                }
+                (indexes, modules, module_names)
+            }
+        };
 
         let mut actions: Vec<CanonicalAction> = Vec::new();
 
@@ -1836,28 +1878,59 @@ impl App {
         // mode only; an open index's workspace reads the
         // full list exactly as before. An empty term is
         // the full wall (clearing the term is the exit).
-        let shown_indexes: Vec<Value> = if self.index.canonical_selected_id.is_none()
-            && !self.index.canonical_search.trim().is_empty()
-        {
-            indexes
-                .iter()
-                .filter(|ix| {
-                    crate::workspace_controls::wall_search_hit(
-                        &self.index.canonical_search,
-                        &[&s(ix, "name"), &s(ix, "note")],
-                    )
-                })
-                .cloned()
-                .collect()
-        } else {
-            indexes.clone()
+        // The sections partition, memoized on its full
+        // input key (perf batch 2026-12-12): list stamp,
+        // folders generation, search, filter, language
+        // priority and wall-vs-drill mode. Without a stamp
+        // (no library / contended) the partition computes
+        // directly, as before.
+        let priority = self.lang_priority_codes();
+        let sections_key = stamp.map(|stamp| {
+            (
+                stamp,
+                self.folders_gen,
+                self.index.canonical_search.clone(),
+                canonical_filter.clone(),
+                priority.clone(),
+                self.index.canonical_selected_id.is_none(),
+            )
+        });
+        let sections = match (&self.index.canonical_sections_cache, &sections_key) {
+            (Some((cached_key, sections)), Some(key)) if cached_key == key => {
+                sections.clone()
+            }
+            _ => {
+                let shown_owned: Vec<Value>;
+                let shown_indexes: &[Value] = if self.index.canonical_selected_id.is_none()
+                    && !self.index.canonical_search.trim().is_empty()
+                {
+                    shown_owned = indexes
+                        .iter()
+                        .filter(|ix| {
+                            crate::workspace_controls::wall_search_hit(
+                                &self.index.canonical_search,
+                                &[&s(ix, "name"), &s(ix, "note")],
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    &shown_owned
+                } else {
+                    &indexes
+                };
+                let sections = std::rc::Rc::new(canonical_index_sections(
+                    shown_indexes,
+                    &self.folders,
+                    &priority,
+                    folder_set.as_ref(),
+                ));
+                if let Some(key) = sections_key {
+                    self.index.canonical_sections_cache =
+                        Some((key, sections.clone()));
+                }
+                sections
+            }
         };
-        let sections = canonical_index_sections(
-            &shown_indexes,
-            &self.folders,
-            &self.lang_priority_codes(),
-            folder_set.as_ref(),
-        );
         // The wall cards' derived facts (line UC): cover
         // version + entry count per listed index, from the
         // branch-head read, memoized on IndexState. The
@@ -1871,15 +1944,35 @@ impl App {
         if self.index.canonical_wall_facts_key != wall_key {
             self.index.canonical_wall_facts.clear();
             self.index.canonical_wall_facts_key = wall_key;
+            self.index.canonical_wall_facts_stamp = None;
         }
+        // While the change stamp stands no branch head can
+        // have moved (perf batch 2026-12-12), so the memo
+        // serves without the per-index branches probe read
+        // canonical_wall_fact otherwise pays every frame.
+        // A listed index missing from the memo (first frame
+        // under a new search/filter) still derives through
+        // the probe, exactly as before.
+        let facts_fresh = stamp.is_some()
+            && self.index.canonical_wall_facts_stamp == stamp;
         let mut wall_facts: std::collections::HashMap<String, CanonicalWallFact> =
             std::collections::HashMap::new();
-        for sec in &sections {
+        for sec in sections.iter() {
             for index in &sec.rows {
                 let id = s(index, "id");
-                let fact = self.canonical_wall_fact(&id);
+                let fact = if facts_fresh {
+                    match self.index.canonical_wall_facts.get(&id) {
+                        Some(fact) => fact.clone(),
+                        None => self.canonical_wall_fact(&id),
+                    }
+                } else {
+                    self.canonical_wall_fact(&id)
+                };
                 wall_facts.insert(id, fact);
             }
+        }
+        if stamp.is_some() {
+            self.index.canonical_wall_facts_stamp = stamp;
         }
         // The empty-folder placeholder's button intents,
         // collected during the section render and spent
