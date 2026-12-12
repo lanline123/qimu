@@ -7937,7 +7937,7 @@ pub fn revise_language(
 /// (trigger=version_trashed); stored history commits are never
 /// rewritten.
 fn convert_fixed_head_entries_to_latest_on_trash(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     trashed_version_ids: &[String],
 ) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
