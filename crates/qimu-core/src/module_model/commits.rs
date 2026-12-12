@@ -1,0 +1,341 @@
+//! Split from `module_model.rs` (converge batch 5, pure move).
+
+use super::*;
+
+/// Write an index's management fields (rename / move /
+/// note, line DF4 gap G4). The three travel together: both
+/// route faces treat an absent field as empty, so every
+/// caller passes the index's full current record with the
+/// one field it means to change.
+pub fn update_index(
+    conn: &Connection,
+    index_id: &str,
+    name: &str,
+    folder_id: &str,
+    note: &str,
+) -> rusqlite::Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("index name is required".into()));
+    }
+    let changed = conn.execute(
+        "UPDATE module_indexes SET name=?2,folder_id=?3,note=?4 WHERE id=?1",
+        params![index_id, name, folder_id.trim(), note],
+    )?;
+    if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
+}
+
+/// Reseat indexes in one transaction (line WJ): the #20
+/// wall's drag order, submitted as the folder group's FULL
+/// new order — each listed index takes the seat of its
+/// position in the list (1-based), and indexes the list
+/// does not name keep the seat they had. The full-order
+/// shape is the point: a partial or relative write would
+/// let two drags interleave into an order neither user
+/// made, the same reason the entries commit takes whole
+/// rows. An id that names no index fails the whole reseat
+/// — the caller's read and the store have drifted apart,
+/// and nothing is written.
+pub fn reseat_indexes(conn: &mut Connection, ordered_ids: &[String]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for (at, id) in ordered_ids.iter().enumerate() {
+        let changed = tx.execute(
+            "UPDATE module_indexes SET seat=?2 WHERE id=?1",
+            params![id, (at + 1) as i64],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Create a branch from another branch's current immutable commit.
+pub fn create_index_branch(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    from_branch: Option<&str>,
+) -> rusqlite::Result<()> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("branch name is required".into()));
+    }
+    let head: Option<String> = if let Some(from) = from_branch {
+        conn.query_row(
+            "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
+            params![index_id, from],
+            |r| r.get(0),
+        )?
+    } else { None };
+    conn.execute(
+        "INSERT INTO module_index_branches(index_id,name,head_commit_id,created_ms) VALUES(?1,?2,?3,?4)",
+        params![index_id, branch, head, crate::auth::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Write an immutable commit and atomically move the branch head.
+///
+/// Commit-time validation (task book §索引, rulings 2026-12-06):
+/// entry uniqueness is per version slot, not per module (ruling
+/// 2026-12-06 02:15, refined 02:19, superseding line O's
+/// one-entry-per-module rule): within one commit, a module may hold
+/// at most one follow-latest entry (its latest slot) and at most one
+/// fixed entry per pinned version (its fixed:<version_id> slot,
+/// keyed by the stable version ID, never the display number). A
+/// latest entry and fixed entries of the same module coexist freely
+/// — the latest slot never collides with a fixed slot, not even when
+/// the latest entry currently resolves to the very version a fixed
+/// entry pins. System head rewrites (merge re-anchoring, the
+/// trash-time conversion) can leave a head holding a same-slot pair
+/// they created; a commit that carries such an inherited pair
+/// unchanged is not "adding" it and stays valid, but a commit may
+/// never create a new same-slot pair or extend an inherited one.
+/// A fixed (non-latest) entry may only reference an active formal
+/// version — never a draft and never a version in the recycle bin.
+/// Every entry also receives a stable entry ID (see the payload
+/// handling below).
+pub fn commit_index_entries(
+    conn: &mut Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<String> {
+    let tx = conn.transaction()?;
+    let commit_id = commit_index_entries_tx(&tx, index_id, branch, author, message, entries)?;
+    tx.commit()?;
+    Ok(commit_id)
+}
+
+/// The commit body of [`commit_index_entries`] without its
+/// transaction management, for callers that already hold a
+/// transaction on the connection (the submission landing,
+/// line SR3-a): every validation above applies unchanged --
+/// version slots, fixed purity, stable entry IDs -- only the
+/// BEGIN/COMMIT shell belongs to the caller.
+pub fn commit_index_entries_tx(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<String> {
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, &std::collections::HashSet::new())
+}
+
+/// The branch-merge form of [`commit_index_entries_tx`]
+/// (line YU): identical validations, but an incoming entry
+/// ID is also honoured when it stands in `honored_ids` — the
+/// entry IDs of the SOURCE branch's head, whose entries keep
+/// their identity as they cross into the target branch (an
+/// entry's ID is its identity across the whole index, and a
+/// merge is precisely the act of two heads becoming one).
+/// Only [`merge_index_branches`] may use this form, with the
+/// source head it just merged from; ordinary commits keep
+/// the parent-head rule.
+pub fn commit_index_entries_merging_tx(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+    honored_ids: &std::collections::HashSet<String>,
+) -> rusqlite::Result<String> {
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, honored_ids)
+}
+
+/// The history-restore form of [`commit_index_entries_tx`]
+/// (line G9): identical validations, but an incoming entry ID
+/// is honoured even when the parent head no longer holds it --
+/// the entry left the head (it was deleted, or moved out) and
+/// a history replay is bringing it back with its own ID, the
+/// index-entry analogue of `restore_module_page_references`.
+/// Only the history layer's restore entry point
+/// ([`restore_index_entry_sets`]) may use this form; ordinary
+/// commits keep the parent-head rule, so a hand-written or
+/// foreign ID still earns a fresh one there.
+pub fn commit_index_entries_restoring_tx(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<String> {
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, true, &std::collections::HashSet::new())
+}
+
+fn commit_index_entries_tx_impl(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+    honor_restored_ids: bool,
+    extra_honored_ids: &std::collections::HashSet<String>,
+) -> rusqlite::Result<String> {
+    let parent: Option<String> = conn.query_row(
+        "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
+        params![index_id, branch],
+        |r| r.get(0),
+    )?;
+    let commit_id = crate::auth::new_id("ic");
+    let created_ms = crate::auth::now_ms();
+    conn.execute(
+        "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![commit_id, index_id, branch, parent, author, message, created_ms],
+    )?;
+    // Stable entry IDs: an entry is born with an ID in the first commit
+    // that contains it and keeps that ID in every later head commit
+    // (reorder, policy conversion, re-anchoring) for as long as it
+    // survives. The ID lives in the entry payload next to the other
+    // embedded identity fields (module_id/version_id/language), so the
+    // head-rewriting paths that copy the payload — merge re-anchoring
+    // and the trash-time conversion — carry it without knowing about
+    // it. An incoming ID is honored only when the parent head contains
+    // it and no earlier entry in this commit claimed it; anything else
+    // (a re-added entry, an entry copied in from another index, a
+    // hand-written ID) is a new entry and receives a fresh ID, so an
+    // entry's ID ends when the entry leaves the head.
+    // The parent head's entries, by their stable IDs: the set of
+    // honor-able IDs, plus each ID's version slot — the slot map is
+    // what lets the uniqueness check below tell a pair a commit
+    // *inherits unchanged* from a system-written head apart from a
+    // pair the commit itself would create.
+    let mut parent_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parent_slots: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+    if let Some(parent_id) = &parent {
+        let mut stmt = conn.prepare(
+            "SELECT module_id,version_id,policy_json,entry_json FROM module_index_entries WHERE commit_id=?1"
+        )?;
+        let rows = stmt.query_map(params![parent_id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+        )))?.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (module_id, version_id, policy_json, entry_json) in &rows {
+            let entry_id = serde_json::from_str::<serde_json::Value>(entry_json).ok()
+                .and_then(|value| value.get("entry_id")
+                    .and_then(|id| id.as_str()).map(str::to_string));
+            if let Some(entry_id) = entry_id {
+                parent_slots.insert(entry_id.clone(), (
+                    module_id.clone(),
+                    entry_slot_key(entry_policy_is_latest(policy_json), version_id),
+                ));
+                parent_entry_ids.insert(entry_id);
+            }
+        }
+    }
+    let mut claimed_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut committed_slots: Vec<(String, String, String)> = Vec::new();
+    for (position, entry) in entries.iter().enumerate() {
+        let version = get_version(conn, &entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if resolve_version_id(conn, &entry.version_id)? != entry.version_id {
+            return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
+        }
+        let is_latest = entry_policy_is_latest(&entry.policy_json);
+        if !is_latest {
+            // A fixed entry may only reference an active formal version
+            // (rulings 2026-12-06 00:12/00:13): never a draft, never a
+            // version sitting in the recycle bin. (Consumed versions
+            // are rejected above for every entry.) Follow-latest entries
+            // only need their module to exist, which the version lookup
+            // above already establishes.
+            if version.kind != VersionKind::Formal {
+                return Err(rusqlite::Error::InvalidParameterName("fixed index entries must reference a formal version".into()));
+            }
+            if version.trashed_ms.is_some() {
+                return Err(rusqlite::Error::InvalidParameterName("fixed index entries cannot reference a version in the recycle bin".into()));
+            }
+        }
+        let language = entry.language.trim().to_ascii_lowercase();
+        if language.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName("index entries require an explicit language".into()));
+        }
+        let has_language: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_language_contents WHERE version_id=?1 AND language=?2)",
+            params![entry.version_id, language],
+            |r| r.get(0),
+        )?;
+        if !has_language {
+            return Err(rusqlite::Error::InvalidParameterName("index entry language does not exist in the referenced version".into()));
+        }
+        let mut payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
+            .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
+        let object = payload.as_object_mut()
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName("entry_json must be a JSON object".into()))?;
+        object.insert("module_id".into(), serde_json::Value::String(version.module_id.clone()));
+        object.insert("version_id".into(), serde_json::Value::String(entry.version_id.clone()));
+        object.insert("language".into(), serde_json::Value::String(language.clone()));
+        let entry_id = object.get("entry_id")
+            .and_then(|value| value.as_str()).map(str::to_string)
+            // Ordinary commits honour an incoming ID only when
+            // the parent head holds it; a history restore
+            // (honor_restored_ids) also honours an ID the head
+            // no longer holds -- that is precisely the deleted
+            // or moved-out entry coming back. An ID claimed by
+            // an earlier entry of this same commit is never
+            // honoured in either mode.
+            .filter(|id| !claimed_entry_ids.contains(id)
+                && (honor_restored_ids || parent_entry_ids.contains(id)
+                    || extra_honored_ids.contains(id)))
+            .unwrap_or_else(|| crate::auth::new_id("ie"));
+        claimed_entry_ids.insert(entry_id.clone());
+        committed_slots.push((entry_id.clone(), version.module_id.clone(),
+            entry_slot_key(is_latest, &entry.version_id)));
+        object.insert("entry_id".into(), serde_json::Value::String(entry_id));
+        let _policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
+            .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
+        conn.execute(
+            "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![commit_id, position as i64, version.module_id, entry.version_id, language, entry.policy_json, payload.to_string()],
+        )?;
+    }
+    // Version-slot uniqueness (rulings 2026-12-06 02:15/02:19):
+    // a slot may be held by more than one entry only when every
+    // holder inherited it unchanged from the parent head — a state
+    // only system head rewrites create (a merge re-anchoring two
+    // pinned versions onto one survivor, a trash-time conversion
+    // landing beside a pre-existing follow-latest entry). Any
+    // holder that is new, or whose slot changed in this commit,
+    // makes the pair a duplicate *addition*: reject the whole
+    // commit, naming the module and the slot. Nothing is silently
+    // overwritten, re-policied or merged.
+    let mut slot_holders: std::collections::HashMap<(String, String), Vec<bool>> =
+        std::collections::HashMap::new();
+    for (entry_id, module_id, slot) in &committed_slots {
+        let inherited = parent_slots.get(entry_id)
+            .is_some_and(|(m, s)| m == module_id && s == slot);
+        slot_holders
+            .entry((module_id.clone(), slot.clone()))
+            .or_default()
+            .push(inherited);
+    }
+    for ((module_id, slot), holders) in &slot_holders {
+        if holders.len() > 1 && holders.iter().any(|inherited| !*inherited) {
+            return Err(rusqlite::Error::InvalidParameterName(if slot == "latest" {
+                format!("index entries contain more than one follow-latest entry for module {module_id}")
+            } else {
+                format!(
+                    "index entries contain module {module_id} version {} more than once",
+                    slot.strip_prefix("fixed:").unwrap_or(slot)
+                )
+            }));
+        }
+    }
+    conn.execute(
+        "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+        params![index_id, branch, commit_id],
+    )?;
+    Ok(commit_id)
+}

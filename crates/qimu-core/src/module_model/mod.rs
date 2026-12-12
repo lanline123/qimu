@@ -1,0 +1,50 @@
+//! Canonical module/version/page-group model.
+//!
+//! This is the replacement domain model. A module version is a first-class
+//! object; language content is a member of that version, and each language
+//! member owns exactly one ordered page group. No legacy unit/rendition/version compatibility model is maintained.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use crate::semver::{Increment, SemVer};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+
+// Split into a directory module (converge batch 5, pure move,
+// no behaviour change): types / schema / modules / versions /
+// pages / merge / index / commits / branch_merge / pending /
+// index_read / formalize / trash, plus the test body. The
+// public surface is unchanged: everything public is
+// re-exported here under its original name.
+
+mod types;
+mod schema;
+mod modules;
+mod versions;
+mod pages;
+mod merge;
+mod index;
+mod commits;
+mod branch_merge;
+mod pending;
+mod index_read;
+mod formalize;
+mod trash;
+
+pub use types::*;
+pub use schema::*;
+pub use modules::*;
+pub use versions::*;
+pub use pages::*;
+pub use merge::*;
+pub use index::*;
+pub use commits::*;
+pub use branch_merge::*;
+pub use pending::*;
+pub use index_read::*;
+pub use formalize::*;
+pub use trash::*;
+
+#[cfg(test)]
+mod tests;
