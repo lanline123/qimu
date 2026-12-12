@@ -699,11 +699,146 @@ impl App {
             // a click flips every target version's review
             // mark individually.
             self.review_toolbar_seat(ui, icons);
+            // Split-out seat (retire batch 5, user ruling
+            // 2026-12-12): the canonical rebuild of 拆出为
+            // 独立模块 — a standing toolbar resident beside
+            // the translation / review seats, lit only over
+            // a Canon #105 light's current page.
+            self.split_out_toolbar_seat(ui, icons);
             tool_vsep(ui);
         });
     }
+}
 
+impl App {
+    /// The toolbar's split-out seat (retire batch 5, user
+    /// ruling 2026-12-12): 拆出为独立模块 rebuilt on the
+    /// canonical model — the #105 current page becomes a
+    /// standalone module. The legacy seat (the language
+    /// rail's 拆出, Unit lights only) stands untouched
+    /// until its own retirement slice; this seat is the
+    /// Canon light's. A standing resident beside the
+    /// translation / review seats on every page the
+    /// toolbar renders: lit only while the top overlay is
+    /// a Canon #105 light and the local library is open
+    /// (the split is a local-library write), greyed with
+    /// the reason on hover otherwise — the toolbar's
+    /// standing three-state rule. A click raises the
+    /// standard confirmation; only its affirmative answer
+    /// spends the page reference captured here.
+    pub(crate) fn split_out_toolbar_seat(
+        &mut self,
+        ui: &mut egui::Ui,
+        icons: ChromeIcons,
+    ) {
+        // The current page's reference, read off the top
+        // overlay: a Canon light keys its canon_notes by
+        // (version id, slot), and sync_to keeps `slot` on
+        // the shown page, so the pair names exactly the
+        // page on stage. Any other top overlay (no light,
+        // a Unit / Deck light, a dialog above the light)
+        // leaves the seat without an object.
+        let target: Option<(String, String)> = match self.overlays.last() {
+            Some(Overlay::Light(light))
+                if matches!(light.ctx, LightCtx::Canon) =>
+            {
+                let version_id = s(&light.version, "id");
+                light
+                    .canon_notes
+                    .get(&(version_id, light.slot))
+                    .filter(|r| !r.reference_id.is_empty())
+                    .map(|r| (r.reference_id.clone(), r.title.clone()))
+            }
+            _ => None,
+        };
+        let Some((reference_id, title)) = target else {
+            icons.tool_with_tip(
+                ui,
+                ChromeIcon::Split,
+                "拆出为独立模块",
+                "在 #105 打开模块页面后可拆出当前页",
+                false,
+                false,
+                true,
+            );
+            return;
+        };
+        if self.local.is_none() {
+            icons.tool_with_tip(
+                ui,
+                ChromeIcon::Split,
+                "拆出为独立模块",
+                "本地库未打开",
+                false,
+                false,
+                true,
+            );
+            return;
+        }
+        if icons
+            .tool(ui, ChromeIcon::Split, "拆出为独立模块", true, false, true)
+            .clicked()
+        {
+            let body = if title.is_empty() {
+                tr("将当前页拆出为独立模块？\n新模块将进入 #30 未分类，原模块保留不变。")
+                    .to_string()
+            } else {
+                craft_i18n::fmt(
+                    tr("将当前页《{title}》拆出为独立模块？\n新模块将进入 #30 未分类，原模块保留不变。"),
+                    &[("title", &title)],
+                )
+            };
+            self.overlays.push(Overlay::Confirm(ConfirmState {
+                title: tr("拆出为独立模块").into(),
+                body,
+                confirm_label: tr("拆出").into(),
+                danger: false,
+                action: ConfirmAction::SplitOutCurrentPage { reference_id },
+            }));
+        }
+    }
 
+    /// Spend the split-out confirmation (retire batch 5):
+    /// the captured page reference through the from-refs
+    /// per-page route — one new single-page module
+    /// referencing the same page entity, filed with an
+    /// empty folder_id, which the dispatch reads as #30
+    /// 未分类 (no group_id rides along, so the default
+    /// group files it). The source version and its
+    /// reference are untouched, so the open light stands
+    /// as it was; no wall refresh is owed either — the
+    /// #30 wall re-reads its module list every frame
+    /// (module_workspace_ui), the same discipline
+    /// deckbar_blocks_from_refs spends this route under:
+    /// the toast is the whole receipt.
+    pub(crate) fn split_out_current_page(&mut self, reference_id: &str) {
+        let body = json!({
+            "reference_ids": [reference_id],
+            "mode": "per_page",
+            "folder_id": "",
+        });
+        match self.call_work("POST", "/v1/page-ref-ops/from-refs", Some(body)) {
+            Ok(resp) => {
+                let name = resp
+                    .get("modules")
+                    .and_then(Value::as_array)
+                    .and_then(|modules| modules.first())
+                    .map(|m| s(&m["module"], "name"))
+                    .unwrap_or_default();
+                self.msg = if name.is_empty() {
+                    tr("已拆出为独立模块").to_string()
+                } else {
+                    craft_i18n::fmt(
+                        tr("已拆出为独立模块《{name}》"),
+                        &[("name", &name)],
+                    )
+                };
+            }
+            Err(e) => {
+                self.msg = format!("{}：{e}", tr("拆出失败"));
+            }
+        }
+    }
 }
 
 pub(super) fn main_index_pairs(

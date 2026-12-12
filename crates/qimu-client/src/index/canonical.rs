@@ -6071,6 +6071,7 @@ impl App {
                     (version_id.clone(), slot),
                     crate::CanonNoteRef {
                         page_id: p.id.clone(),
+                        reference_id: p.reference_id.clone(),
                         content_hash: p.content_hash.clone(),
                         title: p.title.clone(),
                         description: p.description.clone(),

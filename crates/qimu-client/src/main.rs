@@ -444,6 +444,17 @@ enum ConfirmAction {
         spec: CanonEditorSpec,
         page: usize,
     },
+    /// Split-out seat (retire batch 5, user ruling
+    /// 2026-12-12): the affirmative answer to the toolbar
+    /// seat's confirmation — the #105 current page becomes
+    /// a standalone module through the from-refs per-page
+    /// route, filed unclassified on #30. Carries the
+    /// current page's reference id as captured when the
+    /// dialog was raised, so the split spends exactly the
+    /// page the user confirmed.
+    SplitOutCurrentPage {
+        reference_id: String,
+    },
 }
 
 /// One product-wall cover, resolved for one presentation
@@ -2959,6 +2970,9 @@ impl App {
                 }
                 ConfirmAction::RetryCanonEditOpen { spec, page } => {
                     self.open_canonical_page_editor(spec, page);
+                }
+                ConfirmAction::SplitOutCurrentPage { reference_id } => {
+                    self.split_out_current_page(&reference_id);
                 }
                 ConfirmAction::ShutdownServer(i) => {
                     self.do_shutdown_server(i);

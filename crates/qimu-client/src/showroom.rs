@@ -311,6 +311,12 @@ pub(super) struct PresentNoteTrack {
 #[derive(Clone)]
 pub(super) struct CanonNoteRef {
     pub(super) page_id: String,
+    /// This position's page-reference id (retire batch 5):
+    /// the handle reference-addressed operations spend —
+    /// the toolbar's split-out seat builds the new module
+    /// from the #105 current page's reference. Empty only
+    /// where a construction source carried none.
+    pub(super) reference_id: String,
     pub(super) content_hash: String,
     pub(super) title: String,
     pub(super) description: String,
@@ -888,6 +894,7 @@ pub(super) fn canon_presentation_rows(
                 (entry.version_id.clone(), slot),
                 CanonNoteRef {
                     page_id: page.page_id.clone(),
+                    reference_id: page.reference_id.clone(),
                     content_hash: page.content_hash.clone(),
                     title: page.title.clone(),
                     description: page.description.clone(),

@@ -568,6 +568,7 @@ impl App {
                     (version_id.to_string(), at),
                     CanonNoteRef {
                         page_id: p.id.clone(),
+                        reference_id: p.reference_id.clone(),
                         content_hash: p.content_hash.clone(),
                         title: p.title.clone(),
                         description: p.description.clone(),
@@ -668,6 +669,7 @@ impl App {
                     (version_id.clone(), at),
                     CanonNoteRef {
                         page_id: pg.id.clone(),
+                        reference_id: pg.reference_id.clone(),
                         content_hash: pg.content_hash.clone(),
                         title: pg.title.clone(),
                         description: pg.description.clone(),

@@ -236,6 +236,7 @@ impl App {
                                     (vid.clone(), at),
                                     CanonNoteRef {
                                         page_id: p.id.clone(),
+                                        reference_id: p.reference_id.clone(),
                                         content_hash: p.content_hash.clone(),
                                         title: p.title.clone(),
                                         description: p.description.clone(),
