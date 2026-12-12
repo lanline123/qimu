@@ -1182,8 +1182,10 @@ struct CanonicalCardData {
 /// them render entry-card walls, so without a face title
 /// they read as the same page. The dispatch is this one
 /// pure function of the face state (the header's active
-/// pill and the body below read the same verdict), and
-/// every face now heads itself with its own title.
+/// pill and the body below read the same verdict). The
+/// face heads added then to tell the tabs apart were all
+/// removed again (user ruling 2026-12-12: 全部都移除） —
+/// the active pill alone names the face.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CanonicalDetailFace {
     Work,
@@ -4455,10 +4457,6 @@ impl App {
                 .ok()
                 .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
-            ui.label(panel_title_text(format!(
-                "版本带 · 历史提交（{}）",
-                commits.len()
-            )));
             // The two-commit comparison's pick bar (line
             // YV): each card below carries a pick toggle;
             // with two commits picked, this bar opens the
@@ -5063,7 +5061,6 @@ impl App {
             .as_ref()
             .and_then(|p| p.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        ui.label(panel_title_text("钉板"));
         if pin_set.is_null() {
             ui.label(egui::RichText::new("尚未发布到钉板。").color(palette_color(TEXT_WEAK)));
             let branch = self.index.canonical_branch.clone();
@@ -5081,10 +5078,6 @@ impl App {
             }
             return;
         }
-        ui.label(
-            egui::RichText::new("已冻结的钉板条目，只读；与条目图墙的当前条目不是同一面。")
-                .color(palette_color(TEXT_WEAK)),
-        );
         ui.horizontal(|ui| {
             let commit_id = s(&pin_set, "commit_id");
             ui.label(format!("钉板提交 {}", &commit_id[..commit_id.len().min(8)]));
@@ -5221,7 +5214,6 @@ impl App {
                 item.get("source_index_id").and_then(Value::as_str) == Some(index_id)
             })
             .collect();
-        ui.label(panel_title_text(format!("提交图 · 投稿记录（{}）", rows.len())));
         egui::ScrollArea::vertical()
             .id_salt("canonical-submissions")
             .content_margin(egui::Margin {
@@ -5386,7 +5378,6 @@ impl App {
             .ok()
             .and_then(|v| v.get("exports").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        ui.label(panel_title_text(format!("导出记录（{}）", rows.len())));
         egui::ScrollArea::vertical()
             .id_salt("canonical-exports")
             .content_margin(egui::Margin {
@@ -5480,7 +5471,6 @@ impl App {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        ui.label(panel_title_text("派生关系"));
         egui::ScrollArea::vertical()
             .id_salt("canonical-lineage")
             .content_margin(egui::Margin {
