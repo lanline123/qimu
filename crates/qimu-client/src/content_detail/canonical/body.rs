@@ -1,0 +1,1804 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    pub(crate) fn unit_canonical_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        wall_w: f32,
+        acts: &mut Vec<CanonicalAct>,
+        ref_acts: &mut Vec<CanonicalRefAct>,
+    ) {
+        let Some(cu) = st.canonical.as_mut() else {
+            return;
+        };
+        if !cu.found {
+            ui.add_space(16.0);
+            ui.label(section_title_text(tr("这个模块不在新基座中")));
+            ui.label(tr(
+                "＃31 已切换到新基座：旧模型模块不再从这里打开。待模块墙切换完成后，这里只处理新基座模块。",
+            ));
+            if !cu.load_error.is_empty() {
+                ui.label(cu.load_error.clone());
+            }
+            return;
+        }
+
+        // Esc cancels the pending clipboard (spec §4.2/
+        // §4.5) — including a version cut registered on
+        // this very wall. Overlays own Esc while any is
+        // open.
+        if self.overlays.is_empty()
+            && !self.page_ref.clipboard.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.page_ref.clipboard.escape();
+            self.say("已取消剪贴板中的待粘贴内容");
+        }
+
+        let mut dialog_clear = false;
+
+        // ---- 页面缩略图: the active version's pages ----
+        // The active version (the face's standing
+        // selection caliber): the module's in-use version
+        // by default — the greatest active formal number,
+        // else the first version in wall order — and the
+        // version the 版本管理 section's pick last named;
+        // the snapshot reload that follows every act
+        // re-reads its pages, so this section follows the
+        // pick on its own. (The prototype's renderDetail
+        // runs the same caliber: USE_SEL marks the
+        // current version 使用中 until 选用 moves the
+        // mark.) The pages shown are the version's group
+        // for the global content-language preference,
+        // resolved along the base chain (line L2): the
+        // whole card follows the presentation language.
+        let version = cu.selected().cloned();
+        // The section title is the title kit's section
+        // form alone (line WV, user ruling 2026-12-07
+        // 01:14): group_header — the kit section title
+        // with its anchored rule — and nothing else in
+        // the section head: no version note riding the
+        // title row, no fallback note under it, no input
+        // rows. The fallback fact itself rides the page
+        // cards' tag row as the 缺译 tag; the title-row
+        // note's per-language counts live in the version
+        // card's tag row (lines VF/VH), as before.
+        group_header(ui, tr("页面缩略图"), None, 0, |_| {});
+        if let Some(version) = &version {
+            // The language-group input row that stood here
+            // retired with the section's clean form (line
+            // WV): 添加语言组 / 删除当前语言组 live in the
+            // version cards' right-click menus now (the
+            // add's text field rides the group-input
+            // modal), and the no-groups note is gone with
+            // the section's note rows — a version with no
+            // groups shows the bare title until its card
+            // menu adds one.
+            if !version.languages.is_empty() {
+                // The selection reconciles against the
+                // shown group first (line W, spec §2.4):
+                // a group switch or a vanished row voids
+                // the stale half — selection never
+                // outlives its list. The wiring toolbar's
+                // button row that stood under this
+                // reconcile retired with the section's
+                // clean form (line WV): 复制所选 /
+                // 剪切所选 / 粘贴 / 撤销 /
+                // 重做 keep their standing keyboard
+                // seats (Ctrl+C / Ctrl+X / Ctrl+V /
+                // Ctrl+Z / Ctrl+Y on this face) and
+                // 删除所选 its bottom-bar delete
+                // seat; 合并所选两页 moved into the
+                // page cards' right-click menu, and the
+                // 已选 / 剪贴板 labels went with the
+                // section's note rows.
+                {
+                    let group_id = cu.current_group_id().unwrap_or_default();
+                    if cu.selection_group != group_id {
+                        cu.selected_refs.clear();
+                        cu.selection_group = group_id;
+                    }
+                    cu.selected_refs.retain(|rid| {
+                        cu.pages.iter().any(|p| &p.reference_id == rid)
+                    });
+                }
+            // Page cards (line VB; pure standard form by
+            // line WV, user ruling 2026-12-07 01:12): the
+            // shown group's pages as standard cards — the
+            // component's own skeleton, its cover slot
+            // painting the page's thumbnail through the
+            // UA channel (the cover names the version and
+            // the page's slot in its group; local_thumb
+            // resolves a canonical version id through
+            // module_page_thumb, in the presentation
+            // language the group read resolved). The body
+            // is the standard card's own two rows and
+            // nothing else: the facts chip (the
+            // shared-entity reference count — the page
+            // selection wears no face mark since line YA)
+            // over the tag
+            // row (the shown language, 缺译 on fallback,
+            // and the reference's landing provenance
+            // riding the tag row's caller seat — the one
+            // place language facts appear). One card per
+            // reference: the same entity twice in the
+            // group is two cards, each with its own
+            // selection place and its own reorder seats —
+            // identity stays the reference's (§2.2/§2.3).
+            // The gestures read through the standard
+            // card's one gesture reader: a click toggles
+            // the reference's membership in the selection
+            // and activates the card as the paste target
+            // (§3.2 — the brick wall's standing seats,
+            // unchanged; the selection itself records no
+            // order since line YA, user ruling 2026-12-07
+            // 09:57); a double click drills
+            // into the page editor; a drag reorders the
+            // reference — the drop lands through the
+            // standing ReorderPages act, so the unified
+            // service validates it and the history
+            // records it (§9), exactly as the right-click
+            // menu's 上移 / 下移 seats do.
+            // The 标记语言 menu's candidates (line VB):
+            // every language this module speaks — the union
+            // over its versions' groups — plus the shown
+            // language. A candidate the ACTIVE version has
+            // no group for is created on the way in (the
+            // menu marks it, the runner arms it); the shown
+            // language itself is the cards' current seat and
+            // stands disabled in the menu.
+            let mut mark_languages: Vec<String> = Vec::new();
+            for v in cu.versions.iter() {
+                for g in v.languages.iter() {
+                    if !mark_languages.contains(&g.language) {
+                        mark_languages.push(g.language.clone());
+                    }
+                }
+            }
+            if !mark_languages.contains(&cu.pages_language) {
+                mark_languages.push(cu.pages_language.clone());
+            }
+            mark_languages.sort();
+            let active_languages: Vec<String> = version
+                .languages
+                .iter()
+                .map(|g| g.language.clone())
+                .collect();
+            let refs: Vec<String> =
+                cu.pages.iter().map(|p| p.reference_id.clone()).collect();
+            // Toggle requests from the card closures land
+            // after the loop (the loop borrows the rows,
+            // so the selection cannot mutate inside it).
+            let mut ref_toggles: Vec<String> = Vec::new();
+            // The page drag resolve's geometry (line WK):
+            // every page card's rect with its slot, read by
+            // the resolve after the grid.
+            let mut page_rects: Vec<(usize, egui::Rect)> = Vec::new();
+            let shown_pages = cu.pages.clone();
+            let version_id = version.id.clone();
+            let (_, page_cell_w) = showroom_columns_for_width(wall_w, 280.0);
+            let prev_spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing =
+                egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
+            ui.horizontal_wrapped(|ui| {
+                for (slot, page) in shown_pages.iter().enumerate() {
+                    // Selection is membership only (line
+                    // YA): the card wears the selected
+                    // outline, and no order mark stands on
+                    // its face — the ✓N chip retired with
+                    // the mark-order mechanism (user ruling
+                    // 2026-12-07 09:57).
+                    let is_selected = cu
+                        .selected_refs
+                        .iter()
+                        .any(|r| r == &page.reference_id);
+                    let title = if page.title.is_empty() {
+                        tr("（无标题）").to_string()
+                    } else {
+                        page.title.clone()
+                    };
+                    let shared_count = page.reference_count;
+                    // The card's tag row (line WV): the
+                    // shown language is the group's one
+                    // language fact, and a fallback landing
+                    // wears 缺译 — the standard tags, in the
+                    // standard order, on the version cards'
+                    // caliber.
+                    let page_tags = CardTags {
+                        language: cu.pages_language.clone(),
+                        missing: cu.pages_fallback,
+                        ..Default::default()
+                    };
+                    let resp = self.std_card(
+                        ui,
+                        StdCard {
+                            width: page_cell_w,
+                            min_height: page_cell_w * 9.0 / 16.0
+                                + CARD_BODY_H,
+                            title: &title,
+                            cover: &version_id,
+                            cover_page: slot,
+                            cover_lang: None,
+                            cover_presentation: None,
+                            selected: is_selected,
+                            scope: None,
+                            variant: CardVariant::Normal,
+                        },
+                        |_app, ui| {
+                            if shared_count > 1 {
+                                ui.horizontal(|ui| {
+                                    // The shared-entity fact
+                                    // (the version cards'
+                                    // chip form): how many
+                                    // references across the
+                                    // library point at this
+                                    // page entity.
+                                    chip(
+                                        ui,
+                                        &format!(
+                                            "{} {} {}",
+                                            tr("共享 · 被引用"),
+                                            shared_count,
+                                            tr("处")
+                                        ),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                });
+                            }
+                            card_tag_row(ui, &page_tags, |ui| {
+                                // The reference's landing
+                                // provenance (V2 §5, line
+                                // P5-6): the data rode the
+                                // pages read all along.
+                                // 自动标记 = detection
+                                // decided the landing,
+                                // 显式标记 = an import named
+                                // the language, 手动标记 =
+                                // a user gesture placed it
+                                // (the labels name the
+                                // marking itself — user
+                                // ruling 2026-12-07 09:58,
+                                // line YA; the stored
+                                // values 'auto' / 'explicit'
+                                // / 'manual' and their
+                                // meaning do not change).
+                                // It rides the tag row's
+                                // caller seat (line WV): the
+                                // card's language facts live
+                                // in the tag row only.
+                                let (prov_label, prov_fg, prov_bg) =
+                                    match page.provenance.as_str() {
+                                        "manual" => (
+                                            tr("手动标记"),
+                                            CHIP_GREEN_FG,
+                                            CHIP_GREEN_BG,
+                                        ),
+                                        "explicit" => (
+                                            tr("显式标记"),
+                                            palette_color(ACCENT_DEEP),
+                                            CHIP_BLUE_BG,
+                                        ),
+                                        _ => (
+                                            tr("自动标记"),
+                                            palette_color(CHIP_GRAY_FG),
+                                            CHIP_GRAY_BG,
+                                        ),
+                                    };
+                                chip(ui, prov_label, prov_fg, prov_bg);
+                            });
+                        },
+                    );
+                    // The gesture unit is the whole card
+                    // (line XA): the signals read over the
+                    // card frame's full rect, as the #30
+                    // wall and the #20.1.1 entries read
+                    // theirs — over the cover rect alone,
+                    // clicks on the card body (title, tag
+                    // row) sensed nothing, and a double
+                    // click there never drilled.
+                    let signals = std_card_signals(
+                        ui,
+                        resp.response.rect,
+                        ui.id().with((
+                            "canonical-page-card",
+                            page.reference_id.as_str(),
+                        )),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if signals.open {
+                        // Double click drills (site-wide
+                        // card gesture): into the #105
+                        // canonical light on this page.
+                        // The page-entity editor is the
+                        // right-click 编辑… item below,
+                        // not this seat.
+                        acts.push(CanonicalAct::OpenPageLight {
+                            version_id: version_id.clone(),
+                            slot,
+                        });
+                    } else if signals.select {
+                        ref_toggles.push(page.reference_id.clone());
+                    }
+                    page_rects.push((slot, resp.response.rect));
+                    if signals.response.drag_started() {
+                        // The drag's press record (line WK):
+                        // the reference id with the card's
+                        // title, grip and size for the shared
+                        // ghost.
+                        let grab_pos = signals
+                            .response
+                            .interact_pointer_pos()
+                            .unwrap_or(resp.response.rect.center());
+                        cu.page_drag = Some(CanonCardDrag {
+                            id: page.reference_id.clone(),
+                            title: title.clone(),
+                            grab: grab_pos - resp.response.rect.min,
+                            size: resp.response.rect.size(),
+                        });
+                    }
+                    // (The drop resolves after the grid,
+                    // line WK: a dragged reference released
+                    // over a card takes that card's place in
+                    // the order — the same full-order payload
+                    // the ↑/↓ seats send.)
+                    // Right-click: the page card's whole
+                    // operation set (line WV, on the WI
+                    // precedent — the card face carries no
+                    // buttons). The 标记语言 submenu
+                    // (line VB, user ruling 2026-12-06
+                    // 23:08) moves this reference into
+                    // another language group of the active
+                    // version: the landing goes through the
+                    // unified service's move (the runner
+                    // stamps the created reference
+                    // 'manual'); a language the version has
+                    // no group for is created on the way
+                    // in, and an empty group is a landable
+                    // target — the two seats the clipboard
+                    // detour never had (DIAG-31-LANGMARK).
+                    // The items below it are the seats the
+                    // retired card-body button row and
+                    // section rows held, with their gating:
+                    // the reorder pair grey at the group's
+                    // ends and fire the same full-order
+                    // ReorderPages payload the drag drop
+                    // lands; 合并所选两页 arms only on
+                    // exactly two distinct selected
+                    // entities; the two input operations
+                    // open the group-input modal.
+                    let lang_labels: Vec<String> = mark_languages
+                        .iter()
+                        .map(|lang| {
+                            let lang_name = lang_display_name(lang);
+                            if lang == &cu.pages_language {
+                                format!("{lang_name} · {}", tr("当前"))
+                            } else if active_languages.contains(lang) {
+                                lang_name
+                            } else {
+                                format!("{lang_name} · {}", tr("新建组"))
+                            }
+                        })
+                        .collect();
+                    let lang_nodes: Vec<CardMenuNode> = mark_languages
+                        .iter()
+                        .enumerate()
+                        .map(|(n, lang)| {
+                            CardMenuNode::item_enabled(
+                                n,
+                                &lang_labels[n],
+                                lang != &cu.pages_language,
+                            )
+                        })
+                        .collect();
+                    // Manual page merge (line P5-7,
+                    // design V2 §2): arms only when
+                    // the selection names exactly two
+                    // DISTINCT entities — the same
+                    // entity referenced twice is one
+                    // page, not a merge pair. The pick
+                    // itself is answered in the
+                    // standard modal below (the panel
+                    // this gesture used to arm never
+                    // rendered; menu + modal are its
+                    // working form, line WV).
+                    let distinct_sel: Vec<String> = {
+                        let mut ids: Vec<String> = Vec::new();
+                        for p in cu.selected_in_shown_order() {
+                            if !ids.contains(&p.id) {
+                                ids.push(p.id.clone());
+                            }
+                        }
+                        ids
+                    };
+                    let page_nodes: Vec<CardMenuNode> = vec![
+                        CardMenuNode::submenu(tr("标记语言"), lang_nodes),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item_enabled(100, tr("上移"), slot > 0),
+                        CardMenuNode::item_enabled(
+                            101,
+                            tr("下移"),
+                            slot + 1 < refs.len(),
+                        ),
+                        CardMenuNode::item(102, tr("编辑…")),
+                        CardMenuNode::item(103, tr("移除引用")),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item_enabled(
+                            104,
+                            tr("合并所选两页"),
+                            distinct_sel.len() == 2,
+                        ),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item(105, tr("新建页面…")),
+                        CardMenuNode::item(106, tr("引用已有页面…")),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item_enabled(
+                            107,
+                            tr("存为拼装…"),
+                            !distinct_sel.is_empty(),
+                        ),
+                    ];
+                    match card_context_menu(&signals.response, 160.0, &page_nodes) {
+                        Some(n) if n < 100 => {
+                            let lang = &mark_languages[n];
+                            ref_acts.push(
+                                CanonicalRefAct::MoveRefToLanguage {
+                                    reference_id: page
+                                        .reference_id
+                                        .clone(),
+                                    language: lang.clone(),
+                                    create_group: !active_languages
+                                        .contains(lang),
+                                },
+                            );
+                        }
+                        Some(100) => {
+                            let mut ids = refs.clone();
+                            ids.swap(slot, slot - 1);
+                            acts.push(CanonicalAct::ReorderPages {
+                                version_id: version_id.clone(),
+                                language: cu.pages_language.clone(),
+                                ordered_reference_ids: ids,
+                            });
+                        }
+                        Some(101) => {
+                            let mut ids = refs.clone();
+                            ids.swap(slot, slot + 1);
+                            acts.push(CanonicalAct::ReorderPages {
+                                version_id: version_id.clone(),
+                                language: cu.pages_language.clone(),
+                                ordered_reference_ids: ids,
+                            });
+                        }
+                        Some(102) => {
+                            acts.push(CanonicalAct::OpenPageEditor {
+                                page_id: page.id.clone(),
+                            });
+                        }
+                        Some(103) => {
+                            acts.push(CanonicalAct::RemoveReference(
+                                page.reference_id.clone(),
+                            ));
+                        }
+                        Some(104) => {
+                            cu.page_merge_pick = Some((
+                                distinct_sel[0].clone(),
+                                distinct_sel[1].clone(),
+                            ));
+                        }
+                        Some(105) => {
+                            cu.group_input =
+                                Some(CanonicalGroupInput::NewPage);
+                        }
+                        Some(106) => {
+                            cu.group_input =
+                                Some(CanonicalGroupInput::ReferencePage);
+                        }
+                        Some(107) => {
+                            // Save the selection as an
+                            // assembly (line ZC): the name
+                            // comes through the group-input
+                            // modal, the payload is the
+                            // selection in shown order at
+                            // confirm time.
+                            cu.group_input =
+                                Some(CanonicalGroupInput::NewAssembly);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            ui.spacing_mut().item_spacing = prev_spacing;
+            // The page drag's resolve (line WK): the shared
+            // drag machine's feedback layer and the drop,
+            // resolved after the grid when every page rect is
+            // known — the deck walls' deck_drag_target over
+            // the collected slots, the shared seam lines at
+            // the seat, and the shared title ghost on the
+            // Foreground layer (it must survive the trip
+            // down to the version wall, where a drop moves
+            // the reference into that version — judged in the
+            // version wall below). A release below the page
+            // wall's band belongs to the version wall, never
+            // to a page reorder: the seam resolves only
+            // inside the band. The drag state itself clears
+            // after the version wall, beside the version
+            // drag's own clear.
+            if let Some(drag) = cu.page_drag.clone() {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cu.page_drag = None;
+                } else if let Some(pos) = ui.input(|i| {
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                }) {
+                    let released =
+                        ui.input(|i| i.pointer.any_released());
+                    let in_band = page_rects
+                        .last()
+                        .map(|(_, r)| pos.y <= r.bottom() + CARD_GRID_GAP)
+                        .unwrap_or(false);
+                    if in_band {
+                        let target = deck_drag_target(&page_rects, pos);
+                        {
+                            // The seam marks where the
+                            // dragged card lands: in front
+                            // of the card under the pointer
+                            // (it takes that card's place),
+                            // or behind the last card below
+                            // the wall.
+                            if target < page_rects.len() {
+                                paint_seam_line_before(
+                                    ui.painter(),
+                                    page_rects[target].1,
+                                    ui.clip_rect(),
+                                );
+                            } else if let Some((_, last)) =
+                                page_rects.last()
+                            {
+                                paint_seam_line_after(
+                                    ui.painter(),
+                                    *last,
+                                    ui.clip_rect(),
+                                );
+                            }
+                            if released {
+                                if let Some(from) = refs
+                                    .iter()
+                                    .position(|r| r == &drag.id)
+                                {
+                                    let mut at = target;
+                                    if at > from {
+                                        at -= 1;
+                                    }
+                                    if at != from {
+                                        let mut ids = refs.clone();
+                                        let moved = ids.remove(from);
+                                        ids.insert(at.min(ids.len()), moved);
+                                        acts.push(
+                                            CanonicalAct::ReorderPages {
+                                                version_id: version_id
+                                                    .clone(),
+                                                language: cu
+                                                    .pages_language
+                                                    .clone(),
+                                                ordered_reference_ids: ids,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let ghost = drag_ghost_rect(
+                        pos,
+                        drag.grab,
+                        drag.size,
+                        ui.ctx().content_rect(),
+                    );
+                    paint_drag_ghost_on(
+                        &ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("canon-page-drag-ghost"),
+                        )),
+                        ghost,
+                        &drag.title,
+                        1,
+                    );
+                }
+            }
+            // The insertion-seam seat (user rulings
+            // 2026-12-11 / 2026-12-12, the shared grid
+            // seat in drag.rs): clicking the gap between
+            // two page cards shows and locates the seam
+            // there — it becomes the activation target,
+            // its line stays lit, and a later paste lands
+            // at that position (page_ref_paste's AtSeam
+            // arm). Hovering a gap previews the seam
+            // line; the located seam repaints from the
+            // shared target every frame. The seat lives
+            // only inside the page wall's band, and never
+            // while a page drag is armed (the drag owns
+            // the seam then).
+            if cu.page_drag.is_none() && !page_rects.is_empty() {
+                let card_rects: Vec<egui::Rect> =
+                    page_rects.iter().map(|(_, r)| *r).collect();
+                let band_top = page_rects.first().map(|(_, r)| r.top() - 12.0);
+                let band_bottom =
+                    page_rects.last().map(|(_, r)| r.bottom() + 12.0);
+                let in_band = |pos: egui::Pos2| {
+                    band_top.is_some_and(|t| pos.y >= t)
+                        && band_bottom.is_some_and(|b| pos.y <= b)
+                };
+                if let Some(pos) = gap_click_pos(ui, &card_rects) {
+                    if in_band(pos) {
+                        if let Some(list) = cu.page_list_id() {
+                            let seam = deck_drag_target(&page_rects, pos);
+                            self.page_ref.target.activate_seam(
+                                crate::page_ref_state::SeamAnchor {
+                                    list,
+                                    before: seam
+                                        .checked_sub(1)
+                                        .and_then(|i| refs.get(i).cloned()),
+                                    after: refs.get(seam).cloned(),
+                                },
+                            );
+                        }
+                    }
+                }
+                let clip = ui.clip_rect();
+                let located = match self.page_ref.target.current() {
+                    crate::page_ref_state::ActivationTarget::Seam(anchor)
+                        if cu.page_list_id().as_ref() == Some(&anchor.list) =>
+                    {
+                        Some(seam_slot_of(&refs, &anchor.before, &anchor.after))
+                    }
+                    _ => None,
+                };
+                if let Some(seam) = located {
+                    paint_grid_seam(ui.painter(), &page_rects, seam, clip);
+                } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
+                    if in_band(pos) {
+                        let seam = deck_drag_target(&page_rects, pos);
+                        paint_grid_seam(ui.painter(), &page_rects, seam, clip);
+                    }
+                }
+            }
+            // Apply the card toggles (membership only,
+            // line YA) and the target activation that
+            // rides each click (§3.2).
+            for rid in ref_toggles {
+                cu.toggle_ref_selection(&rid);
+                if let Some(list) = cu.page_list_id() {
+                    self.page_ref.target.activate_card(list, rid);
+                }
+            }
+            // (No empty-group note: the section's clean
+            // form carries no note rows, line WV — an
+            // empty group shows the bare title and grid
+            // area, and its first page arrives through a
+            // page card's neighbours or the version
+            // card's menu seats.)
+            }
+        }
+        // ---- 版本管理: the module's versions ----
+        ui.add_space(20.0);
+        // The version order the move seats and the merge
+        // dialog read, in wall order.
+        let order: Vec<String> =
+            cu.versions.iter().map(|v| v.id.clone()).collect();
+        // The section title is the title kit's section
+        // form (line WV): group_header — the kit section
+        // title with its anchored rule, in its bare form.
+        // All four module-level seats that rode the
+        // header's extra slot have retired (user rulings
+        // 2026-12-07 08:42 and 08:51, lines XR/XR-2):
+        // the into-module 导入 PPT is carried by the OS
+        // drop road (a deck dropped on this face lands in
+        // the open module as its next formal version
+        // through the standing funnel), and the
+        // §4.5 clipboard pair （复制版本/剪切版本） by the
+        // version cards' right-click menu below, acting
+        // on the marked set — the header keeps no seats
+        // of its own. (The version cards' own 复制 seat —
+        // a new draft born as a copy of the clicked
+        // version — was itself retired by the ruling of
+        // 2026-12-07 08:54, line XV: 复制 on this face
+        // is the §4.5 clipboard registration and
+        // nothing else.)
+        // One seat hangs here by a LATER ruling (2026-12-07
+        // 12:37, line YC): the 保持最新 button, the
+        // in-use pin's return-to-automatic — a mode switch
+        // for the section as a whole, not a module-level
+        // operation of the retired four's kind.
+        // The module's in-use state (line YC): the pin,
+        // when one stands on a listed formal version, else
+        // the automatic mode. The header seat and every
+        // version card below read this same state.
+        let pinned_id = canonical_pinned_in_use(&cu.module)
+            .filter(|p| cu.versions.iter().any(|v| v.id == *p && v.is_formal()))
+            .map(str::to_string);
+        let pin_stands = pinned_id.is_some();
+        group_header(ui, tr("版本管理"), None, 0, |ui| {
+            // While a pin stands the button is live and
+            // clears it — the module's in-use version
+            // derives again （保持最新）. In the automatic
+            // state there is nothing to clear, so the
+            // button stands greyed with the reason on
+            // hover.
+            if pin_stands {
+                if ui.button(tr("保持最新")).clicked() {
+                    acts.push(CanonicalAct::ClearInUsePin);
+                }
+            } else {
+                ui.add_enabled(false, egui::Button::new(tr("保持最新")))
+                    .on_disabled_hover_text(tr("当前已是保持最新"));
+            }
+        });
+        let selected_id = cu.selected_version.clone().unwrap_or_default();
+        // The module's in-use version, for the card marks:
+        // the pinned version while a pin stands, otherwise
+        // the same derivation the face's default selection
+        // uses — the greatest active formal number, else
+        // the first version in wall order.
+        let in_use_id = canonical_in_use_version(&cu.versions, pinned_id.as_deref());
+        // The language this face presents (line VF, the
+        // version cards' 缺译 tag): the global
+        // content-language preference — the face keeps no
+        // language of its own (line L2); when no
+        // preference is known, the face's own resolved
+        // landing stands, the loader's last-resort
+        // caliber.
+        let presented_lang = {
+            let pref = self.pref_lang();
+            if !pref.is_empty() {
+                pref
+            } else {
+                cu.pages_language.clone()
+            }
+        };
+        // Version cards (line VB): the versions as
+        // standard cards — the component's skeleton, the
+        // cover the version's first page through the UA
+        // channel. A click on the cover picks the version
+        // (the thumbnails section above follows the pick
+        // — the standing SelectVersion seat, in card
+        // form); a double click activates it the same
+        // way. Drafts wear the dashed amber border (the
+        // Draft card variant stands the frame stroke
+        // aside and the dashes are painted over the card
+        // rect). Dragging a version card onto another
+        // arms the merge confirmation for that pair (the
+        // drop itself never merges). The card face is
+        // the plain standard card — cover, title, the
+        // facts chips and the tag row (line VF: the
+        // language facts ride the tag row — draft,
+        // per-language pairs, 缺译 — in the seat the
+        // overview text line held). Per-version
+        // management actions live in the card's
+        // right-click menu below, on the same seats and
+        // gating the card-body button row used to hold
+        // (user ruling 2026-12-07 00:44) — the tag row
+        // carries the one face element the later rulings
+        // added (2026-12-07 10:01/10:02, line YA): the
+        // version number as the row's leading status tag
+        // and the 使用 / 在用 button at its right end,
+        // both reading the one in-use state — pinned or
+        // derived (line YC's dual mode).
+        let versions_snapshot = cu.versions.clone();
+        let (_, version_cell_w) = showroom_columns_for_width(wall_w, 280.0);
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing =
+            egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
+        ui.horizontal_wrapped(|ui| {
+            for (idx, v) in versions_snapshot.iter().enumerate() {
+                let vid = v.id.clone();
+                let is_selected = vid == selected_id;
+                let is_in_use = in_use_id.as_deref() == Some(vid.as_str());
+                let is_draft = !v.is_formal();
+                let title = v.display_name();
+                // The version's merged tags (line VF, on
+                // the VC tag caliber): the draft state,
+                // one language/count chip pair per
+                // language group in stable language order
+                // (the code alone until the count read
+                // lands), and 缺译 when the version holds
+                // no group in the language this face
+                // presents. The tag row in the card body
+                // carries them; the per-language overview
+                // text line gives way to it.
+                let mut version_tags = CardTags {
+                    draft: is_draft,
+                    missing: !presented_lang.is_empty()
+                        && !v.languages.iter().any(|l| l.language == presented_lang),
+                    // User ruling 2026-12-11: the #31
+                    // version cards show no page count —
+                    // a new exception beside the #30
+                    // module wall's, on the component's
+                    // own 页数 switch. The language
+                    // chips, 草稿 and 缺译 ride as usual.
+                    show_pages: false,
+                    ..Default::default()
+                };
+                let mut groups: Vec<&CanonicalLanguage> = v.languages.iter().collect();
+                groups.sort_by(|a, b| a.language.cmp(&b.language));
+                for l in groups {
+                    let count = v
+                        .page_counts
+                        .iter()
+                        .find(|(lang, _)| lang == &l.language)
+                        .map(|(_, count)| *count as i64);
+                    version_tags.lang_pages.push((l.language.clone(), count));
+                }
+                // This version's place in the §4.5
+                // clipboard selection (mark order is
+                // payload order, §7.1): the card face
+                // shows it as a chip, the right-click
+                // menu toggles it.
+                let mark_pos = cu.clip_version_selection.iter().position(|x| x == &vid);
+                // The gesture read comes BEFORE the card
+                // (line YA — the XF card_rects discipline,
+                // the site-wide stop-propagation form for
+                // cards that carry a face button): the tag
+                // row's use button must keep its own rect
+                // in the hit test, and a signals read
+                // allocated after the card would sense the
+                // button's clicks as card clicks. The rect
+                // is the previous frame's; a card in its
+                // first frame has none and reads no
+                // gestures that frame.
+                let pre_signals = cu.version_card_rects.get(&vid).map(|rect| {
+                    std_card_signals(
+                        ui,
+                        *rect,
+                        ui.id().with(("canonical-version-card", vid.as_str())),
+                        egui::Sense::click_and_drag(),
+                    )
+                });
+                // The tag-row use button's clicks, reported
+                // out of the card body closure; the acts are
+                // pushed after the card. Two seats share the
+                // button's place (line YC): pinning （使用 on
+                // a formal version) and plain activation
+                // （在用 on the in-use version).
+                let mut pin_hit = false;
+                let mut activate_hit = false;
+                let resp = self.std_card(
+                    ui,
+                    StdCard {
+                        width: version_cell_w,
+                        min_height: version_cell_w * 9.0 / 16.0
+                            + CARD_BODY_H,
+                        title: &title,
+                        cover: &vid,
+                        cover_page: 0,
+                        cover_lang: None,
+                        cover_presentation: None,
+                        selected: is_selected,
+                        scope: None,
+                        variant: if is_draft {
+                            CardVariant::Draft
+                        } else {
+                            CardVariant::Normal
+                        },
+                    },
+                    |app, ui| {
+                        // The tag row (line YA, user rulings
+                        // 2026-12-07 10:01/10:02; the button's
+                        // semantics completed by line YC,
+                        // ruling 2026-12-07 12:37). The
+                        // version number leads the row as a
+                        // status tag: accent-filled while
+                        // this version is the in-use one,
+                        // the standing grey chip colours
+                        // otherwise. The facts tags follow,
+                        // and the row's right end carries
+                        // the use button — 在用 on the
+                        // in-use version, 使用 on the rest —
+                        // the button the operation seat, the
+                        // number's colour the state echo,
+                        // both reading the same in-use state
+                        // (`canonical_in_use_version`). That
+                        // state is dual-mode since line YC:
+                        // pinned by this very button （使用
+                        // on a formal version writes the pin
+                        // through PinInUse, and the face's
+                        // selection follows it), or derived
+                        // in the automatic mode the section
+                        // header's 保持最新 button restores.
+                        // A draft's 使用 stands greyed with
+                        // its reason — drafts can never be
+                        // pinned (pin purity), and core
+                        // refuses the write as well. The
+                        // 在用 button keeps the standing
+                        // activation seat, SelectVersion, so
+                        // the thumbnails section above
+                        // follows the pick, as it follows
+                        // every version pick (line VB).
+                        ui.horizontal_wrapped(|ui| {
+                            // The number's chip (line YA):
+                            // the version number leads the
+                            // tag row even though the card's
+                            // first line is now the name
+                            // (user ruling 2026-12-11).
+                            let number_label = v.label();
+                            if is_in_use {
+                                chip(ui, &number_label, egui::Color32::WHITE, ACCENT);
+                            } else {
+                                chip(
+                                    ui,
+                                    &number_label,
+                                    palette_color(CHIP_GRAY_FG),
+                                    CHIP_GRAY_BG,
+                                );
+                            }
+                            card_tags(ui, &version_tags);
+                            // The review chip stands IN
+                            // the tag row with the rest
+                            // (user ruling 2026-12-12),
+                            // never on a row of its own;
+                            // read live from the local
+                            // library, not the snapshot's
+                            // `review_mark`, so the
+                            // toolbar toggle shows or
+                            // clears it in the same
+                            // frame — the snapshot copy
+                            // only refreshes on reload,
+                            // which read as "needs a
+                            // refresh" on the device.
+                            let review_source = app
+                                .review_mark_source(&vid)
+                                .or_else(|| v.review_mark.clone());
+                            if let Some(source) = &review_source {
+                                App::paint_review_chip(ui, source);
+                            }
+                            // The §4.5 clipboard mark as
+                            // a fact on the face (its
+                            // toggle lives in the card's
+                            // right-click menu): the
+                            // number is the version's
+                            // place in the payload's
+                            // selection order (§7.1) —
+                            // what you mark is what
+                            // pastes, in this order. It
+                            // rides the tag row beside
+                            // the review chip.
+                            if let Some(pos) = mark_pos {
+                                chip(
+                                    ui,
+                                    &format!("✓{}", pos + 1),
+                                    palette_color(CHIP_GRAY_FG),
+                                    CHIP_GRAY_BG,
+                                );
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if is_in_use {
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(tr("在用"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT);
+                                        if ui.add(btn).clicked() {
+                                            activate_hit = true;
+                                        }
+                                    } else if is_draft {
+                                        ui.add_enabled(false, egui::Button::new(tr("使用")))
+                                            .on_disabled_hover_text(tr("草稿不能设为在用"));
+                                    } else if ui.button(tr("使用")).clicked() {
+                                        pin_hit = true;
+                                    }
+                                },
+                            );
+                        });
+                    },
+                );
+                if is_draft {
+                    dashed_card_border(
+                        ui.painter(),
+                        resp.response.rect,
+                        CARD_RADIUS as f32,
+                        if is_selected {
+                            ACCENT
+                        } else {
+                            palette_color(CHIP_ORANGE_FG)
+                        },
+                        CARD_STROKE_W,
+                    );
+                }
+                // The rect this frame leaves behind for
+                // the next frame's gesture read (line YA).
+                cu.version_card_rects
+                    .insert(vid.clone(), resp.response.rect);
+                if pin_hit {
+                    acts.push(CanonicalAct::PinInUse(vid.clone()));
+                }
+                if activate_hit {
+                    acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                }
+                // The whole card is the gesture unit here
+                // too (line XA, the page cards' note
+                // above) — consumed from the pre-allocated
+                // read above (line YA); a card in its
+                // first frame has no read yet.
+                if let Some(signals) = &pre_signals {
+                    if signals.open {
+                        // Double click drills (site-wide
+                        // card gesture, user ruling
+                        // 2026-12-06): select this version
+                        // so the thumbnails above follow,
+                        // then into the #105 canonical
+                        // light over this version's
+                        // presented group on its first
+                        // page — the version card's drill
+                        // landing, the same light the page
+                        // cards above open on the clicked
+                        // slot. The card's operations stay
+                        // on the right-click menu and the
+                        // tag row's use button.
+                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                        acts.push(CanonicalAct::OpenPageLight {
+                            version_id: vid.clone(),
+                            slot: 0,
+                        });
+                    } else if signals.select {
+                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                    }
+                    if signals.response.drag_started() {
+                        // The drag's press record (line
+                        // WK): the version id with the
+                        // card's title, grip and size for
+                        // the shared ghost.
+                        let grab_pos = signals
+                            .response
+                            .interact_pointer_pos()
+                            .unwrap_or(resp.response.rect.center());
+                        cu.version_drag = Some(CanonCardDrag {
+                            id: vid.clone(),
+                            title: title.clone(),
+                            grab: grab_pos - resp.response.rect.min,
+                            size: resp.response.rect.size(),
+                        });
+                    }
+                }
+                // The drop: a dragged version released over
+                // this card merges into it on release
+                // (consumed = dragged, subject = this
+                // card) — no confirmation stands between
+                // the drop and the merge (user ruling
+                // 2026-12-07 13:27, line YK). While the drag
+                // hovers this card, the shared dashed onto
+                // frame marks it as the merge subject (line
+                // WK — the feedback layer the drag used to
+                // lack).
+                if let Some(src) = cu.version_drag.clone() {
+                    if src.id != vid {
+                        let drop = ui.interact(
+                            resp.response.rect,
+                            ui.id().with((
+                                "canonical-version-drop",
+                                vid.as_str(),
+                            )),
+                            egui::Sense::hover(),
+                        );
+                        if drop.hovered() {
+                            let r = resp.response.rect.shrink(0.5);
+                            let stroke =
+                                egui::Stroke::new(1.0, palette_color(ACCENT));
+                            let corners = [
+                                r.left_top(),
+                                r.right_top(),
+                                r.right_bottom(),
+                                r.left_bottom(),
+                                r.left_top(),
+                            ];
+                            for shape in egui::Shape::dashed_line(
+                                &corners,
+                                stroke,
+                                5.0,
+                                4.0,
+                            ) {
+                                ui.painter().add(shape);
+                            }
+                            if ui.input(|i| i.pointer.any_released())
+                            {
+                                // The drop fires the merge
+                                // act directly (line YK):
+                                // subject = the dropped-on
+                                // card, consumed = the
+                                // dragged version.
+                                acts.push(CanonicalAct::Merge {
+                                    subject_id: vid.clone(),
+                                    consumed_id: src.id.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                // A page card dragged onto this version card
+                // moves the reference into this version
+                // (line WK, restoring the retired face's
+                // page-onto-version drop): the landing is
+                // the target version's presented-language
+                // group, through the unified service's move
+                // — the runner's MoveRefToVersion works it
+                // out. The selected version itself is no
+                // target: its group is the page wall above.
+                // The hovered target wears the same dashed
+                // onto frame while the page drag rides over
+                // it.
+                if let Some(pdrag) = cu.page_drag.clone() {
+                    if vid != selected_id {
+                        let drop = ui.interact(
+                            resp.response.rect,
+                            ui.id().with((
+                                "canonical-page-version-drop",
+                                vid.as_str(),
+                            )),
+                            egui::Sense::hover(),
+                        );
+                        if drop.hovered() {
+                            let r = resp.response.rect.shrink(0.5);
+                            let stroke =
+                                egui::Stroke::new(1.0, palette_color(ACCENT));
+                            let corners = [
+                                r.left_top(),
+                                r.right_top(),
+                                r.right_bottom(),
+                                r.left_bottom(),
+                                r.left_top(),
+                            ];
+                            for shape in egui::Shape::dashed_line(
+                                &corners,
+                                stroke,
+                                5.0,
+                                4.0,
+                            ) {
+                                ui.painter().add(shape);
+                            }
+                            if ui.input(|i| i.pointer.any_released())
+                            {
+                                ref_acts.push(
+                                    CanonicalRefAct::MoveRefToVersion {
+                                        reference_id: pdrag.id.clone(),
+                                        target_version_id: vid.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                // Right-click: every per-version operation
+                // (user ruling 2026-12-07 00:44 — the card
+                // face carries no buttons). The items are
+                // the seats the card-body button row held,
+                // with the same gating: the mark toggles
+                // this version's place in the §4.5
+                // clipboard selection, the copy/cut pair
+                // beside it registers that marked set
+                // (line XR-2), 转正 exists only on
+                // drafts, the move seats grey at the
+                // wall's ends, and each item fires the
+                // same act or dialog its button fired.
+                let tier_labels = [tr("小修改"), tr("大修改"), tr("新版本")];
+                const TIERS: [&str; 3] = ["patch", "minor", "major"];
+                let mut version_nodes: Vec<CardMenuNode> = Vec::new();
+                version_nodes.push(CardMenuNode::item(
+                    0,
+                    if mark_pos.is_some() {
+                        tr("取消标记")
+                    } else {
+                        tr("标记")
+                    },
+                ));
+                // The §4.5 clipboard registration (line
+                // XR-2, user ruling 2026-12-07 08:51):
+                // copy/cut the marked set, in mark order.
+                // The pair rode the section header's
+                // extra slot until this line; the acts
+                // fired and the payload are the header
+                // seats' own, and the gating is theirs
+                // too — grey while nothing is marked.
+                version_nodes.push(CardMenuNode::item_enabled(
+                    505,
+                    tr("复制版本"),
+                    !cu.clip_version_selection.is_empty(),
+                ));
+                version_nodes.push(CardMenuNode::item_enabled(
+                    506,
+                    tr("剪切版本"),
+                    !cu.clip_version_selection.is_empty(),
+                ));
+                if !v.is_formal() {
+                    // The three-tier increment pick
+                    // rides the item as a submenu (line
+                    // WV — the inline panel this
+                    // replaces asked the same three
+                    // tiers; the act fired is the
+                    // panel's own Formalize).
+                    version_nodes.push(CardMenuNode::submenu(
+                        tr("转正"),
+                        tier_labels
+                            .iter()
+                            .enumerate()
+                            .map(|(n, label)| {
+                                CardMenuNode::item(100 + n, *label)
+                            })
+                            .collect(),
+                    ));
+                }
+                if v.is_formal() {
+                    // A formal move renumbers (move !=
+                    // merge, handover §4.5): the
+                    // increment pick rides the item as
+                    // a submenu (line WV — the panel
+                    // this replaces asked the same
+                    // three tiers after the seat was
+                    // chosen; the submenu asks them on
+                    // the seat itself, and the act is
+                    // the panel's own MoveVersion
+                    // payload — swap is remove +
+                    // insert for an adjacent target).
+                    // The seats grey at the wall's
+                    // ends, as the buttons did.
+                    version_nodes.push(CardMenuNode::submenu_enabled(
+                        tr("上移"),
+                        idx > 0,
+                        tier_labels
+                            .iter()
+                            .enumerate()
+                            .map(|(n, label)| {
+                                CardMenuNode::item(200 + n, *label)
+                            })
+                            .collect(),
+                    ));
+                    version_nodes.push(CardMenuNode::submenu_enabled(
+                        tr("下移"),
+                        idx + 1 < order.len(),
+                        tier_labels
+                            .iter()
+                            .enumerate()
+                            .map(|(n, label)| {
+                                CardMenuNode::item(300 + n, *label)
+                            })
+                            .collect(),
+                    ));
+                } else {
+                    version_nodes.push(CardMenuNode::item_enabled(
+                        210,
+                        tr("上移"),
+                        idx > 0,
+                    ));
+                    version_nodes.push(CardMenuNode::item_enabled(
+                        310,
+                        tr("下移"),
+                        idx + 1 < order.len(),
+                    ));
+                }
+                // The merge pick (line WV): the
+                // subjects ride the item as a submenu,
+                // and the pick fires the merge act
+                // directly — the same direct execution
+                // a version-card drop lands (line YK).
+                // Merging never asks an increment
+                // (§5.3).
+                let merge_rows: Vec<(usize, String)> = versions_snapshot
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, other)| other.id != vid)
+                    .map(|(n, other)| (n, other.label()))
+                    .collect();
+                let merge_nodes: Vec<CardMenuNode> = merge_rows
+                    .iter()
+                    .map(|(n, label)| CardMenuNode::item(400 + n, label))
+                    .collect();
+                version_nodes.push(CardMenuNode::submenu_enabled(
+                    tr("合并到"),
+                    order.len() > 1,
+                    merge_nodes,
+                ));
+                // The card name's seat (user ruling
+                // 2026-12-11): rename rides the same
+                // group-input modal as the other text
+                // operations, seeded with the current name.
+                version_nodes.push(CardMenuNode::item(507, tr("重命名")));
+                version_nodes.push(CardMenuNode::item(501, tr("全屏编辑")));
+                version_nodes.push(CardMenuNode::item(502, tr("删除")));
+                version_nodes.push(CardMenuNode::Separator);
+                // Language-group seats (line WV —
+                // the thumbnail section's retired
+                // input row): the add names its
+                // target version on this very card
+                // (its text field rides the
+                // group-input modal below); the
+                // remove names the face's shown
+                // group, so it stands only on the
+                // ACTIVE version's card, while a
+                // group is shown.
+                version_nodes.push(CardMenuNode::item(503, tr("添加语言组…")));
+                let drop_lang_label = format!(
+                    "{}「{}」",
+                    tr("删除语言组"),
+                    cu.pages_language
+                );
+                if vid == selected_id && !cu.pages_language.is_empty() {
+                    version_nodes.push(CardMenuNode::item(
+                        504,
+                        &drop_lang_label,
+                    ));
+                }
+                // The menu hangs on the pre-allocated
+                // read's response (line YA); a card in its
+                // first frame offers no menu yet.
+                let picked = pre_signals.as_ref().and_then(|signals| {
+                    card_context_menu(&signals.response, 160.0, &version_nodes)
+                });
+                match picked {
+                    Some(0) => {
+                        if let Some(pos) = mark_pos {
+                            cu.clip_version_selection.remove(pos);
+                        } else {
+                            cu.clip_version_selection.push(vid.clone());
+                        }
+                    }
+                    Some(505) => {
+                        acts.push(CanonicalAct::ClipCopyVersions {
+                            version_ids: cu.clip_version_selection.clone(),
+                        });
+                    }
+                    Some(506) => {
+                        acts.push(CanonicalAct::ClipCutVersions {
+                            version_ids: cu.clip_version_selection.clone(),
+                        });
+                    }
+                    Some(n) if (100..103).contains(&n) => {
+                        acts.push(CanonicalAct::Formalize {
+                            version_id: vid.clone(),
+                            increment: TIERS[n - 100],
+                        });
+                    }
+                    Some(n) if (200..203).contains(&n) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx - 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: Some(TIERS[n - 200]),
+                        });
+                    }
+                    Some(210) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx - 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: None,
+                        });
+                    }
+                    Some(n) if (300..303).contains(&n) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx + 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: Some(TIERS[n - 300]),
+                        });
+                    }
+                    Some(310) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx + 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: None,
+                        });
+                    }
+                    Some(n) if n >= 400 && n < 500 => {
+                        // The 合并到 pick fires the merge
+                        // directly, like the drop (line YK):
+                        // subject = the picked version,
+                        // consumed = this card.
+                        let other = &versions_snapshot[n - 400];
+                        acts.push(CanonicalAct::Merge {
+                            subject_id: other.id.clone(),
+                            consumed_id: vid.clone(),
+                        });
+                    }
+                    Some(507) => {
+                        cu.version_name = v.name.clone();
+                        cu.group_input = Some(
+                            CanonicalGroupInput::RenameVersion {
+                                version_id: vid.clone(),
+                            },
+                        );
+                    }
+                    Some(501) => {
+                        // #106 on this version (line
+                        // VN): the editor opens on the
+                        // version's presented language
+                        // group; drafts save back in
+                        // place, formal versions save as
+                        // new drafts — the editor session
+                        // owns the governance from here.
+                        acts.push(CanonicalAct::OpenFullEditor {
+                            version_id: vid.clone(),
+                        });
+                    }
+                    Some(502) => {
+                        acts.push(CanonicalAct::TrashVersion(vid.clone()));
+                    }
+                    Some(503) => {
+                        cu.group_input = Some(
+                            CanonicalGroupInput::AddLanguage {
+                                version_id: vid.clone(),
+                            },
+                        );
+                    }
+                    Some(504) => {
+                        acts.push(CanonicalAct::RemoveLanguage {
+                            version_id: vid.clone(),
+                            language: cu.pages_language.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // Prune the gesture rects of versions that left
+        // the wall (line YA).
+        cu.version_card_rects.retain(|id, _| {
+            versions_snapshot.iter().any(|v| &v.id == id)
+        });
+        ui.spacing_mut().item_spacing = prev_spacing;
+        // The version drag's ghost (line WK): the shared
+        // transparent title ghost on the Foreground layer —
+        // the layer the page drag's ghost rides above.
+        if let Some(drag) = cu.version_drag.clone() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cu.version_drag = None;
+            } else if let Some(pos) = ui.input(|i| {
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+            }) {
+                let ghost = drag_ghost_rect(
+                    pos,
+                    drag.grab,
+                    drag.size,
+                    ui.ctx().content_rect(),
+                );
+                paint_drag_ghost_on(
+                    &ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("canon-version-drag-ghost"),
+                    )),
+                    ghost,
+                    &drag.title,
+                    1,
+                );
+            }
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            cu.version_drag = None;
+            // The page drag's clear stands here too (line
+            // WK): a page drag released over the version
+            // wall was spent by the drop check above, and
+            // its own section no longer clears it early.
+            cu.page_drag = None;
+        }
+        // (No empty-wall note below the section: the
+        // clean form carries no note rows under 版本管理
+        // either, line WV — a module with no versions
+        // shows the bare title; its first version
+        // arrives through the drop import road.)
+        // ---- dialogs (the standard modal family) ----
+        // (No version merge confirmation stands here: the
+        // drop and the 合并到 pick fire the merge act
+        // directly, user ruling 2026-12-07 13:27, line YK.)
+        // The page merge survivor pick (line WV): the
+        // standard confirmation modal with the two
+        // entities as its two answers — the primary
+        // keeps the first-selected entity, the alt keeps
+        // the second; merging never auto-picks (design
+        // V2 §2). Every dismissal clears the arm.
+        if let Some((first_id, second_id)) = cu.page_merge_pick.clone() {
+            let title_of = |id: &str| {
+                cu.pages
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| {
+                        if p.title.is_empty() {
+                            tr("（无标题）").to_string()
+                        } else {
+                            p.title.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| id.to_string())
+            };
+            let keep_first = format!("{}「{}」", tr("保留"), title_of(&first_id));
+            let keep_second = format!("{}「{}」", tr("保留"), title_of(&second_id));
+            match crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("canonical-page-merge"),
+                crate::modal_kit::ConfirmSpec::new(
+                    tr("合并所选两页"),
+                    tr("合并后保留页的身份存续，被合并页的全部引用改指保留页。请选择保留哪一页。"),
+                    &keep_first,
+                )
+                .alt(&keep_second),
+            ) {
+                crate::modal_kit::ConfirmOutcome::Confirmed => {
+                    acts.push(CanonicalAct::MergePages {
+                        winner_id: first_id,
+                        loser_id: second_id,
+                    });
+                    cu.page_merge_pick = None;
+                }
+                crate::modal_kit::ConfirmOutcome::Alt => {
+                    acts.push(CanonicalAct::MergePages {
+                        winner_id: second_id,
+                        loser_id: first_id,
+                    });
+                    cu.page_merge_pick = None;
+                }
+                crate::modal_kit::ConfirmOutcome::Cancelled => {
+                    cu.page_merge_pick = None;
+                }
+                _ => {}
+            }
+        }
+        // The group-input form modal (line WV): the one
+        // text field the armed operation needs, on the
+        // standard form surface (modal_kit::show +
+        // footer — the form-dialog family). Confirm
+        // fires the same act the retired section-row
+        // button fired, against the same targets (the
+        // add-language arm names its version; the page
+        // arms land in the shown group of the active
+        // version); every dismissal just closes.
+        if let Some(input) = cu.group_input.clone() {
+            let (title, hint, confirm_label) = match &input {
+                CanonicalGroupInput::AddLanguage { .. } => {
+                    (tr("添加语言组"), tr("语言代码"), tr("添加"))
+                }
+                CanonicalGroupInput::NewPage => {
+                    (tr("新建页面"), tr("新页面标题"), tr("新建"))
+                }
+                CanonicalGroupInput::ReferencePage => {
+                    (tr("引用已有页面"), tr("已有页面 ID"), tr("引用"))
+                },
+                CanonicalGroupInput::NewAssembly => {
+                    (tr("存为拼装"), tr("拼装名称"), tr("保存"))
+                }
+                CanonicalGroupInput::RenameVersion { .. } => {
+                    (tr("重命名"), tr("版本名称"), tr("确定"))
+                }
+            };
+            let mut submitted = false;
+            let resp = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("canonical-group-input"),
+                    title,
+                    ChromeIcon::Bell,
+                )
+                .no_icon()
+                .width(420.0),
+                |ui| {
+                    {
+                        let buffer = match &input {
+                            CanonicalGroupInput::AddLanguage { .. } => {
+                                &mut cu.new_language
+                            }
+                            CanonicalGroupInput::NewPage => &mut cu.new_page_title,
+                            CanonicalGroupInput::ReferencePage => {
+                                &mut cu.ref_page_id
+                            }
+                            CanonicalGroupInput::NewAssembly => {
+                                &mut cu.assembly_name
+                            }
+                            CanonicalGroupInput::RenameVersion { .. } => {
+                                &mut cu.version_name
+                            }
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(buffer)
+                                .desired_width(260.0)
+                                .hint_text(hint),
+                        );
+                    }
+                    let enabled = match &input {
+                        CanonicalGroupInput::NewPage => true,
+                        CanonicalGroupInput::AddLanguage { .. } => {
+                            !cu.new_language.trim().is_empty()
+                        }
+                        CanonicalGroupInput::ReferencePage => {
+                            !cu.ref_page_id.trim().is_empty()
+                        }
+                        CanonicalGroupInput::NewAssembly => {
+                            !cu.assembly_name.trim().is_empty()
+                        }
+                        CanonicalGroupInput::RenameVersion { .. } => {
+                            !cu.version_name.trim().is_empty()
+                        }
+                    };
+                    submitted = crate::modal_kit::footer(ui, confirm_label, enabled);
+                },
+            );
+            if resp.should_close() {
+                cu.group_input = None;
+            } else if submitted {
+                match &input {
+                    CanonicalGroupInput::AddLanguage { version_id } => {
+                        let lang = cu.new_language.trim().to_string();
+                        if !lang.is_empty() {
+                            acts.push(CanonicalAct::AddLanguage {
+                                version_id: version_id.clone(),
+                                language: lang,
+                            });
+                            cu.new_language.clear();
+                        }
+                    }
+                    CanonicalGroupInput::NewPage => {
+                        if let Some(version) = &version {
+                            acts.push(CanonicalAct::AddPage {
+                                version_id: version.id.clone(),
+                                language: cu.pages_language.clone(),
+                                title: cu.new_page_title.trim().to_string(),
+                            });
+                            cu.new_page_title.clear();
+                        }
+                    }
+                    CanonicalGroupInput::ReferencePage => {
+                        let pid = cu.ref_page_id.trim().to_string();
+                        if !pid.is_empty() {
+                            if let Some(version) = &version {
+                                acts.push(CanonicalAct::ReferencePage {
+                                    version_id: version.id.clone(),
+                                    language: cu.pages_language.clone(),
+                                    page_id: pid,
+                                });
+                                cu.ref_page_id.clear();
+                            }
+                        }
+                    }
+                    CanonicalGroupInput::RenameVersion { version_id } => {
+                        let name = cu.version_name.trim().to_string();
+                        if !name.is_empty() {
+                            acts.push(CanonicalAct::RenameVersion {
+                                version_id: version_id.clone(),
+                                name,
+                            });
+                            cu.version_name.clear();
+                        }
+                    }
+                    CanonicalGroupInput::NewAssembly => {
+                        let name = cu.assembly_name.trim().to_string();
+                        let page_ids: Vec<String> = cu
+                            .selected_in_shown_order()
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
+                        if !name.is_empty() && !page_ids.is_empty() {
+                            acts.push(CanonicalAct::CreateAssembly {
+                                name,
+                                page_ids,
+                            });
+                            cu.assembly_name.clear();
+                        }
+                    }
+                }
+                cu.group_input = None;
+            }
+        }
+
+        // ---- page editor panel ----
+        let edit_page_id = match &cu.dialog {
+            Some(CanonicalDialog::EditPage { page_id }) => Some(page_id.clone()),
+            _ => None,
+        };
+        if let Some(pid) = edit_page_id {
+            let page = cu.pages.iter().find(|p| p.id == pid).cloned();
+            ui.add_space(6.0);
+            let panel = egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(panel_title_text(tr("编辑页面（全局共享实体）")));
+                if let Some(page) = &page {
+                    if page.reference_count > 1 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} {}",
+                                tr("此页面正在被多个位置引用（共"),
+                                page.reference_count,
+                                tr("处）。修改页面内容后，其他引用位置也会同步受到影响。")
+                            ))
+                            .color(egui::Color32::from_rgb(0xb0, 0x6a, 0x00)),
+                        );
+                    }
+                    if let Some(size) = cu.edit_content_size {
+                        ui.label(format!("{} {size} {}", tr("当前内容"), tr("字节")));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(tr("标题"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cu.edit_title)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("描述"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cu.edit_desc)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.label(tr("讲稿"));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut cu.edit_notes)
+                            .desired_width(360.0)
+                            .desired_rows(4),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("保存信息")).clicked() {
+                            acts.push(CanonicalAct::SavePageMeta {
+                                page_id: pid.clone(),
+                                content_hash: page.content_hash.clone(),
+                                title: cu.edit_title.trim().to_string(),
+                                description: cu.edit_desc.trim().to_string(),
+                                notes_text: cu.edit_notes.clone(),
+                            });
+                        }
+                        if ui.button(tr("从文件替换内容…")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("PPTX", &["pptx"])
+                                .pick_file()
+                            {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) => {
+                                        acts.push(
+                                            CanonicalAct::ReplacePageContent {
+                                                page_id: pid.clone(),
+                                                data_base64: b64e(&bytes),
+                                                title: cu
+                                                    .edit_title
+                                                    .trim()
+                                                    .to_string(),
+                                                description: cu
+                                                    .edit_desc
+                                                    .trim()
+                                                    .to_string(),
+                                                notes_text: cu.edit_notes.clone(),
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.say(format!(
+                                            "{}：{e}",
+                                            tr("读取文件失败")
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button(tr("关闭")).clicked() {
+                            dialog_clear = true;
+                        }
+                    });
+                } else {
+                    ui.label(tr("该页面已不在当前页面组中。"));
+                    if ui.button(tr("关闭")).clicked() {
+                        dialog_clear = true;
+                    }
+                }
+            });
+            let panel_rect = panel.response.rect;
+            if cu.edit_panel_scroll_pending {
+                cu.edit_panel_scroll_pending = false;
+                ui.scroll_to_rect(panel_rect, Some(egui::Align::Min));
+            }
+        }
+
+        if dialog_clear {
+            cu.dialog = None;
+        }
+    }
+}

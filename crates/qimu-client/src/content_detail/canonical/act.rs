@@ -1,0 +1,551 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    pub(crate) fn run_canonical_act(
+        &mut self,
+        unit_id: &str,
+        st: &mut UnitState,
+        act: CanonicalAct,
+    ) {
+        // Only the editor-open act leaves a dialog standing;
+        // every other successful act closes the face's panel
+        // before the reload (whose session carry-over would
+        // otherwise resurrect it).
+        let opens_editor = matches!(
+            act,
+            CanonicalAct::OpenPageEditor { .. }
+                | CanonicalAct::OpenPageLight { .. }
+                | CanonicalAct::OpenFullEditor { .. }
+        );
+        let result: Result<Option<String>, String> = (|| {
+            match act {
+                CanonicalAct::SelectVersion(version_id) => {
+                    // Clicking a version card activates that
+                    // version for the face (user ruling
+                    // 2026-12-11): the 页面缩略图 section
+                    // above shows the clicked version's
+                    // page set in the presented language —
+                    // it is not fixed on the in-use
+                    // version. Refill the shown pages
+                    // here, on the act itself, so the
+                    // thumbnails switch with the click
+                    // rather than only when the trailing
+                    // snapshot reload lands; the reload
+                    // still follows and reconciles. This
+                    // activation is view-only: it never
+                    // pins the in-use version (使用 /
+                    // 在用 keep that seat).
+                    if let Some(mut cu) = st.canonical.take() {
+                        let changed =
+                            cu.selected_version.as_deref() != Some(version_id.as_str());
+                        cu.selected_version = Some(version_id);
+                        cu.dialog = None;
+                        if changed {
+                            cu.selected_refs.clear();
+                            cu.selection_group.clear();
+                            self.fill_canonical_pages(&mut cu);
+                        }
+                        st.canonical = Some(cu);
+                    }
+                    Ok(None)
+                }
+                CanonicalAct::PinInUse(version_id) => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/in-use-pin"),
+                        Some(json!({ "version_id": version_id })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // The face presents the version it just
+                    // pinned: the selection follows the pin
+                    // into the reload (the standing carry
+                    // keeps it standing).
+                    if let Some(cu) = &mut st.canonical {
+                        cu.selected_version = Some(version_id);
+                        cu.dialog = None;
+                    }
+                    Ok(Some(tr("已设为在用").to_string()))
+                }
+                CanonicalAct::ClearInUsePin => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/in-use-pin/clear"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // Back in the automatic mode, the face
+                    // lands on the derived in-use version —
+                    // the same default a fresh open takes.
+                    if let Some(cu) = &mut st.canonical {
+                        cu.selected_version = canonical_default_version(&cu.versions);
+                        cu.dialog = None;
+                    }
+                    Ok(Some(tr("已恢复保持最新").to_string()))
+                }
+                CanonicalAct::Formalize {
+                    version_id,
+                    increment,
+                } => {
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/module-versions/{version_id}/formalize"),
+                            Some(json!({ "increment": increment })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let number = resp
+                        .get("version")
+                        .map(|v| s(v, "number"))
+                        .unwrap_or_default();
+                    Ok(Some(format!("{} v{number}", tr("已转正为"))))
+                }
+                CanonicalAct::MoveVersion {
+                    version_id,
+                    ordered_ids,
+                    increment,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/versions/reorder"),
+                        Some(json!({
+                            "moved_version_id": version_id,
+                            "ordered_version_ids": ordered_ids,
+                            "increment": increment,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已移动版本").to_string()))
+                }
+                CanonicalAct::Merge {
+                    subject_id,
+                    consumed_id,
+                } => self
+                    .merge_version_into(&subject_id, &consumed_id)
+                    .map(Some),
+                CanonicalAct::MergePages {
+                    winner_id,
+                    loser_id,
+                } => {
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            "/v1/module-pages/merge",
+                            Some(json!({
+                                "winner_id": winner_id,
+                                "loser_id": loser_id,
+                            })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    // Line YS: the merge joins the
+                    // application history — the outcome's
+                    // merge record id is the undo's handle
+                    // (the core unmerge is its inverse).
+                    let merge_id = s(resp.get("record").unwrap_or(&Value::Null), "id");
+                    if !merge_id.is_empty() {
+                        let moved_refs = resp
+                            .get("record")
+                            .and_then(|r| r.get("reference_ids"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        self.hist_record_local(
+                            crate::page_history::RefOpRecord::PageMerged {
+                                merge_id,
+                                winner_id: winner_id.clone(),
+                                loser_id: loser_id.clone(),
+                                author: "local".to_string(),
+                                moved_refs,
+                            },
+                        );
+                    }
+                    Ok(Some(tr("已合并页面：被合并页面的引用已全部改指保留页").to_string()))
+                }
+                CanonicalAct::ClipCopyVersions { version_ids } => {
+                    let count = version_ids.len();
+                    let versions = version_ids
+                        .iter()
+                        .map(|vid| crate::page_ref_state::ClipVersion {
+                            module_id: unit_id.to_string(),
+                            version_id: vid.clone(),
+                        })
+                        .collect();
+                    let source = crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::UnitDetail,
+                        format!("module:{unit_id}"),
+                    );
+                    self.page_ref.clipboard.set_copy_versions(versions, source);
+                    Ok(Some(format!("已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目")))
+                }
+                CanonicalAct::ClipCutVersions { version_ids } => {
+                    let count = version_ids.len();
+                    let versions = version_ids
+                        .iter()
+                        .map(|vid| crate::page_ref_state::ClipVersion {
+                            module_id: unit_id.to_string(),
+                            version_id: vid.clone(),
+                        })
+                        .collect();
+                    let source = crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::UnitDetail,
+                        format!("module:{unit_id}"),
+                    );
+                    self.page_ref.clipboard.set_cut_versions(versions, source);
+                    Ok(Some(format!(
+                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                    )))
+                }
+                CanonicalAct::TrashVersion(version_id) => {
+                    self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-versions/{version_id}"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // Line YS: the delete joins the
+                    // application history — its undo is the
+                    // bin restore of the same version.
+                    self.hist_record_local(
+                        crate::page_history::RefOpRecord::VersionsTrashed {
+                            version_ids: vec![version_id.clone()],
+                        },
+                    );
+                    // The bin page's freshness is the
+                    // standing loaded flag: a version
+                    // trashed here invalidates its list.
+                    self.trash.loaded = false;
+                    Ok(Some(tr("版本已移入回收站").to_string()))
+                }
+                CanonicalAct::RestoreVersion(version_id) => {
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/module-versions/{version_id}/restore"),
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    // Ruling 2026-12-05 23:48: a restore whose
+                    // original number was taken renumbers by
+                    // the standing generation rule — and the
+                    // user is told.
+                    let renumbered = resp
+                        .get("renumbered")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if renumbered {
+                        let original = resp
+                            .get("original_number")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let new_number = resp
+                            .get("version")
+                            .map(|v| s(v, "number"))
+                            .unwrap_or_default();
+                        Ok(Some(format!(
+                            "{} v{original} {} v{new_number}",
+                            tr("已恢复；原版本号"),
+                            tr("已被占用，自动改号为")
+                        )))
+                    } else {
+                        Ok(Some(tr("已从回收站恢复").to_string()))
+                    }
+                }
+                CanonicalAct::PurgeVersion(version_id) => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/purge"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已彻底删除").to_string()))
+                }
+                CanonicalAct::AddPage {
+                    version_id,
+                    language,
+                    title,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/pages"),
+                        Some(json!({
+                            "language": language,
+                            "content_hash": "",
+                            "title": title,
+                            "description": "",
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已新建页面").to_string()))
+                }
+                CanonicalAct::ReferencePage {
+                    version_id,
+                    language,
+                    page_id,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/page-references"),
+                        Some(json!({
+                            "language": language,
+                            "page_id": page_id,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已引用该页面（共享同一实体）").to_string()))
+                }
+                CanonicalAct::RemoveReference(reference_id) => {
+                    // Through the unified service (line W):
+                    // the deletion is validated as one plan
+                    // and recorded for undo (§9).
+                    let pages = st
+                        .canonical
+                        .as_ref()
+                        .map(|cu| cu.pages.clone())
+                        .unwrap_or_default();
+                    self.page_ref_delete(&pages, &[reference_id])?;
+                    Ok(Some(tr("已移除引用").to_string()))
+                }
+                CanonicalAct::CreateAssembly { name, page_ids } => {
+                    // A purely local working object (line
+                    // ZC): the local dispatch arm is the only
+                    // arm, and the receipt names the panel
+                    // where the assembly is viewed, reordered
+                    // and exported.
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            "/v1/module-assemblies",
+                            Some(json!({ "name": name, "page_ids": page_ids })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let saved = resp
+                        .get("assembly")
+                        .map(|a| s(a, "name"))
+                        .unwrap_or(name);
+                    Ok(Some(format!("{}「{}」", tr("已存为拼装"), saved)))
+                }
+                CanonicalAct::RenameVersion { version_id, name } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/rename"),
+                        Some(json!({ "name": name })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已重命名").to_string()))
+                }
+                CanonicalAct::AddLanguage {
+                    version_id,
+                    language,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/languages"),
+                        Some(json!({ "language": language })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已添加语言组").to_string()))
+                }
+                CanonicalAct::RemoveLanguage {
+                    version_id,
+                    language,
+                } => {
+                    self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-versions/{version_id}/languages/{language}"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已删除语言组").to_string()))
+                }
+                CanonicalAct::ReorderPages {
+                    version_id,
+                    language,
+                    ordered_reference_ids,
+                } => {
+                    // Through the unified service (line W):
+                    // the outcome carries both orders, which
+                    // is exactly the history record (§9.2).
+                    let group_id = st.canonical.as_ref().and_then(|cu| {
+                        cu.versions
+                            .iter()
+                            .find(|v| v.id == version_id)
+                            .and_then(|v| {
+                                v.languages
+                                    .iter()
+                                    .find(|l| l.language == language)
+                            })
+                            .map(|l| l.page_group_id.clone())
+                    });
+                    let body = match &group_id {
+                        Some(group_id) => json!({
+                            "group_id": group_id,
+                            "ordered_reference_ids": ordered_reference_ids,
+                        }),
+                        None => json!({
+                            "version_id": &version_id,
+                            "language": &language,
+                            "ordered_reference_ids": ordered_reference_ids,
+                        }),
+                    };
+                    let resp = self
+                        .call_work("POST", "/v1/page-ref-ops/reorder", Some(body))
+                        .map_err(|e| e.to_string())?;
+                    let record =
+                        reorder_record_from_outcome(&resp, &version_id, &language);
+                    PAGE_REF_HISTORY.lock().unwrap().record(record);
+                    Ok(None)
+                }
+                CanonicalAct::OpenPageEditor { page_id } => {
+                    // The editor opens on the canonical
+                    // content read (§ S5): the bytes route
+                    // proves the content is there and names
+                    // its size for the panel.
+                    let resp = self
+                        .call_work(
+                            "GET",
+                            &format!("/v1/module-pages/{page_id}/content"),
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let size = resp
+                        .get("size")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    if let Some(cu) = &mut st.canonical {
+                        if let Some(page) =
+                            cu.pages.iter().find(|p| p.id == page_id).cloned()
+                        {
+                            cu.edit_title = page.title.clone();
+                            cu.edit_desc = page.description.clone();
+                            cu.edit_notes = page.notes_text.clone();
+                            cu.edit_content_size = Some(size);
+                            cu.dialog = Some(CanonicalDialog::EditPage { page_id });
+                            cu.edit_panel_scroll_pending = true;
+                        }
+                    }
+                    Ok(None)
+                }
+                CanonicalAct::OpenPageLight { version_id, slot } => {
+                    // The drill seat (the #20.1.1 entry
+                    // tiles' landing): the #105 canonical
+                    // light over the shown version, on the
+                    // clicked page's slot. A failed open
+                    // keeps the standing not-ready report
+                    // the other light doors use.
+                    if self.open_canonical_light(&version_id, slot) {
+                        Ok(None)
+                    } else {
+                        Err("该页的版本信息未就绪，无法打开预览".to_string())
+                    }
+                }
+                CanonicalAct::OpenFullEditor { version_id } => {
+                    // The spec comes from this face's own
+                    // snapshot: the module record names the
+                    // module, the version row its kind and
+                    // number; the edited group is the global
+                    // content-language preference's landing
+                    // (the editor's load resolves it through
+                    // the unified fallback chain). The entry
+                    // page is the face's first selected
+                    // reference in the shown group's
+                    // presentation order when the opened
+                    // version is the shown one, else the
+                    // group's first page.
+                    let cu = st
+                        .canonical
+                        .as_ref()
+                        .ok_or_else(|| "内容未加载".to_string())?;
+                    let version = cu
+                        .versions
+                        .iter()
+                        .find(|v| v.id == version_id)
+                        .ok_or_else(|| "版本不存在".to_string())?;
+                    let page = if cu.selected_version.as_deref() == Some(version_id.as_str())
+                    {
+                        cu.selected_in_shown_order()
+                            .first()
+                            .and_then(|first| {
+                                cu.pages
+                                    .iter()
+                                    .position(|p| p.reference_id == first.reference_id)
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let spec = crate::full_editor::CanonEditorSpec {
+                        module_id: unit_id.to_string(),
+                        module_name: s(&cu.module, "name"),
+                        version_id: version_id.clone(),
+                        kind: version.kind.clone(),
+                        number: version.number.clone(),
+                        language: self.pref_lang(),
+                    };
+                    self.open_canonical_page_editor(spec, page);
+                    Ok(None)
+                }
+                CanonicalAct::SavePageMeta {
+                    page_id,
+                    content_hash,
+                    title,
+                    description,
+                    notes_text,
+                } => {
+                    self.call_work(
+                        "PUT",
+                        &format!("/v1/module-pages/{page_id}"),
+                        Some(json!({
+                            "content_hash": content_hash,
+                            "title": title,
+                            "description": description,
+                            "notes_text": notes_text,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已保存页面信息").to_string()))
+                }
+                CanonicalAct::ReplacePageContent {
+                    page_id,
+                    data_base64,
+                    title,
+                    description,
+                    notes_text,
+                } => {
+                    self.call_work(
+                        "PUT",
+                        &format!("/v1/module-pages/{page_id}"),
+                        Some(json!({
+                            "data_base64": data_base64,
+                            "fingerprint": "",
+                            "title": title,
+                            "description": description,
+                            "notes_text": notes_text,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已替换页面内容").to_string()))
+                }
+            }
+        })();
+        match result {
+            Ok(msg) => {
+                if let Some(msg) = msg {
+                    self.say(msg);
+                }
+                if !opens_editor {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.dialog = None;
+                        cu.purge_armed = None;
+                    }
+                }
+                self.reload_unit_detail(unit_id);
+            }
+            Err(e) => {
+                self.say(format!("{}：{e}", tr("操作失败")));
+            }
+        }
+    }
+}

@@ -1,0 +1,620 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+/// One language group of one canonical version, as the #31
+/// face needs it: the language code and its page-group id.
+#[derive(Clone)]
+pub(crate) struct CanonicalLanguage {
+    pub language: String,
+    pub page_group_id: String,
+}
+
+/// One canonical version on the version wall.
+#[derive(Clone)]
+pub(crate) struct CanonicalVersion {
+    pub id: String,
+    /// "draft" | "formal" (VersionKind's wire form).
+    pub kind: String,
+    /// Formal versions only; drafts carry none.
+    pub number: Option<String>,
+    /// The version's user-given card name (schema 20, user
+    /// ruling 2026-12-11), as the versions read carried it.
+    /// Empty means unnamed — the card's first line falls
+    /// back to `label()`, and the number keeps the tag
+    /// row's leading chip either way.
+    pub name: String,
+    pub position: i64,
+    pub languages: Vec<CanonicalLanguage>,
+    /// Page count per language group, as the version detail
+    /// read carried it (line UD — the version cards' tag
+    /// row pairs each group with its count, line VF).
+    /// Empty until that read lands (the versions list
+    /// itself carries none).
+    pub page_counts: Vec<(String, usize)>,
+    /// The version's review mark source ("machine" /
+    /// "manual"), as the version detail read carried it
+    /// (line UD — the version card's chip). The mark itself
+    /// lives in core's version_review_marks (line SR2-b);
+    /// this is only its display copy.
+    pub review_mark: Option<String>,
+}
+
+impl CanonicalVersion {
+    pub(crate) fn is_formal(&self) -> bool {
+        self.kind == "formal"
+    }
+    /// The wall label: the number for a formal version, the
+    /// standing draft word otherwise.
+    pub(crate) fn label(&self) -> String {
+        match &self.number {
+            Some(n) if self.is_formal() => format!("v{n}"),
+            _ => tr("草稿").to_string(),
+        }
+    }
+    /// The card's first line (user ruling 2026-12-11): the
+    /// version's name, not its number — the number rides
+    /// the tag row's leading chip. Unnamed versions fall
+    /// back to the label, the standing first line.
+    pub(crate) fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.label()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// One page row of the shown language group: the shared
+/// entity's data plus this reference's own identity and
+/// ordering (handover §2.2/§2.3 — the two never mix).
+///
+/// SEAM (page-reference spec 2026-12-06 §4/§6/§12): the
+/// unified clipboard / target / history layer identifies
+/// pages by `reference_id` (never by entity id alone, never
+/// by array index) and identifies this list as
+/// (module_id, version_id, language group). The rows here
+/// carry exactly those identities; selection and target
+/// state attach to the face when that layer lands.
+#[derive(Clone)]
+pub(crate) struct CanonicalPage {
+    /// Page entity id (stable, global).
+    pub id: String,
+    /// This reference's id (the delete/reorder handle).
+    pub reference_id: String,
+    pub group_id: String,
+    pub position: i64,
+    pub content_hash: String,
+    pub title: String,
+    pub description: String,
+    /// Speaker notes (讲稿) on the entity's canonical content
+    /// record, as the pages read carried them (line N1).
+    pub notes_text: String,
+    /// The entity's content fingerprints, as the pages read
+    /// carried them from its canonical content record (line
+    /// P5-1): the §9.2 snapshot enrichment below passes them
+    /// through, so a history restore that resurrects the
+    /// entity writes them back and the entity re-enters exact
+    /// fingerprint reuse.
+    pub fingerprint: String,
+    pub text_fp: String,
+    pub loose_fp: String,
+    /// How this reference's landing in its language group was
+    /// decided (design V2 §5, line P5-6): 'explicit' / 'auto' /
+    /// 'manual', as the pages read carried it. The §9.2
+    /// snapshot enrichment below passes it through, so a
+    /// history restore writes the reference back with its own
+    /// provenance instead of a default.
+    pub provenance: String,
+    /// Live references across all modules and versions —
+    /// the §6.3 shared-edit notice reads this.
+    pub reference_count: i64,
+}
+
+/// The canonical face's one remaining inline panel (line
+/// WV, user ruling 2026-12-07 01:14): the page editor, a
+/// text-field form that cannot live in a menu. Every other
+/// former panel retired into the cards' right-click menus
+/// and the standard modal family — the formalize / move
+/// increment picks are menu submenus now, the version
+/// merge picks fire their act directly with no
+/// confirmation (user ruling 2026-12-07 13:27, line YK),
+/// the page merge pick rides
+/// `CanonicalUnit::page_merge_pick` through
+/// modal_kit::confirm, and the text-input operations ride
+/// `CanonicalUnit::group_input` through modal_kit::show.
+pub(crate) enum CanonicalDialog {
+    /// Page editor for one shared entity: metadata plus the
+    /// canonical content channel (GET/PUT
+    /// /v1/module-pages/{id}[/content]).
+    EditPage { page_id: String },
+}
+
+/// A text-input operation whose entry moved into a card's
+/// right-click menu (line WV): the menu names the operation,
+/// the standard form modal (modal_kit::show) collects the
+/// one text field it needs, and the confirm fires the same
+/// act the retired section-row button fired.
+#[derive(Clone)]
+pub(crate) enum CanonicalGroupInput {
+    /// Add a language group to the named version (the field
+    /// is `CanonicalUnit::new_language`).
+    AddLanguage { version_id: String },
+    /// Create a blank page in the shown group (the field is
+    /// `CanonicalUnit::new_page_title`).
+    NewPage,
+    /// Reference an existing page entity into the shown
+    /// group by id (the field is `CanonicalUnit::ref_page_id`).
+    ReferencePage,
+    /// Save the shown page selection as a lightweight
+    /// assembly (line ZC): the field is
+    /// `CanonicalUnit::assembly_name`; the payload is the
+    /// selection in shown order at confirm time.
+    NewAssembly,
+    /// Rename a version (user ruling 2026-12-11): the
+    /// version card's right-click 重命名 seat; the field
+    /// is `CanonicalUnit::version_name`, seeded with the
+    /// card's current name when the menu item fires.
+    RenameVersion { version_id: String },
+}
+
+/// Deferred outcomes of one canonical body draw, executed
+/// after the draw (the DetailAct discipline: the draw
+/// borrows the frame, the store work runs after).
+pub(crate) enum CanonicalAct {
+    SelectVersion(String),
+    /// Pin this version as the module's in-use version
+    /// (line YC, user ruling 2026-12-07 12:37): the version
+    /// cards' 使用 button. The write lands in core
+    /// (POST /v1/modules/{id}/in-use-pin); the face's
+    /// selection follows the pin, so the pinned version is
+    /// the one the face presents.
+    PinInUse(String),
+    /// Clear the module's in-use pin (line YC): the version
+    /// section's 保持最新 button. The module returns to
+    /// the automatic mode and the face's selection follows
+    /// the derived in-use version.
+    ClearInUsePin,
+    Formalize {
+        version_id: String,
+        increment: &'static str,
+    },
+    MoveVersion {
+        version_id: String,
+        ordered_ids: Vec<String>,
+        increment: Option<&'static str>,
+    },
+    Merge {
+        subject_id: String,
+        consumed_id: String,
+    },
+    /// Register the marked versions in the app clipboard as
+    /// a copy payload (line L4): (module, version) items in
+    /// mark order — the SS4.5 unit as ruled 2026-12-06 01:21.
+    ClipCopyVersions {
+        version_ids: Vec<String>,
+    },
+    /// The same registration as a cut. Pasting into #20
+    /// still downgrades to a copy (SS4.5: versions never
+    /// leave their module); the registration is all the cut
+    /// ever is on this wall.
+    ClipCutVersions {
+        version_ids: Vec<String>,
+    },
+    TrashVersion(String),
+    RestoreVersion(String),
+    PurgeVersion(String),
+    AddPage {
+        version_id: String,
+        language: String,
+        title: String,
+    },
+    ReferencePage {
+        version_id: String,
+        language: String,
+        page_id: String,
+    },
+    RemoveReference(String),
+    /// Save the shown page selection as a lightweight
+    /// assembly (line ZC): the selected entities in shown
+    /// order become the assembly's reference list through
+    /// POST /v1/module-assemblies. The assembly is a local
+    /// working collection — no version slot, no commit —
+    /// managed from the 文件 → 拼装 panel.
+    CreateAssembly {
+        name: String,
+        page_ids: Vec<String>,
+    },
+    /// Merge one page entity into another (line P5-7, design
+    /// V2 §2): every reference to the loser repoints to the
+    /// winner through POST /v1/module-pages/merge; the loser
+    /// entity itself is kept as the merged variant.
+    MergePages { winner_id: String, loser_id: String },
+    AddLanguage {
+        version_id: String,
+        language: String,
+    },
+    /// Write a version's card name (user ruling
+    /// 2026-12-11): POST /v1/module-versions/{id}/rename.
+    RenameVersion {
+        version_id: String,
+        name: String,
+    },
+    RemoveLanguage {
+        version_id: String,
+        language: String,
+    },
+    ReorderPages {
+        version_id: String,
+        language: String,
+        ordered_reference_ids: Vec<String>,
+    },
+    OpenPageEditor {
+        page_id: String,
+    },
+    /// Drill into one page of a version: the #105
+    /// canonical light over that version's presented
+    /// group, landing on the named slot — the page
+    /// cards' double-click seat (the clicked slot) and
+    /// the version cards' (slot 0, after selecting the
+    /// version). Site-wide card gesture: single click
+    /// selects, double click drills. The page-entity
+    /// editor above stays on the page card's right-click
+    /// 编辑… item only.
+    OpenPageLight {
+        version_id: String,
+        slot: usize,
+    },
+    /// Open the #106 full editor on one version's presented
+    /// language group (line VN — the canonical editor trio):
+    /// the runner builds the CanonEditorSpec from the face's
+    /// snapshot and hands it to the editor's canonical open;
+    /// the editor session, not this face, owns everything
+    /// from there.
+    OpenFullEditor {
+        version_id: String,
+    },
+    SavePageMeta {
+        page_id: String,
+        content_hash: String,
+        title: String,
+        description: String,
+        notes_text: String,
+    },
+    ReplacePageContent {
+        page_id: String,
+        data_base64: String,
+        title: String,
+        description: String,
+        notes_text: String,
+    },
+}
+
+/// One armed card drag's press record on the canonical
+/// face (line WK, the CardPress discipline): the dragged
+/// card's id with its title, grip and size for the shared
+/// drag ghost. Both the page wall's and the version wall's
+/// drags carry it — one drag record shape for the one
+/// shared feedback layer.
+#[derive(Clone)]
+pub(crate) struct CanonCardDrag {
+    pub id: String,
+    pub title: String,
+    pub grab: egui::Vec2,
+    pub size: egui::Vec2,
+}
+
+/// The canonical face's whole state: the loaded snapshot
+/// plus the face's own session fields. Reloads rebuild the
+/// snapshot half and carry the session half over (see
+/// `preserve_session_from`).
+pub(crate) struct CanonicalUnit {
+    /// False when the opened id is not a canonical module:
+    /// the face renders the not-migrated notice and nothing
+    /// else — #31 no longer falls back to the old model.
+    pub found: bool,
+    pub load_error: String,
+    /// The module record as the route returned it.
+    pub module: Value,
+    /// Active versions in wall order (position order; the
+    /// route already excludes trashed and consumed ones).
+    pub versions: Vec<CanonicalVersion>,
+    /// Recycle-bin versions of this module.
+    pub trashed: Vec<CanonicalVersion>,
+    pub selected_version: Option<String>,
+    // No per-instance presentation language (line L2 / spec
+    // SS2.2): the shown group is whatever the global
+    // content-language preference resolves to for the selected
+    // version; `pages_language` records that landing.
+    /// Pages of the selected version's shown language group.
+    pub pages: Vec<CanonicalPage>,
+    /// The language the pages read actually resolved to
+    /// (after the base-language fallback chain).
+    pub pages_language: String,
+    /// True when the resolved language is not the requested
+    /// one (the read fell back along the base chain).
+    pub pages_fallback: bool,
+    /// Page count per language of the selected version.
+    pub page_counts: Vec<(String, usize)>,
+    // ---- session fields (survive snapshot reloads) ----
+    pub dialog: Option<CanonicalDialog>,
+    /// Two-step purge: the trashed version id whose purge is
+    /// armed (the next click on it executes).
+    pub purge_armed: Option<String>,
+    /// Versions marked for the app clipboard (line L4), in
+    /// click order: the SS4.5 payload's selection. The wall's
+    /// mark toggle writes it, the copy/cut buttons register
+    /// it; the clipboard itself lives on the App (page_ref),
+    /// never here.
+    pub clip_version_selection: Vec<String>,
+    /// The manual page merge awaiting its survivor pick
+    /// (line WV, line P5-7's pair): the two selected page
+    /// entities, answered through the standard
+    /// confirmation modal — merging never auto-picks a
+    /// winner, the user names the entity that survives
+    /// (design V2 §2).
+    pub page_merge_pick: Option<(String, String)>,
+    /// The text-input operation a card menu opened (line
+    /// WV): while it stands, the standard form modal
+    /// collects its field; its buffers are the standing
+    /// `new_language` / `new_page_title` / `ref_page_id`
+    /// fields below.
+    pub group_input: Option<CanonicalGroupInput>,
+    /// The version card being dragged (line VB), as its
+    /// press record (line WK): set at drag start, spent by
+    /// the drop check over another version card, cleared
+    /// when the pointer releases. Session-transient — a
+    /// snapshot reload drops it with the gesture.
+    pub version_drag: Option<CanonCardDrag>,
+    /// The page card being dragged (line VB), as its
+    /// press record (line WK) — the page twin of
+    /// `version_drag`, by reference id.
+    pub page_drag: Option<CanonCardDrag>,
+    /// Page references currently selected on this face
+    /// (line W): a membership set, nothing more — no
+    /// click order is recorded (user ruling 2026-12-07
+    /// 09:57, line YA: the page mark set and its order
+    /// mechanism retired). Every consumer that works the
+    /// selection (the clipboard chords, the delete seats,
+    /// the picked-refs export, the full editor's entry
+    /// page) takes it in the shown group's presentation
+    /// order, through `selected_in_shown_order`.
+    /// Selection is by reference ID, never by row index
+    /// (§2.4), and belongs to one page group:
+    /// `selection_group` names it, and the draw voids the
+    /// selection when the shown group differs.
+    pub selected_refs: Vec<String>,
+    pub selection_group: String,
+    pub new_page_title: String,
+    pub ref_page_id: String,
+    pub new_language: String,
+    /// The name field of the save-as-assembly input
+    /// (line ZC): the page menu's 存为拼装 seat collects
+    /// it through the group-input modal.
+    pub assembly_name: String,
+    /// The name field of the version rename input (user
+    /// ruling 2026-12-11): the version card menu's 重命名
+    /// seat collects it through the group-input modal,
+    /// seeded with the card's current name.
+    pub version_name: String,
+    pub edit_title: String,
+    pub edit_desc: String,
+    pub edit_notes: String,
+    /// Byte size of the edited page's canonical content, as
+    /// read through the content route when the editor opened
+    /// (None until that read lands).
+    pub edit_content_size: Option<usize>,
+    /// The page editor panel owes the viewport a scroll
+    /// (line XA): armed by the editor-open act, carried
+    /// over the act's snapshot reload, and spent by the
+    /// panel's first render. The panel stands below the
+    /// version wall, so an opening that lands off-screen
+    /// reads as no opening at all.
+    pub edit_panel_scroll_pending: bool,
+    /// Version card rects from the previous frame, by
+    /// version id (line YA): the version cards carry one
+    /// clickable face button (the tag row's 使用 / 在用
+    /// seat), so their gesture signals are allocated
+    /// BEFORE the card renders, over the rect the last
+    /// frame left — the site-wide stop-propagation
+    /// discipline for card-face buttons (line XF's
+    /// card_rects faces): the card's own button keeps its
+    /// rect in the hit test, and the signals never read
+    /// the button's clicks as card clicks.
+    pub version_card_rects: HashMap<String, egui::Rect>,
+}
+
+impl CanonicalUnit {
+    pub(crate) fn not_found(error: String) -> Self {
+        Self {
+            found: false,
+            load_error: error,
+            module: Value::Null,
+            versions: Vec::new(),
+            trashed: Vec::new(),
+            selected_version: None,
+            pages: Vec::new(),
+            pages_language: String::new(),
+            pages_fallback: false,
+            page_counts: Vec::new(),
+            dialog: None,
+            purge_armed: None,
+            clip_version_selection: Vec::new(),
+            page_merge_pick: None,
+            group_input: None,
+            version_drag: None,
+            page_drag: None,
+            selected_refs: Vec::new(),
+            selection_group: String::new(),
+            new_page_title: String::new(),
+            ref_page_id: String::new(),
+            new_language: String::new(),
+            assembly_name: String::new(),
+            version_name: String::new(),
+            edit_title: String::new(),
+            edit_desc: String::new(),
+            edit_notes: String::new(),
+            edit_content_size: None,
+            edit_panel_scroll_pending: false,
+            version_card_rects: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn selected(&self) -> Option<&CanonicalVersion> {
+        self.selected_version
+            .as_ref()
+            .and_then(|id| self.versions.iter().find(|v| &v.id == id))
+    }
+
+    /// Carry the session fields of a previous snapshot into
+    /// this fresh one, dropping what the new data voids (a
+    /// dialog naming a version or page that no longer
+    /// exists, a selection that is gone).
+    pub(crate) fn preserve_session_from(&mut self, old: &CanonicalUnit) {
+        self.new_page_title = old.new_page_title.clone();
+        self.ref_page_id = old.ref_page_id.clone();
+        self.new_language = old.new_language.clone();
+        if let Some(id) = &old.selected_version {
+            if self.versions.iter().any(|v| &v.id == id) {
+                self.selected_version = Some(id.clone());
+            }
+        }
+        self.dialog = match &old.dialog {
+            Some(CanonicalDialog::EditPage { page_id }) => {
+                if self.pages.iter().any(|p| &p.id == page_id) {
+                    self.edit_title = old.edit_title.clone();
+                    self.edit_desc = old.edit_desc.clone();
+                    self.edit_notes = old.edit_notes.clone();
+                    self.edit_content_size = old.edit_content_size;
+                    self.edit_panel_scroll_pending = old.edit_panel_scroll_pending;
+                    Some(CanonicalDialog::EditPage {
+                        page_id: page_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        // The page-merge survivor pick (line WV)
+        // carries over while both named entities still
+        // stand in the shown group; the merge
+        // confirmation and the group-input modal are
+        // transient prompts and do not survive a reload.
+        self.page_merge_pick = match &old.page_merge_pick {
+            Some((first_id, second_id))
+                if self.pages.iter().any(|p| &p.id == first_id)
+                    && self.pages.iter().any(|p| &p.id == second_id) =>
+            {
+                Some((first_id.clone(), second_id.clone()))
+            }
+            _ => None,
+        };
+        if let Some(id) = &old.purge_armed {
+            if self.trashed.iter().any(|v| &v.id == id) {
+                self.purge_armed = Some(id.clone());
+            }
+        }
+        self.clip_version_selection = old
+            .clip_version_selection
+            .iter()
+            .filter(|id| self.versions.iter().any(|v| &v.id == *id))
+            .cloned()
+            .collect();
+        // Page-reference selection (line W) carries over
+        // verbatim; the draw reconciles it against the shown
+        // group and rows (a group switch or a vanished row
+        // voids the stale half there).
+        self.selected_refs = old.selected_refs.clone();
+        self.selection_group = old.selection_group.clone();
+        // Card geometry carries as it stands (line YA):
+        // the version cards' gesture read rides the
+        // previous frame's rects, and a reload must not
+        // blank them for a frame — the draw prunes the
+        // ids the new wall no longer holds.
+        self.version_card_rects = old.version_card_rects.clone();
+    }
+
+    /// Drop the whole session half for a content-language
+    /// preference rebuild (language spec 2026-12-06 §五,
+    /// line L3): selections clear, any open dialog ends —
+    /// the page editor included, so its unsaved buffers
+    /// (title / description / notes) are discarded with it,
+    /// never committed and never carried into the new
+    /// language's group — and the add-page panel's input
+    /// drafts go with them. The snapshot half (module,
+    /// versions, the selected version, the shown pages) is
+    /// NOT touched here: the caller's reload re-resolves
+    /// the pages under the new preference, and its
+    /// `preserve_session_from` then carries exactly this
+    /// cleared session over, so the cleared state is what
+    /// survives the rebuild.
+    pub(crate) fn clear_session_for_language_rebuild(&mut self) {
+        self.dialog = None;
+        self.purge_armed = None;
+        self.page_merge_pick = None;
+        self.group_input = None;
+        self.version_drag = None;
+        self.page_drag = None;
+        self.clip_version_selection.clear();
+        self.selected_refs.clear();
+        self.selection_group.clear();
+        self.new_page_title.clear();
+        self.ref_page_id.clear();
+        self.new_language.clear();
+        self.edit_title.clear();
+        self.edit_desc.clear();
+        self.edit_notes.clear();
+        self.edit_content_size = None;
+        self.edit_panel_scroll_pending = false;
+    }
+
+    /// The shown language group's id: the (version,
+    /// language) group the page rows belong to. Falls back
+    /// to the first row's group when the group reads empty.
+    pub(crate) fn current_group_id(&self) -> Option<String> {
+        let version = self.selected()?;
+        version
+            .languages
+            .iter()
+            .find(|l| l.language == self.pages_language)
+            .map(|l| l.page_group_id.clone())
+            .or_else(|| self.pages.first().map(|p| p.group_id.clone()))
+    }
+
+    /// This face's page-list identity for the state layer
+    /// (§6.2): workspace kind + the group id as the key.
+    pub(crate) fn page_list_id(&self) -> Option<ListId> {
+        self.current_group_id().map(|g| {
+            ListId::new(WorkspaceKind::UnitDetail, format!("group:{g}"))
+        })
+    }
+
+    /// Toggle one reference in the selection (line YA:
+    /// membership only — a re-click removes it; the set
+    /// records no order, and consumers read the selection
+    /// back in the shown group's presentation order).
+    pub(crate) fn toggle_ref_selection(&mut self, reference_id: &str) {
+        if let Some(pos) = self
+            .selected_refs
+            .iter()
+            .position(|r| r == reference_id)
+        {
+            self.selected_refs.remove(pos);
+        } else {
+            self.selected_refs.push(reference_id.to_string());
+        }
+    }
+
+    /// The selected pages in the shown group's
+    /// presentation order (line YA): the one order every
+    /// selection consumer works in, now that the
+    /// selection itself records no click order (user
+    /// ruling 2026-12-07 09:57).
+    pub(crate) fn selected_in_shown_order(&self) -> Vec<&CanonicalPage> {
+        self.pages
+            .iter()
+            .filter(|p| self.selected_refs.iter().any(|r| r == &p.reference_id))
+            .collect()
+    }
+}
