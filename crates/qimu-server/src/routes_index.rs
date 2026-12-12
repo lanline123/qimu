@@ -83,24 +83,6 @@ pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry]) -> Vec<Valu
         .collect()
 }
 
-pub(crate) fn latest_published_tag(
-    store: &Store,
-    index_id: &str,
-    branch: &str,
-) -> SResult<Option<IndexTagRec>> {
-    let mut tags = store
-        .list_tags(index_id)?
-        .into_iter()
-        .filter(|tag| tag.branch == branch)
-        .collect::<Vec<_>>();
-    tags.sort_by(|a, b| {
-        SemVer::parse(&b.name)
-            .ok()
-            .cmp(&SemVer::parse(&a.name).ok())
-    });
-    Ok(tags.into_iter().next())
-}
-
 pub(crate) async fn get_index(
     State(st): State<St>,
     headers: HeaderMap,
@@ -167,23 +149,12 @@ pub(crate) async fn get_index(
 
 // ---------------- export engine ----------------
 
-/// Resolve entries to pages and assemble a deck with an embedded
-/// manifest. Returns (deck bytes, manifest, page count).
-pub(crate) fn build_export(
-    st: &St,
-    user: Option<&UserRec>,
-    entries: &[IndexEntry],
-    source: Option<SourceRef>,
-    kind: &str,
-    include_notes: bool,
-) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
-    build_export_asof(st, user, entries, source, kind, include_notes, None)
-}
-
-/// The snapshot wall's export funnel: identical to
-/// `build_export`, but every entry resolves as of `as_of_ms`
-/// (the source commit's creation time), so the assembled
-/// deck is the deck of that moment.
+/// The snapshot wall's export funnel: resolve entries to
+/// pages and assemble a deck with an embedded manifest,
+/// every entry resolving as of `as_of_ms` (the source
+/// commit's creation time), so the assembled deck is the
+/// deck of that moment. Returns (deck bytes, manifest,
+/// page count).
 pub(crate) fn build_export_asof(
     st: &St,
     user: Option<&UserRec>,
@@ -397,7 +368,7 @@ fn finish_export(
     Ok((deck, manifest, page_count))
 }
 
-/// The canonical counterpart of `build_export` (line SR1-c):
+/// The canonical counterpart of `build_export_asof` (line SR1-c):
 /// the snapshot materializes from resolved canonical entries
 /// (`Store::canon_export_material` — each entry's resolved
 /// version, its landed language's page sequence in reference

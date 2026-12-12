@@ -324,58 +324,6 @@ pub(crate) struct PageThumbPhashReq {
     phash: String,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PageUnmergeReq {
-    loser_id: String,
-}
-
-/// POST /v1/pages/unmerge — restore a merged-away page as
-/// an independent entity (design §5.6, the merge's formal
-/// inverse). Same capability posture as the merge.
-pub(crate) async fn page_unmerge(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Json(req): Json<PageUnmergeReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    {
-        let store = st.store.lock().unwrap();
-        let mut groups: Vec<String> = Vec::new();
-        for g in store.page_container_groups(&req.loser_id).map_err(bad)? {
-            if !groups.contains(&g) {
-                groups.push(g);
-            }
-        }
-        for g in &groups {
-            need_cap(&st, &user, g, "publish")?;
-        }
-    }
-    let store = st.store.lock().unwrap();
-    let rec = store.undo_page_merge(&req.loser_id).map_err(bad)?;
-    Ok(Json(json!({ "page": rec })))
-}
-
-/// GET /v1/pages/:id/variants — a page's historical
-/// variants (design §5.5): pages merged into it, each
-/// restorable via POST /v1/pages/unmerge.
-pub(crate) async fn page_variants(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let winner = store
-        .page_alias_target(&id)
-        .map_err(bad)?
-        .unwrap_or_else(|| id.clone());
-    let variants = store.list_page_variants(&id).map_err(bad)?;
-    Ok(Json(json!({
-        "page_id": winner,
-        "variants": serde_json::to_value(&variants).unwrap_or(Value::Null),
-    })))
-}
-
 /// DELETE /v1/folders/:id — kept for compatibility; equivalent
 /// to POST /v1/folders/:id/delete with mode "lift" (only the
 /// folder goes away, its contents are lifted to the parent).
@@ -592,8 +540,14 @@ pub(crate) async fn set_folder_main_index(
     need_org_maintainer(&user)?;
     let store = st.store.lock().unwrap();
     if let Some(xid) = req.index_id.as_deref() {
-        let idx = store.get_index(xid).map_err(bad)?;
-        if idx.folder_id.as_deref() != Some(id.as_str()) {
+        // Canonical indexes only (retire batch 4): a legacy
+        // index id no longer resolves here and answers 404,
+        // exactly like an unknown id.
+        let idx = store
+            .get_module_index(xid)
+            .map_err(bad)?
+            .ok_or_else(not_found)?;
+        if idx.folder_id.as_str() != id.as_str() {
             return Err(bad("主索引必须属于该文件夹".to_string()));
         }
         // The caller must be able to see the index they are
@@ -1087,39 +1041,6 @@ pub(crate) struct VerTagReq {
 pub(crate) struct VersionSetBindReq {
     anchor_version_id: String,
 }
-
-#[derive(Deserialize)]
-pub(crate) struct ScriptsReq {
-    scripts: Vec<String>,
-}
-
-/// Edit a version's per-page speaker scripts. Never bumps the version
-/// (§3.16); requires publish capability on the unit's group.
-pub(crate) async fn put_version_scripts(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ScriptsReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        let v = store.get_version(&id).map_err(|_| not_found())?;
-        let rend = store.get_rendition(&v.rendition_id).map_err(bad)?;
-        store.get_unit(&rend.unit_id).map_err(bad)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    store.set_version_scripts(&id, &req.scripts).map_err(bad)?;
-    // In-place admin writes leave an audit row (line
-    // ZG); a capability-holding member's own edit keeps
-    // its standing untraced behavior.
-    if user.role == "super" || user.role == "dept_admin" {
-        let _ = store.record_org_audit(&user, "version.scripts", &id, &unit.id);
-    }
-    Ok(Json(json!({ "ok": true })))
-}
-
 
 #[cfg(test)]
 mod derived_prune_tests {

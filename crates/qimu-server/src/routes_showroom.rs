@@ -146,27 +146,6 @@ pub(crate) async fn download_attachment(
     })))
 }
 
-
-pub(crate) fn showroom_source_commit(
-    store: &Store,
-    index_id: &str,
-    published_tag_id: Option<&str>,
-) -> SResult<String> {
-    let tag = match published_tag_id {
-        Some(tag_id) => store
-            .list_tags(index_id)?
-            .into_iter()
-            .find(|tag| tag.id == tag_id)
-            .ok_or("发布版本不存在或不属于该索引")?,
-        None => latest_published_tag(store, index_id, "main")?
-            .ok_or("请先发布索引版本，再推送到演示厅")?,
-    };
-    if tag.branch != "main" {
-        return Err("只能推送主分支的发布版本".into());
-    }
-    Ok(store.get_commit(&tag.commit_id)?.id)
-}
-
 #[derive(Deserialize)]
 pub(crate) struct ShowroomFolderReq {
     /// Empty / null clears the assignment ("未分类").

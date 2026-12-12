@@ -445,31 +445,5 @@ mod collaboration_tests {
         store.claim_share(&live_id, &outsider.id).unwrap();
         assert!(store.showroom_item_access(&outsider, &item).unwrap());
     }
-
-    #[test]
-    fn showroom_rejects_tags_from_non_main_branches() {
-        let dir = TestDir::new();
-        let store = Store::open(&dir.0).unwrap();
-        let group = store.create_group("技术").unwrap();
-        let index = store
-            .create_index("索引", None, &group.id, "admin", "private", Vec::new())
-            .unwrap();
-        let main_tag = store.create_tag(&index.id, "main", "1.0.0").unwrap();
-        store.create_branch(&index.id, "draft", "main", "admin").unwrap();
-        let draft_tag = store.create_tag(&index.id, "draft", "1.0.0").unwrap();
-
-        assert_eq!(
-            showroom_source_commit(&store, &index.id, Some(&main_tag.id)).unwrap(),
-            main_tag.commit_id
-        );
-        assert_eq!(
-            showroom_source_commit(&store, &index.id, None).unwrap(),
-            main_tag.commit_id
-        );
-        assert_eq!(
-            showroom_source_commit(&store, &index.id, Some(&draft_tag.id)),
-            Err("只能推送主分支的发布版本".into())
-        );
-    }
 }
 
