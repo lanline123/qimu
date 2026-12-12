@@ -496,24 +496,24 @@ impl App {
         deck_id: &str,
         product_id: &str,
     ) -> bool {
-        let mut found: Option<String> = None;
-        let mut consider = |source: Option<String>| {
-            if let Some(source) = source {
-                if found.as_deref() != Some("manual") {
-                    found = Some(source);
-                }
+        fn merge(found: Option<String>, source: Option<String>) -> Option<String> {
+            match (found, source) {
+                (Some(f), _) if f == "manual" => Some(f),
+                (_, Some(s)) => Some(s),
+                (f, None) => f,
             }
-        };
+        }
+        let mut found: Option<String> = None;
         for vid in version_ids {
-            consider(self.review_mark_source(vid));
+            found = merge(found, self.review_mark_source(vid));
             if found.as_deref() == Some("manual") {
                 break;
             }
         }
         if found.as_deref() != Some("manual") {
-            consider(self.object_review_mark_source("index", index_id));
-            consider(self.object_review_mark_source("deck", deck_id));
-            consider(self.object_review_mark_source("product", product_id));
+            found = merge(found, self.object_review_mark_source("index", index_id));
+            found = merge(found, self.object_review_mark_source("deck", deck_id));
+            found = merge(found, self.object_review_mark_source("product", product_id));
         }
         match found {
             Some(source) => {
