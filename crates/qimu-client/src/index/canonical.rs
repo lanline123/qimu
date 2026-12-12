@@ -3471,19 +3471,12 @@ impl App {
         // session (user rulings 2026-12-04 23:20 /
         // 2026-12-11 — index/change_version_session.rs).
 
-        // The face heads itself (user report 2026-12-11):
-        // the working wall, the history snapshot and the
-        // pin set all render entry cards, so each names
-        // itself and its object above the wall.
-        ui.label(panel_title_text(format!(
-            "条目图墙 · 分支 {branch}（{} 条）",
-            cards.len()
-        )));
-        ui.label(
-            egui::RichText::new("当前分支的条目，可编辑：插入、更换、排序都在这一面。")
-                .color(palette_color(TEXT_WEAK)),
-        );
-        ui.add_space(6.0);
+        // No face head above the working wall (user
+        // ruling 2026-12-12): the 「条目图墙 · 分支 …」
+        // title and its editable note, added 2026-12-11
+        // to tell the tabs apart, are not wanted here.
+        // The history / pin / submission faces keep
+        // their heads.
         let list_id = self.canonical_list_id();
         // The entry drag's geometry, collected with the
         // render: every card's position and frame rect, and
