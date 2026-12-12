@@ -45,45 +45,6 @@ pub(super) fn edit_lock_row_live(h: &EditLockRec, now_ms: i64) -> bool {
             .is_ok_and(|p| crate::local_store::pid_alive(p))
 }
 
-/// The phase-2 write gate (design §5.7): refuse a version
-/// write while ANOTHER instance holds the version's edit
-/// lock. The keys checked are the ones an editor opening
-/// this version would claim (§5.1): the version's own
-/// `ver:` key when the row is a draft / working draft, and
-/// always its rendition's `work:` key (a published version
-/// being edited in another window writes through that one
-/// working-draft slot). A lock this very process holds
-/// never gates its own writes — the #106 session's own
-/// landings pass through several of these arms. A version
-/// this library does not hold gates nothing; the caller's
-/// own presence check answers for it. The refusal names
-/// only what is provable — the version is being edited in
-/// another Qimu window, and which action is blocked.
-pub(super) fn edit_lock_gate(store: &Store, version_id: &str, what: &str) -> Result<(), String> {
-    let Ok(ver) = store.get_version(version_id) else {
-        return Ok(());
-    };
-    let (pid, boot) = lazy_lease_id();
-    let now = qimu_core::auth::now_ms();
-    let mut keys = vec![format!("work:{}", ver.rendition_id)];
-    if ver.status == "draft" || ver.status == "working" {
-        keys.push(format!("ver:{version_id}"));
-    }
-    for key in &keys {
-        if let Ok(Some(h)) = store.edit_lock_holder(key) {
-            if h.holder_pid == pid && h.holder_boot == boot {
-                continue;
-            }
-            if edit_lock_row_live(&h, now) {
-                return Err(format!(
-                    "该版本正被另一个启幕窗口编辑，暂时不能{what}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Whether (method, path) is a WRITE route this dispatcher
 /// claims — the shape-level mirror of dispatch_impl's write
 /// arms, in the same order, for the no-local-library throat

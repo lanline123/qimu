@@ -1014,9 +1014,8 @@ pub(super) fn dispatch(
             }
             // ---- #106 canonical editor trio (line VN) ----
             ("POST", ["v1", "module-versions", version_id, "edit-lock"]) => {
-                // Canonical page edit lock claim / heartbeat:
-                // the legacy arm's twin (dispatch.rs's
-                // /v1/versions/{id}/edit-lock), over the same
+                // Canonical page edit lock claim / heartbeat,
+                // over the same
                 // core claim — one conditional upsert on the
                 // shared edit_locks table, keyed `mver:{id}` by
                 // the caller, the version column carrying the

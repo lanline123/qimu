@@ -10,19 +10,19 @@
 //! (title bar, ribbon, status bar, task pane, thumbnail pane,
 //! canvas, notes pane, dialogs, command palette) over a live
 //! session whose document is the version's deck bytes,
-//! assembled by `load_unit_version_deck` exactly as the normal
-//! view loads them.
+//! assembled from the canonical material deck exactly as
+//! the normal view loads them.
 //!
 //! Saves (Q2: unified with the normal view's two channels):
 //! the guest's own save commands arrive through the shell's
 //! host-save queue, and the bottom bar's save cluster calls the
 //! same two landings directly —
-//! - overwrite: POST /v1/versions/{id}/replace-content, with
-//!   the normal view's governance (a draft / working version is
+//! - overwrite: the replace-content channel, with the
+//!   normal view's governance (a draft / working version is
 //!   replaced in place; a published version's edits land on a
 //!   freshly seeded working draft; recalled / rejected refuse);
-//! - save-as: POST /v1/units/{id}/publish under the §8 bump
-//!   rule (the bump segment + note live in this state's save-as
+//! - save-as: the publish channel under the §8 bump rule
+//!   (the bump segment + note live in this state's save-as
 //!   strip), landing a new numbered version.
 //! After either landing the session re-bases on the bytes that
 //! landed, so what the user sees is exactly what was saved and

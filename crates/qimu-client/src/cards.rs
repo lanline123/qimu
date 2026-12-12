@@ -938,10 +938,7 @@ fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut O
 /// （flow_edit_field 一族：LEFT_CENTER、按内容量宽、28px
 /// 行高、聚焦一次、Esc 先于失焦判定、失焦提交），提交按
 /// 宿主走各自的改名通道（StdTitleRename）：稿件走演示稿
-/// 通道（POST /v1/showroom/{id}/rename），索引走索引通道
-/// （POST /v1/indexes/{id}/rename，#7c backbar 编辑器的同
-/// 一端点；两者与文件夹改名同一形态：core store + 本地
-/// 分发 + 服务端路由三层同形）；canonical 索引走
+/// 通道（POST /v1/showroom/{id}/rename）；canonical 索引走
 /// CanonicalIndex 通道（线 YQ：PUT /v1/module-indexes/{id}
 /// 全量三元组——先回读记录、只换名，落点与 DF4 管理对话
 /// 框的改名同门）；临时页序没有单一可改名
@@ -1145,11 +1142,8 @@ impl App {
     /// Commit the std_title's rename editor through the
     /// opening host's rename channel: the deck endpoint
     /// (POST /v1/showroom/{id}/rename) for a deck's title,
-    /// the index endpoint (POST /v1/indexes/{id}/rename —
-    /// the #7c backbar editor's channel) for an index's.
-    /// Both are the rename family's shape, mirroring the
-    /// folder pair on the local dispatch and the server
-    /// alike. An emptied name is refused BEFORE the edit
+    /// the canonical index channel for an index's. An
+    /// emptied name is refused BEFORE the edit
     /// state is taken, so the editor survives a rejected
     /// commit (the folder editor's audit-L6 rule). On
     /// success returns the (item id, new name) so the

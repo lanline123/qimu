@@ -13,8 +13,7 @@
 use crate::unit_text::lang_code_of;
 use crate::local_store::{values_of, LocalStore};
 use crate::tr;
-use qimu_core::manifest::{Binding, Manifest, SourceRef};
-use qimu_core::pptx::{self, Package};
+use qimu_core::pptx::Package;
 use qimu_core::store::{EditLockRec, FolderDeleteMode, Store, TrashRec, UserRec};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -28,8 +27,5 @@ mod module_model;
 pub(super) use dispatch::DispatchOutcome;
 pub(super) use lease::{claimed_write, lazy_lease_id, EDIT_LOCK_TTL_MS};
 pub(crate) use deck::{
-    build_deck_local, build_deck_local_asof, entries_deck_spec, entry_set_entries,
-    entry_set_pages_of, payload_with_names, resolved_entries,
-    spec_pages_for, unit_json, unit_pages_entries, unit_pages_specs_of, EntrySetPage,
-    UnitPagesSpec,
+    entries_deck_spec, payload_with_names, resolved_entries, spec_pages_for, unit_json,
 };

@@ -115,8 +115,7 @@ pub(super) struct IndexPress {
 /// DeckPress / InboxPress, whose ids each name a single
 /// filing channel. The drop is an in-wall reorder: the wall's
 /// seat list (App::all_wall_seats) is rewritten, the landing
-/// card_drag_move performs through /v1/units/move for
-/// blocks. No DragAndDrop payload rides along — nothing
+/// card_drag_move performs for blocks. No DragAndDrop payload rides along — nothing
 /// outside the wall consumes this drag (the 全部 sidebar is
 /// a zone filter, not a folder tree), so the press state
 /// alone carries it, exactly the content wall's own

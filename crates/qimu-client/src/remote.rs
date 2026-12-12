@@ -1948,10 +1948,10 @@ mod tests {
         ))
     }
 
-    /// Seed a library holding one unit and one index whose
-    /// head commit pins it (the local_dispatch test module's
-    /// seeding, mirrored). Returns (root, store, unit id,
-    /// index id).
+    /// Seed a library holding one canonical module and one
+    /// canonical module index (batch 5: the probe rides the
+    /// canonical routes the client still speaks). Returns
+    /// (root, store, module id, index id).
     fn gate_seed_library(
         tag: &str,
     ) -> (
@@ -1960,57 +1960,28 @@ mod tests {
         String,
         String,
     ) {
-        use qimu_core::model::{EntryPolicy, IndexEntry};
         let root = gate_temp_root(tag);
         let local = local_store::LocalStore::open(&root).unwrap();
-        let (unit_id, index_id) = {
-            let store = local.store.lock().unwrap();
-            let unit = store
-                .create_unit(
+        let (module_id, index_id) = {
+            let mut store = local.store.lock().unwrap();
+            let module = store
+                .create_module_in_group(
                     "封面",
-                    None,
+                    "",
                     &local.default_group_id,
-                    &local.owner.display_name,
-                    "zh-CN",
                     "",
                 )
                 .unwrap();
-            let rend = store
-                .get_or_create_rendition(&unit.id, "standard", "zh-CN")
-                .unwrap();
             let index = store
-                .create_index(
+                .create_module_index_in_group(
                     "演示",
-                    None,
                     &local.default_group_id,
-                    &local.owner.display_name,
-                    "company",
-                    Vec::new(),
+                    "",
                 )
                 .unwrap();
-            store
-                .create_branch(&index.id, "b1", "main", &local.owner.display_name)
-                .unwrap();
-            store
-                .create_commit(
-                    &index.id,
-                    "b1",
-                    &local.owner.display_name,
-                    "加封面",
-                    vec![IndexEntry {
-                        unit_id: qimu_core::model::Id(unit.id.clone()),
-                        rendition_id: qimu_core::model::Id(rend.id.clone()),
-                        lang: String::new(),
-                        policy: EntryPolicy::FollowLatest,
-                        locked_semver: None,
-                        excerpt_slots: None,
-                        provisional: None,
-                    }],
-                )
-                .unwrap();
-            (unit.id.clone(), index.id.clone())
+            (module.id.clone(), index.id.clone())
         };
-        (root, local, unit_id, index_id)
+        (root, local, module_id, index_id)
     }
 
     #[test]
@@ -2047,7 +2018,7 @@ mod tests {
         });
         let server = format!("http://127.0.0.1:{port}");
 
-        let (root, local, unit_id, index_id) = gate_seed_library("knock");
+        let (root, local, module_id, index_id) = gate_seed_library("knock");
         let local = std::sync::Arc::new(local);
         let snap = |cooldown_active: bool| RouteSnap {
             local: Some(local.clone()),
@@ -2067,48 +2038,52 @@ mod tests {
             }
         };
 
-        // (a) Cooldown armed, locally held index: local
-        // dispatch answers — no knock, no gate.
+        // (a) Cooldown armed, locally held canonical index:
+        // local dispatch answers — no knock, no gate.
         let (knocked, outcome) = rt.block_on(exec_work_once(
             &client,
             &snap(true),
             "GET",
-            &format!("/v1/indexes/{index_id}?branch=main"),
+            &format!("/v1/module-indexes/{index_id}"),
             None,
         ));
-        assert!(!knocked, "a locally held index must not knock");
-        expect_ok(&outcome, "local index read");
+        assert!(!knocked, "a locally held canonical index must not knock");
+        expect_ok(&outcome, "local canonical index read");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // (b) Cooldown armed, locally held unit: same.
+        // (b) Cooldown armed, locally held canonical module:
+        // same.
         let (knocked, outcome) = rt.block_on(exec_work_once(
             &client,
             &snap(true),
             "GET",
-            &format!("/v1/units/{unit_id}"),
+            &format!("/v1/modules/{module_id}"),
             None,
         ));
-        assert!(!knocked, "a locally held unit must not knock");
-        expect_ok(&outcome, "local unit read");
+        assert!(!knocked, "a locally held canonical module must not knock");
+        expect_ok(&outcome, "local canonical module read");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         // (c) Cooldown armed, an id this library does NOT
-        // hold (a server-owned unit): local dispatch falls
-        // through (UNHANDLED), the gate stops the knock —
-        // the Gated verdict, and the stub's counter proves
-        // zero knocks happened.
+        // hold (an organization presentation — the canonical
+        // channel whose local arm falls through on a miss,
+        // UNHANDLED): the gate stops the knock — the Gated
+        // verdict, and the stub's counter proves zero knocks
+        // happened. (Canonical module/index reads answer
+        // locally even on a miss — local-only objects — so
+        // they cannot probe the fallthrough.)
         let (knocked, outcome) = rt.block_on(exec_work_once(
             &client,
             &snap(true),
             "GET",
-            "/v1/units/not-held-here",
+            "/v1/presentations/not-held-here",
             None,
         ));
         assert!(!knocked, "the gate must stop the knock");
         match outcome {
             Err(CallFail::Transport(msg)) => assert!(
                 msg.contains(
-                    "backoff gate: GET /v1/units/not-held-here not attempted"
+                    "backoff gate: GET /v1/presentations/not-held-here not attempted"
                 ),
                 "unexpected gate wording: {msg}"
             ),
@@ -2131,7 +2106,7 @@ mod tests {
             &client,
             &snap(false),
             "GET",
-            "/v1/units/not-held-here",
+            "/v1/presentations/not-held-here",
             None,
         ));
         assert!(knocked, "disarmed, the fallthrough must knock");

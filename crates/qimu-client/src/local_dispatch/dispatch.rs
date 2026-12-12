@@ -1,10 +1,6 @@
 use super::*;
 use super::module_model;
-use super::deck::{
-    payload_with_names, query_param, trash_cover,
-    trash_origin, unit_detail_extras,
-};
-use super::lease::edit_lock_gate;
+use super::deck::{payload_with_names, query_param, trash_cover, trash_origin};
 use super::payload::{b64_field, bool_field, opt_str_field, str_field, NOT_FOUND};
 
 /// The nine heavy dispatch arms of the phase-1 measurement plan
@@ -27,15 +23,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
     matches!(
         (method, p),
             ("POST", "/v1/attachments") | ("GET", "/v1/trash")
-    ) || (method == "POST"
-        && p.starts_with("/v1/versions/")
-        && (p.ends_with("/reorder-pages")
-            || p.ends_with("/remove-pages")
-            || p.ends_with("/insert-pages")))
-        || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
-        || (method == "POST" && p.starts_with("/v1/indexes/") && p.ends_with("/export"))
-        || (method == "POST" && p == "/v1/units/export-pages")
-        || (method == "POST" && p == "/v1/units/export-entries")
+    ) || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
 }
 
 /// Whether an error string is a SQLite contention failure
@@ -250,93 +238,6 @@ impl LocalStore {
         // of letting it masquerade as a network failure.
         let r = (|| -> Result<Value, String> {
             match (method, seg.as_slice()) {
-                ("GET", ["v1", "units", id]) => {
-                    // A unit this library does not hold may be an
-                    // organization unit (merged search hits, F7,
-                    // open through here): per the P4 discipline
-                    // the local face must not answer for objects
-                    // it does not own — fall through to REST,
-                    // which serves it, or 404s in its own words
-                    // when the unit truly does not exist.
-                    let store = self.store.lock().unwrap();
-                    let unit = match store.get_unit(id) {
-                        Ok(u) => u,
-                        Err(_) => return Err(UNHANDLED.to_string()),
-                    };
-                    let mut payload = unit_json(&store, &unit);
-                    unit_detail_extras(&store, &mut payload, &unit);
-                    Ok(payload)
-                }
-                ("POST", ["v1", "units", id, "split-out-line"]) => {
-                    // Split one language line out of this
-                    // unit into a NEW unit of its own (user
-                    // ruling 2026-12-03, the mirror of
-                    // merge-into-target): the whole line —
-                    // published versions, parked drafts, and
-                    // the working draft when its language is
-                    // the leaving one — moves with ids,
-                    // numbers and language stamps intact;
-                    // index / assembly entries, use_sel and
-                    // language mounts follow the versions
-                    // they name. The store runs the whole
-                    // split as one transaction. The response
-                    // carries the new unit plus the full
-                    // split record, which the client's undo
-                    // entry holds verbatim for the composite
-                    // Ctrl+Z. Local-dispatch only, like the
-                    // merge arms: #105's data is read from
-                    // the local store, so a server-original
-                    // unit never reaches this arm unmediated
-                    // (the standing materialize rule — local
-                    // writes land on the local copy, never
-                    // back on a server original).
-                    let store = self.store.lock().unwrap();
-                    let record = store.split_out_language_line(
-                        id,
-                        &str_field(&body, "lang").unwrap_or_default(),
-                        &str_field(&body, "name").unwrap_or_default(),
-                    )?;
-                    Ok(json!({
-                        "unit": serde_json::to_value(&record.new_unit).unwrap_or(Value::Null),
-                        "record": serde_json::to_value(&record).unwrap_or(Value::Null)
-                    }))
-                }
-                ("POST", ["v1", "pages", "unmerge"]) => {
-                    // Restore a merged-away page as an
-                    // independent entity (design §5.6 — the
-                    // merge's formal inverse, also the #406
-                    // variant section's restore action).
-                    let store = self.store.lock().unwrap();
-                    let rec =
-                        store.undo_page_merge(&str_field(&body, "loser_id").unwrap_or_default())?;
-                    Ok(json!({ "page": serde_json::to_value(&rec).unwrap_or(Value::Null) }))
-                }
-                ("GET", ["v1", "pages", id, "variants"]) => {
-                    // A page's historical variants (design
-                    // §5.5): pages merged into it, each
-                    // restorable via the unmerge arm. The
-                    // resolved (winner) id rides along so the
-                    // caller can key its cache on the survivor.
-                    let store = self.store.lock().unwrap();
-                    let winner = store
-                        .page_alias_target(id)?
-                        .unwrap_or_else(|| id.to_string());
-                    let variants = store.list_page_variants(id)?;
-                    Ok(json!({
-                        "page_id": winner,
-                        "variants": serde_json::to_value(&variants).unwrap_or(Value::Null),
-                    }))
-                }
-                // ---- versions (working-data reads/writes) ----
-                ("GET", ["v1", "versions", id, "fragment"]) => {
-                    let store = self.store.lock().unwrap();
-                    let ver = store.get_version(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let bytes = store.version_fragment_bytes(&ver)?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                        "data_base64": crate::b64e(&bytes),
-                    }))
-                }
                 ("POST", ["v1", "versions", "review-mark-toggle"]) => {
                     // 人工复核 toggle (user ruling 2026-12-04):
                     // flip the review mark on every target
@@ -350,42 +251,6 @@ impl LocalStore {
                     // discipline, as with local translation).
                     let store = self.store.lock().unwrap();
                     review_mark_toggle(&store, &body)
-                }
-                ("GET", ["v1", "versions", id, "scripts"]) => {
-                    // Page edit lock phase 2 (design §5.7):
-                    // the CURRENT scripts array of one local
-                    // version — the scripts commit sites
-                    // re-read it so their save merges the
-                    // slots they edited over the live array
-                    // instead of overwriting it from a stale
-                    // base. A version this library does not
-                    // hold falls through to REST.
-                    let store = self.store.lock().unwrap();
-                    let ver = match store.get_version(id) {
-                        Ok(v) => v,
-                        Err(_) => return Err(UNHANDLED.to_string()),
-                    };
-                    Ok(json!({ "scripts": ver.scripts }))
-                }
-                ("PUT", ["v1", "versions", id, "scripts"]) => {
-                    // P4: speaker-scripts save (server
-                    // `put_version_scripts`); never bumps a version.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let scripts: Vec<String> = body
-                        .get("scripts")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|x| x.as_str().unwrap_or("").to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    edit_lock_gate(&store, id, "修改讲稿")?;
-                    store.set_version_scripts(id, &scripts)?;
-                    Ok(json!({ "ok": true }))
                 }
                 // ---- folders ----
                 ("GET", ["v1", "folders"]) => {
@@ -886,14 +751,6 @@ impl LocalStore {
                     )?;
                     Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
                 }
-                // ---- indexes ----
-                ("GET", ["v1", "indexes", id]) => {
-                    let branch = query_param(q, "branch").unwrap_or_else(|| "main".to_string());
-                    match self.index_detail(id, &branch) {
-                        Some(d) => Ok(d),
-                        None => Err(NOT_FOUND.to_string()),
-                    }
-                }
                 // ---- showroom ----
                 ("POST", ["v1", "showroom", id, "rename"]) => {
                     // The std_title's deck rename: a row THIS
@@ -1041,204 +898,6 @@ impl LocalStore {
                     Ok(json!({
                         "filename": rec.filename,
                         "data_base64": crate::b64e(&bytes),
-                    }))
-                }
-                ("POST", ["v1", "indexes", id, "export"]) => {
-                    // The index export the detail page's 导出 runs
-                    // (server `export_index`): resolve the commit
-                    // (a tag on the branch, else the branch head),
-                    // assemble in-process, register the export and
-                    // return the deck inline — same response shape,
-                    // same personalization verdicts.
-                    let store = self.lock_timed("POST /v1/indexes/:id/export");
-                    if store.get_index(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let branch =
-                        str_field(&body, "branch").unwrap_or_else(|| "main".to_string());
-                    let commit = if let Some(commit_id) = str_field(&body, "commit_id") {
-                        // Snapshot export (snapshot design
-                        // §3): this exact commit, wherever it
-                        // sits; a foreign commit id is a
-                        // not-found, never another index's deck.
-                        let commit = store.get_commit(&commit_id)?;
-                        if commit.index_id != *id {
-                            return Err(NOT_FOUND.to_string());
-                        }
-                        commit
-                    } else if let Some(tag_name) = str_field(&body, "tag") {
-                        let tags = store.list_tags(id)?;
-                        let tag = tags
-                            .iter()
-                            .find(|t| t.name == tag_name && t.branch == branch)
-                            .ok_or_else(|| "标签不存在".to_string())?;
-                        store.get_commit(&tag.commit_id)?
-                    } else {
-                        let head = store
-                            .branch_head(id, &branch)?
-                            .ok_or_else(|| "分支尚无提交".to_string())?;
-                        store.get_commit(&head)?
-                    };
-                    // A commit-addressed export records the
-                    // commit's own branch, not the request's
-                    // defaulted one.
-                    let branch = if str_field(&body, "commit_id").is_some() {
-                        commit.branch.clone()
-                    } else {
-                        branch
-                    };
-                    let kind =
-                        str_field(&body, "kind").unwrap_or_else(|| "personal".to_string());
-                    let include_notes = body
-                        .get("include_notes")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let as_of = if body.get("as_of").and_then(|v| v.as_bool()) == Some(true) {
-                        Some(commit.created_ms)
-                    } else {
-                        None
-                    };
-                    let source = SourceRef {
-                        index_id: id.to_string(),
-                        branch: branch.clone(),
-                        commit_id: commit.id.clone(),
-                        tag: str_field(&body, "tag"),
-                    };
-                    let (deck, manifest, page_count) = build_deck_local_asof(
-                        &store,
-                        &self.owner,
-                        &commit.entries,
-                        Some(source),
-                        &kind,
-                        include_notes,
-                        as_of,
-                    )?;
-                    // Export gate: a structurally broken package is
-                    // refused here — never registered as an export,
-                    // never handed to the caller — with the problem
-                    // list as the error.
-                    qimu_core::pptx::check_exportable(&deck)?;
-                    let export_id = qimu_core::auth::new_id("exp");
-                    let deck_hash = store.file_put(&deck)?;
-                    store.insert_export(&qimu_core::store::ExportRec {
-                        id: export_id.clone(),
-                        index_id: id.to_string(),
-                        branch: branch.clone(),
-                        commit_id: commit.id.clone(),
-                        tag: str_field(&body, "tag"),
-                        user_id: self.owner.id.clone(),
-                        created_ms: qimu_core::auth::now_ms(),
-                        deck_hash,
-                        page_count,
-                        kind: kind.clone(),
-                        deck_id: manifest.deck_id.clone(),
-                        manifest_json: serde_json::to_string(&manifest)
-                            .unwrap_or_default(),
-                    })?;
-                    Ok(json!({
-                        "export_id": export_id,
-                        "page_count": page_count,
-                        "manifest": serde_json::to_value(&manifest)
-                            .unwrap_or(Value::Null),
-                        "data_base64": crate::b64e(&deck),
-                    }))
-                }
-                ("POST", ["v1", "units", "export-pages"]) => {
-                    // Selection export (#30 / #31 / #105, user
-                    // ruling 2026-12-02): the faces' resolved
-                    // page selections (unit_pages_entries'
-                    // locked + excerpt entries) assembled by
-                    // the very build_deck_local_asof the index
-                    // export above runs — same derivative /
-                    // pruning / personalization gates, same
-                    // exportable verdict. No export record: the
-                    // registry is per-index (its rows key on an
-                    // index and a commit) and a page selection
-                    // has neither. A first target outside this
-                    // library falls through like the other P4
-                    // arms.
-                    let store = self.lock_timed("POST /v1/units/export-pages");
-                    let specs = unit_pages_specs_of(&body);
-                    if specs.is_empty() {
-                        return Err(tr("没有可导出的页面").into());
-                    }
-                    if store.get_unit(&specs[0].unit_id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let kind = str_field(&body, "kind").unwrap_or_else(|| "personal".to_string());
-                    let include_notes = body
-                        .get("include_notes")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let entries = unit_pages_entries(&store, &specs)?;
-                    let (deck, _manifest, page_count) = build_deck_local_asof(
-                        &store,
-                        &self.owner,
-                        &entries,
-                        None,
-                        &kind,
-                        include_notes,
-                        None,
-                    )?;
-                    qimu_core::pptx::check_exportable(&deck)?;
-                    Ok(json!({
-                        "page_count": page_count,
-                        "data_base64": crate::b64e(&deck),
-                    }))
-                }
-                ("POST", ["v1", "units", "export-entries"]) => {
-                    // Switched-view export (langswitch follow-up,
-                    // user ruling 2026-12-03): an index or deck
-                    // detail standing in a switched language view
-                    // exports the pages it DISPLAYS — the
-                    // resolved entry set (kept entries on their
-                    // own pages, bound / backtracked entries on
-                    // the counterpart's home pages, missing
-                    // entries on the original pages they still
-                    // show) — not the by-id assembly, which
-                    // would silently hand back the original
-                    // language. The faces send the display set
-                    // as explicit (unit, version, page) triples
-                    // in display order; entry_set_entries turns
-                    // them into locked entries and the standing
-                    // build_deck_local_asof assembles them —
-                    // same derivatives / pruning /
-                    // personalization gates, same exportable
-                    // verdict as the index export. No export
-                    // record: the registry keys on an index and
-                    // a commit, and a switched view is neither
-                    // (the export-pages arm's reasoning). Local
-                    // only, like every export arm here: a first
-                    // page whose version is not in this library
-                    // falls through.
-                    let store = self.lock_timed("POST /v1/units/export-entries");
-                    let pages = entry_set_pages_of(&body);
-                    if pages.is_empty() {
-                        return Err(tr("没有可导出的页面").into());
-                    }
-                    if store.get_version(&pages[0].version_id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let kind =
-                        str_field(&body, "kind").unwrap_or_else(|| "personal".to_string());
-                    let include_notes = body
-                        .get("include_notes")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let entries = entry_set_entries(&store, &pages)?;
-                    let (deck, _manifest, page_count) = build_deck_local_asof(
-                        &store,
-                        &self.owner,
-                        &entries,
-                        None,
-                        &kind,
-                        include_notes,
-                        None,
-                    )?;
-                    qimu_core::pptx::check_exportable(&deck)?;
-                    Ok(json!({
-                        "page_count": page_count,
-                        "data_base64": crate::b64e(&deck),
                     }))
                 }
                 // ---- message center (full version, 2026-11-25):

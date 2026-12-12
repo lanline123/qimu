@@ -349,10 +349,9 @@ pub(super) struct SrPresentState {
     /// Per-page slide titles (captions under the rendered slide;
     /// empty when the resolving payload carried none).
     pub(super) titles: Vec<String>,
-    /// Full scripts arrays per resolved version id — the save
-    /// payload base: PUT /v1/versions/:id/scripts takes the whole
-    /// array, so a save must start from the version's complete
-    /// scripts, never from this view's excerpted pages alone. A
+    /// Full scripts arrays per resolved version id — the
+    /// excerpted pages alone never reconstruct a partial
+    /// array. A
     /// page whose version is absent here renders its script
     /// read-only: reconstructing a partial array could blank
     /// scripts at slots this view never loaded.
