@@ -7,7 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
-use std::collections::{HashMap, HashSet};
+pub(crate) use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 
@@ -31,9 +31,10 @@ mod pending;
 mod index_read;
 mod formalize;
 mod trash;
+mod store_impl;
 
 pub use types::*;
-pub use schema::*;
+pub(crate) use schema::*;
 pub use modules::*;
 pub use versions::*;
 pub use pages::*;
