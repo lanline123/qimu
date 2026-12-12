@@ -40,6 +40,8 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-imports", "open"]) => post_module_imports_open(local, body),
             ("POST", ["v1", "module-imports", "commit"]) => post_module_imports_commit(local, body),
             ("GET", ["v1", "module-imports", "index-failures"]) => get_module_imports_index_failures(local),
+            ("POST", ["v1", "module-imports", "index-failures", failure_id, "retry"]) => post_module_imports_index_failures_by_failure_id_retry(local, failure_id),
+            ("POST", ["v1", "module-imports", "index-failures", failure_id, "dismiss"]) => post_module_imports_index_failures_by_failure_id_dismiss(local, failure_id),
             ("POST", ["v1", "module-imports", "open-lazy"]) => post_module_imports_open_lazy(local, body),
             ("GET", ["v1", "module-imports", "pending"]) => get_module_imports_pending(local),
             ("POST", ["v1", "module-imports", pending_id, "split"]) => post_module_imports_by_pending_id_split(local, body, pending_id),
@@ -90,7 +92,9 @@ pub(super) fn dispatch(
             ("DELETE", ["v1", "module-indexes", index_id]) => delete_module_indexes_by_index_id(local, index_id),
             ("GET", ["v1", "module-indexes", index_id, "branches"]) => get_module_indexes_by_index_id_branches(local, index_id),
             ("POST", ["v1", "module-indexes", index_id, "branches"]) => post_module_indexes_by_index_id_branches(local, body, index_id),
-            ("GET", ["v1", "module-indexes", index_id, "branches", branch]) => get_module_indexes_by_index_id_branches_by_branch(local, query, body, index_id, branch),
+            ("GET", ["v1", "module-indexes", index_id, "branches", branch]) => get_module_indexes_by_index_id_branches_by_branch(local, query, index_id, branch),
+            ("GET", ["v1", "module-indexes", index_id, "branches", branch, "commits"]) => get_module_indexes_by_index_id_branches_by_branch_commits(local, index_id, branch),
+            ("POST", ["v1", "module-indexes", index_id, "branches", branch, "commits"]) => post_module_indexes_by_index_id_branches_by_branch_commits(local, query, body, index_id, branch),
             ("GET", ["v1", "module-indexes", index_id, "compare"]) => get_module_indexes_by_index_id_compare(local, query, index_id),
             ("GET", ["v1", "module-indexes", index_id, "commits", commit_id]) => get_module_indexes_by_index_id_commits_by_commit_id(local, query, index_id, commit_id),
             ("POST", ["v1", "module-indexes", index_id, "pins"]) => post_module_indexes_by_index_id_pins(local, body, index_id),
@@ -977,7 +981,7 @@ fn post_module_indexes_by_index_id_branches(local: &LocalStore, body: &Value, in
     Ok(json!({ "ok": true }))
 }
 
-fn get_module_indexes_by_index_id_branches_by_branch(local: &LocalStore, query: &str, body: &Value, index_id: &str, branch: &str) -> Result<Value, String> {
+fn get_module_indexes_by_index_id_branches_by_branch(local: &LocalStore, query: &str, index_id: &str, branch: &str) -> Result<Value, String> {
     let store = local.store.lock().unwrap();
     let branches = store.list_module_index_branches(index_id)?;
     if !branches.iter().any(|(name, _)| name == *branch) {
@@ -1011,17 +1015,8 @@ fn get_module_indexes_by_index_id_branches_by_branch(local: &LocalStore, query: 
         }
     }
 }
-(
-    "GET",
-    [
-        "v1",
-        "module-indexes",
-        index_id,
-        "branches",
-        branch,
-        "commits",
-    ],
-) => {
+
+fn get_module_indexes_by_index_id_branches_by_branch_commits(local: &LocalStore, index_id: &str, branch: &str) -> Result<Value, String> {
     let store = local.store.lock().unwrap();
     let branches = store.list_module_index_branches(index_id)?;
     if !branches.iter().any(|(name, _)| name == branch) {
@@ -1029,17 +1024,8 @@ fn get_module_indexes_by_index_id_branches_by_branch(local: &LocalStore, query: 
     }
     Ok(json!({ "commits": store.list_module_index_commits(index_id, branch)? }))
 }
-(
-    "POST",
-    [
-        "v1",
-        "module-indexes",
-        index_id,
-        "branches",
-        branch,
-        "commits",
-    ],
-) => {
+
+fn post_module_indexes_by_index_id_branches_by_branch_commits(local: &LocalStore, query: &str, body: &Value, index_id: &str, branch: &str) -> Result<Value, String> {
     let message = body
         .get("message")
         .and_then(Value::as_str)
@@ -1848,16 +1834,8 @@ fn get_module_imports_index_failures(local: &LocalStore) -> Result<Value, String
     let failures = store.list_import_index_failures()?;
     Ok(json!({ "failures": failures }))
 }
-(
-    "POST",
-    [
-        "v1",
-        "module-imports",
-        "index-failures",
-        failure_id,
-        "retry",
-    ],
-) => {
+
+fn post_module_imports_index_failures_by_failure_id_retry(local: &LocalStore, failure_id: &str) -> Result<Value, String> {
     // Rebuild one recorded auto-index from its
     // stored payload; success clears the record.
     let mut store = local.store.lock().unwrap();
@@ -1866,16 +1844,8 @@ fn get_module_imports_index_failures(local: &LocalStore) -> Result<Value, String
     let index_name = store.get_module_index(&index_id)?.map(|index| index.name);
     Ok(json!({ "index_id": index_id, "index_name": index_name }))
 }
-(
-    "POST",
-    [
-        "v1",
-        "module-imports",
-        "index-failures",
-        failure_id,
-        "dismiss",
-    ],
-) => {
+
+fn post_module_imports_index_failures_by_failure_id_dismiss(local: &LocalStore, failure_id: &str) -> Result<Value, String> {
     // Give up on one recorded auto-index; the
     // imported content is not touched.
     let store = local.store.lock().unwrap();

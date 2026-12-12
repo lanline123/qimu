@@ -7,7 +7,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
-pub(crate) use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 

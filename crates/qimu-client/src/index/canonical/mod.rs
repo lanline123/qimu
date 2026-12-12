@@ -45,15 +45,6 @@ mod pasteboard;
 pub(super) use helpers::*;
 pub(super) use sections::*;
 pub(super) use surface::*;
-pub(super) use ops::*;
-pub(super) use workspace::*;
-pub(super) use panels::*;
-pub(super) use work_face::*;
-pub(super) use faces::*;
-pub(super) use lineage_merge::*;
-pub(super) use seats::*;
-pub(super) use actions::*;
-pub(super) use pasteboard::*;
 
 #[cfg(test)]
 mod tests;
