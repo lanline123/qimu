@@ -2,7 +2,6 @@
 
 use super::*;
 
-impl App {
 // ----------------------------------------------------------------
 // The canonical body (line VB, user ruling 2026-12-06
 // 22:52): two sections and nothing else — 页面缩略图 (the
