@@ -984,7 +984,7 @@ fn post_module_indexes_by_index_id_branches(local: &LocalStore, body: &Value, in
 fn get_module_indexes_by_index_id_branches_by_branch(local: &LocalStore, query: &str, index_id: &str, branch: &str) -> Result<Value, String> {
     let store = local.store.lock().unwrap();
     let branches = store.list_module_index_branches(index_id)?;
-    if !branches.iter().any(|(name, _)| name == *branch) {
+    if !branches.iter().any(|(name, _)| name == branch) {
         return Err("分支不存在".into());
     }
     match store.get_module_index_branch_head(index_id, branch)? {
@@ -1183,7 +1183,7 @@ fn post_module_indexes_by_index_id_lineage(local: &LocalStore, body: &Value, ind
         .and_then(Value::as_str)
         .filter(|k| !k.is_empty())
         .unwrap_or("template");
-    if source_index_id.is_empty() || source_index_id == *index_id {
+    if source_index_id.is_empty() || source_index_id == index_id {
         Err("模板来源索引无效".into())
     } else {
         let store = local.store.lock().unwrap();
