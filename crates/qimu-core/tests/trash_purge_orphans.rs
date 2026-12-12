@@ -8,23 +8,13 @@
 //! exist, and the showroom cascade (library / share rows
 //! die with the item) is the purge that remains.
 
+mod common;
+
+use common::temp_root;
+
 use qimu_core::store::Store;
 use rusqlite::Connection;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-trashpurge-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 #[test]
 fn showroom_purge_takes_library_and_share_rows_along() {

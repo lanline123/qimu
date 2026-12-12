@@ -36,6 +36,10 @@
 //!   its slot and stays best-effort (the store opens
 //!   and works regardless).
 
+mod common;
+
+use common::temp_root;
+
 use hmac::{Hmac, Mac};
 use qimu_core::blob::BlobStore;
 use qimu_core::blob_s3::{BucketConfig, PoolBlobStore, S3BlobStore, StorageVendor};
@@ -397,15 +401,6 @@ fn solo(run: &Running, bucket: &str) -> S3BlobStore {
 /// after seeding.
 const T0: i64 = 4_000_000_000_000;
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("qimu-gccloud-{tag}-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 fn raw(root: &Path) -> Connection {
     Connection::open(root.join("qimu.db")).unwrap()

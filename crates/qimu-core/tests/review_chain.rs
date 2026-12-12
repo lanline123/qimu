@@ -9,26 +9,16 @@
 //! departments go in through the public org APIs, review
 //! subjects through the public insert APIs or raw SQL.
 
+mod common;
+
+use common::temp_root;
+
 use qimu_core::store::{
     review_is_pending, scope_review_tier, CanonSubmissionCommit,
     CanonSubmissionManifest, ReviewEvent, Store, SubmissionRec,
 };
 use rusqlite::Connection;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-chain-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 /// An org fixture: root dept R with child C, an unrelated
 /// root X; a member in C, heads for R / C / X, a dept-less

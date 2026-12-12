@@ -18,24 +18,13 @@
 //! split/reassemble verify on the Redwood deck) exercises the same
 //! public API against real decks and runs in the same CI jobs.
 
+mod common;
+
+use common::{crc32, rels_xml};
+
 use qimu_core::pptx::{self, Package};
 use std::collections::BTreeMap;
 
-// ---------------------------------------------------------------------
-// CRC-32 (IEEE, bitwise — test data is small)
-// ---------------------------------------------------------------------
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
 
 // ---------------------------------------------------------------------
 // Byte-level zip builder: full control over names, CRCs and declared
@@ -120,21 +109,6 @@ fn build_zip(entries: &[Entry]) -> Vec<u8> {
 // A minimal but structurally complete two-slide deck, generated.
 // ---------------------------------------------------------------------
 
-const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const REL_T: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-
-fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
-    let mut s = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
-    );
-    for (id, ty, target) in rels {
-        s.push_str(&format!(
-            "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
-        ));
-    }
-    s.push_str("</Relationships>");
-    s
-}
 
 fn slide_xml(text: &str) -> String {
     format!(

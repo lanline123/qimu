@@ -16,6 +16,10 @@
 //! - T19: reordering a page group must not change the containing
 //!   formal version's number.
 
+mod common;
+
+use common::temp_root;
+
 use qimu_core::module_model::{
     append_page, create_version, ensure_language_group, formalize_version, get_version, list_pages,
     list_versions, reorder_pages, update_page, VersionKind,
@@ -23,21 +27,7 @@ use qimu_core::module_model::{
 use qimu_core::semver::Increment;
 use qimu_core::store::Store;
 use rusqlite::{params, Connection};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-acceptance-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 /// Open a real on-disk store (schema installed by Store::open) and a
 /// plain connection to the same database file for conn-level

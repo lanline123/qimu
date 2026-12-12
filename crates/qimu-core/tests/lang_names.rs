@@ -9,22 +9,12 @@
 //! and folder (the unit / index kinds retired with the
 //! old model in retire batch 5).
 
-use qimu_core::store::Store;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-langnames-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
+use common::temp_root;
+
+use qimu_core::store::Store;
+
 
 #[test]
 fn english_rename_leaves_chinese_name_untouched() {

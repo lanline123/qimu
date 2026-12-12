@@ -20,24 +20,14 @@
 //!   kinds) are not the canonical resolver's business:
 //!   it returns None and their rows round-trip verbatim.
 
+mod common;
+
+use common::temp_root;
+
 use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
 use qimu_core::semver::Increment;
 use qimu_core::store::Store;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-sr2a-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 /// One module with two draft versions carrying distinct
 /// zh pages: draft 1 has [a1, a2], draft 2 has [b1].

@@ -19,27 +19,17 @@
 //! - an anchor written without a pin board still presents
 //!   through the same chain via the anchored commit.
 
+mod common;
+
+use common::temp_root;
+
 use qimu_core::module_model::{
     append_page, create_version, delete_version, formalize_version, ModuleIndexEntry, VersionKind,
 };
 use qimu_core::semver::Increment;
 use qimu_core::store::Store;
 use rusqlite::{params, Connection};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-sr1a-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 /// Open a real store and a plain connection to the same file
 /// (the acceptance suite's pattern) for conn-level fixtures

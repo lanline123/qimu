@@ -5,22 +5,12 @@
 //! inverse, and re-applies — the do → undo → redo round trip
 //! the client's application history replays.
 
-use qimu_core::store::{FolderDeleteMode, Store};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "qimu-ys-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
+use common::temp_root;
+
+use qimu_core::store::{FolderDeleteMode, Store};
+
 
 fn folder_names(store: &Store) -> Vec<String> {
     store

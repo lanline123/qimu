@@ -13,27 +13,20 @@
 //! driven at explicit clocks via
 //! `sweep_orphan_files_at`.
 
+mod common;
+
+use common::temp_root;
+
 use qimu_core::store::Store;
 use qimu_core::store_gc::FILE_GC_GRACE_MS;
 use rusqlite::Connection;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 /// A clock far from the real one, so the Store::open
 /// hook's real-time pass can never interfere; the GC
 /// settings rows are additionally reset after seeding.
 const T0: i64 = 4_000_000_000_000;
 
-fn temp_root(tag: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("qimu-filegc-{tag}-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
 
 fn raw(root: &Path) -> Connection {
     Connection::open(root.join("qimu.db")).unwrap()
