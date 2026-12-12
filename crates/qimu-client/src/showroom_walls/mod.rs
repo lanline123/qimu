@@ -33,6 +33,71 @@ pub(crate) use inbox::*;
 pub(crate) use groups::*;
 pub(crate) use review::*;
 
+/// The folder-drag press housekeeping both showroom
+/// walls share (move-to-folder, user ruling 2026-12-02):
+/// run the long-press gate of a live press, set / keep
+/// warm the payload once armed, paint the ghost, and
+/// retire the press when the gesture ends without the
+/// folder tree consuming it — a release anywhere else is
+/// a cancel: these cards have no in-wall drop semantics.
+/// The folder tree renders before the wall and consumes
+/// sidebar drops itself, retiring the press there, so a
+/// release over a folder row never reaches this code
+/// with a live press.
+fn folder_drag_housekeep<P: FolderDragPress>(ui: &mut egui::Ui, press: &mut Option<P>) {
+    enum Step {
+        Keep,
+        Cancel,
+        Arm,
+    }
+    let step = match press {
+        None => Step::Keep,
+        Some(press) => match press.gate_mut().update(ui.ctx()) {
+            LongPressStep::Keep => Step::Keep,
+            LongPressStep::Cancel => Step::Cancel,
+            LongPressStep::Arm => Step::Arm,
+        },
+    };
+    match step {
+        Step::Cancel => *press = None,
+        Step::Arm => {
+            if let Some(press) = press {
+                egui::DragAndDrop::set_payload(ui.ctx(), press.payload());
+            }
+        }
+        Step::Keep => {}
+    }
+    if let Some(press) = press {
+        if press.armed() {
+            egui::DragAndDrop::set_payload(ui.ctx(), press.payload());
+            // The ghost: the content wall's drag ghost at
+            // the pointer, wearing the pressed card's grip.
+            if let Some(pos) =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+            {
+                let (title, count, grab, size) = press.ghost();
+                let ghost = egui::Rect::from_min_size(pos - grab, size);
+                paint_drag_ghost(ui, ghost, title, count);
+            }
+        }
+    }
+    // Escape aborts a drag at the plugin level (the payload
+    // is cleared at pass start): mirror that in the press
+    // state so the ghost disappears too (content_wall's
+    // CardDrag discipline).
+    if matches!(press, Some(p) if p.armed())
+        && egui::DragAndDrop::payload::<P::Payload>(ui.ctx()).is_none()
+        && ui.input(|i| i.pointer.primary_down())
+    {
+        *press = None;
+    }
+    // The press watch ends with the gesture: a release the
+    // folder tree did not consume cancels the drag.
+    if !ui.input(|i| i.pointer.primary_down()) {
+        *press = None;
+    }
+}
+
 impl App {
     /// Sidebar zone header (user ruling 2026-11-24): the zone's
     /// label on the left, its create button at the row's right
@@ -923,68 +988,7 @@ impl App {
     /// a live press. Mirrors content_wall's card-press
     /// discipline (App::card_press).
     pub(super) fn deck_drag_housekeep(&mut self, ui: &mut egui::Ui) {
-        enum Step {
-            Keep,
-            Cancel,
-            Arm,
-        }
-        let step = match &mut self.showroom.deck_press {
-            None => Step::Keep,
-            Some(press) => match press.gate.update(ui.ctx()) {
-                LongPressStep::Keep => Step::Keep,
-                LongPressStep::Cancel => Step::Cancel,
-                LongPressStep::Arm => Step::Arm,
-            },
-        };
-        match step {
-            Step::Cancel => self.showroom.deck_press = None,
-            Step::Arm => {
-                if let Some(press) = &self.showroom.deck_press {
-                    egui::DragAndDrop::set_payload(
-                        ui.ctx(),
-                        DeckFolderDrag {
-                            ids: press.ids.clone(),
-                            library: press.library,
-                        },
-                    );
-                }
-            }
-            Step::Keep => {}
-        }
-        if let Some(press) = &self.showroom.deck_press {
-            if press.gate.armed {
-                egui::DragAndDrop::set_payload(
-                    ui.ctx(),
-                    DeckFolderDrag {
-                        ids: press.ids.clone(),
-                        library: press.library,
-                    },
-                );
-                // The ghost: the content wall's drag ghost at
-                // the pointer, wearing the pressed card's grip.
-                if let Some(pos) = ui.input(|i| {
-                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
-                }) {
-                    let ghost = egui::Rect::from_min_size(pos - press.grab, press.size);
-                    paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
-                }
-            }
-        }
-        // Escape aborts a drag at the plugin level (the payload
-        // is cleared at pass start): mirror that in the press
-        // state so the ghost disappears too (content_wall's
-        // CardDrag discipline).
-        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed)
-            && egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx()).is_none()
-            && ui.input(|i| i.pointer.primary_down())
-        {
-            self.showroom.deck_press = None;
-        }
-        // The press watch ends with the gesture: a release the
-        // folder tree did not consume cancels the drag.
-        if !ui.input(|i| i.pointer.primary_down()) {
-            self.showroom.deck_press = None;
-        }
+        folder_drag_housekeep(ui, &mut self.showroom.deck_press);
     }
 
     /// The cover version of a live item: the first
@@ -1386,21 +1390,47 @@ impl App {
     /// server decks reorder without a copy and local decks
     /// without a store write.
     pub(super) fn deck_order_move(&mut self, ids: Vec<String>, before: Option<String>) {
+        self.showroom_order_move(ids, before, true);
+    }
+
+    /// The order-drag drop both seat lists share
+    /// (convergence batch 4, 2026-12-12; deck_order_move
+    /// and uni_order_move were one body over two lists):
+    /// seat the dragged cards in front of `before`, or at
+    /// the visible wall's end when it is None; a drop that
+    /// changes nothing stays silent. `all_wall` names the
+    /// merged wall's seat list and entry source; false is
+    /// the restored 全部 wall's own. No deck record is
+    /// touched: the lists are this client's view state.
+    fn showroom_order_move(&mut self, ids: Vec<String>, before: Option<String>, all_wall: bool) {
         if let Some(b) = &before {
             if ids.contains(b) {
                 return;
             }
         }
-        let order: Vec<String> = self
-            .all_zone_entries()
-            .iter()
-            .map(Self::sr_entry_sel_id)
-            .collect();
-        let visible: Vec<String> = self
-            .all_wall_items()
-            .iter()
-            .map(Self::sr_entry_sel_id)
-            .collect();
+        let (order, visible): (Vec<String>, Vec<String>) = if all_wall {
+            (
+                self.all_zone_entries()
+                    .iter()
+                    .map(Self::sr_entry_sel_id)
+                    .collect(),
+                self.all_wall_items()
+                    .iter()
+                    .map(Self::sr_entry_sel_id)
+                    .collect(),
+            )
+        } else {
+            (
+                self.uni_entries()
+                    .iter()
+                    .map(Self::sr_entry_sel_id)
+                    .collect(),
+                self.uni_wall_items()
+                    .iter()
+                    .map(Self::sr_entry_sel_id)
+                    .collect(),
+            )
+        };
         let mut next: Vec<String> = order
             .iter()
             .filter(|id| !ids.contains(id))
@@ -1429,16 +1459,20 @@ impl App {
         let moved = ids.len();
         // Line YS: the reorder joins the application history
         // as an external record (the seat list is
-        // client-settings state).
+        // client-settings state), on the wall's OWN list.
         crate::page_history::PAGE_REF_HISTORY
             .lock()
             .unwrap()
             .record(crate::page_history::RefOpRecord::ShowroomSeats {
-                all_wall: true,
+                all_wall,
                 before: order,
                 after: next.clone(),
             });
-        self.set_all_wall_seats(next);
+        if all_wall {
+            self.set_all_wall_seats(next);
+        } else {
+            self.set_uni_seats(next);
+        }
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
 
@@ -1467,60 +1501,7 @@ impl App {
     /// No deck record is touched: the list is this
     /// client's view state (see load_uni_wall_seats).
     pub(super) fn uni_order_move(&mut self, ids: Vec<String>, before: Option<String>) {
-        if let Some(b) = &before {
-            if ids.contains(b) {
-                return;
-            }
-        }
-        let order: Vec<String> = self
-            .uni_entries()
-            .iter()
-            .map(Self::sr_entry_sel_id)
-            .collect();
-        let visible: Vec<String> = self
-            .uni_wall_items()
-            .iter()
-            .map(Self::sr_entry_sel_id)
-            .collect();
-        let mut next: Vec<String> = order
-            .iter()
-            .filter(|id| !ids.contains(id))
-            .cloned()
-            .collect();
-        let at = match &before {
-            Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
-            None => {
-                // The visible wall's end in the full order:
-                // just past its last remaining member.
-                let mut end = next.len();
-                for (idx, id) in next.iter().enumerate() {
-                    if visible.contains(id) {
-                        end = idx + 1;
-                    }
-                }
-                end
-            }
-        };
-        for (k, id) in ids.iter().enumerate() {
-            next.insert(at + k, id.clone());
-        }
-        if next == order {
-            return;
-        }
-        let moved = ids.len();
-        // Line YS: the reorder joins the application history
-        // as an external record, as in deck_order_move — on
-        // this wall's OWN seat list, never the merged wall's.
-        crate::page_history::PAGE_REF_HISTORY
-            .lock()
-            .unwrap()
-            .record(crate::page_history::RefOpRecord::ShowroomSeats {
-                all_wall: false,
-                before: order,
-                after: next.clone(),
-            });
-        self.set_uni_seats(next);
-        self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
+        self.showroom_order_move(ids, before, false);
     }
 
     /// Apply an EXTERNAL history record's effect (line YS):
@@ -1757,25 +1738,21 @@ impl App {
             .folder_anchor
             .as_ref()
             .map(|a| self.folder_subtree_set("showroom", a));
-        let mut out: Vec<(String, String, String, usize, Vec<Value>)> = Vec::new();
+        // The heads: every admitted folder in tree order,
+        // labelled by its ancestor chain (user ruling
+        // 2026-12-05: the hierarchy reads in the header
+        // text itself — the drawing is flat at every
+        // depth), named through this face's own name
+        // resolution.
+        let mut heads: Vec<crate::index_controls::FolderSection> = Vec::new();
         for (fid, raw_name, depth) in self.plaza_folder_options() {
             if let Some(set) = &anchor_set {
                 if !set.contains(&fid) {
                     continue;
                 }
             }
-            let list: Vec<Value> = items
-                .iter()
-                .filter(|it| folder_of(it) == fid)
-                .cloned()
-                .collect();
             let (name, note) = match self.folders.iter().find(|f| s(f, "id") == fid) {
                 Some(f) => {
-                    // The header label is the folder's
-                    // ancestor chain joined with "/" (user
-                    // ruling 2026-12-05: the hierarchy reads
-                    // in the header text itself — the
-                    // drawing is flat at every depth).
                     let mut names = vec![self.obj_name(f, "name", None)];
                     let mut parent = s(f, "parent_id");
                     for _ in 0..self.folders.len() {
@@ -1793,25 +1770,42 @@ impl App {
                 }
                 None => (raw_name, String::new()),
             };
-            out.push((fid, name, note, depth, list));
+            heads.push(crate::index_controls::FolderSection {
+                key: fid,
+                label: name,
+                note: Some(note),
+                depth,
+                rows: Vec::new(),
+            });
         }
-        // Items whose folder is gone (deleted elsewhere) fall back here
-        // rather than disappear from the wall.
-        let rest: Vec<Value> = items
-            .iter()
-            .filter(|it| {
-                let f = folder_of(it);
-                f.is_empty() || !out.iter().any(|(id, _, _, _, _)| *id == f)
-            })
-            .cloned()
-            .collect();
-        if !rest.is_empty() {
-            out.insert(
-                0,
-                (String::new(), tr("未分类").to_string(), String::new(), 0, rest),
-            );
-        }
-        out
+        // Items whose folder heads no section (gone, or
+        // outside the anchor) fall back to the folder-less
+        // lead group rather than disappear from the wall.
+        crate::index_controls::folder_sections(
+            items,
+            heads,
+            &crate::index_controls::FolderSectionSpec {
+                root_key: "",
+                root_label: tr("未分类"),
+                admit_empty: true,
+                admit_root: true,
+                dangling: crate::index_controls::DanglingFolders::MergeRoot,
+            },
+            folder_of,
+            |_| (String::new(), None, 0),
+            |_| {},
+        )
+        .into_iter()
+        .map(|sec| {
+            (
+                sec.key,
+                sec.label,
+                sec.note.unwrap_or_default(),
+                sec.depth,
+                sec.rows,
+            )
+        })
+        .collect()
     }
 
     /// Folder-delete bookkeeping for plaza assignments, run on
@@ -1891,66 +1885,7 @@ impl App {
     /// press. Mirrors the deck drag's housekeeping
     /// (App::deck_drag_housekeep), one payload over.
     pub(super) fn inbox_drag_housekeep(&mut self, ui: &mut egui::Ui) {
-        enum Step {
-            Keep,
-            Cancel,
-            Arm,
-        }
-        let step = match &mut self.showroom.inbox_press {
-            None => Step::Keep,
-            Some(press) => match press.gate.update(ui.ctx()) {
-                LongPressStep::Keep => Step::Keep,
-                LongPressStep::Cancel => Step::Cancel,
-                LongPressStep::Arm => Step::Arm,
-            },
-        };
-        match step {
-            Step::Cancel => self.showroom.inbox_press = None,
-            Step::Arm => {
-                if let Some(press) = &self.showroom.inbox_press {
-                    egui::DragAndDrop::set_payload(
-                        ui.ctx(),
-                        InboxFolderDrag {
-                            ids: press.ids.clone(),
-                        },
-                    );
-                }
-            }
-            Step::Keep => {}
-        }
-        if let Some(press) = &self.showroom.inbox_press {
-            if press.gate.armed {
-                egui::DragAndDrop::set_payload(
-                    ui.ctx(),
-                    InboxFolderDrag {
-                        ids: press.ids.clone(),
-                    },
-                );
-                // The ghost: the content wall's drag ghost at
-                // the pointer, wearing the pressed card's grip.
-                if let Some(pos) = ui.input(|i| {
-                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
-                }) {
-                    let ghost = egui::Rect::from_min_size(pos - press.grab, press.size);
-                    paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
-                }
-            }
-        }
-        // Escape aborts a drag at the plugin level (the payload
-        // is cleared at pass start): mirror that in the press
-        // state so the ghost disappears too (content_wall's
-        // CardDrag discipline).
-        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed)
-            && egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx()).is_none()
-            && ui.input(|i| i.pointer.primary_down())
-        {
-            self.showroom.inbox_press = None;
-        }
-        // The press watch ends with the gesture: a release the
-        // folder tree did not consume cancels the drag.
-        if !ui.input(|i| i.pointer.primary_down()) {
-            self.showroom.inbox_press = None;
-        }
+        folder_drag_housekeep(ui, &mut self.showroom.inbox_press);
     }
 
     /// An inbox share's folder assignment (the inbox tree's

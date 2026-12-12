@@ -259,6 +259,58 @@ pub(super) struct InboxPress {
     pub(super) size: egui::Vec2,
 }
 
+/// A wall press that drags its cards out to a sidebar
+/// folder tree: the deck and inbox presses' shared shape
+/// (convergence batch 4, 2026-12-12 — their per-frame
+/// housekeeping was one body written twice, a payload
+/// type apart). Each press keeps its own payload type, so
+/// a tree still consumes only its own channel's drags.
+pub(super) trait FolderDragPress {
+    type Payload: Clone + Send + Sync + 'static;
+    fn gate_mut(&mut self) -> &mut LongPressGate;
+    fn armed(&self) -> bool;
+    fn payload(&self) -> Self::Payload;
+    /// (title, count, grab, size) for the drag ghost.
+    fn ghost(&self) -> (&str, usize, egui::Vec2, egui::Vec2);
+}
+
+impl FolderDragPress for DeckPress {
+    type Payload = DeckFolderDrag;
+    fn gate_mut(&mut self) -> &mut LongPressGate {
+        &mut self.gate
+    }
+    fn armed(&self) -> bool {
+        self.gate.armed
+    }
+    fn payload(&self) -> DeckFolderDrag {
+        DeckFolderDrag {
+            ids: self.ids.clone(),
+            library: self.library,
+        }
+    }
+    fn ghost(&self) -> (&str, usize, egui::Vec2, egui::Vec2) {
+        (&self.title, self.ids.len(), self.grab, self.size)
+    }
+}
+
+impl FolderDragPress for InboxPress {
+    type Payload = InboxFolderDrag;
+    fn gate_mut(&mut self) -> &mut LongPressGate {
+        &mut self.gate
+    }
+    fn armed(&self) -> bool {
+        self.gate.armed
+    }
+    fn payload(&self) -> InboxFolderDrag {
+        InboxFolderDrag {
+            ids: self.ids.clone(),
+        }
+    }
+    fn ghost(&self) -> (&str, usize, egui::Vec2, egui::Vec2) {
+        (&self.title, self.ids.len(), self.grab, self.size)
+    }
+}
+
 /// Drag-and-drop payload for a #20 overview index card
 /// dragged out to the sidebar folder tree (user ruling
 /// 2026-12-02: move-to-folder is one site-wide gesture; the

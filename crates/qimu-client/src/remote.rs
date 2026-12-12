@@ -432,6 +432,23 @@ pub(super) enum SubmitResult {
 /// 2026-12-04 audit). The connection-only refusals keep their
 /// Transport kind: those callers DO hold a local library, and
 /// the missing piece there really is the connection.
+/// The zero-access refusal (DESIGN §2.5.1) the Rest doors
+/// share: no active connection, no lawful knock.
+fn no_active_refused() -> SubmitResult {
+    SubmitResult::Refused(CallFail::Transport(
+        "remote: no active connection".into(),
+    ))
+}
+
+/// The submission-point backoff verdict (DESIGN §2.5.2)
+/// the pure-Rest GET doors share — same predicate, same
+/// wording as `call_k`'s gate.
+fn backoff_gated(path: &str) -> SubmitResult {
+    SubmitResult::Gated(CallFail::Transport(format!(
+        "backoff gate: GET {path} not attempted while the org transport cooldown is running"
+    )))
+}
+
 fn both_absent_refused() -> SubmitResult {
     SubmitResult::Refused(CallFail::Http(tr("当前没有打开的本地库").to_string()))
 }
@@ -888,6 +905,68 @@ impl App {
         }
     }
 
+    /// Register one flight and its first waiter — the
+    /// submission family's shared bookkeeping (convergence
+    /// batch 4, 2026-12-12). `get_key` is Some only on the
+    /// merging GET doors, whose dedup map the caller fills.
+    fn insert_flight(
+        &mut self,
+        token: u64,
+        session_gen: u64,
+        kind: RemoteKind,
+        res_key: &str,
+        get_key: Option<(String, u64)>,
+    ) {
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key,
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+    }
+
+    /// Attach to an identical in-flight GET as a
+    /// co-waiter, when one stands: the merging doors'
+    /// dedup, one form. Returns the shared flight's token.
+    fn dedup_flight(
+        &mut self,
+        key: &(String, u64),
+        kind: RemoteKind,
+        res_key: &str,
+    ) -> Option<u64> {
+        let token = *self.remote.get_flights.get(key)?;
+        let flight = self.remote.flights.get_mut(&token)?;
+        flight.waiters.push((kind, res_key.to_string()));
+        Some(token)
+    }
+
+    /// The write doors' shared tail: enqueue on the lane,
+    /// and on acceptance log, settle the superseded and
+    /// pump — a refusal returns untouched. `perf` is the
+    /// door's own submit line, spoken only on acceptance,
+    /// exactly where each door spoke it.
+    fn enqueue_and_pump(
+        &mut self,
+        qw: QueuedWrite,
+        res_key: &str,
+        perf: impl FnOnce(u64),
+    ) -> SubmitResult {
+        let token = qw.token;
+        match self.enqueue_write(qw) {
+            Ok(superseded) => {
+                perf(token);
+                self.settle_superseded(superseded, token);
+                self.pump_write_lane(res_key);
+                SubmitResult::Flight(token)
+            }
+            Err(refusal) => refusal,
+        }
+    }
+
     /// Submit a GET through the TM (DESIGN §2.3): identical
     /// in-flight GETs (same path, same session generation)
     /// merge — the later surface attaches as a co-waiter of the
@@ -903,42 +982,26 @@ impl App {
         // keep their own stricter gates on top (the messages
         // pull still only submits inside a named session).
         if self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no active connection".into(),
-            ));
+            return no_active_refused();
         }
         // Backoff gate (DESIGN §2.5.2): the same predicate and
         // the same verdict wording as `call_k`'s gate; nothing
         // is fed and nothing is cleared — recovery stays with
         // the patrol's expiry probe and any answered call.
         if self.org_cooldown_active() {
-            return SubmitResult::Gated(CallFail::Transport(format!(
-                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
-            )));
+            return backoff_gated(&path);
         }
         let snap = self.route_snap();
         let key = (path.clone(), snap.session_gen);
-        if let Some(&token) = self.remote.get_flights.get(&key) {
-            if let Some(f) = self.remote.flights.get_mut(&token) {
-                f.waiters.push((kind, res_key.to_string()));
-                perf_log(&format!(
-                    "remote dedup token={token} kind={kind:?} gen={}",
-                    snap.session_gen
-                ));
-                return SubmitResult::Flight(token);
-            }
+        if let Some(token) = self.dedup_flight(&key, kind, res_key) {
+            perf_log(&format!(
+            "remote dedup token={token} kind={kind:?} gen={}",
+            snap.session_gen
+            ));
+            return SubmitResult::Flight(token);
         }
         let token = self.remote.alloc_token();
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: Some(key.clone()),
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
+        self.insert_flight(token, snap.session_gen, kind, res_key, Some(key.clone()));
         self.remote.get_flights.insert(key, token);
         perf_log(&format!(
             "remote submit token={token} kind={kind:?} gen={} GET {path}",
@@ -1082,9 +1145,7 @@ impl App {
         merge_key: Option<&str>,
     ) -> SubmitResult {
         if self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no active connection".into(),
-            ));
+            return no_active_refused();
         }
         let snap = self.route_snap();
         let gen = snap.session_gen;
@@ -1101,17 +1162,11 @@ impl App {
             res_key: res_key.to_string(),
             merge_key: merge_key.map(str::to_string),
         };
-        match self.enqueue_write(qw) {
-            Ok(superseded) => {
-                perf_log(&format!(
-                    "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
-                ));
-                self.settle_superseded(superseded, token);
-                self.pump_write_lane(res_key);
-                SubmitResult::Flight(token)
-            }
-            Err(refusal) => refusal,
-        }
+        self.enqueue_and_pump(qw, res_key, |token| {
+            perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
+            ));
+        })
     }
 
     /// Submit a pure-REST write through the TM, serialized
@@ -1136,9 +1191,7 @@ impl App {
         merge_key: Option<&str>,
     ) -> SubmitResult {
         if self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no active connection".into(),
-            ));
+            return no_active_refused();
         }
         let snap = self.route_snap();
         let gen = snap.session_gen;
@@ -1155,17 +1208,11 @@ impl App {
             res_key: res_key.to_string(),
             merge_key: merge_key.map(str::to_string),
         };
-        match self.enqueue_write(qw) {
-            Ok(superseded) => {
-                perf_log(&format!(
-                    "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
-                ));
-                self.settle_superseded(superseded, token);
-                self.pump_write_lane(res_key);
-                SubmitResult::Flight(token)
-            }
-            Err(refusal) => refusal,
-        }
+        self.enqueue_and_pump(qw, res_key, |token| {
+            perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
+            ));
+        })
     }
 
     /// Submit a work write (local-first semantics) through
@@ -1208,17 +1255,11 @@ impl App {
             res_key: res_key.to_string(),
             merge_key: merge_key.map(str::to_string),
         };
-        match self.enqueue_write(qw) {
-            Ok(superseded) => {
-                perf_log(&format!(
-                    "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
-                ));
-                self.settle_superseded(superseded, token);
-                self.pump_write_lane(res_key);
-                SubmitResult::Flight(token)
-            }
-            Err(refusal) => refusal,
-        }
+        self.enqueue_and_pump(qw, res_key, |token| {
+            perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
+            ));
+        })
     }
 
     /// Submit a GET through the TM WITHOUT the in-flight
@@ -1248,9 +1289,7 @@ impl App {
                 return both_absent_refused();
             }
         } else if self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no active connection".into(),
-            ));
+            return no_active_refused();
         }
         // The submission gate guards only the pure-Rest
         // variant: it has no local dispatch to try first,
@@ -1260,22 +1299,11 @@ impl App {
         // dispatch, so a locally held re-read lands locally
         // even mid-cooldown (gate relocation 2026-12-04).
         if !work && self.org_cooldown_active() {
-            return SubmitResult::Gated(CallFail::Transport(format!(
-                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
-            )));
+            return backoff_gated(&path);
         }
         let snap = self.route_snap();
         let token = self.remote.alloc_token();
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: None,
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
+        self.insert_flight(token, snap.session_gen, kind, res_key, None);
         perf_log(&format!(
             "remote submit token={token} kind={kind:?} gen={} GET(fresh) {path}",
             snap.session_gen
@@ -1336,27 +1364,15 @@ impl App {
         // above and exec_work_once).
         let snap = self.route_snap();
         let key = (format!("work:{path}"), snap.session_gen);
-        if let Some(&token) = self.remote.get_flights.get(&key) {
-            if let Some(f) = self.remote.flights.get_mut(&token) {
-                f.waiters.push((kind, res_key.to_string()));
-                perf_log(&format!(
-                    "remote dedup token={token} kind={kind:?} gen={}",
-                    snap.session_gen
-                ));
-                return SubmitResult::Flight(token);
-            }
+        if let Some(token) = self.dedup_flight(&key, kind, res_key) {
+            perf_log(&format!(
+            "remote dedup token={token} kind={kind:?} gen={}",
+            snap.session_gen
+            ));
+            return SubmitResult::Flight(token);
         }
         let token = self.remote.alloc_token();
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: Some(key.clone()),
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
+        self.insert_flight(token, snap.session_gen, kind, res_key, Some(key.clone()));
         self.remote.get_flights.insert(key, token);
         perf_log(&format!(
             "remote submit token={token} kind={kind:?} gen={} GET(work) {path}",
@@ -1411,16 +1427,7 @@ impl App {
             "remote submit token={} kind={:?} gen={}",
             token, kind, snap.session_gen
         ));
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: None,
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
+        self.insert_flight(token, snap.session_gen, kind, res_key, None);
         self.remote.spawn_flight(token, snap, req);
         SubmitResult::Flight(token)
     }
@@ -1466,16 +1473,7 @@ impl App {
             "remote submit token={} kind={:?} gen={}",
             token, kind, snap.session_gen
         ));
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: None,
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
+        self.insert_flight(token, snap.session_gen, kind, res_key, None);
         self.remote
             .spawn_flight(token, snap, CallReq::Probe { server, path });
         SubmitResult::Flight(token)

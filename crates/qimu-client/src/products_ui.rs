@@ -741,75 +741,90 @@ impl App {
         // scroll landing can find its group and the
         // shared header can draw it.
         let walk = self.pd_folder_walk();
+        // The three filter shapes over the one sectioning
+        // body (convergence batch 4): unfiltered, the
+        // unfiled group alone, or the anchor subtree's
+        // sections with everything else dropped.
+        let (heads, dangling, admit_root): (
+            Vec<crate::index_controls::FolderSection>,
+            crate::index_controls::DanglingFolders,
+            bool,
+        ) = match &self.products.folder_filter {
+            None => (
+                walk.iter()
+                    .map(|(fid, name, note, depth)| {
+                        crate::index_controls::FolderSection {
+                            key: fid.clone(),
+                            label: name.clone(),
+                            note: Some(note.clone()),
+                            depth: *depth,
+                            rows: Vec::new(),
+                        }
+                    })
+                    .collect(),
+                crate::index_controls::DanglingFolders::MergeRoot,
+                true,
+            ),
+            Some(fid) if fid.is_empty() => (
+                Vec::new(),
+                crate::index_controls::DanglingFolders::MergeRoot,
+                true,
+            ),
+            Some(fid) => {
+                let set = self.folder_subtree_set("products", fid);
+                (
+                    walk.iter()
+                        .filter(|(id, _, _, _)| set.contains(id))
+                        .map(|(id, name, note, depth)| {
+                            crate::index_controls::FolderSection {
+                                key: id.clone(),
+                                label: name.clone(),
+                                note: Some(note.clone()),
+                                depth: *depth,
+                                rows: Vec::new(),
+                            }
+                        })
+                        .collect(),
+                    crate::index_controls::DanglingFolders::Drop,
+                    false,
+                )
+            }
+        };
         let groups: Vec<(
             Option<String>,
             Option<String>,
             Option<String>,
             usize,
             Vec<Value>,
-        )> = match &self.products.folder_filter {
-            None => {
-                let mut out = Vec::new();
-                for (fid, name, note, depth) in &walk {
-                    let group: Vec<Value> = items
-                        .iter()
-                        .filter(|p| s(p, "folder_id") == *fid)
-                        .cloned()
-                        .collect();
-                    out.push((
-                        Some(fid.clone()),
-                        Some(name.clone()),
-                        Some(note.clone()),
-                        *depth,
-                        group,
-                    ));
-                }
-                let unfiled: Vec<Value> = items
-                    .iter()
-                    .filter(|p| {
-                        let fid = s(p, "folder_id");
-                        fid.is_empty() || !walk.iter().any(|(id, _, _, _)| *id == fid)
-                    })
-                    .cloned()
-                    .collect();
-                if !unfiled.is_empty() {
-                    out.insert(
-                        0,
-                        (None, Some(tr("未分组").to_string()), None, 0, unfiled),
-                    );
-                }
-                out
-            }
-            Some(fid) if fid.is_empty() => {
-                if items.is_empty() {
-                    Vec::new()
+        )> = crate::index_controls::folder_sections(
+            &items,
+            heads,
+            &crate::index_controls::FolderSectionSpec {
+                root_key: "",
+                root_label: tr("未分组"),
+                admit_empty: true,
+                admit_root,
+                dangling,
+            },
+            |p| s(p, "folder_id"),
+            |_| (String::new(), None, 0),
+            |_| {},
+        )
+        .into_iter()
+        .map(|sec| {
+            (
+                if sec.key.is_empty() {
+                    None
                 } else {
-                    vec![(None, Some(tr("未分组").to_string()), None, 0, items.clone())]
-                }
-            }
-            Some(fid) => {
-                let set = self.folder_subtree_set("products", fid);
-                let mut out = Vec::new();
-                for (id, name, note, depth) in &walk {
-                    if !set.contains(id) {
-                        continue;
-                    }
-                    let group: Vec<Value> = items
-                        .iter()
-                        .filter(|p| s(p, "folder_id") == *id)
-                        .cloned()
-                        .collect();
-                    out.push((
-                        Some(id.clone()),
-                        Some(name.clone()),
-                        Some(note.clone()),
-                        *depth,
-                        group,
-                    ));
-                }
-                out
-            }
-        };
+                    Some(sec.key)
+                },
+                Some(sec.label),
+                sec.note,
+                sec.depth,
+                sec.rows,
+            )
+        })
+        .collect();
         // The empty-folder placeholder's create intent,
         // spent after the render (the #20 discipline: the
         // intent seats the create form's folder, which

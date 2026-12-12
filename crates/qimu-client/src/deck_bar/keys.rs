@@ -874,56 +874,7 @@ impl App {
     /// no modal dialog, follow-up prompt or pick in
     /// flight. On a hit the press is consumed.
     pub(crate) fn cut_key(&mut self, ctx: &egui::Context) {
-        let pressed = ctx.input(|i| {
-            i.events.iter().any(|e| match e {
-                egui::Event::Key {
-                    key,
-                    pressed,
-                    repeat,
-                    modifiers,
-                    ..
-                } => {
-                    *key == egui::Key::X
-                        && *pressed
-                        && !*repeat
-                        && modifiers.ctrl
-                        && !modifiers.shift
-                        && !modifiers.alt
-                }
-                _ => false,
-            })
-        });
-        if !pressed {
-            return;
-        }
-        if ctx.memory(|m| m.focused().is_some()) {
-            return;
-        }
-        if self.delete_key_dialog_open() {
-            return;
-        }
-        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
-            return;
-        }
-        // Canonical #31 face (line W): the chord registers
-        // the face's click-ordered page selection in the app
-        // clipboard (spec §4) — the old fragment clipboard
-        // below never sees a canonical frame.
-        if let Some((items, source)) = self.canonical_clip_source() {
-            if items.is_empty() {
-                return;
-            }
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
-            let count = items.len();
-            self.page_ref.clipboard.set_cut(items, source);
-            self.say(format!(
-                "已剪切 {count} 页：粘贴成功后来源引用才会移除"
-            ));
-            return;
-        }
-        // No canonical selection: the chord does nothing
-        // and is not consumed (the legacy fall-throughs
-        // retired with the domain, see the doc above).
+        self.clip_key(ctx, true);
     }
 
     /// Keyboard Ctrl+C → copy the canonical #31 face's
@@ -934,16 +885,28 @@ impl App {
     /// domain, phase 6 line R4, ruling D3 — see cut_key.)
     /// Gates and consumption are cut_key's.
     pub(crate) fn copy_key(&mut self, ctx: &egui::Context) {
+        self.clip_key(ctx, false);
+    }
+
+    /// The cut / copy chords' one body (convergence batch
+    /// 4, 2026-12-12; the two keys were one gate stack
+    /// written twice): register the canonical #31 face's
+    /// click-ordered page selection in the app clipboard
+    /// as a Cut (`cut`) or Copy payload (spec §4). With no
+    /// canonical selection the chord does nothing and is
+    /// not consumed.
+    fn clip_key(&mut self, ctx: &egui::Context, cut: bool) {
+        let key = if cut { egui::Key::X } else { egui::Key::C };
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
                 egui::Event::Key {
-                    key,
+                    key: event_key,
                     pressed,
                     repeat,
                     modifiers,
                     ..
                 } => {
-                    *key == egui::Key::C
+                    *event_key == key
                         && *pressed
                         && !*repeat
                         && modifiers.ctrl
@@ -965,18 +928,21 @@ impl App {
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
-        // Canonical #31 face (line W): see cut_key — the
-        // chord registers the click-ordered page selection
-        // in the app clipboard as a copy (spec §4).
         if let Some((items, source)) = self.canonical_clip_source() {
             if items.is_empty() {
                 return;
             }
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key));
             let count = items.len();
-            self.page_ref.clipboard.set_copy(items, source);
-            self.say(format!("已复制 {count} 页"));
-            return;
+            if cut {
+                self.page_ref.clipboard.set_cut(items, source);
+                self.say(format!(
+                    "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+                ));
+            } else {
+                self.page_ref.clipboard.set_copy(items, source);
+                self.say(format!("已复制 {count} 页"));
+            }
         }
         // No canonical selection: the chord does nothing
         // and is not consumed (the legacy fall-throughs

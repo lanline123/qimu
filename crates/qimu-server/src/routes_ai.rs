@@ -2,16 +2,7 @@ use super::*;
 
 // ---------------- AI translation (§3.13) ----------------
 
-use qimu_core::translate::GlossaryPair;
-
-pub(crate) fn load_glossary(store: &qimu_core::store::Store) -> Vec<GlossaryPair> {
-    store
-        .get_setting("glossary")
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
+use qimu_core::translate::{load_glossary, save_glossary, AiSettings, GlossaryPair};
 
 pub(crate) async fn get_glossary(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let _ = auth(&st, &headers)?;
@@ -34,12 +25,7 @@ pub(crate) async fn put_glossary(
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
-    store
-        .set_setting(
-            "glossary",
-            &serde_json::to_string(&req.pairs).unwrap_or_default(),
-        )
-        .map_err(bad)?;
+    save_glossary(&store, &req.pairs).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -49,13 +35,12 @@ pub(crate) async fn get_ai_settings(State(st): State<St>, headers: HeaderMap) ->
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
-    let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
-    let p = get("ai_provider");
+    let ai = AiSettings::load(&store);
     Ok(Json(json!({
-        "provider": if p.is_empty() { "stub".to_string() } else { p },
-        "endpoint": get("ai_endpoint"),
-        "model": get("ai_model"),
-        "has_key": !get("ai_api_key").is_empty(),
+        "provider": ai.provider,
+        "endpoint": ai.endpoint,
+        "model": ai.model,
+        "has_key": ai.has_key(),
     })))
 }
 
@@ -77,18 +62,14 @@ pub(crate) async fn put_ai_settings(
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
-    store
-        .set_setting("ai_provider", &req.provider)
-        .map_err(bad)?;
-    if let Some(e) = &req.endpoint {
-        store.set_setting("ai_endpoint", e).map_err(bad)?;
-    }
-    if let Some(m) = &req.model {
-        store.set_setting("ai_model", m).map_err(bad)?;
-    }
-    if let Some(k) = &req.api_key {
-        store.set_setting("ai_api_key", k).map_err(bad)?;
-    }
+    AiSettings::save(
+        &store,
+        &req.provider,
+        req.endpoint.as_deref(),
+        req.model.as_deref(),
+        req.api_key.as_deref(),
+    )
+    .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -124,17 +105,11 @@ pub(crate) fn load_language_codes(store: &qimu_core::store::Store) -> Vec<String
 pub(crate) async fn get_ai_status(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
-    let p = get("ai_provider");
-    let provider = if p.is_empty() { "stub".to_string() } else { p };
-    let configured = provider == "openai-compat"
-        && !get("ai_endpoint").is_empty()
-        && !get("ai_model").is_empty()
-        && !get("ai_api_key").is_empty();
+    let ai = AiSettings::load(&store);
     Ok(Json(json!({
-        "provider": provider,
-        "configured": configured,
-        "model": get("ai_model"),
+        "provider": ai.provider,
+        "configured": ai.configured(),
+        "model": ai.model,
     })))
 }
 

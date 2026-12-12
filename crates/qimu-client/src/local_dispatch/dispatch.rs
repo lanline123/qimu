@@ -586,31 +586,25 @@ impl LocalStore {
                 // door does not consult this dispatcher).
                 ("GET", ["v1", "settings", "ai"]) => {
                     let store = self.lock_timed("GET /v1/settings/ai");
-                    let get = |k: &str| {
-                        store.get_setting(k).ok().flatten().unwrap_or_default()
-                    };
-                    let p = get("ai_provider");
+                    let ai = qimu_core::translate::AiSettings::load(&store);
                     Ok(json!({
-                        "provider": if p.is_empty() { "stub".to_string() } else { p },
-                        "endpoint": get("ai_endpoint"),
-                        "model": get("ai_model"),
-                        "has_key": !get("ai_api_key").is_empty(),
+                        "provider": ai.provider,
+                        "endpoint": ai.endpoint,
+                        "model": ai.model,
+                        "has_key": ai.has_key(),
                     }))
                 }
                 ("PUT", ["v1", "settings", "ai"]) => {
                     let provider = str_field(&body, "provider")
                         .ok_or_else(|| tr("缺少 provider").to_string())?;
                     let store = self.lock_timed("PUT /v1/settings/ai");
-                    store.set_setting("ai_provider", &provider)?;
-                    if let Some(e) = opt_str_field(&body, "endpoint") {
-                        store.set_setting("ai_endpoint", e)?;
-                    }
-                    if let Some(m) = opt_str_field(&body, "model") {
-                        store.set_setting("ai_model", m)?;
-                    }
-                    if let Some(k) = opt_str_field(&body, "api_key") {
-                        store.set_setting("ai_api_key", k)?;
-                    }
+                    qimu_core::translate::AiSettings::save(
+                        &store,
+                        &provider,
+                        opt_str_field(&body, "endpoint"),
+                        opt_str_field(&body, "model"),
+                        opt_str_field(&body, "api_key"),
+                    )?;
                     Ok(json!({ "ok": true }))
                 }
                 // ---- settings: glossary, LOCAL card (same
@@ -621,12 +615,7 @@ impl LocalStore {
                 // (an array of {src, dst} pairs).
                 ("GET", ["v1", "settings", "glossary"]) => {
                     let store = self.lock_timed("GET /v1/settings/glossary");
-                    let pairs: Vec<qimu_core::translate::GlossaryPair> = store
-                        .get_setting("glossary")
-                        .ok()
-                        .flatten()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or_default();
+                    let pairs = qimu_core::translate::load_glossary(&store);
                     Ok(json!({ "pairs": pairs }))
                 }
                 ("PUT", ["v1", "settings", "glossary"]) => {
@@ -642,10 +631,7 @@ impl LocalStore {
                             )
                         })?;
                     let store = self.lock_timed("PUT /v1/settings/glossary");
-                    store.set_setting(
-                        "glossary",
-                        &serde_json::to_string(&pairs).unwrap_or_default(),
-                    )?;
+                    qimu_core::translate::save_glossary(&store, &pairs)?;
                     Ok(json!({ "ok": true }))
                 }
                 // ---- trash ----

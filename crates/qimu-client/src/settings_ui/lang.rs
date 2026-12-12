@@ -17,6 +17,150 @@ pub(crate) fn parse_languages_list(raw: &str) -> Vec<String> {
     out
 }
 
+
+/// The AI settings form's words: the local card speaks
+/// through tr(), the organization card keeps its standing
+/// plain strings — the caller hands its own set, the form
+/// itself is one (convergence batch 4, 2026-12-12; the two
+/// cards hand-rolled the same grid row for row).
+struct AiFormLabels<'a> {
+    provider: &'a str,
+    stub: &'a str,
+    openai: &'a str,
+    endpoint: &'a str,
+    model: &'a str,
+    model_hint: &'a str,
+    key: &'a str,
+    key_set: &'a str,
+    key_unset: &'a str,
+}
+
+/// The provider / endpoint / model / key grid both AI cards
+/// share, with the key-state note under it.
+/// `empty_provider_is_stub` is the local card's selected-text
+/// caliber (an untouched local form reads "stub"); the
+/// organization card shows its stored value as-is.
+#[allow(clippy::too_many_arguments)]
+fn ai_settings_form(
+    ui: &mut egui::Ui,
+    grid_id: &str,
+    combo_id: &str,
+    labels: &AiFormLabels,
+    provider: &mut String,
+    endpoint: &mut String,
+    model: &mut String,
+    key: &mut String,
+    has_key: bool,
+    empty_provider_is_stub: bool,
+) {
+    egui::Grid::new(grid_id)
+        .num_columns(2)
+        .spacing([14.0, 10.0])
+        .show(ui, |ui| {
+            ui.label(labels.provider);
+            egui::ComboBox::from_id_salt(combo_id)
+                .selected_text(if empty_provider_is_stub && provider.is_empty() {
+                    "stub".to_string()
+                } else {
+                    provider.clone()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(provider, "stub".into(), labels.stub);
+                    ui.selectable_value(provider, "openai-compat".into(), labels.openai);
+                });
+            ui.end_row();
+            ui.label(labels.endpoint);
+            ui.add_sized(
+                [340.0, 26.0],
+                egui::TextEdit::singleline(endpoint).hint_text("https://api.openai.com"),
+            );
+            ui.end_row();
+            ui.label(labels.model);
+            ui.add_sized(
+                [340.0, 26.0],
+                egui::TextEdit::singleline(model).hint_text(labels.model_hint),
+            );
+            ui.end_row();
+            ui.label(labels.key);
+            ui.add_sized(
+                [340.0, 26.0],
+                egui::TextEdit::singleline(key).password(true),
+            );
+            ui.end_row();
+        });
+    ui.label(
+        egui::RichText::new(if has_key {
+            labels.key_set
+        } else {
+            labels.key_unset
+        })
+        .small()
+        .color(palette_color(TEXT_WEAK)),
+    );
+}
+
+/// The glossary editor both glossary cards share: the
+/// add-a-pair row, the multiline term base and the save
+/// button. Returns the save click; the caller owns the
+/// title, the gate and the submit.
+fn glossary_editor(
+    ui: &mut egui::Ui,
+    src: &mut String,
+    dst: &mut String,
+    text: &mut String,
+    src_hint: &str,
+    dst_hint: &str,
+    add_label: &str,
+    save_label: &str,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [150.0, 26.0],
+            egui::TextEdit::singleline(src).hint_text(src_hint),
+        );
+        ui.label("=");
+        ui.add_sized(
+            [150.0, 26.0],
+            egui::TextEdit::singleline(dst).hint_text(dst_hint),
+        );
+        if btn_default_enabled(
+            ui,
+            !src.trim().is_empty() && !dst.trim().is_empty(),
+            add_label,
+        )
+        .clicked()
+        {
+            let line = format!("{}={}", src.trim(), dst.trim());
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&line);
+            src.clear();
+            dst.clear();
+        }
+    });
+    ui.add_space(8.0);
+    ui.add_sized([480.0, 140.0], egui::TextEdit::multiline(text));
+    ui.add_space(8.0);
+    q_primary_button(ui, save_label).clicked()
+}
+
+/// The editor text as the wire pairs both glossary saves
+/// send: one `src=dst` per line, blanks dropped.
+fn glossary_pairs_value(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once('=')?;
+            let a = a.trim();
+            let b = b.trim();
+            if a.is_empty() || b.is_empty() {
+                return None;
+            }
+            Some(json!({ "src": a, "dst": b }))
+        })
+        .collect()
+}
+
 impl App {
     /// The first-read door of the language manager's read
     /// (async P1-B): the settings page's entry read rides
@@ -741,10 +885,12 @@ impl App {
                 "本机翻译用的服务配置：填入你自己的密钥后，客户端直接在本机执行翻译，不经过组织服务器。译文一律先生成草稿待人工校对。",
             );
             let prov = self.settings.loc_ai_provider.clone();
-            let configured = prov == "openai-compat"
-                && !self.settings.loc_ai_endpoint.trim().is_empty()
-                && !self.settings.loc_ai_model.trim().is_empty()
-                && self.settings.loc_ai_has_key;
+            let configured = qimu_core::translate::AiSettings::configured_parts(
+                &prov,
+                self.settings.loc_ai_endpoint.trim(),
+                self.settings.loc_ai_model.trim(),
+                self.settings.loc_ai_has_key,
+            );
             ui.horizontal(|ui| {
                 badge(
                     ui,
@@ -786,59 +932,27 @@ impl App {
                 );
             });
             ui.add_space(10.0);
-            egui::Grid::new("loc_ai_grid")
-                .num_columns(2)
-                .spacing([14.0, 10.0])
-                .show(ui, |ui| {
-                    ui.label(tr("提供方"));
-                    egui::ComboBox::from_id_salt("loc_ai_provider")
-                        .selected_text(if self.settings.loc_ai_provider.is_empty() {
-                            "stub".to_string()
-                        } else {
-                            self.settings.loc_ai_provider.clone()
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.settings.loc_ai_provider,
-                                "stub".into(),
-                                tr("stub（本地占位）"),
-                            );
-                            ui.selectable_value(
-                                &mut self.settings.loc_ai_provider,
-                                "openai-compat".into(),
-                                tr("OpenAI 兼容接口"),
-                            );
-                        });
-                    ui.end_row();
-                    ui.label(tr("接口地址"));
-                    ui.add_sized(
-                        [340.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.loc_ai_endpoint)
-                            .hint_text("https://api.openai.com"),
-                    );
-                    ui.end_row();
-                    ui.label(tr("模型"));
-                    ui.add_sized(
-                        [340.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.loc_ai_model)
-                            .hint_text(tr("例如：gpt-4o-mini")),
-                    );
-                    ui.end_row();
-                    ui.label(tr("API 密钥"));
-                    ui.add_sized(
-                        [340.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.loc_ai_key).password(true),
-                    );
-                    ui.end_row();
-                });
-            ui.label(
-                egui::RichText::new(if self.settings.loc_ai_has_key {
-                    tr("密钥：已设置（留空保存则不更换）")
-                } else {
-                    tr("密钥：未设置")
-                })
-                .small()
-                .color(palette_color(TEXT_WEAK)),
+            ai_settings_form(
+                ui,
+                "loc_ai_grid",
+                "loc_ai_provider",
+                &AiFormLabels {
+                    provider: tr("提供方"),
+                    stub: tr("stub（本地占位）"),
+                    openai: tr("OpenAI 兼容接口"),
+                    endpoint: tr("接口地址"),
+                    model: tr("模型"),
+                    model_hint: tr("例如：gpt-4o-mini"),
+                    key: tr("API 密钥"),
+                    key_set: tr("密钥：已设置（留空保存则不更换）"),
+                    key_unset: tr("密钥：未设置"),
+                },
+                &mut self.settings.loc_ai_provider,
+                &mut self.settings.loc_ai_endpoint,
+                &mut self.settings.loc_ai_model,
+                &mut self.settings.loc_ai_key,
+                self.settings.loc_ai_has_key,
+                true,
             );
             ui.add_space(8.0);
             if q_primary_button(ui, tr("保存本地 AI 设置")).clicked() {
@@ -900,65 +1014,20 @@ impl App {
                 ),
                 "每行一条：源词=译词；若希望专有名词不译，可写成「源词=源词」。本机翻译时强制校验参照。",
             );
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [150.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.settings.loc_glossary_src)
-                        .hint_text(tr("源词（如：启幕）")),
-                );
-                ui.label("=");
-                ui.add_sized(
-                    [150.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.settings.loc_glossary_dst)
-                        .hint_text(tr("译词（如：Qimu）")),
-                );
-                if btn_default_enabled(
-                    ui,
-                    !self.settings.loc_glossary_src.trim().is_empty()
-                        && !self.settings.loc_glossary_dst.trim().is_empty(),
-                    tr("＋ 加入术语表"),
-                )
-                .clicked()
-                {
-                    let line = format!(
-                        "{}={}",
-                        self.settings.loc_glossary_src.trim(),
-                        self.settings.loc_glossary_dst.trim()
-                    );
-                    if !self.settings.loc_glossary_text.is_empty()
-                        && !self.settings.loc_glossary_text.ends_with('\n')
-                    {
-                        self.settings.loc_glossary_text.push('\n');
-                    }
-                    self.settings.loc_glossary_text.push_str(&line);
-                    self.settings.loc_glossary_src.clear();
-                    self.settings.loc_glossary_dst.clear();
-                }
-            });
-            ui.add_space(8.0);
-            ui.add_sized(
-                [480.0, 140.0],
-                egui::TextEdit::multiline(&mut self.settings.loc_glossary_text),
-            );
-            ui.add_space(8.0);
-            if q_primary_button(ui, tr("保存本地术语表")).clicked() {
+            if glossary_editor(
+                ui,
+                &mut self.settings.loc_glossary_src,
+                &mut self.settings.loc_glossary_dst,
+                &mut self.settings.loc_glossary_text,
+                tr("源词（如：启幕）"),
+                tr("译词（如：Qimu）"),
+                tr("＋ 加入术语表"),
+                tr("保存本地术语表"),
+            ) {
                 if self.local.is_none() {
                     self.msg = tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string();
                 } else {
-                    let pairs: Vec<Value> = self
-                        .settings
-                        .loc_glossary_text
-                        .lines()
-                        .filter_map(|l| {
-                            let (a, b) = l.split_once('=')?;
-                            let a = a.trim();
-                            let b = b.trim();
-                            if a.is_empty() || b.is_empty() {
-                                return None;
-                            }
-                            Some(json!({ "src": a, "dst": b }))
-                        })
-                        .collect();
+                    let pairs = glossary_pairs_value(&self.settings.loc_glossary_text);
                     self.org_write_submit(
                         OrgChannel::WorkAny,
                         "PUT",
@@ -1031,55 +1100,27 @@ impl App {
             }
 
             if is_super {
-                egui::Grid::new("ai_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label("提供方");
-                        egui::ComboBox::from_id_salt("ai_provider")
-                            .selected_text(self.settings.ai_provider.clone())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.settings.ai_provider,
-                                    "stub".into(),
-                                    "stub（本地占位）",
-                                );
-                                ui.selectable_value(
-                                    &mut self.settings.ai_provider,
-                                    "openai-compat".into(),
-                                    "OpenAI 兼容接口",
-                                );
-                            });
-                        ui.end_row();
-                        ui.label("接口地址");
-                        ui.add_sized(
-                            [340.0, 26.0],
-                            egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
-                                .hint_text("https://api.openai.com"),
-                        );
-                        ui.end_row();
-                        ui.label("模型");
-                        ui.add_sized(
-                            [340.0, 26.0],
-                            egui::TextEdit::singleline(&mut self.settings.ai_model)
-                                .hint_text("例如：gpt-4o-mini"),
-                        );
-                        ui.end_row();
-                        ui.label("API 密钥");
-                        ui.add_sized(
-                            [340.0, 26.0],
-                            egui::TextEdit::singleline(&mut self.settings.ai_key).password(true),
-                        );
-                        ui.end_row();
-                    });
-                ui.label(
-                    egui::RichText::new(if self.settings.ai_has_key {
-                        "密钥：已设置（留空保存则不更换）"
-                    } else {
-                        "密钥：未设置"
-                    })
-                    .small()
-                    .color(palette_color(TEXT_WEAK)),
+                ai_settings_form(
+                    ui,
+                    "ai_grid",
+                    "ai_provider",
+                    &AiFormLabels {
+                        provider: "提供方",
+                        stub: "stub（本地占位）",
+                        openai: "OpenAI 兼容接口",
+                        endpoint: "接口地址",
+                        model: "模型",
+                        model_hint: "例如：gpt-4o-mini",
+                        key: "API 密钥",
+                        key_set: "密钥：已设置（留空保存则不更换）",
+                        key_unset: "密钥：未设置",
+                    },
+                    &mut self.settings.ai_provider,
+                    &mut self.settings.ai_endpoint,
+                    &mut self.settings.ai_model,
+                    &mut self.settings.ai_key,
+                    self.settings.ai_has_key,
+                    false,
                 );
                 ui.add_space(8.0);
                 if q_primary_button(ui, tr("保存 AI 设置")).clicked()
@@ -1130,64 +1171,18 @@ impl App {
                 "每行一条：源词=译词；若希望专有名词不译，可写成「源词=源词」。翻译时强制校验参照。",
             );
             if is_super {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [150.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.glossary_src)
-                            .hint_text("源词（如：启幕）"),
-                    );
-                    ui.label("=");
-                    ui.add_sized(
-                        [150.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.glossary_dst)
-                            .hint_text("译词（如：Qimu）"),
-                    );
-                    if btn_default_enabled(
-                        ui,
-                        !self.settings.glossary_src.trim().is_empty()
-                            && !self.settings.glossary_dst.trim().is_empty(),
-                        tr("＋ 加入术语表"),
-                    )
-                    .clicked()
-                    {
-                        let line = format!(
-                            "{}={}",
-                            self.settings.glossary_src.trim(),
-                            self.settings.glossary_dst.trim()
-                        );
-                        if !self.settings.glossary_text.is_empty()
-                            && !self.settings.glossary_text.ends_with('\n')
-                        {
-                            self.settings.glossary_text.push('\n');
-                        }
-                        self.settings.glossary_text.push_str(&line);
-                        self.settings.glossary_src.clear();
-                        self.settings.glossary_dst.clear();
-                    }
-                });
-                ui.add_space(8.0);
-                ui.add_sized(
-                    [480.0, 140.0],
-                    egui::TextEdit::multiline(&mut self.settings.glossary_text),
-                );
-                ui.add_space(8.0);
-                if q_primary_button(ui, tr("保存术语表")).clicked()
-                    && self.require_org_online("保存术语表")
+                if glossary_editor(
+                    ui,
+                    &mut self.settings.glossary_src,
+                    &mut self.settings.glossary_dst,
+                    &mut self.settings.glossary_text,
+                    "源词（如：启幕）",
+                    "译词（如：Qimu）",
+                    tr("＋ 加入术语表"),
+                    tr("保存术语表"),
+                ) && self.require_org_online("保存术语表")
                 {
-                    let pairs: Vec<Value> = self
-                        .settings
-                        .glossary_text
-                        .lines()
-                        .filter_map(|l| {
-                            let (a, b) = l.split_once('=')?;
-                            let a = a.trim();
-                            let b = b.trim();
-                            if a.is_empty() || b.is_empty() {
-                                return None;
-                            }
-                            Some(json!({ "src": a, "dst": b }))
-                        })
-                        .collect();
+                    let pairs = glossary_pairs_value(&self.settings.glossary_text);
                     self.org_write_submit(
                         OrgChannel::Rest,
                         "PUT",

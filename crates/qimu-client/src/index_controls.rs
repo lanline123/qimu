@@ -1387,6 +1387,186 @@ pub(super) fn folder_rank(
         .collect()
 }
 
+/// One folder section of a sectioned wall: the shared
+/// group header's data (key, ancestor-chain label, note
+/// slot, tree depth) over the section's rows. The one
+/// section shape the four sectioned walls share — #30
+/// modules, #20 indexes, the plaza and #40 products
+/// (convergence batch 4, 2026-12-12; each wall hand-rolled
+/// the bucketing before, over the pure helpers batch 1
+/// extracted). `note: None` marks a pseudo section (the
+/// folder-less bucket, a dangling-folder bucket on the
+/// walls that keep one) — no real folder stands behind
+/// it, so no empty-folder placeholder paints for it.
+pub(super) struct FolderSection {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: Option<String>,
+    pub(super) depth: usize,
+    pub(super) rows: Vec<Value>,
+}
+
+/// What a wall does with a row whose folder heads no
+/// section — each wall's standing caliber, named by the
+/// caller, never unified away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DanglingFolders {
+    /// Its own bucket after every known folder, headed by
+    /// the caller's dangling head (#30 / #20: 「未分类」,
+    /// or the chain label when the folder stands in the
+    /// table under another scope).
+    Separate,
+    /// Folded into the folder-less bucket (plaza / #40:
+    /// a gone folder's rows read as unfiled, never dropped
+    /// from the wall).
+    MergeRoot,
+    /// Dropped with the folder-less rows (#40 under a
+    /// folder anchor: only the anchor subtree's sections
+    /// stand).
+    Drop,
+}
+
+/// The per-wall calibers of `folder_sections`: the
+/// folder-less bucket's key and label are each wall's
+/// ruling （根目录 / 未分类 / 未分组）, as are empty-folder
+/// admission and the dangling rule.
+pub(super) struct FolderSectionSpec<'a> {
+    pub(super) root_key: &'a str,
+    pub(super) root_label: &'a str,
+    pub(super) admit_empty: bool,
+    pub(super) admit_root: bool,
+    pub(super) dangling: DanglingFolders,
+}
+
+/// Bucket `items` into folder sections: the folder-less
+/// bucket first (the sidebar tree's 未分类 seat — user
+/// ruling 2026-12-12; only when it holds rows), then the
+/// caller's `heads` in the order given (each wall's tree
+/// order; empty heads stand or fall by `admit_empty`),
+/// then any separate dangling buckets in first-seen
+/// order. `folder_of` reads a row's folder; `dangling_head`
+/// heads a separate bucket; `sort_rows` orders each
+/// section's rows (the walls' seat calibers). Admission
+/// filtering (a filter anchor's subtree) is the caller's:
+/// it narrows `items` and `heads` before the call, in
+/// each wall's own shape.
+pub(super) fn folder_sections(
+    items: &[Value],
+    heads: Vec<FolderSection>,
+    spec: &FolderSectionSpec,
+    folder_of: impl Fn(&Value) -> String,
+    dangling_head: impl Fn(&str) -> (String, Option<String>, usize),
+    mut sort_rows: impl FnMut(&mut Vec<Value>),
+) -> Vec<FolderSection> {
+    let mut sections: Vec<FolderSection> = heads
+        .into_iter()
+        .map(|mut head| {
+            head.rows = Vec::new();
+            head
+        })
+        .collect();
+    let head_at: std::collections::HashMap<String, usize> = sections
+        .iter()
+        .enumerate()
+        .map(|(at, sec)| (sec.key.clone(), at))
+        .collect();
+    let mut root_rows: Vec<Value> = Vec::new();
+    let mut dangling: Vec<FolderSection> = Vec::new();
+    let mut dangling_at: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for item in items {
+        let folder_id = folder_of(item);
+        if folder_id.is_empty() {
+            if spec.admit_root {
+                root_rows.push(item.clone());
+            }
+        } else if let Some(&at) = head_at.get(&folder_id) {
+            sections[at].rows.push(item.clone());
+        } else {
+            match spec.dangling {
+                DanglingFolders::MergeRoot => {
+                    if spec.admit_root {
+                        root_rows.push(item.clone());
+                    }
+                }
+                DanglingFolders::Drop => {}
+                DanglingFolders::Separate => {
+                    if let Some(&at) = dangling_at.get(&folder_id) {
+                        dangling[at].rows.push(item.clone());
+                    } else {
+                        let (label, note, depth) = dangling_head(&folder_id);
+                        dangling_at.insert(folder_id.clone(), dangling.len());
+                        dangling.push(FolderSection {
+                            key: folder_id,
+                            label,
+                            note,
+                            depth,
+                            rows: vec![item.clone()],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    sort_rows(&mut root_rows);
+    let mut out: Vec<FolderSection> = Vec::new();
+    if !root_rows.is_empty() {
+        out.push(FolderSection {
+            key: spec.root_key.to_string(),
+            label: spec.root_label.to_string(),
+            note: None,
+            depth: 0,
+            rows: root_rows,
+        });
+    }
+    for mut sec in sections {
+        sort_rows(&mut sec.rows);
+        if spec.admit_empty || !sec.rows.is_empty() {
+            out.push(sec);
+        }
+    }
+    for mut sec in dangling {
+        sort_rows(&mut sec.rows);
+        out.push(sec);
+    }
+    out
+}
+
+/// The section heads of one folder scope in tree order —
+/// the #30 / #20 walls' head source: every admitted
+/// folder of the scope (a filter anchor's subtree narrows
+/// them, as it narrows the rows), labelled by its
+/// ancestor chain with the shared header extras.
+pub(super) fn scope_section_heads(
+    folders: &[Value],
+    scope: &str,
+    priority: &[String],
+    visible: Option<&std::collections::HashSet<String>>,
+) -> Vec<FolderSection> {
+    let rank = folder_rank(folders, scope);
+    let mut heads: Vec<FolderSection> = folders
+        .iter()
+        .filter(|f| s(f, "scope") == scope)
+        .filter(|f| {
+            let id = s(f, "id");
+            !id.is_empty() && visible.is_none_or(|set| set.contains(&id))
+        })
+        .map(|f| {
+            let id = s(f, "id");
+            let (note, depth) = section_header_extras(folders, &id);
+            FolderSection {
+                label: folder_chain_label(folders, f, priority),
+                note,
+                depth,
+                rows: Vec::new(),
+                key: id,
+            }
+        })
+        .collect();
+    heads.sort_by_key(|sec| rank.get(&sec.key).copied().unwrap_or(usize::MAX));
+    heads
+}
+
 /// Depth-first tree order over one scope's folder rows
 /// (already filtered to the scope and sorted by `sort`):
 /// children follow their parent, and a row the walk never

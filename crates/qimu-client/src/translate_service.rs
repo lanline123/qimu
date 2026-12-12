@@ -1066,7 +1066,7 @@ fn run_local_translate_canonical(
     gen: u64,
 ) -> Result<Value, String> {
     use qimu_core::pptx::Package;
-    use qimu_core::translate::{GlossaryPair, OpenAiCompat, StubTranslator, Translator};
+    use qimu_core::translate::{AiProviderError, AiSettings, Translator};
     // One lock takes the snapshot: the source version, its
     // presented group's pages with their content bytes,
     // and the provider configuration + language whitelist
@@ -1099,13 +1099,7 @@ fn run_local_translate_canonical(
                 })?;
             pages.push((page, bytes));
         }
-        let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
-        let glossary: Vec<GlossaryPair> = store
-            .get_setting("glossary")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let glossary = qimu_core::translate::load_glossary(&store);
         // The target whitelist is THIS library's own
         // language list (localization 口径）: the same names
         // the local dispatcher's languages arm serves, with
@@ -1128,12 +1122,7 @@ fn run_local_translate_canonical(
             src_lang,
             pages,
             glossary,
-            (
-                get("ai_provider"),
-                get("ai_endpoint"),
-                get("ai_model"),
-                get("ai_api_key"),
-            ),
+            AiSettings::load(&store),
             codes,
         )
     };
@@ -1153,27 +1142,18 @@ fn run_local_translate_canonical(
             ],
         ));
     }
-    let (provider_raw, endpoint, model, api_key) = provider_cfg;
-    let translator: Box<dyn Translator + Send> = match provider_raw.as_str() {
-        "openai-compat" => {
-            if endpoint.is_empty() || api_key.is_empty() || model.is_empty() {
-                return Err(tr("本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方").into());
-            }
-            Box::new(OpenAiCompat::new(endpoint, api_key, model))
-        }
-        "" | "stub" => Box::new(StubTranslator),
-        other => {
-            return Err(craft_i18n::fmt(
+    let provider_name = provider_cfg.provider.clone();
+    let translator: Box<dyn Translator + Send> =
+        provider_cfg.build_translator().map_err(|e| match e {
+            AiProviderError::Incomplete => tr(
+                "本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方",
+            )
+            .to_string(),
+            AiProviderError::Unknown(other) => craft_i18n::fmt(
                 tr("未知的 AI 提供方「{provider}」，请在设置中选择 stub 或 openai-compat"),
-                &[("provider", &other.to_string())],
-            ))
-        }
-    };
-    let provider_name = if provider_raw.is_empty() {
-        "stub".to_string()
-    } else {
-        provider_raw
-    };
+                &[("provider", &other)],
+            ),
+        })?;
 
     // Prepare every page before translating any: each page
     // package must be the single-slide package the

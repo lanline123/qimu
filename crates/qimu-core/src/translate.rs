@@ -17,12 +17,143 @@
 //! ignored — when it does not.
 
 use crate::pptx::Package;
+use crate::store::{SResult, Store};
 
 /// One glossary pair: source term -> prescribed translation.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GlossaryPair {
     pub src: String,
     pub dst: String,
+}
+
+/// The AI provider configuration, held in the store's
+/// settings table under the four `ai_*` keys — the one
+/// read/write form the client's local dispatcher, the
+/// server's settings routes and the in-process translation
+/// worker share (convergence batch 4, 2026-12-12; each seat
+/// hand-rolled the same four keys before). `provider` is
+/// normalized on load: an unset key reads as the standing
+/// "stub" default, exactly as every seat's payload spelled
+/// it. The plaintext key rides this struct only inside the
+/// process that owns the store — payloads expose `has_key`
+/// alone.
+#[derive(Debug, Clone, Default)]
+pub struct AiSettings {
+    pub provider: String,
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+/// Why a stored configuration cannot build its translator —
+/// the caller's own words render it (the client's seats are
+/// localized; core stays language-free).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiProviderError {
+    /// openai-compat with an empty endpoint / model / key.
+    Incomplete,
+    /// A provider name neither seat offers.
+    Unknown(String),
+}
+
+impl AiSettings {
+    pub fn load(store: &Store) -> Self {
+        let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
+        let provider = get("ai_provider");
+        Self {
+            provider: if provider.is_empty() {
+                "stub".to_string()
+            } else {
+                provider
+            },
+            endpoint: get("ai_endpoint"),
+            model: get("ai_model"),
+            api_key: get("ai_api_key"),
+        }
+    }
+
+    /// Write the configuration back: the provider always,
+    /// the other three only when present — an absent field
+    /// keeps the stored value (the key above all: a save
+    /// that does not carry it never clears it).
+    pub fn save(
+        store: &Store,
+        provider: &str,
+        endpoint: Option<&str>,
+        model: Option<&str>,
+        api_key: Option<&str>,
+    ) -> SResult<()> {
+        store.set_setting("ai_provider", provider)?;
+        if let Some(e) = endpoint {
+            store.set_setting("ai_endpoint", e)?;
+        }
+        if let Some(m) = model {
+            store.set_setting("ai_model", m)?;
+        }
+        if let Some(k) = api_key {
+            store.set_setting("ai_api_key", k)?;
+        }
+        Ok(())
+    }
+
+    pub fn has_key(&self) -> bool {
+        !self.api_key.is_empty()
+    }
+
+    /// A real provider fully configured — the status
+    /// signal's predicate, one form for every seat.
+    pub fn configured(&self) -> bool {
+        Self::configured_parts(&self.provider, &self.endpoint, &self.model, self.has_key())
+    }
+
+    /// The same predicate over loose parts — a settings
+    /// form judging its own fields, where the key itself is
+    /// only known as set-or-not.
+    pub fn configured_parts(provider: &str, endpoint: &str, model: &str, has_key: bool) -> bool {
+        provider == "openai-compat" && !endpoint.is_empty() && !model.is_empty() && has_key
+    }
+
+    /// Assemble the configured provider: the stub for the
+    /// standing default, the OpenAI-compatible client for a
+    /// complete real configuration, an honest error
+    /// otherwise (never a silent stub fallback for a
+    /// half-configured real provider).
+    pub fn build_translator(self) -> Result<Box<dyn Translator + Send>, AiProviderError> {
+        match self.provider.as_str() {
+            "openai-compat" => {
+                if self.endpoint.is_empty() || self.api_key.is_empty() || self.model.is_empty() {
+                    return Err(AiProviderError::Incomplete);
+                }
+                Ok(Box::new(OpenAiCompat::new(
+                    self.endpoint,
+                    self.api_key,
+                    self.model,
+                )))
+            }
+            "" | "stub" => Ok(Box::new(StubTranslator)),
+            other => Err(AiProviderError::Unknown(other.to_string())),
+        }
+    }
+}
+
+/// The stored glossary pairs (the `glossary` settings key,
+/// a JSON array of {src, dst}) — one read form for the
+/// client's dispatcher, the server route and the
+/// translation worker.
+pub fn load_glossary(store: &Store) -> Vec<GlossaryPair> {
+    store
+        .get_setting("glossary")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_glossary(store: &Store, pairs: &[GlossaryPair]) -> SResult<()> {
+    store.set_setting(
+        "glossary",
+        &serde_json::to_string(pairs).unwrap_or_default(),
+    )
 }
 
 pub trait Translator {

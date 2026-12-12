@@ -3,6 +3,35 @@
 use super::*;
 
 
+/// The folder-row drop target under the pointer, with
+/// the card drag's dashed onto frame painted on it — the
+/// one landing shape every drag channel into the sidebar
+/// trees shares (convergence batch 4, 2026-12-12; the
+/// five scope branches hand-rolled the same hover test
+/// and frame). The caller owns its payload, its scope
+/// gate and its landing; the 全部 / 未分类 rows are not
+/// in `row_rects` and are never targets.
+fn folder_row_drop_target(
+    ui: &egui::Ui,
+    row_rects: &[(String, String, egui::Rect)],
+) -> Option<String> {
+    let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))?;
+    let (tid, _, rect) = row_rects.iter().find(|(_, _, r)| r.contains(pos))?;
+    let r = rect.shrink(0.5);
+    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+    let corners = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+        ui.painter().add(shape);
+    }
+    Some(tid.clone())
+}
+
 /// Inline folder-tree editing (right-click menu): rename an existing
 /// folder, or create one under `parent` (None = root level).
 #[derive(Clone)]
@@ -1087,25 +1116,8 @@ impl App {
                         ids: p.ids.clone(),
                         library: p.library,
                     });
-            let deck_pos = ui
-                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (deck_drag, deck_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
+            if let Some(drag) = deck_drag {
+                if let Some(tid) = folder_row_drop_target(ui, &row_rects) {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.showroom.deck_press = None;
                         self.deck_folder_drop(want_library, drag.ids, tid);
@@ -1142,32 +1154,15 @@ impl App {
                     .map(|p| ModuleFolderDrag {
                         ids: p.ids.clone(),
                     });
-            let module_pos = ui
-                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (module_drag, module_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
+            if let Some(drag) = module_drag {
+                if let Some(tid) = folder_row_drop_target(ui, &row_rects) {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.content.module_card_drag = None;
                         for id in &drag.ids {
-                            self.module_move_to_folder(id, &tid);
-                        }
+                        self.module_move_to_folder(id, &tid);
                     }
                 }
+            }
             }
         }
 
@@ -1194,25 +1189,8 @@ impl App {
                 egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx()).map(|p| InboxFolderDrag {
                     ids: p.ids.clone(),
                 });
-            let inbox_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (inbox_drag, inbox_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
+            if let Some(drag) = inbox_drag {
+                if let Some(tid) = folder_row_drop_target(ui, &row_rects) {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.showroom.inbox_press = None;
                         self.inbox_folder_drop(drag.ids, tid);
@@ -1242,23 +1220,8 @@ impl App {
             let index_drag: Option<IndexFolderDrag> =
                 egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx())
                     .map(|p| IndexFolderDrag { ids: p.ids.clone() });
-            let index_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (index_drag, index_pos) {
-                if let Some((tid, _, rect)) = row_rects.iter().find(|(_, _, r)| r.contains(pos)) {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
+            if let Some(drag) = index_drag {
+                if let Some(tid) = folder_row_drop_target(ui, &row_rects) {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.index.canonical_wall_press = None;
                         self.canonical_index_folder_drop(drag.ids, tid);
@@ -1291,35 +1254,16 @@ impl App {
                     .collect()
             });
             if os_hover || !os_dropped.is_empty() {
-                let pos = ui
-                    .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-                if let Some(pos) = pos {
-                    if let Some((tid, _, rect)) =
-                        row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                    {
-                        let (tid, rect) = (tid.clone(), *rect);
-                        let r = rect.shrink(0.5);
-                        let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                        let corners = [
-                            r.left_top(),
-                            r.right_top(),
-                            r.right_bottom(),
-                            r.left_bottom(),
-                            r.left_top(),
-                        ];
-                        for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                            ui.painter().add(shape);
-                        }
-                        if os_hover {
-                            self.os_drop_hint = Some(format!(
-                                "松手导入到「{}」",
-                                self.folder_name(&tid)
-                            ));
-                        }
-                        if !os_dropped.is_empty() {
-                            self.os_drop_claimed = true;
-                            self.handle_os_drop(os_dropped, scope, Some(tid));
-                        }
+                if let Some(tid) = folder_row_drop_target(ui, &row_rects) {
+                    if os_hover {
+                        self.os_drop_hint = Some(format!(
+                            "松手导入到「{}」",
+                            self.folder_name(&tid)
+                        ));
+                    }
+                    if !os_dropped.is_empty() {
+                        self.os_drop_claimed = true;
+                        self.handle_os_drop(os_dropped, scope, Some(tid));
                     }
                 }
             }

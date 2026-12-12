@@ -3041,13 +3041,7 @@ struct ModuleWallRenderCtx<'a> {
 
 /// One folder section of the module wall: the modules filed
 /// under one content folder (or the folder-less bucket).
-pub(crate) struct ModuleSection {
-    pub(crate) key: String,
-    pub(crate) label: String,
-    pub(crate) note: Option<String>,
-    pub(crate) depth: usize,
-    pub(crate) rows: Vec<Value>,
-}
+pub(crate) type ModuleSection = crate::index_controls::FolderSection;
 
 /// Card intents collected during the wall's grid render and
 /// spent after it (navigation and writes never run inside
@@ -3140,83 +3134,46 @@ fn module_wall_sections(
     visible: Option<&std::collections::HashSet<String>>,
     admit_empty: bool,
 ) -> Vec<ModuleSection> {
-    let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
-    let mut bucket_at: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for item in modules.iter() {
-        let folder_id = s(item, "folder_id");
-        if let Some(set) = visible {
-            if !set.contains(&folder_id) {
-                continue;
-            }
+    let admitted: Vec<Value>;
+    let rows: &[Value] = match visible {
+        Some(set) => {
+            admitted = modules
+                .iter()
+                .filter(|item| set.contains(&s(item, "folder_id")))
+                .cloned()
+                .collect();
+            &admitted
         }
-        let key = if folder_id.is_empty() {
-            "__root__".to_string()
-        } else {
-            folder_id.clone()
-        };
-        if let Some(&at) = bucket_at.get(&key) {
-            buckets[at].2.push(item.clone());
-        } else {
-            let label = if folder_id.is_empty() {
-                "根目录".to_string()
-            } else {
-                match folders.iter().find(|f| s(f, "id") == folder_id) {
-                    Some(f) => crate::index_controls::folder_chain_label(folders, f, priority),
-                    None => "未分类".to_string(),
-                }
+        None => modules,
+    };
+    crate::index_controls::folder_sections(
+        rows,
+        crate::index_controls::scope_section_heads(folders, "content", priority, visible),
+        &crate::index_controls::FolderSectionSpec {
+            root_key: "__root__",
+            root_label: "根目录",
+            admit_empty,
+            admit_root: true,
+            dangling: crate::index_controls::DanglingFolders::Separate,
+        },
+        |item| s(item, "folder_id"),
+        |folder_id| {
+            let label = match folders.iter().find(|f| s(f, "id") == folder_id) {
+                Some(f) => crate::index_controls::folder_chain_label(folders, f, priority),
+                None => "未分类".to_string(),
             };
-            bucket_at.insert(key.clone(), buckets.len());
-            buckets.push((key, label, vec![item.clone()]));
-        }
-    }
-    let mut sections: Vec<ModuleSection> = Vec::new();
-    for (key, label, mut rows) in buckets {
-        // The seat order within the group (line WK): seated
-        // first by seat, the unseated behind in list order.
-        rows.sort_by_key(|m| {
-            let seat = m.get("seat").and_then(Value::as_i64).unwrap_or(0);
-            (seat == 0, seat)
-        });
-        let (note, depth) = crate::index_controls::section_header_extras(folders, &key);
-        sections.push(ModuleSection {
-            key,
-            label,
-            note,
-            depth,
-            rows,
-        });
-    }
-    if admit_empty {
-        for f in folders.iter().filter(|f| s(f, "scope") == "content") {
-            let id = s(f, "id");
-            if id.is_empty() || bucket_at.contains_key(&id) {
-                continue;
-            }
-            if let Some(set) = visible {
-                if !set.contains(&id) {
-                    continue;
-                }
-            }
-            let (note, depth) = crate::index_controls::section_header_extras(folders, &id);
-            sections.push(ModuleSection {
-                label: crate::index_controls::folder_chain_label(folders, f, priority),
-                note,
-                depth,
-                rows: Vec::new(),
-                key: id,
+            let (note, depth) =
+                crate::index_controls::section_header_extras(folders, folder_id);
+            (label, note, depth)
+        },
+        |rows| {
+            // The seat order within the group (line WK):
+            // seated first by seat, the unseated behind in
+            // list order.
+            rows.sort_by_key(|m| {
+                let seat = m.get("seat").and_then(Value::as_i64).unwrap_or(0);
+                (seat == 0, seat)
             });
-        }
-    }
-    let rank = crate::index_controls::folder_rank(folders, "content");
-    // The folder-less bucket heads the wall, mirroring the
-    // sidebar tree （全部 / 未分类 above the user's own
-    // folders — user ruling 2026-12-12); real folders
-    // follow in tree order, a dangling-folder bucket last.
-    sections.sort_by_key(|sec| match rank.get(&sec.key) {
-        Some(&at) => (1usize, at),
-        None if sec.key == "__root__" => (0, 0),
-        None => (2, 0),
-    });
-    sections
+        },
+    )
 }
