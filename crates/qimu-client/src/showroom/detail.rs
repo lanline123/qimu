@@ -1,0 +1,605 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    pub(crate) fn showroom_detail_toolbar(&mut self, ui: &mut egui::Ui) {
+        // The normal slot covers the deck frame beneath it
+        // (view slots phase 4): while #216 is up, the detail
+        // toolbar belongs to the view, not to the deck.
+        if self.normal_here() {
+            return;
+        }
+        let (item, reorder_changed, saved_copy, view_lang) =
+            match self.showroom.stack.top() {
+                SrFrame::Deck(st) => (
+                    st.item.clone(),
+                    deck_reorder_changed(st),
+                    st.saved_copy.clone(),
+                    st.view_lang.clone(),
+                ),
+                SrFrame::Wall => return,
+            };
+        let switched = view_lang.is_some();
+        let item_id = s(&item, "id");
+        let in_library = self
+            .library_refs
+            .iter()
+            .any(|e| s(e, "item_kind") == "showroom" && s(e, "item_id") == item_id);
+        let from_org = self.org_online()
+            && !item_id.is_empty()
+            && !self
+                .local_showroom
+                .iter()
+                .any(|item| s(item, "id") == item_id);
+        // 整份语言切换：本页的语言座位是顶部工具栏的
+        // 标准 Swap 座位（详情模式，用户 2026-12-04 乙案）——
+        // 此处原自有槽位已撤除，切换与晋升都由座位接管
+        // （index_controls 的 index_toolbar）。
+        if self.tool_slot(
+            ui,
+            from_org && !in_library && !switched,
+            false,
+            "保存到我的库",
+            ChromeIcon::Download,
+        ) {
+            self.save_showroom_to_library(&item);
+        }
+        // Canonical presentation operations (line VZ, VG
+        // items 11/12): a deck can be copied into a new
+        // local presentation (its entry sequence copied by
+        // reference on the canonical object), and an
+        // organization deck can be LANDED into the local
+        // library (VP's member-side channel + core's
+        // single-transaction landing) — the landed copy is
+        // local stock, edited and re-published from here;
+        // the source is never written back. A legacy item
+        // carries no canonical object: the produce channel
+        // refuses it honestly at click time.
+        let local_deck = self.showroom_is_local(&item_id);
+        if !local_deck {
+            if self.tool_slot(
+                ui,
+                !switched && from_org,
+                false,
+                "落地到本地库",
+                ChromeIcon::Download,
+            ) {
+                self.land_presentation(&item);
+            }
+        }
+        if self.tool_slot(
+            ui,
+            !switched && (local_deck || self.org_online()),
+            false,
+            "复制为新演示",
+            ChromeIcon::CopyPpt,
+        ) {
+            self.copy_presentation(&item);
+        }
+        if reorder_changed {
+            if self.tool_slot(
+                ui,
+                !switched,
+                false,
+                "另存为我的演示",
+                ChromeIcon::CopyPpt,
+            ) {
+                if let SrFrame::Deck(mut deck) =
+                    self.showroom.stack.replace_top(SrFrame::Wall)
+                {
+                    self.save_reordered_copy(&mut deck);
+                    self.showroom.stack.replace_top(SrFrame::Deck(deck));
+                }
+            }
+            if self.tool_slot(ui, true, false, "恢复排序", ChromeIcon::History) {
+                if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+                    st.reorder = None;
+                    st.selected_page = None;
+                    st.page_press = None;
+                    st.page_drag = None;
+                }
+            }
+        }
+        if saved_copy.is_some()
+            && self.tool_slot(ui, true, false, "查看我的副本", ChromeIcon::FolderOpen)
+        {
+            if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+                st.jump_to = saved_copy;
+            }
+        }
+    }
+
+    /// Whole-deck page view inside the showroom: every page of the deck
+    /// in entry order; clicking a page opens the large preview.
+    pub(crate) fn showroom_deck(&mut self, ui: &mut egui::Ui, st: &mut DeckState) {
+        let item = st.item.clone();
+        // No crumb row on this page (prototype parity +
+        // top-height unification, user ruling 2026-11-28): the
+        // prototype deck detail starts at the title. Return
+        // rides the bottom bar's back button and Esc, which
+        // route through back_from_showroom_detail — the same
+        // two actions the crumb's first segment performed
+        // (close the page preview, else pop the frame).
+        let mut act: Option<&'static str> = None;
+        // Landing state (the cache bundle retired): a deck
+        // this library holds is 已在本地库； one it does not
+        // hold offers 落地到本地库.
+        let held_locally = self.showroom_is_local(&s(&item, "id"));
+        // The save-to-library action lives in the top toolbar. This
+        // header keeps only the landing state.
+        // No extra space above the title row (user ruling
+        // 2026-11-30): the A segment is the body frame's top
+        // margin alone — 20, the prototype's value. The former
+        // unconditional add_space(12) here composed to 37 with
+        // its dragged-along item_spacing.
+        // The title row is the std_title (cards.rs, user
+        // ruling 2026-12-01): the cache cluster below is this
+        // page's own right-side element, filled through the
+        // component's right closure.
+        // 整份语言切换: the landing button greys out in
+        // the switched view, but the title's rename stays
+        // open
+        // (names-by-language, user ruling 2026-12-04): a
+        // rename made while switched writes only the
+        // switched language's name slot, carried through
+        // the std_title channel as the edit's lang stamp.
+        let rename = StdTitleRename::Deck;
+        let switched = st.view_lang.is_some();
+        // The deck's own mark and its source index's mark
+        // ride the title row beside the name (ruling
+        // 2026-12-12: in the original tag position, never
+        // a row of its own; version marks ride their
+        // segments in the page wall below), read live so
+        // the toolbar toggle lands in the same frame.
+        let title_chip = self.propagated_review_source(
+            &[],
+            &s(&item, "canon_index_id"),
+            &s(&item, "id"),
+            "",
+        );
+        self.std_title_chan_chip(
+            ui,
+            &mut st.item,
+            rename,
+            st.view_lang.clone(),
+            title_chip,
+            |_app, ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_enabled_ui(!switched, |ui| {
+                if held_locally {
+                    if q_primary_button(ui, "已在本地库").clicked() {
+                        act = Some("held");
+                    }
+                } else if btn_default(ui, "落地到本地库").clicked() {
+                    act = Some("land");
+                }
+            });
+            // No view-page switch or page count on this
+            // title row (user order 2026-11-30): the
+            // segmented control （逐页缩略图 / 普通视图 /
+            // 讲稿） and the N 页 label that rode the
+            // right end are removed — view switching is
+            // the bottom bar's five views alone, the same
+            // removal the #216 title row already took.
+            // This page stays the thumbnails page (#211);
+            // the dispatcher still opens #216 / #212 over
+            // this frame from the page_request the bottom
+            // bar records on it.
+            // No view/export icon cluster here (user order
+            // 2026-11-27, #211 prototype parity): the prototype
+            // detail body carries no action buttons — play /
+            // reading / presenter / export live in the bottom
+            // deck bar, which resolves this frame as its target.
+            },
+        );
+        // No meta line under the title (user ruling
+        // 2026-11-28, superseding the 2026-11-25 in-page
+        // display of the back-reference line): the prototype
+        // deck detail goes from the title straight to the page
+        // wall. The source-index data itself is untouched —
+        // it still drives the bottom bar's deck info (sdInfo)
+        // and the follow/pin state; only this in-body line is
+        // gone.
+        // No in-body open/export rows (user order 2026-11-27,
+        // #211 prototype parity): opening with an external app
+        // follows the present-engine setting through the
+        // bottom bar's unified open; whole-deck PDF export is
+        // the bottom bar's 导出 PDF. (The handout / notes
+        // whole-deck PDF forms lost their only entry with this
+        // row — see this line's REPORT.)
+        match act {
+            Some("land") => self.land_presentation(&item),
+            Some("held") => self.say("该演示已在本地库"),
+            _ => {}
+        }
+        self.showroom_deck_pages(ui, st, &item);
+    }
+
+    pub(crate) fn showroom_deck_pages(&mut self, ui: &mut egui::Ui, st: &mut DeckState, item: &Value) {
+        if st.pages.is_empty() {
+            ui.label(egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)));
+            return;
+        }
+        // The wall renders the working order while a reorder is
+        // in progress (deck_display_pages); the pinned order in
+        // `st.pages` is never mutated.
+        let pages = deck_display_pages(st);
+        // No view-switch row above the wall (user ruling
+        // 2026-11-28) and none on the title row either
+        // (user order 2026-11-30): the view-page segctl and
+        // the page count are gone from showroom_deck's
+        // title row too — switching is the bottom bar's
+        // alone. (The 预览所选页 button and the drag hint
+        // label were already removed from this row on
+        // 2026-11-27: the preview opens by double-clicking a
+        // page card, and the prototype wall carries no hint
+        // row.) This body is the thumbnails page alone now
+        // (user ruling 2026-11-30): the notes list that used
+        // to render here as a second mode is the #212 page.
+        // B segment (title row -> first thumbnail row) = 20
+        // (user ruling 2026-11-30): the title row and this
+        // wall are both direct allocations of the body ui, so
+        // the gap composes as item_spacing 5 + this
+        // add_space(15), with the trailing item_spacing
+        // zeroed below — the user restructured the same 20
+        // as 5 + 15 rather than 5 + 10 + 5. This is a
+        // deliberate deviation from the prototype's 12 —
+        // the user unified both segments around the #211
+        // title at 20. (The space was originally added behind
+        // a thumbnails-only guard while the notes mode still
+        // lived in this body; with the notes list gone to
+        // #212 the guard has nothing left to exclude.)
+        ui.add_space(15.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // An unlanded canonical demo's tiles paint through
+        // the presentation channel at the frame's language
+        // (the switch target, else the preference); a
+        // landed demo paints its local versions. The
+        // flattened page is the tile page's identity
+        // position in the pinned sequence — a reorder in
+        // flight moves the tile, never its picture (a
+        // repeated page resolves to its first occurrence).
+        let pres_item = (showroom_is_canon(item)
+            && !self.showroom_is_local(&s(item, "id")))
+        .then(|| s(item, "id"));
+        let pres_lang = st
+            .view_lang
+            .clone()
+            .unwrap_or_else(|| self.pref_lang());
+        // Wall width measured outside the scroll area
+        // (the #30 wrap discipline, 2026-12-11): inside,
+        // available_width can ratchet wider than the
+        // screen and the grid stops wrapping; the count
+        // reads this width and the content is pinned to it.
+        let wall_w = ui.available_width().max(1.0);
+        egui::ScrollArea::vertical()
+            .id_salt(item["id"].as_str())
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_max_width(wall_w);
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                let mut open = false;
+                // Thumbnails wall + the N4 page drag: card
+                // rects are collected while rendering, then
+                // the press/drag resolves against them from
+                // raw pointer input (the sidebar folder
+                // drag's pattern, long-press gate included
+                // since the 2026-11-30 convergence ruling).
+                // While a drag is armed, card clicks are
+                // suppressed: the release belongs to the drop.
+                // Thumbnail size (user real-device feedback
+                // 2026-11-30: the pages read too small) — the
+                // minimum column width goes 212 -> 280, so the
+                // wall fits fewer, larger thumbnails per row.
+                // The drag ghost uses the wall's computed width
+                // and follows automatically.
+                let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
+                let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
+                for (row_index, row) in pages.chunks(columns).enumerate() {
+                    ui.horizontal_top(|ui| {
+                        for (column, page) in row.iter().enumerate() {
+                            let index = row_index * columns + column;
+                            ui.vertical(|ui| {
+                                // 整份语言切换 (line C): one
+                                // kept-entry derivation drives
+                                // both the tile's orange alert
+                                // frame (user order 2026-12-03:
+                                // Some(false) — no usable
+                                // counterpart — frames the card
+                                // itself, the deck twin of the
+                                // #20.1.1 entry rule) and the
+                                // 缺译 / 对偶散居 chip under it;
+                                // scattered pages have
+                                // counterparts and keep the
+                                // plain frame. Unavailable pages
+                                // split out of this derivation
+                                // (2026-12-03): their own version
+                                // is not in this library, so they
+                                // take the grey 不在本地库 chip
+                                // below and keep the plain frame.
+                                let missing = deck_page_missing(st, index);
+                                let presentation = pres_item.as_deref().map(|id| {
+                                    let flat = st
+                                        .pages
+                                        .iter()
+                                        .position(|p| {
+                                            p.version_id == page.version_id
+                                                && p.slot == page.slot
+                                        })
+                                        .unwrap_or(index);
+                                    (id, flat, pres_lang.as_str())
+                                });
+                                let response = self.page_tile_captioned(
+                                    ui,
+                                    page,
+                                    width,
+                                    st.selected_page == Some(index),
+                                    missing == Some(false),
+                                    index + 1,
+                                    11.0,
+                                    0.0,
+                                    presentation,
+                                );
+                                rects.push((index, response.rect));
+                                if response.clicked() && st.page_drag.is_none() {
+                                    st.selected_page = Some(index);
+                                    open = response.double_clicked();
+                                }
+                                // 整份语言切换 (line C): a
+                                // page whose entry kept its
+                                // original language under
+                                // the switch says so on its
+                                // card — 缺译 where no usable
+                                // counterpart exists, 对偶散居
+                                // where counterparts exist but
+                                // share no single version.
+                                // The tile's chips share
+                                // ONE wrapped row (ruling
+                                // 2026-12-12: the review
+                                // tag in the original tag
+                                // position, never a row of
+                                // its own): 缺译 / 对偶散居，
+                                // 不在本地库， and the
+                                // review mark (user ruling
+                                // 2026-12-04 22:38 — the
+                                // mark is the VERSION's, not
+                                // the page's, so it rides
+                                // once per version, under
+                                // the first tile of the
+                                // version's segment; the
+                                // pages here are the
+                                // presented ones, so the
+                                // chip follows the version
+                                // actually on screen), read
+                                // live so the toolbar
+                                // toggle lands in the same
+                                // frame.
+                                let seg_head = index == 0
+                                    || pages[index - 1].version_id != page.version_id;
+                                if missing.is_some() || seg_head {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(scattered) = missing {
+                                            chip(
+                                                ui,
+                                                if scattered { "对偶散居" } else { "缺译" },
+                                                CHIP_ORANGE_FG,
+                                                CHIP_ORANGE_BG,
+                                            );
+                                        }
+                                        if seg_head {
+                                            self.paint_review_chip_for(
+                                                ui,
+                                                &page.version_id,
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                let primary_released = ui.input(|i| i.pointer.primary_released());
+                let now = ui.input(|i| i.time);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    st.page_press = None;
+                    st.page_drag = None;
+                }
+                if let Some(pos) = pointer {
+                    if primary_down && st.page_drag.is_none() {
+                        // 整份语言切换 (line C): the switched
+                        // view is read-only — its pages never
+                        // arm the reorder drag (the working
+                        // order addresses the original pages).
+                        if st.page_press.is_none()
+                            && st.view_lang.is_none()
+                            && ui.input(|i| i.pointer.primary_pressed())
+                        {
+                            if let Some(origin) =
+                                ui.input(|i| i.pointer.press_origin())
+                            {
+                                if let Some((idx, rect)) =
+                                    rects.iter().find(|(_, r)| r.contains(origin))
+                                {
+                                    st.page_press = Some(PagePress {
+                                        slot: *idx,
+                                        // The frame's own
+                                        // titles first (line
+                                        // WK — canon decks
+                                        // backfill them from
+                                        // the presentation
+                                        // rows); the legacy
+                                        // read stands behind
+                                        // for decks whose
+                                        // titles never landed.
+                                        title: st
+                                            .titles
+                                            .get(*idx)
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        gate: LongPressGate::start(now, origin),
+                                        grab: origin - rect.min,
+                                        size: rect.size(),
+                                    });
+                                }
+                            }
+                        }
+                        let mut cancel = false;
+                        let mut arm = None;
+                        if let Some(press) = &mut st.page_press {
+                            match press.gate.update(ui.ctx()) {
+                                LongPressStep::Keep => {}
+                                LongPressStep::Cancel => cancel = true,
+                                LongPressStep::Arm => arm = Some(press.slot),
+                            }
+                        }
+                        if cancel {
+                            st.page_press = None;
+                        }
+                        if let Some(slot) = arm {
+                            st.page_drag = Some(slot);
+                        }
+                    }
+                    if let Some(from) = st.page_drag {
+                        let target = deck_drag_target(&rects, pos);
+                        let painter = ui.painter();
+                        // Insertion seam at the target card's
+                        // left edge (or the last card's right).
+                        if let Some((_, r)) = rects.get(target) {
+                            let x = r.left() - 6.0;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, r.top()),
+                                    egui::pos2(x, r.bottom()),
+                                ],
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        } else if let Some((_, r)) = rects.last() {
+                            let x = r.right() + 6.0;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, r.top()),
+                                    egui::pos2(x, r.bottom()),
+                                ],
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        }
+                        // The dragged card floats with the
+                        // pointer.
+                        if let Some(page) = pages.get(from) {
+                            let ghost = egui::Rect::from_min_size(
+                                pos - egui::vec2(width / 2.0, 10.0),
+                                egui::vec2(width, width * 9.0 / 16.0),
+                            );
+                            if let Some(tex) = self.thumb(&page.version_id, page.slot) {
+                                painter.image(
+                                    tex.id(),
+                                    ghost,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        255, 255, 255, 205,
+                                    ),
+                                );
+                            } else {
+                                painter.rect_filled(
+                                    ghost,
+                                    0.0,
+                                    palette_color(HOVER_BG),
+                                );
+                            }
+                            painter.rect_stroke(
+                                ghost,
+                                0.0,
+                                egui::Stroke::new(1.5, ACCENT),
+                                egui::StrokeKind::Middle,
+                            );
+                        }
+                    }
+                    if primary_released {
+                        if let Some(from) = st.page_drag.take() {
+                            let target = deck_drag_target(&rects, pos);
+                            deck_move_page(st, from, target);
+                        }
+                        st.page_press = None;
+                    }
+                } else if !primary_down {
+                    st.page_press = None;
+                    st.page_drag = None;
+                }
+                // The insertion-seam seat (user rulings
+                // 2026-12-11 / 2026-12-12, the shared grid
+                // seat in drag.rs): clicking the gap
+                // between two page cards shows and locates
+                // the seam there — it becomes the
+                // activation target and its line stays
+                // lit; hovering a gap previews the line.
+                // The seat resolution is the page drag's
+                // own deck_drag_target over the collected
+                // rects, inside the wall's band, and never
+                // while a page drag is armed.
+                if st.page_drag.is_none() && !rects.is_empty() {
+                    let card_rects: Vec<egui::Rect> =
+                        rects.iter().map(|(_, r)| *r).collect();
+                    let band_top = rects.first().map(|(_, r)| r.top() - 12.0);
+                    let band_bottom =
+                        rects.last().map(|(_, r)| r.bottom() + 12.0);
+                    let in_band = |pos: egui::Pos2| {
+                        band_top.is_some_and(|t| pos.y >= t)
+                            && band_bottom.is_some_and(|b| pos.y <= b)
+                    };
+                    let page_ids: Vec<String> = pages
+                        .iter()
+                        .map(|pg| format!("{}:{}", pg.version_id, pg.slot))
+                        .collect();
+                    let list = crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::Other,
+                        format!("deck:{}", item["id"].as_str().unwrap_or_default()),
+                    );
+                    if let Some(pos) = gap_click_pos(ui, &card_rects) {
+                        if in_band(pos) {
+                            let seam = deck_drag_target(&rects, pos);
+                            self.page_ref.target.activate_seam(
+                                crate::page_ref_state::SeamAnchor {
+                                    list: list.clone(),
+                                    before: seam
+                                        .checked_sub(1)
+                                        .and_then(|i| page_ids.get(i).cloned()),
+                                    after: page_ids.get(seam).cloned(),
+                                },
+                            );
+                        }
+                    }
+                    let clip = ui.clip_rect();
+                    let located = match self.page_ref.target.current() {
+                        crate::page_ref_state::ActivationTarget::Seam(anchor)
+                            if anchor.list == list =>
+                        {
+                            Some(seam_slot_of(
+                                &page_ids,
+                                &anchor.before,
+                                &anchor.after,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some(seam) = located {
+                        paint_grid_seam(ui.painter(), &rects, seam, clip);
+                    } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
+                        if in_band(pos) {
+                            let seam = deck_drag_target(&rects, pos);
+                            paint_grid_seam(ui.painter(), &rects, seam, clip);
+                        }
+                    }
+                }
+                if open {
+                    st.preview_request = Some(st.selected_page.unwrap_or(0));
+                }
+            });
+    }
+}
