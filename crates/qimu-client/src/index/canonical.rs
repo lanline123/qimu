@@ -1780,16 +1780,23 @@ impl App {
             }
             _ => None,
         };
+        let mut reads_ok = true;
         let (indexes, modules, module_names) = match cached {
             Some(hit) => hit,
             None => {
-                let indexes = self
-                    .call_work("GET", "/v1/module-indexes", None)
+                // A failed read never enters the cache: the
+                // empty fallback paints this frame exactly as
+                // before, and the next frame retries instead
+                // of serving a cached empty wall until some
+                // unrelated write moves the stamp.
+                let indexes_read = self.call_work("GET", "/v1/module-indexes", None);
+                let modules_read = self.call_work("GET", "/v1/modules", None);
+                reads_ok = indexes_read.is_ok() && modules_read.is_ok();
+                let indexes = indexes_read
                     .ok()
                     .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
                     .unwrap_or_default();
-                let modules = self
-                    .call_work("GET", "/v1/modules", None)
+                let modules = modules_read
                     .ok()
                     .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
                     .unwrap_or_default();
@@ -1815,7 +1822,7 @@ impl App {
                 let indexes = std::rc::Rc::new(indexes);
                 let modules = std::rc::Rc::new(modules);
                 let module_names = std::rc::Rc::new(module_names);
-                if let Some(stamp) = stamp {
+                if let (Some(stamp), true) = (stamp, reads_ok) {
                     self.index.canonical_wall_cache = Some((
                         stamp,
                         indexes.clone(),
@@ -1885,7 +1892,7 @@ impl App {
         // (no library / contended) the partition computes
         // directly, as before.
         let priority = self.lang_priority_codes();
-        let sections_key = stamp.map(|stamp| {
+        let sections_key = stamp.filter(|_| reads_ok).map(|stamp| {
             (
                 stamp,
                 self.folders_gen,
@@ -1971,7 +1978,7 @@ impl App {
                 wall_facts.insert(id, fact);
             }
         }
-        if stamp.is_some() {
+        if stamp.is_some() && reads_ok {
             self.index.canonical_wall_facts_stamp = stamp;
         }
         // The empty-folder placeholder's button intents,

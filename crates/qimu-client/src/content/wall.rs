@@ -654,6 +654,7 @@ impl App {
         // for that frame; with no library open the read
         // answers empty exactly as before.
         let stamp = self.local_change_stamp();
+        let mut read_ok = true;
         let modules = match (&self.content.module_wall_cache, stamp) {
             (Some((cached_stamp, cached_lang, modules)), Some(now))
                 if *cached_stamp == now && *cached_lang == requested_language =>
@@ -666,17 +667,21 @@ impl App {
                 modules.clone()
             }
             _ => {
-                let modules = std::rc::Rc::new(
-                    self.call_work(
-                        "GET",
-                        &format!("/v1/modules?language={requested_language}"),
-                        None,
-                    )
-                    .ok()
-                    .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
-                    .unwrap_or_default(),
+                // A failed read never enters the cache (the
+                // #20 wall's discipline): the empty fallback
+                // paints this frame, the next frame retries.
+                let read = self.call_work(
+                    "GET",
+                    &format!("/v1/modules?language={requested_language}"),
+                    None,
                 );
-                if let Some(stamp) = stamp {
+                read_ok = read.is_ok();
+                let modules = std::rc::Rc::new(
+                    read.ok()
+                        .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+                        .unwrap_or_default(),
+                );
+                if let (Some(stamp), true) = (stamp, read_ok) {
                     self.content.module_wall_cache = Some((
                         stamp,
                         requested_language.clone(),
@@ -797,7 +802,7 @@ impl App {
         // wall's discipline carried to this wall. Without
         // a stamp the partition computes directly.
         let priority = self.lang_priority_codes();
-        let sections_key = stamp.map(|stamp| {
+        let sections_key = stamp.filter(|_| read_ok).map(|stamp| {
             (
                 stamp,
                 requested_language.clone(),
