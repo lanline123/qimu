@@ -630,15 +630,6 @@ impl App {
                         self.on_content_language_preference_changed();
                     }
                 }
-                // A module detail standing open re-lands
-                // by the new preference: clearing the
-                // frame's language landing keys returns its
-                // shown-version derivation to the priority
-                // walk (the #31 entry-default seat).
-                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                    st.selected_rendition = None;
-                    st.wall_lang_pin = None;
-                }
             }
             if submit {
                 // The gates stand at the seat, in review.rs's

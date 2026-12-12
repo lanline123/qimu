@@ -336,12 +336,6 @@ pub(super) enum NotesHost {
     /// back into the deck frame it covered
     /// (sync_present_notes, identity-checked).
     Deck,
-    /// An index (the #7 overview's selection or the #7c
-    /// detail): the item is the index detail payload, and
-    /// a close folds the saved scripts back into the open
-    /// detail frame's payload, so the detail the user
-    /// returns to reads them without a reload.
-    Index,
     /// A temporary page sequence or a single version (a
     /// wall selection): saves go straight to the store
     /// through the scripts PUT; there is no host state to
@@ -636,7 +630,6 @@ pub(super) struct DeckState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NormalSrc {
     Deck,
-    Index,
     Pages,
 }
 
@@ -760,19 +753,6 @@ pub(super) enum BarViewTarget {
         item: Value,
         pages: Vec<ShowroomPage>,
         from: usize,
-    },
-    Index {
-        index_id: String,
-        branch: String,
-        name: String,
-        from: usize,
-    },
-    Unit {
-        unit_id: String,
-        title: String,
-        version: Value,
-        from: usize,
-        single_page: bool,
     },
     /// A temporary page sequence (multi-select play, user
     /// ruling 2026-11-30): pages drawn from several versions,
@@ -1885,20 +1865,6 @@ impl App {
         }
     }
 
-    /// The index-frame sibling of write_note_to_deck_frame:
-    /// the note lands in the detail payload's resolved
-    /// entries AND in the switched rows when the frame
-    /// stands switched (the projection reads whichever of
-    /// the two is current).
-    pub(super) fn write_note_to_index_frame(
-        &mut self,
-        index_id: &str,
-        vid: &str,
-        slot: usize,
-        text: &str,
-    ) {
-    }
-
     /// Re-derive the open 普通视图's page sequence from its
     /// host's CURRENT payload (view projection, user ruling
     /// 2026-12-04: a view is a presentation switch over the
@@ -1936,7 +1902,6 @@ impl App {
                 )),
                 _ => None,
             },
-            NormalSrc::Index => None,
             NormalSrc::Pages => None,
         };
         if let Some((mut pages, locked, view_lang)) = derived {
@@ -2049,7 +2014,7 @@ impl App {
                     }
                 }
             }
-            NormalSrc::Index | NormalSrc::Pages => {
+            NormalSrc::Pages => {
                 st.view_order = Some(after);
             }
         }
@@ -2193,51 +2158,11 @@ impl App {
             }
             return;
         }
-        // Phase 2 merged save (content_light's
-        // put_scripts_merged): the view's array is the merge
-        // base — only this call's slot is laid over the
-        // library's live array, and the merged array becomes
-        // the view's new base. On failure the buffer restore
-        // below keeps its discipline (and the edited array
-        // stays in the view, as the pre-merge code left it).
-        let Some(base) = st.scripts.get(&vid).cloned() else {
-            st.note_edit = Some(text);
-            return;
-        };
-        let mut edited = base.clone();
-        if edited.len() <= slot {
-            edited.resize(slot + 1, String::new());
-        }
-        edited[slot] = text.clone();
-        match self.put_scripts_merged(&vid, &base, &edited) {
-            Ok(merged) => {
-                st.scripts.insert(vid.clone(), merged);
-                st.pages[idx].note = text.clone();
-                // Projection write-through: the saved note
-                // lands in the host document too, so the
-                // next frame's derivation keeps it.
-                match st.src {
-                    NormalSrc::Deck => {
-                        let item_id = s(&st.item, "id");
-                        self.write_note_to_deck_frame(&item_id, &vid, slot, &text);
-                    }
-                    NormalSrc::Index => {
-                        let index_id = st.index_id.clone();
-                        self.write_note_to_index_frame(&index_id, &vid, slot, &text);
-                    }
-                    NormalSrc::Pages => {}
-                }
-                if !st.saved_once {
-                    st.saved_once = true;
-                    self.msg = "已就地保存这一页。".into();
-                }
-            }
-            Err(e) => {
-                st.scripts.insert(vid, edited);
-                st.note_edit = Some(text);
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-        }
+        // No canonical save base: the row is read-only
+        // since the legacy scripts channel retired (batch
+        // 5); restore the buffer so the words stay in the
+        // editor instead of being eaten.
+        st.note_edit = Some(text);
     }
 
 
@@ -3450,8 +3375,8 @@ impl App {
                 // A canonical row's save base is its page
                 // entity ref, not a scripts array (line VY):
                 // either base makes the box editable.
-                let editable = st.scripts.contains_key(&vid)
-                    || st.canon_notes.contains_key(&(vid.clone(), slot));
+                let editable =
+                    st.canon_notes.contains_key(&(vid.clone(), slot));
                 let editing = st.note_edit.is_some() && st.note_edit_page == sel;
                 let mut commit = false;
                 let mut cancel = false;
@@ -3706,20 +3631,15 @@ impl App {
             pages: light_pages,
             index: 0,
             ctx: LightCtx::Deck { item },
-            targets: Vec::new(),
-            target_index: 0,
             note_edit: None,
             note_edit_focus: false,
             note_mine: false,
             my_note: None,
             my_note_key: None,
-            variants: None,
-            variants_for: None,
             canon_notes: std::collections::HashMap::new(),
             canon_groups: Vec::new(),
             main_lang: None,
             cur_lang: String::new(),
-            module_sel: None,
             lang_menu_open: false,
             lang_input: String::new(),
         };
@@ -3809,21 +3729,16 @@ impl App {
                 pages: light_pages,
                 index: 0,
                 ctx: LightCtx::Deck { item },
-                targets: Vec::new(),
-                target_index: 0,
-                note_edit: None,
+                        note_edit: None,
                 note_edit_focus: false,
                 note_mine: false,
                 my_note: None,
                 my_note_key: None,
-                variants: None,
-                variants_for: None,
-                canon_notes: std::collections::HashMap::new(),
+                        canon_notes: std::collections::HashMap::new(),
                 canon_groups: Vec::new(),
                 main_lang: None,
                 cur_lang: String::new(),
-                module_sel: None,
-                lang_menu_open: false,
+                    lang_menu_open: false,
                 lang_input: String::new(),
             };
             light.sync_to(index);

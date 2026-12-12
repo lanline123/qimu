@@ -184,16 +184,6 @@ impl App {
                         if let Some(vid) = &cu.selected_version {
                             ask.direct.push(vid.clone());
                         }
-                    } else {
-                        let prio = self.lang_priority_codes();
-                        if let Some(shown) =
-                            crate::content_detail::unit_wall_shown_version(st, &prio)
-                        {
-                            let vid = s(&shown, "id");
-                            if !vid.is_empty() {
-                                ask.direct.push(vid);
-                            }
-                        }
                     }
                 }
                 ContentFrame::Wall(_) => {

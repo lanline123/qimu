@@ -22,14 +22,15 @@ pub(crate) struct LightPage {
     pub note: String,
 }
 
-/// Where the light was opened from. Unit: the #101 detail's
-/// own frame (targets / editor door live). Deck: a
-/// showroom deck's page sequence — the deck frame stays
-/// beneath, paging writes its selected page back live, and
-/// the stage's present door speaks for the whole deck.
+/// Where the light was opened from. Deck: a showroom
+/// deck's page sequence — the deck frame stays beneath,
+/// paging writes its selected page back live, and the
+/// stage's present door speaks for the whole deck.
+/// (The legacy Unit context retired with the old object
+/// face, retire batch 5: a module page's light is the
+/// Canon context below.)
 #[derive(Clone)]
 pub(crate) enum LightCtx {
-    Unit,
     Deck {
         item: Value,
     },
@@ -76,8 +77,6 @@ pub(crate) struct LightState {
     pub pages: Vec<LightPage>,
     pub index: usize,
     pub ctx: LightCtx,
-    pub targets: Vec<UnitVersion>,
-    pub target_index: usize,
     /// #406 note inline edit (user ruling 2026-11-30): the
     /// edit buffer while the note box is being edited in
     /// place; None renders the note itself. Focus loss
@@ -104,15 +103,6 @@ pub(crate) struct LightState {
     /// mismatch reloads it (page and version switches reuse
     /// this same LightState).
     pub my_note_key: Option<(String, usize)>,
-    /// Page historical variants (fingerprint dedup phase 2,
-    /// design §5.5): the pages merged into the page on show,
-    /// each restorable as an independent page. Loaded per
-    /// page id like the personal note.
-    pub variants: Option<Vec<Value>>,
-    /// The page id `variants` was loaded for; a mismatch
-    /// reloads (page and version switches reuse this same
-    /// LightState). A restore clears it to force a reload.
-    pub variants_for: Option<String>,
     /// The canonical note-save base (line VM): for a Canon
     /// light, each sequence page's canonical page entity
     /// (id + standing meta), keyed (module version id,
@@ -137,34 +127,19 @@ pub(crate) struct LightState {
     pub cur_lang: String,
     /// The language the #105 stage is switched to, away
     /// from the page's own (user ruling 2026-12-01; switch
-    /// button and priority default, user ruling 2026-12-02):
+    /// button, user ruling 2026-12-02):
     /// while set, the stage pages through that language's
     /// version instead of the page's own, and the rail's
     /// modules are derived from the stage version — so the
     /// page's own language joins the modules with its
-    /// standard candidate cards. Seeded at open by the
-    /// language-priority default (apply_priority_default),
-    /// afterwards moved only by a module's switch button.
+    /// standard candidate cards. Moved only by a module's
+    /// switch button.
     /// View-local state of this light only, never persisted;
     /// None = the page's own language is on stage.
     /// `cur_lang` above stays the record of the page's own
     /// language (set at open, never rewritten), which is
     /// what a swap back compares to.
     pub main_lang: Option<String>,
-    /// The language-module card selection (user ruling
-    /// 2026-12-02: a module card's thumbnail takes the same
-    /// click the card itself does): (anchor version, anchor
-    /// slot, target version, target slot) of the card last
-    /// clicked in a language module. Single-select — the
-    /// module had no card selection at all before this (a
-    /// click on an unbound card only bound; a click on a
-    /// bound card was a silent no-op), so the selection is
-    /// the #31 page wall's model transplanted: one card,
-    /// accent-marked, retired when its context moves on.
-    /// It renders only while the anchor still names the
-    /// stage's current page, so paging retires it without a
-    /// write path. View-local, never persisted.
-    pub module_sel: Option<(String, i64, String, i64)>,
     /// The add-language panel under the sidebar's 语言 header
     /// is expanded (language module phase 1). An inline
     /// expansion, not a floating popup: it lives inside the
@@ -195,7 +170,18 @@ pub(crate) struct CanonGroup {
 pub(crate) struct LangModule {
     pub code: String,
     pub name: String,
-    pub target: Option<UnitVersion>,
+    pub target: Option<LangTarget>,
+}
+
+/// One language module's target: the canonical version's
+/// group in that language, carried in the synthetic
+/// version-row shape the rail renders (id = the module
+/// version, page_count + per-page title/desc from the
+/// group inventory).
+#[derive(Clone)]
+pub(crate) struct LangTarget {
+    pub lang: String,
+    pub version: Value,
 }
 
 impl LightState {
@@ -222,196 +208,6 @@ impl LightState {
 }
 
 impl App {
-    /// Open #406 (the light view) at one page of one version.
-    pub(crate) fn open_light(&mut self, st: &mut UnitState, version: &Value, slot: usize) {
-        let page_count = i(version, "page_count").max(0) as usize;
-        if page_count == 0 || slot >= page_count {
-            return;
-        }
-        let unit_id = st.unit_id.clone();
-        let version_id = s(version, "id");
-        let targets = binding_targets(&st.detail, &version_id);
-        // The stage version's OWN language (per-version
-        // model, user ruling 2026-12-03); its row's birth
-        // language stands in while the stamp is empty, and
-        // an unfindable version defaults to Chinese.
-        let cur_lang = {
-            let own = s(version, "lang");
-            if !own.is_empty() {
-                own
-            } else {
-                rendition_rows(&st.detail)
-                    .iter()
-                    .find(|r| {
-                        r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
-                            || r.versions.iter().any(|v| s(v, "id") == version_id)
-                    })
-                    .map(|r| r.lang.clone())
-                    .unwrap_or_else(|| "zh".to_string())
-            }
-        };
-        st.selected_page = Some(slot);
-        st.visual_sel = Some(UnitVisualSel::Page(slot));
-        let mut light = LightState {
-            unit_id,
-            version: version.clone(),
-            slot,
-            pages: light_pages_of(version),
-            index: slot,
-            ctx: LightCtx::Unit,
-            targets,
-            target_index: 0,
-            note_edit: None,
-            note_edit_focus: false,
-            note_mine: false,
-            my_note: None,
-            my_note_key: None,
-            variants: None,
-            variants_for: None,
-            canon_notes: std::collections::HashMap::new(),
-            canon_groups: Vec::new(),
-            cur_lang,
-            main_lang: None,
-            module_sel: None,
-            lang_menu_open: false,
-            lang_input: String::new(),
-        };
-        // Entry default (language priority, user ruling
-        // 2026-12-02): the stage opens on the
-        // highest-priority language this page has.
-        self.apply_priority_default(&mut light);
-        self.overlays
-            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
-        self.overlays.push(Overlay::Light(light));
-    }
-
-    /// The rerouted content-block view entry (user ruling
-    /// 2026-12-01 13:36): the 模块视图 31.1 is abolished —
-    /// what used to open it (the bottom bar's 普通视图 button
-    /// on a unit target, from the block detail 31, the pages
-    /// wall or an index detail's single entry) now opens the
-    /// 大图预览 105 on the same version at the same page.
-    /// The light carries the Unit context: over the block's
-    /// own detail frame it takes the frame's bindings /
-    /// targets and syncs the frame's page selection, exactly
-    /// like open_light; from the wall or an index entry no
-    /// unit frame stands underneath, so the bind data is read
-    /// directly for the unit (light_target_data — it used to
-    /// ride empty, which made the sidebar falsely claim
-    /// 暂无其他语言版本 there, PLAN §2.6) while the context
-    /// stays Unit — a light never survives page
-    /// navigation (navigate_to drops it). A single-page
-    /// target holds just its page —
-    /// the retired view's single-page form, one page in the
-    /// sequence, not the whole version at that page.
-    pub(crate) fn open_unit_light(
-        &mut self,
-        unit_id: &str,
-        version: &Value,
-        from: usize,
-        single_page: bool,
-    ) {
-        let page_count = i(version, "page_count").max(0) as usize;
-        if page_count == 0 {
-            return;
-        }
-        let slot = from.min(page_count - 1);
-        let version_id = s(version, "id");
-        let mut targets: Vec<UnitVersion> = Vec::new();
-        let mut cur_lang = String::new();
-        let mut framed = false;
-        if self.page == Page::Content {
-            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                if st.unit_id == unit_id {
-                    targets = binding_targets(&st.detail, &version_id);
-                    // The stage version's OWN language
-                    // (per-version model, user ruling
-                    // 2026-12-03); its row's birth language
-                    // stands in while the stamp is empty.
-                    cur_lang = {
-                        let own = s(version, "lang");
-                        if !own.is_empty() {
-                            own
-                        } else {
-                            rendition_rows(&st.detail)
-                                .iter()
-                                .find(|r| {
-                                    r.working
-                                        .as_ref()
-                                        .is_some_and(|w| s(w, "id") == version_id)
-                                        || r.versions
-                                            .iter()
-                                            .any(|v| s(v, "id") == version_id)
-                                })
-                                .map(|r| r.lang.clone())
-                                .unwrap_or_else(|| "zh".to_string())
-                        }
-                    };
-                    framed = true;
-                    st.selected_page = Some(slot);
-                    st.visual_sel = Some(UnitVisualSel::Page(slot));
-                }
-            }
-        }
-        if !framed {
-            // No unit frame underneath (the pages wall, an
-            // index entry): read the bind data directly instead
-            // of riding empty — riding empty is what made the
-            // sidebar claim 暂无其他语言版本 for blocks that
-            // have other-language versions (PLAN §2.6, fixed
-            // with the language modules).
-            let (t, lang) = self.light_target_data(unit_id, &version_id);
-            targets = t;
-            cur_lang = lang;
-        }
-        let pages = if single_page {
-            vec![LightPage {
-                version: version.clone(),
-                slot,
-                note: page_note(version, slot),
-            }]
-        } else {
-            light_pages_of(version)
-        };
-        let index = if single_page { 0 } else { slot };
-        let mut light = LightState {
-            unit_id: unit_id.to_string(),
-            version: version.clone(),
-            slot,
-            pages,
-            index,
-            ctx: LightCtx::Unit,
-            targets,
-            target_index: 0,
-            note_edit: None,
-            note_edit_focus: false,
-            note_mine: false,
-            my_note: None,
-            my_note_key: None,
-            variants: None,
-            variants_for: None,
-            canon_notes: std::collections::HashMap::new(),
-            canon_groups: Vec::new(),
-            cur_lang,
-            main_lang: None,
-            module_sel: None,
-            lang_menu_open: false,
-            lang_input: String::new(),
-        };
-        // Entry default (language priority, user ruling
-        // 2026-12-02): the stage opens on the
-        // highest-priority language this page has. A
-        // single-page light keeps its one page — the
-        // retired view's single-page form names its page,
-        // not a language line, so no swap applies.
-        if !single_page {
-            self.apply_priority_default(&mut light);
-        }
-        self.overlays
-            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
-        self.overlays.push(Overlay::Light(light));
-    }
-
     /// Open #105 over a canonical module version's page
     /// group (line VM, VG item 20): the construction the
     /// sequence doors (the thumbnails wall's and the
@@ -588,20 +384,15 @@ impl App {
             pages: light_pages,
             index: slot,
             ctx: LightCtx::Canon,
-            targets: Vec::new(),
-            target_index: 0,
             note_edit: None,
             note_edit_focus: false,
             note_mine: false,
             my_note: None,
             my_note_key: None,
-            variants: None,
-            variants_for: None,
             canon_notes,
             canon_groups,
             cur_lang: resolved,
             main_lang: None,
-            module_sel: None,
             lang_menu_open: false,
             lang_input: String::new(),
         };
@@ -616,8 +407,7 @@ impl App {
     /// and its module cards): the sequence rebuilds from
     /// that group's pages, landing on `landing` clamped to
     /// the group's list — the position is the only
-    /// correspondence a swap keeps, exactly the legacy
-    /// apply_main_swap caliber. View-local: the global
+    /// correspondence a swap keeps. View-local: the global
     /// content-language preference never moves. A read
     /// that lands on a different language (the group is
     /// gone) refuses with the standing words and leaves
@@ -712,117 +502,6 @@ impl App {
         light.sync_to(landing);
     }
 
-    /// Language targets for a light whose unit frame is not
-    /// underneath (Plain lights; wall- / index-opened Unit
-    /// lights): the unit detail read directly, its per-language
-    /// representative versions derived from it — the fix for
-    /// the sidebar's false 暂无其他语言版本 on those faces
-    /// (PLAN §2.6). Returns (targets, the version's own
-    /// language — empty when the detail cannot be read).
-    pub(crate) fn light_target_data(
-        &mut self,
-        unit_id: &str,
-        version_id: &str,
-    ) -> (Vec<UnitVersion>, String) {
-        let Ok(detail) = self.call_work("GET", &format!("/v1/units/{unit_id}"), None) else {
-            return (Vec::new(), String::new());
-        };
-        let targets = binding_targets(&detail, version_id);
-        // The version's OWN language (per-version model,
-        // user ruling 2026-12-03), read off the version
-        // object itself; its row's birth language stands in
-        // while the stamp is empty.
-        let lang = rendition_rows(&detail)
-            .iter()
-            .find_map(|r| {
-                r.working
-                    .iter()
-                    .chain(r.latest.iter())
-                    .chain(r.versions.iter())
-                    .find(|v| s(v, "id") == version_id)
-                    .map(|v| {
-                        let own = s(v, "lang");
-                        if own.is_empty() {
-                            r.lang.clone()
-                        } else {
-                            own
-                        }
-                    })
-            })
-            .unwrap_or_default();
-        (targets, lang)
-    }
-
-    /// Refresh a light's language targets after a write
-    /// that can move them: from its own unit frame when that
-    /// frame is the stack top (the frame's reload already
-    /// syncs open lights, this just mirrors its state),
-    /// otherwise by direct read.
-    pub(crate) fn refresh_light_targets(&mut self, light: &mut LightState) {
-        if let ContentFrame::Unit(st) = self.content.stack.top() {
-            if st.unit_id == light.unit_id {
-                light.targets = binding_targets(&st.detail, &s(&light.version, "id"));
-                return;
-            }
-        }
-        if light.unit_id.is_empty() {
-            return;
-        }
-        let (targets, _) =
-            self.light_target_data(&light.unit_id, &s(&light.version, "id"));
-        light.targets = targets;
-    }
-
-    /// Switch the stage language (user ruling 2026-12-01;
-    /// the module switch button and the priority entry
-    /// default, user ruling 2026-12-02): swap the light's
-    /// stage to the target language's version — landing on
-    /// the same slot clamped to the target's list (the
-    /// version-set model has no per-page counterpart to
-    /// land on: the two lists are independent, and the
-    /// position is the only correspondence a swap keeps)
-    /// — and record the choice on the light.
-    /// The rail then re-derives from the stage version (the
-    /// frame derivation reads the stage version's rendition),
-    /// so the stage language builds no module and the page's
-    /// own language joins the modules, its pages shown as
-    /// the standard candidate cards. View-local only: the
-    /// choice dies with the light and is never persisted;
-    /// choosing the page's own language again clears it.
-    pub(crate) fn apply_main_swap(&mut self, light: &mut LightState, code: &str) {
-        let Some(target) = light
-            .targets
-            .iter()
-            .find(|t| lang_code_of(&t.lang) == code)
-            .cloned()
-        else {
-            self.msg = tr("尚无此语言版本，无法切换").to_string();
-            return;
-        };
-        let from_slot = light.slot as i64;
-        let pages = i(&target.version, "page_count").max(0) as usize;
-        if pages == 0 {
-            return;
-        }
-        let landing = (from_slot.max(0) as usize).min(pages - 1);
-        light.pages = light_pages_of(&target.version);
-        let home = {
-            let c = lang_code_of(&light.cur_lang);
-            if c.is_empty() {
-                "zh".to_string()
-            } else {
-                c
-            }
-        };
-        light.main_lang = if code == home {
-            None
-        } else {
-            Some(code.to_string())
-        };
-        light.sync_to(landing);
-        self.refresh_light_targets(light);
-    }
-
     /// The global content-language list as (code, name)
     /// pairs, in list order: the loaded options, or the
     /// zh/en/ja fallback bind_lang_codes uses before the
@@ -901,34 +580,6 @@ impl App {
     /// must not steer names.
     pub(crate) fn obj_name(&self, item: &Value, base_field: &str, lang: Option<&str>) -> String {
         obj_name_resolved(item, base_field, lang, &[self.pref_lang()])
-    }
-
-    /// The #105 entry default (language priority, user
-    /// ruling 2026-12-02): a freshly opened light's stage
-    /// shows the highest-priority language this page has —
-    /// its own language or a target language's — the global
-    /// list walked in order. Runs once at open; a pick equal
-    /// to the page's own language leaves the light
-    /// untouched. The module switch button is the manual
-    /// override afterwards: this default is applied at open
-    /// only and never re-applied while the light lives.
-    pub(crate) fn apply_priority_default(&mut self, light: &mut LightState) {
-        let own = {
-            let c = lang_code_of(&light.cur_lang);
-            if c.is_empty() {
-                "zh".to_string()
-            } else {
-                c
-            }
-        };
-        let mut owned: Vec<String> = vec![light.cur_lang.clone()];
-        owned.extend(light.targets.iter().map(|t| t.lang.clone()));
-        let Some(pick) = resolve_priority_lang(&self.lang_priority_codes(), &owned) else {
-            return;
-        };
-        if pick != own {
-            self.apply_main_swap(light, &pick);
-        }
     }
 
     /// #105's add-language (language module D1/D2, user

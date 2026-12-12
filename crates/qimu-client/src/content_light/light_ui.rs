@@ -16,12 +16,11 @@ impl App {
     /// save_light_note (the standing path). A page payload
     /// the item cannot cover keeps the payload the light
     /// already holds for that version, the builder's own
-    /// fallback discipline. Unit / Plain lights are NOT
-    /// projected: their sequences derive from the light's
-    /// own working document, whose language machinery the
-    /// light itself owns (its stage switch rebuilds the
-    /// sequence), and no host frame changes it while the
-    /// light stands.
+    /// fallback discipline. Canon lights are NOT
+    /// projected: their sequence derives from the version's
+    /// own language group, whose switch the light itself
+    /// owns, and no host frame changes it while the light
+    /// stands.
     pub(crate) fn refresh_light_projection(&mut self, light: &mut LightState) {
         let LightCtx::Deck { item } = &light.ctx else {
             return;
@@ -95,19 +94,14 @@ impl App {
         // anything renders.
         self.refresh_light_projection(&mut light);
         // The language-module card clicked this frame
-        // (target version + slot), recorded by the render
-        // pass and applied to the light's module selection
-        // in the epilogue, beside the bind it may ride with.
+        // (target version + slot + language code), recorded
+        // by the render pass and applied in the epilogue:
+        // a Canon module card lands the stage on that page.
         let mut select_card: Option<(String, i64, Option<String>)> = None;
         // The module whose switch button was clicked this
         // frame (language code); the epilogue swaps the
         // stage to that language's version.
         let mut set_main: Option<String> = None;
-        // The module whose split-out button was clicked
-        // this frame (language code + display name); the
-        // epilogue runs the split and pushes the composite
-        // undo entry.
-        let mut split_out: Option<(String, String)> = None;
         // A language name chosen in the add-language panel.
         let mut add_lang: Option<String> = None;
         // The language rail's collapse toggle clicked this
@@ -118,12 +112,6 @@ impl App {
         // deferred actions. Some(true) folds, Some(false)
         // reopens.
         let mut rail_toggle: Option<bool> = None;
-        if light.targets.is_empty() {
-            light.target_index = 0;
-        } else {
-            light.target_index = light.target_index.min(light.targets.len() - 1);
-        }
-
         // Keyboard page navigation (←/→, PageUp/PageDown)
         // matching #406 slide flips: it walks the light's
         // page sequence (a single version's pages for the
@@ -156,12 +144,6 @@ impl App {
                 };
                 if let Some(index) = landed {
                     light.sync_to(index);
-                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        if st.unit_id == light.unit_id {
-                            st.selected_page = Some(light.slot);
-                            st.visual_sel = Some(UnitVisualSel::Page(light.slot));
-                        }
-                    }
                     if let LightCtx::Deck { item } = &light.ctx {
                         let item_id = s(item, "id");
                         if let SrFrame::Deck(deck) = self.showroom.stack.top_mut() {
@@ -174,124 +156,64 @@ impl App {
             }
         }
 
-        // Resolve version eyebrow, version-policy footer, and optional Chinese original (#lbOrig).
+        // Resolve version eyebrow and version-policy footer.
         let ver_id = s(&light.version, "id");
         let page_count = i(&light.version, "page_count").max(1) as usize;
         // The frame derivations below speak for the light's
-        // OWN unit frame only: a light opened from the index
-        // detail (#7c, user ruling 2026-11-30) renders above
-        // the index page while the content stack may hold
-        // another unit's frame — that frame must not lend
-        // this light its name, language or original. On the
-        // content page the invariant already holds
-        // (open_light builds the light from that very frame),
-        // so the guard changes nothing there.
+        // OWN unit frame only: a light opened from elsewhere
+        // renders above another page while the content stack
+        // may hold another unit's frame — that frame must not
+        // lend this light its name or language. A Deck light
+        // carries no unit id, so it never matches a frame.
         let top_unit = match self.content.stack.top() {
-            ContentFrame::Unit(st) if st.unit_id == light.unit_id => Some(st),
+            ContentFrame::Unit(st)
+                if !light.unit_id.is_empty() && st.unit_id == light.unit_id =>
+            {
+                Some(st)
+            }
             _ => None,
         };
-        let (unit_name, cur_lang, version_tag, zh_orig) = if let Some(st) = top_unit {
-                // The eyebrow name resolves in the
-                // light's presenting language
-                // (names-by-language): main_lang first,
-                // else the anchor page's own language.
-                let name_lang = light
-                    .main_lang
-                    .clone()
-                    .or_else(|| {
-                        if light.cur_lang.is_empty() {
-                            None
-                        } else {
-                            Some(light.cur_lang.clone())
-                        }
-                    });
-                let uname = st
-                    .detail
-                    .get("unit")
-                    .map(|u| self.obj_name(u, "name", name_lang.as_deref()))
-                    .unwrap_or_default();
-                let rows = rendition_rows(&st.detail);
-                let cur_row = rows.iter().find(|r| {
-                    r.working.as_ref().is_some_and(|w| s(w, "id") == ver_id)
-                        || r.versions.iter().any(|v| s(v, "id") == ver_id)
-                });
-                // The stage version's OWN language
-                // (per-version model, user ruling
-                // 2026-12-03); its row's birth language
-                // stands in while the stamp is empty.
-                let lang = {
-                    let own = s(&light.version, "lang");
-                    if !own.is_empty() {
-                        own
-                    } else {
-                        cur_row
-                            .map(|r| r.lang.clone())
-                            .unwrap_or_else(|| "zh".to_string())
-                    }
-                };
-                let semver = s(&light.version, "semver");
-                let ver_txt = if semver.is_empty() {
-                    "草稿".to_string()
-                } else {
-                    format!("v{semver}")
-                };
-                let policy_txt = match &st.entry_policy {
-                    Some(EntryPolicyView::Locked { .. }) => "锁定版本",
-                    _ => "跟随最新",
-                };
-                let tag = format!("{ver_txt} · {policy_txt}");
-                let orig = if lang != "zh" {
-                    // The Chinese original: the first version
-                    // whose OWN language is Chinese (per-version
-                    // model), rows in payload order, a row's
-                    // working / latest / numbered versions in
-                    // that order.
-                    let zh_version = rows.iter().find_map(|zr| {
-                        zr.working
-                            .iter()
-                            .chain(zr.latest.iter())
-                            .chain(zr.versions.iter())
-                            .find(|v| {
-                                let own = lang_code_of(&s(v, "lang"));
-                                (if own.is_empty() {
-                                    lang_code_of(&zr.lang)
-                                } else {
-                                    own
-                                }) == "zh"
-                            })
-                            .cloned()
-                    });
-                    zh_version.and_then(|zv| {
-                            let zpages = i(&zv, "page_count").max(0) as usize;
-                            if zpages == 0 {
-                                return None;
-                            }
-                            // The counterpart slot used to be
-                            // read off the page-binding rows;
-                            // the binding model retired (line
-                            // R1), so the original shows the
-                            // same slot, clamped to its list.
-                            let mapped_slot = light.slot.min(zpages - 1);
-                            let zsem = s(&zv, "semver");
-                            let zlabel = if zsem.is_empty() {
-                                "草稿".to_string()
-                            } else {
-                                format!("v{zsem}")
-                            };
-                            Some((
-                                page_title(&zv, mapped_slot),
-                                page_desc(&zv, mapped_slot),
-                                page_note(&zv, mapped_slot),
-                                zlabel,
-                            ))
-                        })
-                } else {
+        let (unit_name, cur_lang, version_tag) = if let Some(st) = top_unit {
+            // The eyebrow name resolves in the light's
+            // presenting language (names-by-language):
+            // main_lang first, else the anchor page's own
+            // language.
+            let name_lang = light.main_lang.clone().or_else(|| {
+                if light.cur_lang.is_empty() {
                     None
-                };
-                (uname, lang, tag, orig)
-            } else {
-                (String::new(), "zh".to_string(), String::new(), None)
+                } else {
+                    Some(light.cur_lang.clone())
+                }
+            });
+            let uname = st
+                .detail
+                .get("unit")
+                .map(|u| self.obj_name(u, "name", name_lang.as_deref()))
+                .unwrap_or_default();
+            // The stage version's OWN language; an unstamped
+            // version defaults to Chinese.
+            let lang = {
+                let own = s(&light.version, "lang");
+                if own.is_empty() {
+                    "zh".to_string()
+                } else {
+                    own
+                }
             };
+            let semver = s(&light.version, "semver");
+            let ver_txt = if semver.is_empty() {
+                "草稿".to_string()
+            } else {
+                format!("v{semver}")
+            };
+            let policy_txt = match &st.entry_policy {
+                Some(EntryPolicyView::Locked { .. }) => "锁定版本",
+                _ => "跟随最新",
+            };
+            (uname, lang, format!("{ver_txt} · {policy_txt}"))
+        } else {
+            (String::new(), "zh".to_string(), String::new())
+        };
 
         // The eyebrow's position counts the sequence the
         // user is actually paging: a version's own pages for
@@ -366,27 +288,28 @@ impl App {
             }
         };
         let is_canon = matches!(light.ctx, LightCtx::Canon);
+        // A Canon light's modules: one per language of the
+        // global list (the stage language excluded), its
+        // target the version's own group in that language
+        // carried in the synthetic version-row shape the
+        // rail renders; a language the version holds no
+        // group for keeps the 尚无此语言版本 module. Groups
+        // in languages the list does not name follow. A
+        // Deck light builds no modules — its rail column
+        // stays empty (the render below returns on it).
+        // (The legacy Unit derivation over binding targets
+        // retired with the old object face, batch 5.)
         let mut modules: Vec<LangModule> = Vec::new();
-        for (code, name) in self.content_language_pairs() {
-            if code == bind_cur_lang || modules.iter().any(|m| m.code == code) {
-                continue;
-            }
-            // A Canon light's module target is the version's
-            // own group in that language, carried in the
-            // synthetic version-row shape the rail renders
-            // (id = the module version, page_count + per-page
-            // title/desc from the group inventory); a
-            // language the version holds no group for keeps
-            // the 尚无此语言版本 module, exactly the legacy
-            // rail's no-version state.
-            let target = if is_canon {
-                light
+        if is_canon {
+            for (code, name) in self.content_language_pairs() {
+                if code == bind_cur_lang || modules.iter().any(|m| m.code == code) {
+                    continue;
+                }
+                let target = light
                     .canon_groups
                     .iter()
                     .find(|g| lang_code_of(&g.language) == code)
-                    .map(|g| UnitVersion {
-                        rendition_id: String::new(),
-                        form: String::new(),
+                    .map(|g| LangTarget {
                         lang: g.language.clone(),
                         version: json!({
                             "id": ver_id.clone(),
@@ -396,34 +319,18 @@ impl App {
                                 json!({ "title": title, "desc": desc })
                             }).collect::<Vec<_>>(),
                         }),
-                    })
-            } else {
-                light
-                    .targets
-                    .iter()
-                    .find(|t| t.lang == code)
-                    .cloned()
-            };
-            modules.push(LangModule {
-                code,
-                name,
-                target,
-            });
-        }
-        if is_canon {
+                    });
+                modules.push(LangModule { code, name, target });
+            }
             for g in &light.canon_groups {
                 let code = lang_code_of(&g.language);
-                if code == bind_cur_lang
-                    || modules.iter().any(|m| m.code == code)
-                {
+                if code == bind_cur_lang || modules.iter().any(|m| m.code == code) {
                     continue;
                 }
                 modules.push(LangModule {
                     code: code.clone(),
                     name: self.lang_list_name(&g.language),
-                    target: Some(UnitVersion {
-                        rendition_id: String::new(),
-                        form: String::new(),
+                    target: Some(LangTarget {
                         lang: g.language.clone(),
                         version: json!({
                             "id": ver_id.clone(),
@@ -437,79 +344,6 @@ impl App {
                 });
             }
         }
-        for t in &light.targets {
-            if lang_code_of(&t.lang) == bind_cur_lang
-                || modules.iter().any(|m| m.code == t.lang)
-            {
-                continue;
-            }
-            modules.push(LangModule {
-                code: t.lang.clone(),
-                name: lang_display_name(&t.lang),
-                target: Some(t.clone()),
-            });
-        }
-        // Module order: the global list order is the
-        // base; with bound-only membership every module on
-        // the rail is bound, so no partition is needed —
-        // the rail simply follows the list order.
-        // Rail membership (user rulings 2026-12-05 15:54 +
-        // 15:56, the version-set model): a language keeps a
-        // module ONLY when its target version is a member
-        // of the stage version's SET — same module, same
-        // number (see rail_set_bound). Draft or published
-        // makes no difference to the seat itself; a
-        // language the block merely holds, unbound, earns
-        // no module. A language with no set member builds
-        // no module; the module appears once the first
-        // version joins the set. Inside a module that IS
-        // on the rail, the member version's pages render
-        // as plain cards — membership is per-version now,
-        // so there are no unbound page cards inside a
-        // bound module: every page of the member is a full
-        // member of the language's list.
-        if !is_canon {
-            let bound_of = |m: &LangModule| -> bool {
-                rail_set_bound(&light.version, m.target.as_ref())
-            };
-            modules.retain(|m| bound_of(m));
-        }
-        // The block's language-line count under the
-        // effective-language caliber (each version's own
-        // stamp, else its rendition's birth language, else
-        // Chinese — the core's `binding_lang_of`), read
-        // from the frame detail when the light is framed;
-        // an unframed light falls back to the rail's own
-        // evidence (the stage's line plus one per rendered
-        // module). The split-out button's enabled state
-        // reads it: a block down to one line has nothing to
-        // split out — the button greys with the reason, and
-        // the core refuses the same case behind it.
-        let split_line_count = match top_unit {
-            Some(st) => {
-                let mut codes: Vec<String> = Vec::new();
-                for row in rendition_rows(&st.detail) {
-                    for v in row.working.iter().chain(row.versions.iter()) {
-                        let own = lang_code_of(&s(v, "lang"));
-                        let code = if !own.is_empty() {
-                            own
-                        } else {
-                            let rc = lang_code_of(&row.lang);
-                            if rc.is_empty() {
-                                "zh".to_string()
-                            } else {
-                                rc
-                            }
-                        };
-                        if !codes.contains(&code) {
-                            codes.push(code);
-                        }
-                    }
-                }
-                codes.len()
-            }
-            None => modules.len() + 1,
-        };
         // Render inside CentralPanel (.sheetpage #lightDlg inside #pageHost):
         // top bar, 268px left sidebar, and 46px bottom bar remain visible.
         egui::Frame::NONE
@@ -813,10 +647,6 @@ impl App {
                                 // hit layer is the interact laid
                                 // over the frame rect right after
                                 // the frame below.
-                                let has_scripts = light
-                                    .version
-                                    .get("scripts")
-                                    .is_some_and(Value::is_array);
                                 // A canonical page's note is
                                 // its entity's notes_text, held
                                 // in full by construction (line
@@ -857,10 +687,16 @@ impl App {
                                 } else {
                                     note.clone()
                                 };
+                                // Outside org mode only a
+                                // Canon page edits in place;
+                                // a Deck light's official
+                                // note is read-only since the
+                                // legacy scripts channel
+                                // retired (batch 5).
                                 let editable = if org_on {
                                     mine_track
                                 } else {
-                                    has_scripts || canon_writable
+                                    canon_writable
                                 };
                                 // Union rect of the in-box track
                                 // toggle's labels, captured while
@@ -1108,7 +944,7 @@ impl App {
                                             );
                                         } else {
                                             let _ = box_resp.on_hover_text(
-                                                "此版本讲稿数据不完整，备注只读。",
+                                                "官方备注只读。",
                                             );
                                         }
                                     }
@@ -1121,175 +957,6 @@ impl App {
                                     }
                                 }
                                 } // notes split: end of the open-pane block (see the band above)
-                                if let Some((zt, zd, zn, zver)) = &zh_orig {
-                                    ui.add_space(10.0);
-                                    egui::Frame::NONE
-                                        .fill(palette_color(PANEL_BG))
-                                        .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
-                                        .corner_radius(6)
-                                        .inner_margin(egui::Margin::symmetric(12, 10))
-                                        .show(ui, |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.set_width((left_width - 26.0).max(120.0));
-                                                ui.label(mini_title_text(format!(
-                                                    "中文原文对照（中文 {zver}）"
-                                                )));
-                                                ui.add_space(4.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "中文原题：{zt}"
-                                                        ))
-                                                        .size(12.5)
-                                                        .color(palette_color(TEXT_WEAK)),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                if !zd.is_empty() {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(format!(
-                                                                "中文说明：{zd}"
-                                                            ))
-                                                            .size(12.5)
-                                                            .color(palette_color(TEXT_FAINT)),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                }
-                                                if !zn.is_empty() {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(format!(
-                                                                "中文讲稿：{zn}"
-                                                            ))
-                                                            .size(12.5)
-                                                            .color(palette_color(TEXT_FAINT)),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                }
-                                // Page historical variants
-                                // (fingerprint dedup phase 2,
-                                // design §5.5): pages merged
-                                // into the page on show, listed
-                                // under the stage column with a
-                                // per-variant restore. Loaded
-                                // per page id like the personal
-                                // note; a restore clears the key
-                                // so the list reloads without
-                                // the restored page.
-                                let cur_page_id = light
-                                    .version
-                                    .get("pages")
-                                    .and_then(|ps| ps.get(light.slot))
-                                    .map(|p| s(p, "id"))
-                                    .unwrap_or_default();
-                                if !cur_page_id.is_empty()
-                                    && light.variants_for.as_deref()
-                                        != Some(cur_page_id.as_str())
-                                {
-                                    let loaded = self
-                                        .call_work(
-                                            "GET",
-                                            &format!("/v1/pages/{cur_page_id}/variants"),
-                                            None,
-                                        )
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.get("variants")
-                                                .and_then(|a| a.as_array())
-                                                .cloned()
-                                        });
-                                    light.variants = Some(loaded.unwrap_or_default());
-                                    light.variants_for = Some(cur_page_id.clone());
-                                }
-                                let variants = light.variants.clone().unwrap_or_default();
-                                if !variants.is_empty() {
-                                    ui.add_space(10.0);
-                                    let mut restore: Option<String> = None;
-                                    egui::Frame::NONE
-                                        .fill(palette_color(PANEL_BG))
-                                        .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
-                                        .corner_radius(6)
-                                        .inner_margin(egui::Margin::symmetric(12, 10))
-                                        .show(ui, |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.set_width((left_width - 26.0).max(120.0));
-                                                ui.label(mini_title_text(
-                                                    "历史版本（含合并来的变体）",
-                                                ));
-                                                ui.add_space(4.0);
-                                                for var in &variants {
-                                                    let vtitle = s(var, "title");
-                                                    let vtitle = if vtitle.is_empty() {
-                                                        "（无标题）"
-                                                    } else {
-                                                        vtitle.as_str()
-                                                    };
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(vtitle)
-                                                                .size(12.5)
-                                                                .color(palette_color(
-                                                                    TEXT_MAIN,
-                                                                )),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Min,
-                                                            ),
-                                                            |ui| {
-                                                                if ui
-                                                                    .button("还原为独立页")
-                                                                    .clicked()
-                                                                {
-                                                                    restore = Some(s(
-                                                                        var,
-                                                                        "loser_id",
-                                                                    ));
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                    let vorigin = s(var, "origin");
-                                                    let merged = i(var, "created_ms");
-                                                    let mut meta =
-                                                        format!("合并于 {}", fmt_time(merged));
-                                                    if !vorigin.is_empty() {
-                                                        meta = format!(
-                                                            "来源：{vorigin} · {meta}"
-                                                        );
-                                                    }
-                                                    ui.label(
-                                                        egui::RichText::new(meta)
-                                                            .size(12.0)
-                                                            .color(palette_color(TEXT_FAINT)),
-                                                    );
-                                                    ui.add_space(4.0);
-                                                }
-                                            });
-                                        });
-                                    if let Some(loser_id) = restore {
-                                        match self.call_work(
-                                            "POST",
-                                            "/v1/pages/unmerge",
-                                            Some(json!({ "loser_id": loser_id })),
-                                        ) {
-                                            Ok(_) => {
-                                                light.variants_for = None;
-                                                self.thumbs.clear();
-                                                self.msg = "已还原为独立页".into();
-                                            }
-                                            Err(e) => {
-                                                self.msg = format!("还原失败：{e}")
-                                            }
-                                        }
-                                    }
-                                }
                             });
 
                             // ---- Right: .lb-side (fixed 300px, direct on APP_BG) ----
@@ -1299,14 +966,13 @@ impl App {
                             // one module per language of the global list.
                             // A deck page has no language-bind panel: the
                             // column stays entirely empty rather than
-                            // claiming 暂无其他语言版本 for a face that
-                            // never had variants. A canonical page
+                            // claiming 暂无其他语言版本. A canonical page
                             // renders the same rail over its version's
                             // own language groups (user report
                             // 2026-12-11: the column stood empty) —
                             // modules, switch and cards below read
-                            // canon_groups through the synthetic
-                            // targets derived above.
+                            // canon_groups through the modules
+                            // derived above.
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
                                 if rail_collapsed {
@@ -1465,19 +1131,8 @@ impl App {
                                     // language at all keeps the old
                                     // words.
                                     ui.add_space(10.0);
-                                    let any_other = light
-                                        .targets
-                                        .iter()
-                                        .any(|t| lang_code_of(&t.lang) != bind_cur_lang)
-                                        || light.canon_groups.iter().any(|g| {
-                                            lang_code_of(&g.language) != bind_cur_lang
-                                        });
                                     ui.label(
-                                        egui::RichText::new(if any_other {
-                                            "尚无已绑定的语言"
-                                        } else {
-                                            "暂无其他语言版本"
-                                        })
+                                        egui::RichText::new("暂无其他语言版本")
                                         .size(13.0)
                                         .color(palette_color(TEXT_FAINT)),
                                     );
@@ -1502,42 +1157,21 @@ impl App {
                                         // 11px apart).
                                         ui.add(egui::Separator::default().spacing(2.0));
                                     }
-                                    let bound_count = module.target.as_ref().map_or(0, |t| {
-                                        if is_canon {
-                                            // The group's own page
-                                            // count; there is no
-                                            // binding to count.
+                                    let bound_count = module
+                                        .target
+                                        .as_ref()
+                                        .map_or(0, |t| {
                                             i(&t.version, "page_count").max(0) as usize
-                                        } else
-                                        // The count is the member
-                                        // version's LIST length
-                                        // (version-set model): the
-                                        // language's list is the
-                                        // member's whole page list,
-                                        // so the status line counts
-                                        // pages, never pairing rows.
-                                        if rail_set_bound(&light.version, Some(t)) {
-                                            i(&t.version, "page_count").max(0) as usize
-                                        } else {
-                                            0
-                                        }
-                                    });
+                                        });
                                     let status = match &module.target {
                                         None => tr("尚无此语言版本").to_string(),
-                                        Some(_) if bound_count > 0 => {
-                                            craft_i18n::fmt(
-                                                tr(if is_canon {
-                                                    "{bound_count} 页"
-                                                } else {
-                                                    "已绑 {bound_count} 页"
-                                                }),
-                                                &[(
-                                                    "bound_count",
-                                                    bound_count.to_string().as_str(),
-                                                )],
-                                            )
-                                        }
-                                        Some(_) => tr("未绑定").to_string(),
+                                        Some(_) => craft_i18n::fmt(
+                                            tr("{bound_count} 页"),
+                                            &[(
+                                                "bound_count",
+                                                bound_count.to_string().as_str(),
+                                            )],
+                                        ),
                                     };
                                     // Name row (layout ruling
                                     // 2026-12-02): the language
@@ -1588,51 +1222,6 @@ impl App {
                                                     .clicked()
                                                 {
                                                     set_main = Some(module.code.clone());
-                                                }
-                                                // Split-out (user ruling
-                                                // 2026-12-03): this
-                                                // module's whole
-                                                // language line becomes
-                                                // a module of its own.
-                                                // Added last in the
-                                                // right-to-left row, so
-                                                // the visual order reads
-                                                // 拆出, 切换. Greyed
-                                                // with its reason when
-                                                // the block is down to
-                                                // one language line.
-                                                let can_split = matches!(
-                                                    light.ctx,
-                                                    LightCtx::Unit
-                                                ) && split_line_count >= 2;
-                                                // No canonical split-out
-                                                // seat stands yet (the
-                                                // legacy line split has
-                                                // no group equivalent
-                                                // ruled), so a Canon
-                                                // module shows the
-                                                // switch alone rather
-                                                // than a dead button.
-                                                if !is_canon && ChromeIcons
-                                                    .tool_with_tip(
-                                                        ui,
-                                                        ChromeIcon::Split,
-                                                        "拆出",
-                                                        if can_split {
-                                                            "拆出为独立模块"
-                                                        } else {
-                                                            "只剩一种语言，无法拆出"
-                                                        },
-                                                        can_split,
-                                                        false,
-                                                        true,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    split_out = Some((
-                                                        module.code.clone(),
-                                                        module.name.clone(),
-                                                    ));
                                                 }
                                             },
                                         );
@@ -1692,18 +1281,7 @@ impl App {
                                                 // only).
                                                 let card_title =
                                                     page_title(&target.version, slot);
-                                                let card_selected = light
-                                                    .module_sel
-                                                    .as_ref()
-                                                    .is_some_and(
-                                                        |(av, aslot, tv, tslot)| {
-                                                            av == &s(&light.version, "id")
-                                                                && *aslot
-                                                                    == light.slot as i64
-                                                                && tv == &target_id
-                                                                && *tslot == slot as i64
-                                                        },
-                                                    );
+                                                let card_selected = false;
                                                 let cand_desc =
                                                     page_desc(&target.version, slot);
                                                 let card_resp = self.std_card(
@@ -1714,11 +1292,9 @@ impl App {
                                                         title: &card_title,
                                                         cover: &target_id,
                                                         cover_page: slot,
-                                                        cover_lang: if is_canon {
-                                                            Some(module.code.as_str())
-                                                        } else {
-                                                            None
-                                                        },
+                                                        cover_lang: Some(
+                                                            module.code.as_str(),
+                                                        ),
                                                         cover_presentation: None,
                                                         selected: card_selected,
                                                         scope: None,
@@ -1823,13 +1399,7 @@ impl App {
             save_light_rail_collapsed(collapsed);
         }
 
-        if let Some((to_version_id, to_slot, to_code)) = select_card {
-            light.module_sel = Some((
-                s(&light.version, "id"),
-                light.slot as i64,
-                to_version_id,
-                to_slot,
-            ));
+        if let Some((_to_version_id, to_slot, to_code)) = select_card {
             // A Canon module card is the page itself in its
             // group: clicking it lands the stage on that
             // page (the switch, at the card's slot).
@@ -1852,12 +1422,7 @@ impl App {
             if is_canon {
                 let landing = light.slot;
                 self.switch_canonical_light_group(&mut light, &code, landing);
-            } else {
-                self.apply_main_swap(&mut light, &code);
             }
-        }
-        if let Some((code, display_name)) = split_out {
-            self.split_out_module(&mut light, &code, &display_name, &unit_name);
         }
         if launch_present {
             match &light.ctx {
@@ -1898,9 +1463,7 @@ impl App {
                 // over the page's module version — the seat
                 // the bottom bar's canonical Play takes
                 // (open_canonical_show_for_top_frame) — and
-                // starts at the page on stage. The unit road
-                // below resolves legacy version payloads,
-                // which a module version is not.
+                // starts at the page on stage.
                 LightCtx::Canon => {
                     let version_id = s(&light.version, "id");
                     let title = if !unit_name.is_empty() {
@@ -1922,143 +1485,9 @@ impl App {
                         }
                     }
                 }
-                _ => {
-                    self.present_unit_version(
-                        &unit_name,
-                        &light.version,
-                        DcMode::Play,
-                        light.slot,
-                    );
-                }
             }
         }
         Some(Overlay::Light(light))
     }
 
-    /// The #105 split-out gesture (user ruling 2026-12-03):
-    /// the clicked language module's whole line becomes a
-    /// module of its own, named 《{原名}·{语言显名}》, born
-    /// in the source's folder. The write goes through the
-    /// local dispatch like every #105 write (the split is a
-    /// local-library write — #105's module data is read
-    /// from the local store, so what is split is always
-    /// the local module, never a server original).
-    pub(crate) fn split_out_module(
-        &mut self,
-        light: &mut LightState,
-        code: &str,
-        display_name: &str,
-        unit_name: &str,
-    ) {
-        if !matches!(light.ctx, LightCtx::Unit) {
-            return;
-        }
-        if !self.need_identity_local("拆出模块") {
-            return;
-        }
-        let unit_id = light.unit_id.clone();
-        // The source module's name: the frame's when the
-        // light is framed, else the local store's own unit
-        // record (an unframed Unit light still names its
-        // unit there).
-        let base_name = if !unit_name.is_empty() {
-            unit_name.to_string()
-        } else {
-            match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
-                Ok(detail) => s(&detail["unit"], "name"),
-                Err(_) => String::new(),
-            }
-        };
-        if base_name.is_empty() {
-            self.msg = "拆出失败：读取模块信息失败".to_string();
-            return;
-        }
-        let new_name = format!("{base_name}·{display_name}");
-        match self.call_work(
-            "POST",
-            &format!("/v1/units/{unit_id}/split-out-line"),
-            Some(json!({ "lang": code, "name": new_name })),
-        ) {
-            Ok(_) => {
-                self.msg = format!("已拆出为独立模块《{new_name}》");
-                self.refresh_light_targets(light);
-                let framed = match self.content.stack.top() {
-                    ContentFrame::Unit(st) => st.unit_id == unit_id,
-                    _ => false,
-                };
-                if framed {
-                    self.reload_unit_detail(&unit_id);
-                }
-            }
-            Err(e) => {
-                self.msg = format!("拆出失败：{e}");
-            }
-        }
-    }
-}
-
-/// Rail membership's bound test (user rulings
-/// 2026-12-05 15:54 + 15:56, the version-set model): a
-/// language module stays on the #105 rail only when the
-/// module's target version is a member of the stage
-/// version's SET — the target carries the stage
-/// version's number. Nothing else earns the seat: not a
-/// published version in the block, not a pairing row —
-/// bound is same-number, and the target's status is
-/// never consulted here. A module without a target
-/// version, or a stage version without a number, is
-/// never bound.
-fn rail_set_bound(stage_version: &Value, target: Option<&UnitVersion>) -> bool {
-    let Some(t) = target else {
-        return false;
-    };
-    let stage_num = s(stage_version, "semver");
-    !stage_num.is_empty() && s(&t.version, "semver") == stage_num
-}
-
-#[cfg(test)]
-mod rail_membership_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn stage(semver: &str) -> Value {
-        json!({ "id": "v-stage", "semver": semver, "page_count": 1 })
-    }
-
-    fn target(semver: &str, pages: i64) -> UnitVersion {
-        UnitVersion {
-            rendition_id: "r-en".to_string(),
-            form: "std".to_string(),
-            lang: "en".to_string(),
-            version: json!({ "id": "v-en", "semver": semver, "page_count": pages }),
-        }
-    }
-
-    /// 未绑不上栏: an unbound language earns no rail seat —
-    /// a target with a different number (or no target, or
-    /// an unnumbered stage) is simply not in the set,
-    /// however many pages or pairing rows it may have.
-    #[test]
-    fn unbound_target_is_not_bound() {
-        assert!(!rail_set_bound(&stage("1.0.0"), Some(&target("2.0.0", 3))));
-        assert!(!rail_set_bound(&stage("1.0.0"), None));
-        assert!(!rail_set_bound(&stage(""), Some(&target("1.0.0", 1))));
-        assert!(!rail_set_bound(&stage("1.0.0"), Some(&target("", 1))));
-    }
-
-    /// 已绑在栏: a target carrying the stage version's
-    /// number is a set member and seats the module.
-    #[test]
-    fn a_bound_module_is_bound() {
-        assert!(rail_set_bound(&stage("1.0.0"), Some(&target("1.0.0", 1))));
-    }
-
-    /// 页数不等仍在栏: membership is per-version — the
-    /// member's page count need not match the stage's
-    /// (the acceptance shape: a 1-page Chinese stage and
-    /// a 3-page English member are both full members).
-    #[test]
-    fn member_with_different_page_count_is_bound() {
-        assert!(rail_set_bound(&stage("1.0.0"), Some(&target("1.0.0", 3))));
-    }
 }

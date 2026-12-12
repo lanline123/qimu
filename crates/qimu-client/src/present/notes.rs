@@ -114,91 +114,6 @@ impl App {
         st.order_locked = true;
     }
 
-    /// Build the 备注视图 payload for an index target (the
-    /// #7 overview's selected index, or #7c): the page
-    /// sequence is showroom_pages over the index detail
-    /// payload — the pinned-version flattening the share /
-    /// multi-play resolutions use — and the save base is
-    /// version_scripts_map over the same payload (the data
-    /// layer already eats this shape; what phase 2 adds is
-    /// the entry). The payload is the open detail frame's
-    /// own when it already shows this index on this branch
-    /// (no refetch of what the user is looking at — the
-    /// thumbnails builder's discipline); otherwise it is
-    /// the detail's own GET. Builds WITHOUT touching the
-    /// notes slot.
-    pub(crate) fn build_index_notes(
-        &mut self,
-        index_id: &str,
-        branch: &str,
-        name: &str,
-    ) -> Option<SrPresentState> {
-        let branch = if branch.is_empty() {
-            "main".to_string()
-        } else {
-            branch.to_string()
-        };
-        // A switched frame's views follow the switch
-        // (langviews line): the open frame hands over its
-        // view payload — its synthetic switched rows in
-        // place of the original resolution — and the view
-        // locks its page order with the switch.
-        let (detail, view_switched) = match self.call_work(
-                "GET",
-                &format!(
-                    "/v1/indexes/{index_id}?branch={}",
-                    query_component(&branch)
-                ),
-                None,
-            ) {
-                Ok(v) => (v, false),
-                Err(e) => {
-                    self.msg = format!("打开索引失败：{e}");
-                    return None;
-                }
-            };
-        let pages = showroom_pages(&detail);
-        if pages.is_empty() {
-            self.msg = "该索引暂无可查看的页面".into();
-            return None;
-        }
-        let scripts = version_scripts_map(&detail);
-        let mut titles = showroom_page_titles(&detail);
-        titles.resize(pages.len(), String::new());
-        let edits = pages.iter().map(|p| p.note.clone()).collect();
-        let mut title = s(&detail["index"], "name");
-        if title.is_empty() {
-            title = name.to_string();
-        }
-        if title.is_empty() {
-            title = "索引".to_string();
-        }
-        Some(SrPresentState {
-            item: detail,
-            pages,
-            titles,
-            scripts,
-            edits,
-            editing: None,
-            edit_focus: false,
-            edit_failed: None,
-            note_tracks: std::collections::HashMap::new(),
-            canon_notes: std::collections::HashMap::new(),
-            page_press: None,
-            page_drag: None,
-            order_locked: view_switched,
-            script_on: true,
-            saved_once: false,
-            home: Page::Index,
-            host: NotesHost::Index,
-            title,
-            view_key: format!("index:{index_id}:{branch}"),
-            index_id: index_id.to_string(),
-            branch: branch.clone(),
-            view_order: None,
-        })
-    }
-
     /// Build the 备注视图 payload for a multi-select
     /// temporary sequence (a Pages target): the flattened
     /// pages ARE the selection — taken over as the target
@@ -312,92 +227,6 @@ impl App {
             host: NotesHost::Plain,
             title: title.to_string(),
             view_key: format!("pages:{title}"),
-            index_id: String::new(),
-            branch: String::new(),
-            view_order: None,
-        }
-    }
-
-    /// Build the 备注视图 payload for a wall-context Unit
-    /// target (#7c's one picked entry, the #6 wall's one
-    /// picked block, a wall's single picked page): the
-    /// version's pages in order via version_pages; a
-    /// single-page target is a one-row view. The save base
-    /// is the version's own scripts array — the thumbnails
-    /// builder's construction. Builds WITHOUT touching the
-    /// notes slot.
-    pub(crate) fn build_unit_notes(
-        &self,
-        title: &str,
-        version: &Value,
-        single_page: bool,
-        from: usize,
-    ) -> SrPresentState {
-        let version_id = s(version, "id");
-        let pages = if single_page {
-            let note = version["scripts"]
-                .get(from)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            vec![ShowroomPage {
-                version_id: version_id.clone(),
-                slot: from,
-                note,
-            }]
-        } else {
-            version_pages(version)
-        };
-        let total = i(version, "page_count").max(0) as usize;
-        let mut arr: Vec<String> = version["scripts"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|v| v.as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        arr.resize(total, String::new());
-        let mut scripts: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        if !version_id.is_empty() {
-            scripts.insert(version_id.clone(), arr);
-        }
-        let titles = pages
-            .iter()
-            .map(|p| {
-                version["pages"]
-                    .get(p.slot)
-                    .map(|pg| s(pg, "title"))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let edits = pages.iter().map(|p| p.note.clone()).collect();
-        let view_key = if single_page {
-            format!("unit:{version_id}@{from}")
-        } else {
-            format!("unit:{version_id}")
-        };
-        SrPresentState {
-            item: version.clone(),
-            pages,
-            titles,
-            scripts,
-            edits,
-            editing: None,
-            edit_focus: false,
-            edit_failed: None,
-            note_tracks: std::collections::HashMap::new(),
-            canon_notes: std::collections::HashMap::new(),
-            page_press: None,
-            page_drag: None,
-            order_locked: false,
-            script_on: true,
-            saved_once: false,
-            home: self.page,
-            host: NotesHost::Plain,
-            title: title.to_string(),
-            view_key,
             index_id: String::new(),
             branch: String::new(),
             view_order: None,
@@ -734,8 +563,6 @@ impl App {
                 let deck_id = s(&st.item, "id");
                 self.sync_present_notes(&deck_id, st.pages.clone());
             }
-            NotesHost::Index => {
-            }
             NotesHost::Plain => {}
         }
     }
@@ -799,12 +626,6 @@ impl App {
                     }
                 }
                 _ => None,
-            },
-            NotesHost::Index => {
-                let pages = showroom_pages(&st.item);
-                let mut titles = showroom_page_titles(&st.item);
-                titles.resize(pages.len(), String::new());
-                Some((pages, titles, st.order_locked))
             },
             NotesHost::Plain => None,
         };
@@ -918,17 +739,6 @@ impl App {
                 let item_id = s(&st.item, "id");
                 self.write_note_to_deck_frame(&item_id, vid, slot, text);
             }
-            NotesHost::Index => {
-                if let Some(rows) = st
-                    .item
-                    .get_mut("resolved_entries")
-                    .and_then(Value::as_array_mut)
-                {
-                    set_note_in_rows(rows, vid, slot, text);
-                }
-                let index_id = st.index_id.clone();
-                self.write_note_to_index_frame(&index_id, vid, slot, text);
-            }
             NotesHost::Plain => {}
         }
     }
@@ -1041,39 +851,10 @@ impl App {
             }
             return;
         }
-        // Phase 2 merged save (content_light's
-        // put_scripts_merged): the view's array is the merge
-        // base — only this call's slot is laid over the
-        // library's live array, and the merged array becomes
-        // the view's new base. On failure the edited array
-        // stays in the view, exactly as the pre-merge code
-        // left it, so the next focus loss retries the save.
-        let Some(base) = st.scripts.get(&vid).cloned() else {
-            return;
-        };
-        let mut edited = base.clone();
-        if edited.len() <= slot {
-            edited.resize(slot + 1, String::new());
-        }
-        edited[slot] = new_text.clone();
-        match self.put_scripts_merged(&vid, &base, &edited) {
-            Ok(merged) => {
-                st.scripts.insert(vid.clone(), merged);
-                st.pages[idx].note = new_text.clone();
-                // Projection write-through: the host
-                // documents take the note too, so the next
-                // frame's derivation keeps it.
-                self.present_note_write_through(st, &vid, slot, &new_text);
-                if !st.saved_once {
-                    st.saved_once = true;
-                    self.msg = "已就地保存这一页。".into();
-                }
-            }
-            Err(e) => {
-                st.scripts.insert(vid, edited);
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-        }
+        // No canonical save base: the row is read-only
+        // since the legacy scripts channel retired (batch
+        // 5); the buffer stays and the commit discipline
+        // marks the row failed, exactly as a refused save.
     }
 
 

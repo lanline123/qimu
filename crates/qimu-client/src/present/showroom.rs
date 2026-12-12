@@ -128,8 +128,8 @@ impl App {
                     // page entity ref, not a scripts array
                     // (line UB's channel, re-based by line
                     // VY): either base covers the row.
-                    let covered = st.scripts.contains_key(&vid)
-                        || st.canon_notes.contains_key(&(vid.clone(), slot));
+                    let covered =
+                        st.canon_notes.contains_key(&(vid.clone(), slot));
                     // Dual-track state for this page identity,
                     // loaded lazily on first render (org mode
                     // only — outside it the box is the one

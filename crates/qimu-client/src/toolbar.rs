@@ -193,4 +193,25 @@ impl App {
                 });
             });
     }
+
+    /// The language-marking list (user ruling 2026-12-01):
+    /// the languages the right-click「标记语言」menus and the
+    /// import button's「导入为{语言}」menu offer — the global
+    /// content-language set, the same list #105's language
+    /// modules are built from. It rides the client's ONE
+    /// existing read of that set (`lang_options`, filled from
+    /// GET /v1/settings/languages on refresh); the zh/en/ja
+    /// fallback mirrors the language list's own default for
+    /// a profile whose list has not loaded. (Migrated from
+    /// version_labels.rs when that file retired with the
+    /// old object face, batch 5.)
+    pub(super) fn mark_lang_options(&self) -> Vec<(String, String)> {
+        if !self.lang_options.is_empty() {
+            return self.lang_options.clone();
+        }
+        ["zh", "en", "ja"]
+            .iter()
+            .map(|code| (code.to_string(), lang_display_name(code)))
+            .collect()
+    }
 }

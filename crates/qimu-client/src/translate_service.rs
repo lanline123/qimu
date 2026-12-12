@@ -386,22 +386,6 @@ impl App {
                                 s(&cu.module, "name"),
                             ));
                         }
-                    } else {
-                        let prio = self.lang_priority_codes();
-                        if let Some(shown) =
-                            crate::content_detail::unit_wall_shown_version(st, &prio)
-                        {
-                            let vid = s(&shown, "id");
-                            if !vid.is_empty() {
-                                let unit =
-                                    st.detail.get("unit").cloned().unwrap_or(json!({}));
-                                ask.direct.push((
-                                    st.unit_id.clone(),
-                                    vid,
-                                    self.obj_name(&unit, "name", None),
-                                ));
-                            }
-                        }
                     }
                 }
                 ContentFrame::Wall(_) => {

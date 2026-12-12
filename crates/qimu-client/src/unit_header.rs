@@ -32,17 +32,6 @@ impl App {
     // it renders the prototype's default form, 跟随最新.
     // ------------------------------------------------------------
     pub(crate) fn unit_header_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState, unit: &Value) {
-        let rows = rendition_rows(&st.detail);
-        let active_row = st
-            .selected_rendition
-            .as_ref()
-            .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
-            .or_else(|| rows.first());
-        let head_ver = active_row
-            .and_then(|r| r.latest.clone().or_else(|| r.working.clone()))
-            .unwrap_or(Value::Null);
-        let missing_lang = active_row
-            .is_some_and(|r| r.lang != "zh" && r.latest.is_none() && r.working.is_none());
         // The row sits directly in the mount's body_frame
         // margin (line WR): no positioning inset of its
         // own — the frame below survives only as the row's
@@ -132,8 +121,7 @@ impl App {
                         // version's own language, derived
                         // by unit_shown_lang on the body's
                         // own derivation.
-                        let shown_lang = unit_shown_lang(st, &self.lang_priority_codes());
-                        let name_full = self.obj_name(unit, "name", Some(&shown_lang));
+                        let name_full = self.obj_name(unit, "name", None);
                         let intro_full = s(unit, "description");
                         let editing_name = matches!(&st.meta_edit, Some((MetaField::Name, _)));
                         let editing_desc =
@@ -143,14 +131,6 @@ impl App {
                         // derived inside the hint row): the
                         // textual " · " joins ride as prefixes,
                         // keyed on what precedes them.
-                        let head_semver = s(&head_ver, "semver");
-                        let head_ver_label = if !head_semver.is_empty() {
-                            Some(format!("当前 v{head_semver}"))
-                        } else if s(&head_ver, "status") == "working" {
-                            Some("当前 草稿".to_string())
-                        } else {
-                            None
-                        };
                         let policy_text = match &st.entry_policy {
                             Some(EntryPolicyView::Locked { semver }) if !semver.is_empty() => {
                                 format!("锁定版本 v{semver}")
@@ -218,10 +198,7 @@ impl App {
                         // segment carries a prefix keyed on
                         // the intro any more; the intro is its
                         // own element beside the name.
-                        let right_run = match &head_ver_label {
-                            Some(v) => format!("{v} · {policy_text}"),
-                            None => policy_text.clone(),
-                        };
+                        let right_run = policy_text.clone();
                         let fixed_w = text_w(&right_run, &font13);
                         let mut intro_render: Option<String> =
                             if editing_desc || intro_full.is_empty() {
@@ -384,21 +361,6 @@ impl App {
                             );
                         },
                     );
-                if missing_lang {
-                    ui.add_space(10.0);
-                    egui::Frame::NONE
-                        .fill(palette_color(CHIP_ORANGE_BG))
-                        .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("缺译 · 此条目尚无对应语言版")
-                                    .size(13.0)
-                                    .strong(),
-                            );
-                        });
-                }
             });
         // The std_title B segment (the definition's
         // title-to-content distance, user ruling 2026-12-01):

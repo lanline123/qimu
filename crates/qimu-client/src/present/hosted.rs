@@ -673,38 +673,6 @@ impl App {
         }
     }
 
-    /// Resolve ONE content-block version — current or a clicked
-    /// history version — to deck bytes and open it in the views
-    /// (views unification, user ruling 2026-11-25). The version
-    /// named by the caller is the version opened: a history
-    /// version never falls back to the rendition's latest. The
-    /// local library assembles it from its page-reference
-    /// sequence with the DB scripts as notes
-    /// (`assemble_version_deck`). A version this library does
-    /// not hold is not presented: the REST fragment leg that
-    /// used to fetch it from the server was retired with the
-    /// old-format organization content (line XK, rulings
-    /// 2026-12-06 23:28 + 2026-12-07 01:06).
-    pub(crate) fn present_unit_version(
-        &mut self,
-        title: &str,
-        version: &Value,
-        mode: DcMode,
-        from: usize,
-    ) -> bool {
-        self.present_unit_version_impl(title, version, mode, from, None)
-    }
-
-    pub(crate) fn present_unit_page_version(
-        &mut self,
-        title: &str,
-        version: &Value,
-        mode: DcMode,
-        page: usize,
-    ) -> bool {
-        self.present_unit_version_impl(title, version, mode, page, Some(page))
-    }
-
     /// The version-deck acquisition of the present/share
     /// family: local assembly only. The Work fragment leg
     /// that used to fetch a version this library does not
@@ -727,143 +695,6 @@ impl App {
         }
     }
 
-    pub(crate) fn present_unit_version_impl(
-        &mut self,
-        title: &str,
-        version: &Value,
-        mode: DcMode,
-        from: usize,
-        only_page: Option<usize>,
-    ) -> bool {
-        // The direct road first (when its switch is on): a
-        // version this library holds resolves to its page
-        // entities — the whole version, or the single page
-        // reduced from the same spec. A resolution error is
-        // the byte road's own refusal, surfaced identically;
-        // an out-of-range single page falls through to the
-        // byte road, whose split produces the canonical
-        // error.
-        let version_id = s(version, "id");
-        let spec = self
-            .local
-            .as_ref()
-            .and_then(|l| l.version_deck_spec(&version_id));
-        match spec {
-            Some(Ok(spec)) => {
-                let attempt = match only_page {
-                    Some(page) => spec.single_page(page).map(|single| {
-                        (single, format!("{title} · 第 {} 页", from + 1), 0)
-                    }),
-                    None => Some((spec, title.to_string(), from)),
-                };
-                if let Some((spec, title_d, from_d)) = attempt {
-                    if self.try_direct_show(&title_d, &spec, mode, from_d) {
-                        return true;
-                    }
-                }
-            }
-            Some(Err(e)) => {
-                self.msg = format!("演示失败：{e}");
-                return true;
-            }
-            None => {}
-        }
-        let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
-            Ok(v) => v,
-            Err(e) => {
-                self.msg = format!("演示失败：{e}");
-                return true;
-            }
-        };
-        if let Some(page) = only_page {
-            let pkg = match qimu_core::pptx::Package::load(&bytes) {
-                Ok(pkg) => pkg,
-                Err(e) => {
-                    self.msg = format!("演示失败：无法读取单页：{e}");
-                    return true;
-                }
-            };
-            let single = match qimu_core::pptx::split_one(&pkg, page) {
-                Ok(single) => single,
-                Err(e) => {
-                    self.msg = format!("演示失败：无法提取第 {} 页：{e}", page + 1);
-                    return true;
-                }
-            };
-            bytes = match single.to_bytes() {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    self.msg = format!("演示失败：无法生成单页稿件：{e}");
-                    return true;
-                }
-            };
-            page_count = 1;
-        }
-        let title = if only_page.is_some() {
-            format!("{title} · 第 {} 页", from + 1)
-        } else {
-            title.to_string()
-        };
-        self.open_deck_views(&title, &bytes, page_count, mode, from)
-    }
-
-    /// Resolve one index to deck bytes and open it in the views.
-    /// The local library assembles in-process without registering an
-    /// export. An index this library does not hold is not presented:
-    /// the REST export leg that used to fetch it from the server was
-    /// retired with the old-format organization content (line XK,
-    /// rulings 2026-12-06 23:28 + 2026-12-07 01:06).
-    pub(crate) fn present_index_id_views(
-        &mut self,
-        index_id: &str,
-        branch: &str,
-        name: &str,
-        mode: DcMode,
-        from: usize,
-    ) -> bool {
-        let title = if name.is_empty() {
-            "索引".to_string()
-        } else {
-            name.to_string()
-        };
-        // The direct road first (when its switch is on): a
-        // local index resolves to its page entities and
-        // opens with no assembly. The refusal verdicts are
-        // the byte road's own, surfaced identically.
-        let spec = self
-            .local
-            .as_ref()
-            .and_then(|l| l.index_deck_spec(index_id, branch));
-        match spec {
-            Some(Ok(spec)) => {
-                if self.try_direct_show(&title, &spec, mode, from) {
-                    return true;
-                }
-            }
-            Some(Err(e)) => {
-                self.msg = format!("演示失败：{e}");
-                return true;
-            }
-            None => {}
-        }
-        let local_outcome = self
-            .local
-            .as_ref()
-            .and_then(|l| l.assemble_index_deck(index_id, branch));
-        let (bytes, page_count) = match local_outcome {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => {
-                self.msg = format!("演示失败：{e}");
-                return true;
-            }
-            None => {
-                self.msg = "演示失败：本地库未持有该索引".into();
-                return true;
-            }
-        };
-        self.open_deck_views(&title, &bytes, page_count, mode, from)
-    }
-
     pub(crate) fn open_bar_view(&mut self, ui: &mut egui::Ui, target: &BarViewTarget, mode: DcMode) {
         if mode == DcMode::Notes {
             // The 备注视图 is a native slot now (view slots,
@@ -881,12 +712,7 @@ impl App {
         // except the three native thumbnails openers below
         // folds it away first.
         let native_thumbs = mode == DcMode::Thumbnails
-            && matches!(
-                target,
-                BarViewTarget::Index { .. }
-                    | BarViewTarget::Pages { .. }
-                    | BarViewTarget::Unit { .. }
-            );
+            && matches!(target, BarViewTarget::Pages { .. });
         if !native_thumbs {
             self.view_slots.thumbnails = None;
         }
@@ -930,46 +756,6 @@ impl App {
                             )
                         }
                     }
-                }
-            }
-            BarViewTarget::Index {
-                index_id,
-                branch,
-                name,
-                from,
-            } => {
-                if mode == DcMode::Thumbnails {
-                    // The index chain's thumbnails are the
-                    // native #211 page now (user ruling
-                    // 2026-11-30), not the hosted sorter.
-                    self.open_index_thumbs(index_id, branch, name);
-                } else {
-                    self.present_index_id_views(index_id, branch, name, mode, *from);
-                }
-            }
-            BarViewTarget::Unit {
-                unit_id,
-                title,
-                version,
-                from,
-                single_page,
-            } => {
-                if mode == DcMode::Thumbnails {
-                    // Wall-context units only (the #101
-                    // detail's own native view pre-empts this
-                    // arm whenever its frame is on top): the
-                    // native #211 wall of the version's pages.
-                    self.open_unit_thumbs(
-                        unit_id,
-                        title,
-                        version,
-                        *single_page,
-                        *from,
-                    );
-                } else if *single_page {
-                    self.present_unit_page_version(title, version, mode, *from);
-                } else {
-                    self.present_unit_version(title, version, mode, *from);
                 }
             }
             BarViewTarget::Pages { title, pages } => {

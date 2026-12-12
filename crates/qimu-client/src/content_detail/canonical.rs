@@ -5237,7 +5237,7 @@ mod tests {
         assert_eq!(s(&payload["unit"], "name"), "模块甲");
         // No renditions: the old-model body renders nothing
         // for a canonical frame by construction.
-        assert!(rendition_rows(&payload).is_empty());
+        assert!(payload.get("renditions").is_none());
     }
 
     // ---- Line W: page-reference wiring -------------------

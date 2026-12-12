@@ -159,10 +159,7 @@ impl App {
         // the not-yet-migrated view buttons, and the
         // page-scoped scope for the migrated slot buttons
         // (thumbnails in phase 1, notes in phase 2).
-        let view_target = self.bar_view_target(&item, &pages, from, false);
         let page_view_target = self.bar_view_target(&item, &pages, from, true);
-        let views_open = view_target.is_some();
-        let unit_deck_view = self.top_unit_deck_view();
         // The native unit deck views live in the #101
         // detail body: their bar route applies only while
         // that body is the current frame. A wall selection
@@ -828,67 +825,10 @@ impl App {
                     // detail's renditions, which a canonical
                     // payload never carries, so it could
                     // only ever answer None on this frame.
-                    let canon_subject = st
-                        .canonical
+                    st.canonical
                         .as_ref()
                         .filter(|cu| cu.found)
-                        .and_then(canonical_unit_share_subject);
-                    if canon_subject.is_some() {
-                        canon_subject
-                    } else {
-                        crate::content_detail::resolve_unit_share(
-                            st,
-                            &self.lang_priority_codes(),
-                        )
-                        .map(
-                    |(version, only_page, non_latest)| {
-                        let name = st
-                            .detail
-                            .get("unit")
-                            .map(|u| s(u, "name"))
-                            .unwrap_or_default();
-                        let unit_id = st
-                            .detail
-                            .get("unit")
-                            .map(|u| s(u, "id"))
-                            .unwrap_or_default();
-                        let (title, meta) = match only_page {
-                            Some(slot) => (
-                                format!("{name} · 第 {} 页", slot + 1),
-                                "所选页面 · 1 页".to_string(),
-                            ),
-                            None => {
-                                let title = if non_latest {
-                                    let ver_tag = if s(&version, "status") == "working"
-                                        || s(&version, "semver").is_empty()
-                                    {
-                                        "草稿".to_string()
-                                    } else {
-                                        format!("v{}", s(&version, "semver"))
-                                    };
-                                    format!("{name} · {ver_tag}")
-                                } else {
-                                    name
-                                };
-                                (
-                                    title,
-                                    format!(
-                                        "{} 页 · 当前版本",
-                                        i(&version, "page_count").max(0)
-                                    ),
-                                )
-                            }
-                        };
-                        crate::share_dialogs::ShareSubject::Version {
-                            title,
-                            meta,
-                            unit_id,
-                            version,
-                            only_page,
-                        }
-                    },
-                        )
-                    }
+                        .and_then(canonical_unit_share_subject)
                 },
             }
         } else if self.page == Page::Products {
@@ -1229,23 +1169,6 @@ impl App {
                 // read-only rows, nothing to write back.
                 self.close_light();
                 self.open_trash_notes(version_id, title);
-            } else if unit_frame_top {
-                // A content block's notes view is native to
-                // the #101 detail body (the hosted show
-                // refuses editor views and the embedded
-                // editor has no notes entry — see
-                // content_detail::open_unit_deck_view). It
-                // stays a page-local form (user ruling
-                // 2026-12-01 00:30): unified with #212 in
-                // implementation and shape, never a slot
-                // occupant.
-                // From the #105 light over this frame the
-                // switch must land visibly: the light closes
-                // first (an open note editor on it commits
-                // on the way out), or the face flips under
-                // the light and the click reads as dead.
-                self.close_light();
-                self.open_unit_deck_view(UnitDeckView::Notes);
             } else if let Some(target) = &page_view_target {
                 // The notes view is a view slot now (view
                 // slots phase 2): the unified opener, fed
@@ -1327,15 +1250,6 @@ impl App {
                 if let Some(target) = self.trash_view_target(version_id, title) {
                     self.open_view(ui, ViewKind::Thumbnails, &target);
                 }
-            } else if unit_frame_top {
-                // A content block's thumbnails view is
-                // native to the #101 detail body (same
-                // disposition as the notes view above).
-                // From the #105 light over this frame, the
-                // light closes first (same disposition as
-                // the notes view above).
-                self.close_light();
-                self.open_unit_deck_view(UnitDeckView::Thumbnails);
             } else if let Some(target) = &page_view_target {
                 // The thumbnails view is a view slot now
                 // (view slots phase 1): the unified opener,
@@ -1420,26 +1334,7 @@ impl App {
                 // landing, at the page the light's paging
                 // wrote back to the host frame.
                 self.close_light();
-                match target {
-                    BarViewTarget::Unit { .. } => {
-                        // The content block's landing: the
-                        // 31.1 unit view is abolished (ruling
-                        // 2026-12-01 13:36) — the dispatch
-                        // below lands on the 大图预览 105 over
-                        // the target's version at its page
-                        // (open_unit_view's reroute). The
-                        // folds stay as they were for the view:
-                        // any native deck view returns to the
-                        // detail face first (the notes view
-                        // commits on the way out), and a
-                        // sequence thumbnails view over the
-                        // wall folds away on the same switch.
-                        self.view_slots.thumbnails = None;
-                        self.close_top_unit_deck_view();
-                        self.open_view(ui, ViewKind::UnitView, target);
-                    }
-                    _ => self.open_view(ui, ViewKind::Normal, target),
-                }
+                self.open_view(ui, ViewKind::Normal, target);
             }
         }
         tool_vsep(ui);
@@ -1464,34 +1359,7 @@ impl App {
         // itself on the working kind's button.
         // Line I-2: the detail-index export context was the
         // legacy detail's; the canonical face exports in-face.
-        let detail_index: Option<(Value, String, String, bool, String)> = None;
-        // Selection export (#30 / #31 / #105, user ruling
-        // 2026-12-02): the content faces' own context,
-        // resolved BEFORE the three standing contexts below —
-        // an open #105 light, a #31 frame or a #30 selection
-        // is the page the user is on, and its pages must
-        // never be exported as the standing deck snapshot's
-        // (the page-scoped discipline the view buttons
-        // follow). Only the cheap context is named here; the
-        // full resolution runs inside the click branches.
-        let unit_ctx = self.unit_export_context();
-        // On the index overview the export set is NOT
-        // computed per frame (drag-lag fix): the full
-        // wall_export_indexes walk — targets resolved
-        // against the display order — runs only inside
-        // the click branches below, when an export was
-        // actually asked for. Availability reads the
-        // overview's targets directly: non-empty targets
-        // light the buttons. (Corner: targets whose ids
-        // have all gone stale light the buttons and the
-        // click then exports nothing, where the per-frame
-        // computation used to keep them dark — the click
-        // guards on the computed set being non-empty.)
-        let index_wall = false;
-        let index_wall_has_targets = false;
-        let wall_items: Vec<WallExportItem> = if detail_index.is_some() {
-            Vec::new()
-        } else if self.page == Page::Showroom
+        let wall_items: Vec<WallExportItem> = if self.page == Page::Showroom
             && matches!(self.showroom.stack.top(), SrFrame::Wall)
         {
             self.wall_export_decks()
@@ -1522,11 +1390,7 @@ impl App {
         let export_enabled = self.export_batch.is_none()
             && !single_pdf
             && !single_pptx
-            && (deck_open
-                || !wall_items.is_empty()
-                || detail_index.is_some()
-                || index_wall_has_targets
-                || unit_ctx.is_some())
+            && (deck_open || !wall_items.is_empty())
             || canon_export_live;
         let pdf_label = if single_pdf
             || matches!(&self.export_batch, Some(b) if b.kind == "pdf")
@@ -1560,22 +1424,6 @@ impl App {
                 // canonical #31 frame's active version, the
                 // #30 wall's seated modules, or the index
                 // face's seated index.
-            } else if unit_ctx.is_some() {
-                if let Some((specs, stem)) = self.resolve_unit_export() {
-                    self.export_unit_pages_pdf(&specs, &stem);
-                }
-            } else if index_wall {
-                let items: Vec<WallExportItem> = self
-                    .wall_export_indexes()
-                    .into_iter()
-                    .map(|index| WallExportItem::Index {
-                        id: s(&index, "id"),
-                        name: s(&index, "name"),
-                    })
-                    .collect();
-                if !items.is_empty() {
-                    self.wall_export(items, "pdf");
-                }
             } else if !wall_items.is_empty() {
                 self.wall_export(wall_items.clone(), "pdf");
             } else {
@@ -1602,22 +1450,6 @@ impl App {
             ) {
                 // A canonical posture claimed the export
                 // (line WC) — see the PDF seat above.
-            } else if unit_ctx.is_some() {
-                if let Some((specs, stem)) = self.resolve_unit_export() {
-                    self.export_unit_pages_pptx(&specs, &stem);
-                }
-            } else if index_wall {
-                let items: Vec<WallExportItem> = self
-                    .wall_export_indexes()
-                    .into_iter()
-                    .map(|index| WallExportItem::Index {
-                        id: s(&index, "id"),
-                        name: s(&index, "name"),
-                    })
-                    .collect();
-                if !items.is_empty() {
-                    self.wall_export(items, "pptx");
-                }
             } else if !wall_items.is_empty() {
                 self.wall_export(wall_items, "pptx");
             } else {
@@ -2047,10 +1879,6 @@ impl App {
             {
                 self.content.module_multi.clear();
                 self.content.module_selected_id = None;
-            }
-            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                st.page_anchor = None;
-                st.page_sel.clear();
             }
             if matches!(self.showroom.stack.top(), SrFrame::Wall) {
                 self.showroom.selected_card = None;

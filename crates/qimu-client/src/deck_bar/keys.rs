@@ -111,13 +111,6 @@ impl App {
                     // 关闭当前整页视图 — the close still lands
                     // back on the detail frame (T4).
                     "关闭当前整页视图"
-                } else if self.top_unit_deck_view() != UnitDeckView::Detail {
-                    // A native deck view (缩略 / 备注) is open
-                    // in the detail body: back folds it to the
-                    // detail face (deckbar_back's order, after
-                    // the light), worded like the embedded
-                    // normal view's return.
-                    "返回内容页"
                 } else if self.content.stack.depth() > 2 {
                     "返回上一层"
                 } else {
@@ -323,14 +316,6 @@ impl App {
                     // 2026-12-07: back from a view returns
                     // to the page it was entered from).
                     self.close_normal_slot();
-                } else if self.close_top_unit_deck_view() {
-                    // A native deck view (缩略 / 备注) is open
-                    // in the detail body: back folds it to the
-                    // detail face, one level at a time — the
-                    // frame stays (the notes view commits on
-                    // the way out). Its place in this order is
-                    // the embedded normal view's, after the
-                    // light.
                 } else if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                     // Pop only — the breadcrumb return in
                     // unit_detail does the same. Mutations made

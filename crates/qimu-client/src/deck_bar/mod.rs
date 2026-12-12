@@ -24,17 +24,6 @@ pub(crate) use actions::*;
 pub(crate) use keys::*;
 pub(crate) use delete::*;
 
-/// Which content face's page selection the bottom bar's
-/// export buttons act on (#31 / #105, user ruling
-/// 2026-12-02) — see App::unit_export_context.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum UnitExportCtx {
-    /// An open #105 light in Unit context.
-    Light,
-    /// The #31 unit detail frame.
-    Unit,
-}
-
 /// One target of a wall export (user ruling 2026-12-02:
 /// the bottom bar's 导出 PPTX / 导出 PDF act on the wall
 /// selection — one selected card exports its one file, a
@@ -46,10 +35,6 @@ pub(super) enum WallExportItem {
     /// item the existing deck export chains key on (its id
     /// and title are all they read).
     Deck(Value),
-    /// An index picked on the #20 overview: exported whole
-    /// through the index assembly chain (main branch, notes
-    /// included — the bar's standing export discipline).
-    Index { id: String, name: String },
 }
 
 impl WallExportItem {
@@ -58,7 +43,6 @@ impl WallExportItem {
     pub(super) fn label(&self) -> String {
         match self {
             WallExportItem::Deck(item) => s(item, "title"),
-            WallExportItem::Index { name, .. } => name.clone(),
         }
     }
 }
@@ -260,63 +244,14 @@ impl App {
                 ContentFrame::Wall(_) => None,
                 ContentFrame::Unit(st) => {
                     // A canonical module frame (line VB): the
-                    // page-scoped target is the ACTIVE version's
-                    // shown-language pages — the legacy resolver
-                    // below reads the frame detail's renditions,
-                    // which a canonical payload never carries, so
-                    // it could only ever answer None here and
-                    // every bottom-bar view button stood grey on
-                    // #31. The standing scope keeps the legacy
-                    // read: the bar's other seats (share scope,
-                    // the selection readout) do not move.
-                    if page_scoped {
-                        if let Some(cu) = &st.canonical {
-                            return super::content_detail::canonical_pages_bar_target(cu);
-                        }
-                    }
-                    super::content_detail::resolve_unit_bar_version(st, &self.lang_priority_codes())
-                        .and_then(|(t, non_latest)| {
-                        let page_count = i(&t.version, "page_count");
-                        if page_count < 1 {
-                            return None;
-                        }
-                        let unit = st.detail.get("unit");
-                        let name = unit.map(|u| s(u, "name")).unwrap_or_default();
-                        let title = if non_latest {
-                            let ver_tag = if s(&t.version, "status") == "working"
-                                || s(&t.version, "semver").is_empty()
-                            {
-                                "草稿".to_string()
-                            } else {
-                                format!("v{}", s(&t.version, "semver"))
-                            };
-                            format!("{name} · {ver_tag}")
-                        } else {
-                            name
-                        };
-                        // A picked page plays alone (user
-                        // ruling 2026-11-30: in #101 a clicked
-                        // page of a version opens by itself —
-                        // the Normal view holds just that page);
-                        // with no page picked the whole version
-                        // plays in order. The pick indexes the
-                        // SHOWN version and a version-card pick
-                        // clears it, so it never disagrees with
-                        // the bar version resolved above (the
-                        // resolve_unit_share invariant); an
-                        // out-of-range pick falls back to the
-                        // whole version instead of a wrong page.
-                        let single = st
-                            .selected_page
-                            .filter(|slot| *slot < page_count as usize);
-                        Some(BarViewTarget::Unit {
-                            unit_id: st.unit_id.clone(),
-                            title,
-                            version: t.version,
-                            from: single.unwrap_or(0),
-                            single_page: single.is_some(),
-                        })
-                    })
+                    // target is the ACTIVE version's
+                    // shown-language pages. (The legacy
+                    // rendition resolver retired with the old
+                    // object face, batch 5 — a frame without a
+                    // canonical snapshot resolves nothing.)
+                    st.canonical
+                        .as_ref()
+                        .and_then(super::content_detail::canonical_pages_bar_target)
                 }
             }
         } else {
@@ -350,11 +285,6 @@ impl App {
         }
         if self.normal_here() {
             return Some(ViewKind::Normal);
-        }
-        match self.top_unit_deck_view() {
-            UnitDeckView::Thumbnails => return Some(ViewKind::Thumbnails),
-            UnitDeckView::Notes => return Some(ViewKind::Notes),
-            UnitDeckView::Detail => {}
         }
         if self.page == Page::Showroom
             && matches!(self.showroom.stack.top(), SrFrame::Deck(_))
@@ -493,27 +423,6 @@ impl App {
                                         format!("已选 {} 页", ids.len())
                                     },
                                 )
-                            }
-                            ContentFrame::Unit(st) => {
-                                // #31 page faces: the page
-                                // multi-selection counts here
-                                // too, resolved against the
-                                // shown version.
-                                let shown = crate::content_detail::unit_wall_shown_version(
-                                    st,
-                                    &self.lang_priority_codes(),
-                                );
-                                let pc = shown
-                                    .as_ref()
-                                    .map(|v| i(v, "page_count").max(0) as usize)
-                                    .unwrap_or(0);
-                                let targets =
-                                    crate::unit_select::unit_page_targets(st, pc);
-                                if targets.is_empty() {
-                                    None
-                                } else {
-                                    Some(format!("已选 {} 页", targets.len()))
-                                }
                             }
                             _ => None,
                         }

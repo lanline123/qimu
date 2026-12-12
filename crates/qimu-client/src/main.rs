@@ -17,7 +17,6 @@ mod content_detail;
 mod unit_create;
 mod unit_header;
 mod unit_notes;
-mod unit_select;
 mod unit_text;
 mod content_light;
 mod control;
@@ -68,7 +67,6 @@ mod toolbar;
 mod translate_service;
 mod trash;
 mod update_check;
-mod version_labels;
 mod view_slots;
 mod widgets;
 mod workspace_controls;
@@ -110,26 +108,10 @@ use share_dialogs::{
 use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
-use version_labels::{
-    binding_targets, bound_langs_of, cross_bound_lang_codes, is_cross_binding,
-    sort_langs_by_priority, version_owner,
-};
-use content_detail::{
-    rendition_rows, resolve_unit_bar_version, unit_shown_lang, RendRow, UnitState, UnitVersion,
-};
+use content_detail::UnitState;
 use translate_service::{TranslateBatch, TranslateJob, TranslatePlan};
-use unit_notes::{
-    find_version, load_my_note, my_note_key, seed_unit_notes,
-    set_version_scripts, settle_unit_mine_edit, store_my_note, unit_note_shown,
-    unit_notes_payload,
-};
-use unit_select::{
-    unit_page_is_selected, unit_page_note_click, unit_page_targets, UnitDeckView, UnitVisualSel,
-};
-use unit_text::{
-    desc_line, lang_code_of, lang_display_name, page_desc, page_id_at, page_note, page_title,
-    resolve_priority_lang,
-};
+use unit_notes::{load_my_note, my_note_key, store_my_note};
+use unit_text::{desc_line, lang_code_of, lang_display_name, page_desc, page_note, page_title};
 use content_light::{light_pages_of, LightCtx, LightPage, LightState};
 use deck_bar::*;
 use drag::*;

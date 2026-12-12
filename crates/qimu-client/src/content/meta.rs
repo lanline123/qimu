@@ -142,19 +142,6 @@ impl App {
     }
 
     pub(crate) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if st.deck_view != UnitDeckView::Detail {
-                // Esc folds a native deck view (缩略 / 备注)
-                // back to the detail face, one level at a
-                // time. The notes view
-                // commits on the way out. (This branch reads
-                // `st` directly: the frame is out of the
-                // stack while the body renders, so the
-                // stack-side close helper must not run here.)
-                self.commit_unit_notes(st);
-                st.deck_view = UnitDeckView::Detail;
-            }
-        }
         let detail = st.detail.clone();
         let unit = detail.get("unit").cloned().unwrap_or(json!({}));
         // Prototype #101 removes the top breadcrumb/back row and starts
@@ -193,24 +180,6 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
             ui.set_max_width(wall_w);
-            if st.deck_view != UnitDeckView::Detail {
-                // A native deck view (缩略 #211 / 备注
-                // #212) replaces the detail face inside
-                // this same scroll area, under the unit
-                // header — the header, the bottom bar and
-                // the Esc/back order stay the detail's
-                // own. Pick mode never carries a deck
-                // view (it is entered from other pages),
-                // so the pick face keeps the detail body.
-                self.unit_deck_view_body(ui, st, wall_w);
-            } else {
-                // The canonical body (phase-4 line D):
-                // every live Unit frame holds a canonical
-                // snapshot, and this dispatch — formerly
-                // the head of the deleted unit_101_body —
-                // is its only body. (The old-model body
-                // below that head retired with the #31
-                // old face, line R3.)
                 let mut acts = Vec::new();
                 let mut ref_acts = Vec::new();
                 self.unit_canonical_body(ui, st, wall_w, &mut acts, &mut ref_acts);
@@ -225,7 +194,6 @@ impl App {
                 for act in ref_acts {
                     self.run_canonical_ref_act(&unit_id, st, act);
                 }
-            }
         });
     }
 }

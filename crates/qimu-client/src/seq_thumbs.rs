@@ -28,19 +28,11 @@ use std::collections::{HashMap, HashSet};
 /// payload (a taken-over selection / a held version
 /// document) — no live host stands behind them, so their
 /// sequence stands as built.
-pub(super) enum SeqSrc {
-    Index { index_id: String, branch: String },
-    Pages,
-    Unit,
-}
-
 pub(super) struct SeqThumbsState {
     /// The page the view was opened from (Index / Content /
     /// Showroom): the view renders, badges and lights only
     /// while this page is the current page.
     pub(super) home: Page,
-    /// The host this opening projects from (see SeqSrc).
-    pub(super) src: SeqSrc,
     /// The sequence's name (index name / sequence title /
     /// block title) — the identity's middle path segment.
     pub(super) title: String,
@@ -49,14 +41,6 @@ pub(super) struct SeqThumbsState {
     /// version_pages). Read-only: nothing here is written
     /// back anywhere.
     pub(super) pages: Vec<ShowroomPage>,
-    /// 大图预览 (105) context cache: version_id ->
-    /// (unit_id, version payload), collected at open from
-    /// payloads the client already holds. NOT a second page
-    /// resolution — the page set and order come only from
-    /// `pages`; this map only supplies the LightState a
-    /// tile double-click pushes, the exact construction
-    /// the index detail (20.1) entry cards use.
-    pub(super) ctx: HashMap<String, (String, Value)>,
     /// The clicked tile (the bar's single-page rule follows
     /// the same selection idiom as the other native walls).
     pub(super) selected: Option<usize>,
@@ -155,83 +139,6 @@ impl App {
         map
     }
 
-    /// Build the native thumbnails payload (100) for an
-    /// index target (the 索引总览 20's selected index, or
-    /// 索引详情 20.1 with no entry picked): the page sequence is
-    /// showroom_pages over the index detail payload — the
-    /// pinned-version flattening the share / multi-play
-    /// resolutions use. The payload is the open detail
-    /// frame's own when it already shows this index on this
-    /// branch (no refetch of what the user is looking at);
-    /// otherwise it is the detail's own GET. Builds WITHOUT
-    /// touching the thumbnails slot (the slot discipline:
-    /// prepare first — a failed build returns None and the
-    /// open view, if any, stays exactly as it was).
-    pub(super) fn build_index_thumbs(
-        &mut self,
-        index_id: &str,
-        branch: &str,
-        name: &str,
-    ) -> Option<SeqThumbsState> {
-        let branch = if branch.is_empty() {
-            "main".to_string()
-        } else {
-            branch.to_string()
-        };
-        let detail = match self.call_work(
-                "GET",
-                &format!(
-                    "/v1/indexes/{index_id}?branch={}",
-                    query_component(&branch)
-                ),
-                None,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.msg = format!("打开索引失败：{e}");
-                    return None;
-                }
-            };
-        let pages = showroom_pages(&detail);
-        let ctx = self.held_ctx(&pages);
-        let mut title = s(&detail["index"], "name");
-        if title.is_empty() {
-            title = name.to_string();
-        }
-        if title.is_empty() {
-            title = "索引".to_string();
-        }
-        Some(SeqThumbsState {
-            home: Page::Index,
-            src: SeqSrc::Index {
-                index_id: index_id.to_string(),
-                branch,
-            },
-            title,
-            pages,
-            ctx,
-            selected: None,
-            hint: "页序按索引条目钉版展平；调整顺序请回索引详情拖动条目卡",
-        })
-    }
-
-    /// Open the index thumbnails straight into the slot
-    /// (build, then replace): the standing opener the
-    /// unified bar opener's legacy arms still call. The
-    /// slot entry (open_view) builds through
-    /// build_index_thumbs itself.
-    pub(super) fn open_index_thumbs(
-        &mut self,
-        index_id: &str,
-        branch: &str,
-        name: &str,
-    ) {
-        if let Some(st) = self.build_index_thumbs(index_id, branch, name) {
-            self.close_group_a_siblings(st.home);
-            self.view_slots.thumbnails = Some(st);
-        }
-    }
-
     /// Build the native thumbnails payload for a
     /// multi-select temporary sequence (a Pages target):
     /// the flattened pages ARE the selection — they are
@@ -245,7 +152,6 @@ impl App {
         pages: &[ShowroomPage],
     ) -> SeqThumbsState {
         let pages = pages.to_vec();
-        let ctx = self.held_ctx(&pages);
         let hint = if self.page == Page::Index {
             "页序按索引条目钉版展平；调整顺序请回索引详情拖动条目卡"
         } else {
@@ -253,10 +159,8 @@ impl App {
         };
         SeqThumbsState {
             home: self.page,
-            src: SeqSrc::Pages,
             title: title.to_string(),
             pages,
-            ctx,
             selected: None,
             hint,
         }
@@ -271,118 +175,6 @@ impl App {
         self.view_slots.thumbnails = Some(st);
     }
 
-    /// Build the native thumbnails payload for a
-    /// wall-context Unit target (20.1's one picked entry, the
-    /// 模块墙 30's one picked block): the version's pages in
-    /// order via version_pages; a single-page target is a
-    /// one-tile wall (the native unit view's rule — the wall
-    /// never short-circuits on count). Builds WITHOUT
-    /// touching the thumbnails slot (prepare first, see
-    /// build_index_thumbs).
-    pub(super) fn build_unit_thumbs(
-        &self,
-        unit_id: &str,
-        title: &str,
-        version: &Value,
-        single_page: bool,
-        from: usize,
-    ) -> SeqThumbsState {
-        let version_id = s(version, "id");
-        let pages = if single_page {
-            let note = version["scripts"]
-                .get(from)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            vec![ShowroomPage {
-                version_id: version_id.clone(),
-                slot: from,
-                note,
-            }]
-        } else {
-            version_pages(version)
-        };
-        let mut ctx = HashMap::new();
-        if !version_id.is_empty() {
-            ctx.insert(version_id, (unit_id.to_string(), version.clone()));
-        }
-        SeqThumbsState {
-            home: self.page,
-            src: SeqSrc::Unit,
-            title: title.to_string(),
-            pages,
-            ctx,
-            selected: None,
-            hint: "页序为该版本的页面顺序；调整请到模块详情",
-        }
-    }
-
-    /// Open the unit thumbnails straight into the slot
-    /// (build, then replace): the standing opener the
-    /// unified bar opener's legacy arms still call.
-    pub(super) fn open_unit_thumbs(
-        &mut self,
-        unit_id: &str,
-        title: &str,
-        version: &Value,
-        single_page: bool,
-        from: usize,
-    ) {
-        let st = self.build_unit_thumbs(unit_id, title, version, single_page, from);
-        self.close_group_a_siblings(st.home);
-        self.view_slots.thumbnails = Some(st);
-    }
-
-    /// Re-derive an index-hosted opening's tiles from the
-    /// detail frame's CURRENT view rows (view projection,
-    /// user ruling 2026-12-04 — the thumbnails sibling of
-    /// refresh_normal_projection). Runs at the top of every
-    /// seq_thumbs_body frame: a language switch landing or
-    /// an entry change on the detail is visible here on
-    /// the next frame. The clicked tile follows its page
-    /// by identity; a page that left falls back to the
-    /// nearest valid tile. Pages / Unit openings have no
-    /// live host and stand as built. When the detail frame
-    /// does not stand (the view outlived its host), the
-    /// last derived sequence stands.
-    pub(super) fn refresh_seq_thumbs_projection(&mut self) {
-        let Some(mut st) = self.view_slots.thumbnails.take() else {
-            return;
-        };
-        if let SeqSrc::Index { index_id, branch } = &st.src {
-            let frame_pages: Option<Vec<ShowroomPage>> = None;
-            if let Some(pages) = frame_pages {
-                if !same_page_identities(&pages, &st.pages) {
-                    let add = self.held_ctx(&pages);
-                    for (k, v) in add {
-                        st.ctx.entry(k).or_insert(v);
-                    }
-                    let sel_id = st
-                        .selected
-                        .and_then(|i| st.pages.get(i))
-                        .map(page_identity);
-                    let old_sel = st.selected;
-                    st.pages = pages;
-                    st.selected = match (&sel_id, old_sel) {
-                        (Some(id), _) => st
-                            .pages
-                            .iter()
-                            .position(|p| p.version_id == id.0 && p.slot == id.1)
-                            .or_else(|| {
-                                old_sel.map(|o| o.min(st.pages.len().saturating_sub(1)))
-                            }),
-                        (None, o) => o,
-                    };
-                } else {
-                    // Same pages, fresh notes: take the
-                    // derivation as it is.
-                    st.pages = pages;
-                }
-            }
-        }
-        self.view_slots.thumbnails = Some(st);
-    }
-
     /// The sequence thumbnails body: replaces the home
     /// page's body while the view is open (the workspace
     /// dispatch checks seq_thumbs_here first). A Light above
@@ -391,10 +183,6 @@ impl App {
     /// `self` for the render and back in after, the frame
     /// take-out idiom.
     pub(super) fn seq_thumbs_body(&mut self, ui: &mut egui::Ui) {
-        // View projection (user ruling 2026-12-04): the
-        // tiles re-derive from the host's current payload
-        // before anything renders.
-        self.refresh_seq_thumbs_projection();
         if let Some(light_pos) = self
             .overlays
             .iter()

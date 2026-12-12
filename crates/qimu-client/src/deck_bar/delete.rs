@@ -75,26 +75,7 @@ impl App {
                             None => Vec::new(),
                         };
                     }
-                    let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
-                    let uid = s(&unit, "id");
-                    if uid.is_empty() {
-                        return Vec::new();
-                    }
-                    let name = s(&unit, "name");
-                    if let Some((vid, ver_label)) =
-                        crate::content_detail::selected_version_delete_target(st)
-                    {
-                        return vec![DelTarget {
-                            kind: "version",
-                            id: vid,
-                            label: format!("{name} · {ver_label}"),
-                        }];
-                    }
-                    vec![DelTarget {
-                        kind: "unit",
-                        id: uid,
-                        label: name,
-                    }]
+                    Vec::new()
                 }
                 ContentFrame::Wall(_w) => {
                     // Canonical wall first (line XT-6, gap G5):
@@ -600,15 +581,6 @@ impl App {
             match t.kind {
                 "version" => {
                     version_gone = true;
-                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        if st.selected_version.as_deref() == Some(t.id.as_str())
-                            || st.selected_working_card
-                        {
-                            st.selected_version = None;
-                            st.selected_working_card = false;
-                            st.selected_page = None;
-                        }
-                    }
                 }
                 "unit" => {
                     // Same #406 class as the "index" arm below:

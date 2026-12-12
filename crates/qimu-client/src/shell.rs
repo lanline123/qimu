@@ -718,21 +718,6 @@ impl App {
                     // overlay layer in page_identity resolves
                     // after this and keeps its priority — a
                     // light over the detail still reads 105.)
-                    let view_label = match top.deck_view {
-                        UnitDeckView::Thumbnails => {
-                            identity.no = Some("31.2".to_string());
-                            Some("缩略视图")
-                        }
-                        UnitDeckView::Notes => {
-                            identity.no = Some("31.3".to_string());
-                            Some("备注视图")
-                        }
-                        UnitDeckView::Detail => None,
-                    };
-                    if let Some(label) = view_label {
-                        identity.name = format!("模块 · {top_name} · {label}");
-                        identity.path.push(label.to_string());
-                    }
                     identity
                 } else if self.content.cache_open {
                     PageIdentity::new(

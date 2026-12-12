@@ -278,12 +278,7 @@ impl App {
             // pick_version_dive write-back shape (the working
             // form mirrors the working card's own click:
             // unit_version_history.rs writes all three fields).
-            Some(local_store::PageHome::UnitVersion {
-                unit_id,
-                rendition_id,
-                version_id,
-                working,
-            }) => {
+            Some(local_store::PageHome::UnitVersion { unit_id, .. }) => {
                 self.navigate_to(Page::Content);
                 self.open_unit_detail(&unit_id);
                 let opened = matches!(
@@ -292,11 +287,6 @@ impl App {
                 );
                 if !opened {
                     return;
-                }
-                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                    st.selected_rendition = Some(rendition_id);
-                    st.selected_version = Some(version_id);
-                    st.selected_working_card = working;
                 }
             }
             None => self.say("目标已不存在"),

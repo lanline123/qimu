@@ -33,18 +33,6 @@ pub(crate) fn page_desc(version: &Value, slot: usize) -> String {
 /// The page entity id at a slot of a version row — the
 /// pending-cut ghost-wash query is entity-keyed (watchfix
 /// 2026-12-02): slots move on reorder, entity ids do not.
-/// Empty when the slot has no page row.
-pub(crate) fn page_id_at(version: &Value, slot: usize) -> String {
-    version
-        .get("pages")
-        .and_then(Value::as_array)
-        .and_then(|pages| pages.get(slot))
-        .map(|page| s(page, "id"))
-        .unwrap_or_default()
-}
-
-/// Cap a desc for a single-line painted slot (bind candidate,
-/// #406 badge): the data keeps the full line; only the painted
 /// copy is cut, with an ellipsis marking the cut.
 pub(crate) fn desc_line(desc: &str, max_chars: usize) -> String {
     if desc.chars().count() <= max_chars {

@@ -84,12 +84,6 @@ pub(super) enum ViewKind {
     Thumbnails,
     /// 备注视图 (101, the script / notes view).
     Notes,
-    /// 模块视图 (31.1, the unit view hosted on 31) —
-    /// ABOLISHED (ruling 2026-12-01 13:36): the kind stays
-    /// as the bar dispatch's unit arm, but its slot path
-    /// now opens the 大图预览 105 (see open_unit_view);
-    /// the unit slot itself has been removed.
-    UnitView,
     /// 放映 (Play 102 / Presenter 103, one shared slot).
     Show,
 }
@@ -150,7 +144,6 @@ impl App {
             // block's view run their slot paths (a unit
             // target reroutes between the two inside).
             ViewKind::Normal => self.open_normal_view(target),
-            ViewKind::UnitView => self.open_unit_view(target),
             ViewKind::Notes => self.open_notes_view(ui, target),
             // The show slot's entry (phase 3): open_view's
             // Show face is Play; the bar's Presenter button
@@ -233,43 +226,6 @@ impl App {
                     // (2026-11-30): Presenter starts with
                     // the speaker view on.
                     self.start_presentation(ui, &item, &pages, matches!(mode, DcMode::Presenter));
-                }
-            }
-            BarViewTarget::Index {
-                index_id,
-                branch,
-                name,
-                from,
-            } => {
-                // A language-switched index (langviews
-                // line): the by-id door below assembles the
-                // stored index — the original language. The
-                // switched show is the open frame's view
-                // payload flattened, presented along the
-                // page-sequence road instead.
-                let switched_pages: Option<Vec<ShowroomPage>> = None;
-                if let Some(pages) = switched_pages {
-                    let title = if name.is_empty() {
-                        "索引".to_string()
-                    } else {
-                        name.clone()
-                    };
-                    self.present_switched_pages(&title, &pages, mode, *from);
-                    return;
-                }
-                self.present_index_id_views(index_id, branch, name, mode, *from);
-            }
-            BarViewTarget::Unit {
-                title,
-                version,
-                from,
-                single_page,
-                ..
-            } => {
-                if *single_page {
-                    self.present_unit_page_version(title, version, mode, *from);
-                } else {
-                    self.present_unit_version(title, version, mode, *from);
                 }
             }
             BarViewTarget::Pages { title, pages } => {
@@ -384,28 +340,8 @@ impl App {
                     self.install_notes_slot(st);
                 }
             }
-            BarViewTarget::Index {
-                index_id,
-                branch,
-                name,
-                ..
-            } => {
-                if let Some(st) = self.build_index_notes(index_id, branch, name) {
-                    self.install_notes_slot(st);
-                }
-            }
             BarViewTarget::Pages { title, pages } => {
                 let st = self.build_pages_notes(title, pages);
-                self.install_notes_slot(st);
-            }
-            BarViewTarget::Unit {
-                title,
-                version,
-                from,
-                single_page,
-                ..
-            } => {
-                let st = self.build_unit_notes(title, version, *single_page, *from);
                 self.install_notes_slot(st);
             }
         }
@@ -502,30 +438,8 @@ impl App {
                 // the module head).
                 self.open_bar_view(ui, target, DcMode::Thumbnails);
             }
-            BarViewTarget::Index {
-                index_id,
-                branch,
-                name,
-                ..
-            } => {
-                if let Some(st) = self.build_index_thumbs(index_id, branch, name) {
-                    self.close_group_a_siblings(st.home);
-                    self.view_slots.thumbnails = Some(st);
-                }
-            }
             BarViewTarget::Pages { title, pages } => {
                 let st = self.build_pages_thumbs(title, pages);
-                self.close_group_a_siblings(st.home);
-                self.view_slots.thumbnails = Some(st);
-            }
-            BarViewTarget::Unit {
-                unit_id,
-                title,
-                version,
-                from,
-                single_page,
-            } => {
-                let st = self.build_unit_thumbs(unit_id, title, version, *single_page, *from);
                 self.close_group_a_siblings(st.home);
                 self.view_slots.thumbnails = Some(st);
             }
@@ -630,39 +544,11 @@ impl App {
                     self.install_normal_slot(st);
                 }
             }
-            BarViewTarget::Index { .. } => {
-                self.msg = "打开索引失败：旧格式索引已下线".into();
-            }
             BarViewTarget::Pages { title, pages } => {
                 if let Some(st) = self.build_pages_normal(title, pages, 0) {
                     self.install_normal_slot(st);
                 }
             }
-            BarViewTarget::Unit { .. } => self.open_unit_view(target),
-        }
-    }
-
-    /// The bar's unit-target landing — since the 31.1
-    /// abolition (user ruling 2026-12-01 13:36) this no
-    /// longer opens the content block's own view: a unit
-    /// target opens the 大图预览 105 on the target's
-    /// version at its page (content_detail.rs'
-    /// open_unit_light, the Unit context), from any entry
-    /// (31, an index-detail single entry, the pages wall)
-    /// alike. Any other target kind is the normal view's;
-    /// reroute.
-    fn open_unit_view(&mut self, target: &BarViewTarget) {
-        match target {
-            BarViewTarget::Unit {
-                unit_id,
-                title: _,
-                version,
-                from,
-                single_page,
-            } => {
-                self.open_unit_light(unit_id, version, *from, *single_page);
-            }
-            _ => self.open_normal_view(target),
         }
     }
 }

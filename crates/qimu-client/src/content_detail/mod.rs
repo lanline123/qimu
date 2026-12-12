@@ -39,12 +39,10 @@ use super::*;
 //   帧状态；canonical 是 #31 本体。）
 // ------------------------------------------------------------
 
-mod versions;
 mod state;
 mod canonical;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。
-pub(super) use versions::*;
 pub(super) use state::*;
 pub(super) use canonical::*;
 
@@ -99,99 +97,4 @@ mod tests {
         assert!(scroll_avail.y > 600.0, "scroll_avail={scroll_avail:?}");
     }
 
-    // ---- three-key in-use derivation (user ruling
-    // 2026-12-03) ----
-
-    fn uk_ver(id: &str, semver: &str, status: &str, lang: &str) -> Value {
-        json!({
-            "id": id,
-            "semver": semver,
-            "status": status,
-            "lang": lang,
-            "page_count": 1,
-        })
-    }
-
-    fn uk_row(versions: Vec<Value>, use_sel: Option<&str>) -> RendRow {
-        RendRow {
-            rendition_id: "r1".to_string(),
-            form: "标准版".to_string(),
-            lang: "zh".to_string(),
-            versions,
-            working: None,
-            latest: None,
-            line_order: Vec::new(),
-            use_sel: use_sel.map(str::to_string),
-        }
-    }
-
-    fn uk_order() -> Vec<String> {
-        vec!["zh".to_string(), "en".to_string(), "ja".to_string()]
-    }
-
-    // Key ① over key ③: a higher FOREIGN number never
-    // displaces the highest-priority language's head.
-    #[test]
-    fn using_prefers_priority_language_over_foreign_height() {
-        let row = uk_row(
-            vec![
-                uk_ver("en9", "9.0.0", "normal", "en"),
-                uk_ver("zh1", "1.0.0", "normal", "zh"),
-            ],
-            None,
-        );
-        let using = row_using_version(&row, &uk_order()).expect("published row");
-        assert_eq!(s(&using, "id"), "zh1");
-        // The shown derivation follows the same in-use pick.
-        let shown = row_shown_version(&row, &uk_order()).expect("shown");
-        assert_eq!(s(&shown, "id"), "zh1");
-    }
-
-    // Ruling 甲: a marker naming a FOREIGN language's
-    // version is inert while another language outranks it;
-    // when its language becomes the top one, the marker
-    // governs — and inside its language it beats the
-    // higher number (key ② over key ③).
-    #[test]
-    fn using_marker_stays_within_its_language() {
-        let row = uk_row(
-            vec![
-                uk_ver("en9", "9.0.0", "normal", "en"),
-                uk_ver("en1", "1.0.0", "normal", "en"),
-                uk_ver("zh1", "1.0.0", "normal", "zh"),
-            ],
-            Some("en1"),
-        );
-        let using = row_using_version(&row, &uk_order()).expect("published row");
-        assert_eq!(s(&using, "id"), "zh1");
-        let en_first = vec!["en".to_string(), "zh".to_string(), "ja".to_string()];
-        let using = row_using_version(&row, &en_first).expect("published row");
-        assert_eq!(s(&using, "id"), "en1");
-    }
-
-    // No marker: within one language the derivation
-    // follows the newest publication; a marker on a
-    // non-published version counts as no marker.
-    #[test]
-    fn using_follows_newest_within_a_language() {
-        let row = uk_row(
-            vec![
-                uk_ver("zh2", "2.0.0", "normal", "zh"),
-                uk_ver("zh1", "1.0.0", "normal", "zh"),
-            ],
-            None,
-        );
-        let using = row_using_version(&row, &uk_order()).expect("published row");
-        assert_eq!(s(&using, "id"), "zh2");
-
-        let row = uk_row(
-            vec![
-                uk_ver("zhd", "5.0.0", "draft", "zh"),
-                uk_ver("zh1", "1.0.0", "normal", "zh"),
-            ],
-            Some("zhd"),
-        );
-        let using = row_using_version(&row, &uk_order()).expect("published row");
-        assert_eq!(s(&using, "id"), "zh1");
-    }
 }
