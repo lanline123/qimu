@@ -1051,7 +1051,7 @@ struct CanonicalCardData {
 struct EntryCardEdit<'a> {
     entry_id: String,
     module_id: &'a str,
-    toggle_block: Option<String>,
+    toggle_block: Option<&'a str>,
     strip_versions: &'a [(String, String)],
     entry_drag_armed: bool,
     actions: &'a mut Vec<CanonicalAction>,
@@ -3906,7 +3906,7 @@ impl App {
             .as_ref()
             .map(|e| e.module_id.to_string())
             .unwrap_or_default();
-        let toggle_block = edit.as_ref().and_then(|e| e.toggle_block.clone());
+        let toggle_block = edit.as_ref().and_then(|e| e.toggle_block);
         let strip_versions: &[(String, String)] = edit
             .as_ref()
             .map(|e| e.strip_versions)
@@ -4187,9 +4187,9 @@ impl App {
                                                     ),
                                                 )
                                             };
-                                            let toggle_resp = match &toggle_block {
+                                            let toggle_resp = match toggle_block {
                                                 Some(reason) => {
-                                                    toggle_resp.on_disabled_hover_text(reason.clone())
+                                                    toggle_resp.on_disabled_hover_text(reason)
                                                 }
                                                 None => toggle_resp,
                                             };
