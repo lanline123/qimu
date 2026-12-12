@@ -1104,6 +1104,24 @@ impl LocalStore {
         units.iter().map(|u| unit_json(&store, u)).collect()
     }
 
+    /// One version's review mark source ("machine" /
+    /// "manual") straight from core's mark table — the
+    /// read the card faces fall back to for canonical
+    /// module versions, whose marks the legacy units
+    /// payload never carries (its `review_marks` map joins
+    /// the old versions/renditions tables, so a canonical
+    /// version id never appears in it and the chip never
+    /// painted: the 人工复核 seat flipped the mark and
+    /// only its toast showed). One primary-key lookup.
+    pub fn review_mark_source(&self, version_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        store
+            .get_review_mark(version_id)
+            .ok()
+            .flatten()
+            .map(|mark| mark.source)
+    }
+
     /// The version's fragment PPTX bytes from the local store
     /// (the same read the server's thumb and edit-preview handlers
     /// perform). None when the version is not in this library.

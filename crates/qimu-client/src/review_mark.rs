@@ -374,21 +374,24 @@ impl App {
 
 impl App {
     /// The review mark standing on one version, as its
-    /// source wording ("machine" / "manual"), read from
-    /// the units payload the client already holds — every
-    /// row is the local dispatcher's `unit_json`, whose
-    /// `review_marks` map is keyed by version id (the same
-    /// map the #30 wall card reads its own chip from).
-    /// None when the version carries no mark, and None
-    /// alike when this library does not hold the version
-    /// at all: marks are only ever written on locally held
-    /// versions (the toggle's materialize-first rule), so
-    /// a version with no local unit row has no mark to
-    /// show. This is the one read every display face below
-    /// shares — entry cards, deck cards, product faces —
-    /// so a mark put on a version surfaces on every card
-    /// that presents it (user ruling 2026-12-04 22:37/22:38:
-    /// the display propagates up every level).
+    /// source wording ("machine" / "manual"). The units
+    /// payload answers first — every row is the local
+    /// dispatcher's `unit_json`, whose `review_marks` map
+    /// is keyed by version id. That map joins the LEGACY
+    /// versions/renditions tables, so a canonical module
+    /// version's mark never appears in it: the seat
+    /// flipped the mark in core's table and no card face
+    /// ever painted the chip (only the toast showed —
+    /// user report 2026-12-12 on #20.1.1). The fallback
+    /// reads core's mark table through the local library
+    /// directly, so canonical versions surface their chip
+    /// on every face below — entry cards, wall cards,
+    /// deck cards, product faces (user ruling 2026-12-04
+    /// 22:37/22:38: the display propagates up every
+    /// level). Marks are only ever written on locally
+    /// held versions (the toggle's materialize-first
+    /// rule), so a version this library does not hold
+    /// still reads None.
     pub(crate) fn review_mark_source(&self, vid: &str) -> Option<String> {
         if vid.is_empty() {
             return None;
@@ -402,7 +405,9 @@ impl App {
                 return Some(s(mark, "source"));
             }
         }
-        None
+        self.local
+            .as_ref()
+            .and_then(|local| local.review_mark_source(vid))
     }
 
     /// Paint the review reminder chip for one mark source
