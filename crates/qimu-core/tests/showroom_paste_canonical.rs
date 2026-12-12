@@ -12,7 +12,7 @@
 //!
 //! Acceptance (SR0 §1.4/§1.5, SR1-d scope):
 //! - pasting N pages leaves only canonical entity/reference
-//!   rows in the DB final state (legacy tables untouched);
+//!   rows in the DB final state (no legacy tables at all);
 //! - a fingerprint-identical page reuses the existing
 //!   entity (asserted by entity id and by the module_pages
 //!   count growing only by the genuinely new pages);
@@ -62,9 +62,6 @@ fn paste_lands_only_canonical_rows_and_reuses_by_fingerprint() {
     let page_b_id = stock_pages[1].id.clone();
 
     let pages_before = count(&conn, "module_pages");
-    let units_before = count(&conn, "units");
-    let versions_before = count(&conn, "versions");
-    let indexes_before = count(&conn, "indexes_tbl");
 
     // Paste a fragment holding B (already in the library)
     // and C (new).
@@ -116,10 +113,17 @@ fn paste_lands_only_canonical_rows_and_reuses_by_fingerprint() {
             .unwrap()
     };
     assert_eq!(provenance, vec!["manual".to_string(), "manual".to_string()]);
-    // Nothing legacy was written by the paste.
-    assert_eq!(count(&conn, "units"), units_before);
-    assert_eq!(count(&conn, "versions"), versions_before);
-    assert_eq!(count(&conn, "indexes_tbl"), indexes_before);
+    // Nothing legacy exists to write to: the old object
+    // tables retired in batch 5 slice 4 (guard in store.rs).
+    let legacy_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+             AND name IN ('units', 'versions', 'indexes_tbl')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_tables, 0);
 }
 
 #[test]

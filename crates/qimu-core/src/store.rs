@@ -1115,27 +1115,14 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, create
 CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', dept_id TEXT, owner_id TEXT);
 CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', description TEXT NOT NULL DEFAULT '', current_revision INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS renditions(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, form TEXT NOT NULL, lang TEXT NOT NULL, UNIQUE(unit_id, form, lang));
-CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT NULL, semver TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL, basis_revision INTEGER NOT NULL, author TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, published_ms INTEGER NOT NULL DEFAULT 0, fragment_hash TEXT NOT NULL, page_count INTEGER NOT NULL, pages_json TEXT NOT NULL, text_all TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'normal', scripts_json TEXT NOT NULL DEFAULT '[]', line_pos INTEGER, pub_reason TEXT NOT NULL DEFAULT '', pub_by TEXT NOT NULL DEFAULT '', pub_at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
-CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
 CREATE TABLE IF NOT EXISTS version_review_marks(version_id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS object_review_marks(kind TEXT NOT NULL, object_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind, object_id));
-CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', seat INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', PRIMARY KEY(index_id, name));
-CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, merge_parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL, seq_fp TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT);
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL, gate TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', versions_json TEXT NOT NULL DEFAULT '[]', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
-CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL, lang TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', thumb_phash TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', orig_created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS custom_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS custom_group_members(group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id));
 CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, code TEXT NOT NULL DEFAULT '', expires_ms INTEGER NOT NULL DEFAULT 0);
@@ -1229,45 +1216,24 @@ impl Store {
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         crate::module_model::install(&conn).map_err(db_err)?;
 
-        // Retired one-language trigger pair (user ruling
-        // 2026-12-06, ahead of the phase-6 old-model cleanup):
-        // versions_one_language_per_module_version_insert /
-        // _update guarded the old model's version-set invariant
-        // -- one member per language inside one numbered set.
-        // The canonical model has no such set; it keeps one
-        // page group per (version, language) by construction,
-        // so the pair is no longer installed. Stock libraries
-        // still carry the triggers in their schema (removing
-        // the CREATE code alone would leave them firing), so
-        // open drops them here, before any version-row write
-        // below could trip them.
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS versions_one_language_per_module_version_insert;
-             DROP TRIGGER IF EXISTS versions_one_language_per_module_version_update;",
-        )
-        .map_err(db_err)?;
-
         // Retired old-model tables, one-time DROP (batch 7,
         // user ruling D10, 2026-12-06; version_tags and
         // version_renumbers joined in retire batch 1,
-        // 2026-12-12 — both write sides dead; unit_publications
-        // joined in retire batch 3, 2026-12-12 — its derivation
-        // arm was the last reader of a table no production path
-        // wrote): assemblies (the R11
-        // retirement left only its DDL), showroom_pins (the
-        // legacy pin rows of the old showroom anchor — the
-        // canonical publish path writes module-index pins,
-        // never this table) and pending_imports (the pre-I-1
-        // import holding table, unreferenced since) are gone.
-        // Their CREATE statements left the schema above with
-        // this line, so fresh libraries never build them;
-        // stock libraries lose them here. DROP TABLE IF EXISTS
-        // keeps the segment idempotent — after the first open
-        // it is a permanent no-op, in the same shape as the
-        // retired-trigger drop above. The remaining old-model
-        // tables stay: the organization layer's units /
-        // versions / indexes service faces still read and
-        // write them (see line R14's report).
+        // 2026-12-12; unit_publications in retire batch 3;
+        // the thirteen old object tables — units, renditions,
+        // versions, version_use_sel, version_lang_mounts,
+        // indexes_tbl, index_branches, index_commits,
+        // index_tags, page_bindings, pages, page_aliases,
+        // page_variants — in retire batch 5 slice 4, once
+        // their last store faces were deleted): their CREATE
+        // statements are gone from the schema above, so fresh
+        // libraries never build them; stock libraries lose
+        // them here, before any migration below could touch
+        // them. DROP TABLE IF EXISTS keeps the segment
+        // idempotent — after the first open it is a permanent
+        // no-op. exports stays: its ledger disposition is
+        // still undecided, so neither its CREATE nor its rows
+        // are touched here.
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS assemblies;
              DROP TABLE IF EXISTS showroom_pins;
@@ -1275,46 +1241,20 @@ impl Store {
              DROP TABLE IF EXISTS version_tags;
              DROP TABLE IF EXISTS version_renumbers;
              DROP TABLE IF EXISTS product_folders;
-             DROP TABLE IF EXISTS unit_publications;",
-        );
-        // Version-number uniqueness (audit L1), relaxed by
-        // the binding same-number ruling (user, 2026-12-03):
-        // bound counterpart versions SHARE one number, and a
-        // bound pair can live inside ONE rendition (versions
-        // of several languages under one form), so the old
-        // UNIQUE index on (rendition, semver) would reject a
-        // lawful matched publish outright. The index is
-        // therefore dropped wherever the L1 round created it
-        // and kept only as a plain lookup index. Uniqueness
-        // is still enforced in code on every numbering path —
-        // check_semver_free refuses duplicates at insert,
-        // renumber and bump publish; the matched publish in
-        // publish_working_draft is the single sanctioned
-        // exception, gated on the holder being the binding
-        // counterpart itself.
-        let _ = conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_versions_rendition_semver;",
-        );
-        let _ = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_versions_rendition_semver ON versions(rendition_id, major, minor, patch);",
-        );
-        // Drafts carry no number (user ruling 2026-12-03):
-        // stock rows born under the old model — drafts that
-        // reserved a number at birth — are stripped to the
-        // empty-number encoding (semver '', parts -1, the
-        // working draft's shape) in place; status, line_pos
-        // and every other field stay. The strip is safe
-        // because nothing references a draft BY number:
-        // index/showroom pins hold version ids and only ever
-        // land on published rows (status never regresses to
-        // draft), follow-latest and the in-use derivation are
-        // status-gated to normal rows, and the renumber
-        // ledger is a by-id history that keeps its old
-        // from/to strings as the audit trail of the old
-        // model. Idempotent: rows already unnumbered do not
-        // match the WHERE.
-        let _ = conn.execute_batch(
-            "UPDATE versions SET semver='', major=-1, minor=-1, patch=-1 WHERE status='draft' AND (semver<>'' OR major<>-1 OR minor<>-1 OR patch<>-1);",
+             DROP TABLE IF EXISTS unit_publications;
+             DROP TABLE IF EXISTS units;
+             DROP TABLE IF EXISTS renditions;
+             DROP TABLE IF EXISTS versions;
+             DROP TABLE IF EXISTS version_use_sel;
+             DROP TABLE IF EXISTS version_lang_mounts;
+             DROP TABLE IF EXISTS indexes_tbl;
+             DROP TABLE IF EXISTS index_branches;
+             DROP TABLE IF EXISTS index_commits;
+             DROP TABLE IF EXISTS index_tags;
+             DROP TABLE IF EXISTS page_bindings;
+             DROP TABLE IF EXISTS pages;
+             DROP TABLE IF EXISTS page_aliases;
+             DROP TABLE IF EXISTS page_variants;",
         );
         // Sessions rebuild (org-model G1): guest sessions carry a
         // NULL user_id, which the original `user_id TEXT NOT NULL`
@@ -1357,18 +1297,12 @@ impl Store {
         for (table, col, decl) in [
             ("exports", "deck_id", "TEXT NOT NULL DEFAULT ''"),
             ("exports", "manifest_json", "TEXT NOT NULL DEFAULT ''"),
-            ("versions", "scripts_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("folders", "main_index_id", "TEXT"),
             ("folders", "scope", "TEXT NOT NULL DEFAULT ''"),
             ("folders", "color", "TEXT"),
             ("folders", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("indexes_tbl", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("indexes_tbl", "seat", "INTEGER NOT NULL DEFAULT 0"),
             ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
             ("folders", "owner_id", "TEXT"),
-            ("index_branches", "source_index_id", "TEXT"),
-            ("index_branches", "source_branch", "TEXT"),
-            ("index_branches", "fork_commit_id", "TEXT"),
             ("showroom", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
             ("sessions", "kind", "TEXT NOT NULL DEFAULT 'user'"),
             ("sessions", "client_ip", "TEXT"),
@@ -1380,31 +1314,8 @@ impl Store {
             ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
             ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
             ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("page_bindings", "from_page_id", "TEXT NOT NULL DEFAULT ''"),
-            ("page_bindings", "to_page_id", "TEXT NOT NULL DEFAULT ''"),
-            ("page_bindings", "lang", "TEXT NOT NULL DEFAULT ''"),
-            ("page_bindings", "sort", "INTEGER NOT NULL DEFAULT 0"),
             ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
-            ("pages", "desc", "TEXT NOT NULL DEFAULT ''"),
-            ("pages", "text_fp", "TEXT NOT NULL DEFAULT ''"),
-            ("pages", "loose_fp", "TEXT NOT NULL DEFAULT ''"),
-            ("pages", "thumb_phash", "TEXT NOT NULL DEFAULT ''"),
-            ("page_variants", "loose_fp", "TEXT NOT NULL DEFAULT ''"),
-            ("pages", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
-            ("units", "sort", "INTEGER NOT NULL DEFAULT 0"),
-            ("versions", "line_pos", "INTEGER"),
-            ("versions", "pub_reason", "TEXT NOT NULL DEFAULT ''"),
-            ("versions", "pub_by", "TEXT NOT NULL DEFAULT ''"),
-            ("versions", "pub_at", "INTEGER NOT NULL DEFAULT 0"),
-            ("versions", "published_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("versions", "lang", "TEXT NOT NULL DEFAULT ''"),
-            ("index_branches", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
-            ("index_branches", "seq_page_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("index_branches", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("index_branches", "created_by", "TEXT NOT NULL DEFAULT ''"),
-            ("index_tags", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
-            ("index_commits", "merge_parent_id", "TEXT"),
             ("showroom", "folder_id", "TEXT"),
             ("showroom", "canon_index_id", "TEXT"),
             ("showroom", "canon_commit_id", "TEXT"),
@@ -1442,38 +1353,6 @@ impl Store {
         .map_err(db_err)?;
         conn.execute(
             "UPDATE showroom SET state='pending_admin' WHERE state='pending'",
-            [],
-        )
-        .map_err(db_err)?;
-        // published_ms backfill (snapshot design §1.5-A, closed
-        // by this column): rows that were already published
-        // before the column existed carry no stamp; the best
-        // possible approximation is the row creation time —
-        // exactly the key the as-of resolution used before the
-        // column — so no historical snapshot result changes.
-        // 'normal' and 'recalled' are the states the as-of
-        // resolution treats as published; a 'rejected' row's
-        // publish history is not asserted here (restore_version
-        // stamps it if it ever returns to normal). Idempotent:
-        // stamped rows no longer match, so later opens no-op.
-        conn.execute(
-            "UPDATE versions SET published_ms = created_ms WHERE published_ms = 0 AND status IN ('normal', 'recalled')",
-            [],
-        )
-        .map_err(db_err)?;
-        // Version-language inheritance (per-version language
-        // model, user ruling 2026-12-03): the language truth
-        // moves from the rendition row to the version row, so
-        // stock versions inherit the language their rendition
-        // currently carries — under the old model that was
-        // the whole line's language, so no visible behavior
-        // changes at the move. The same UPDATE is the birth-
-        // stamp safety net: a version row any insert path
-        // forgot to stamp heals here instead of staying
-        // permanently empty. Idempotent: only empty rows
-        // match, so later opens no-op.
-        conn.execute(
-            "UPDATE versions SET lang = (SELECT lang FROM renditions WHERE renditions.id = versions.rendition_id) WHERE lang = ''",
             [],
         )
         .map_err(db_err)?;
@@ -1679,9 +1558,31 @@ mod retired_table_guard_tests {
         (store, root)
     }
 
+    #[test]
     fn open_never_creates_the_retired_old_model_tables() {
         let (store, root) = store();
-        for table in ["assemblies", "showroom_pins", "pending_imports"] {
+        for table in [
+            "assemblies",
+            "showroom_pins",
+            "pending_imports",
+            "version_tags",
+            "version_renumbers",
+            "product_folders",
+            "unit_publications",
+            "units",
+            "renditions",
+            "versions",
+            "version_use_sel",
+            "version_lang_mounts",
+            "indexes_tbl",
+            "index_branches",
+            "index_commits",
+            "index_tags",
+            "page_bindings",
+            "pages",
+            "page_aliases",
+            "page_variants",
+        ] {
             let n: i64 = store
                 .conn
                 .query_row(
@@ -1707,6 +1608,7 @@ mod retired_table_guard_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
     fn open_drops_retired_old_model_tables_from_stock_libraries() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1731,7 +1633,35 @@ mod retired_table_guard_tests {
                  CREATE TABLE version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
                  INSERT INTO version_renumbers VALUES('r1', 'v1', '1.0.0', '2.0.0', '', '', 1);
                  CREATE TABLE product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
-                 INSERT INTO product_folders VALUES('prf_a', 'x', 'u1', 'personal', 1, 10);",
+                 INSERT INTO product_folders VALUES('prf_a', 'x', 'u1', 'personal', 1, 10);
+                 CREATE TABLE unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '');
+                 INSERT INTO unit_publications VALUES('up1', 'u1', 'org_public');
+                 CREATE TABLE units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', created_ms INTEGER NOT NULL);
+                 INSERT INTO units VALUES('u1', 'legacy unit', NULL, 'g1', 'tester', 'zh', 1);
+                 CREATE TABLE renditions(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, form TEXT NOT NULL, lang TEXT NOT NULL);
+                 INSERT INTO renditions VALUES('rd1', 'u1', 'ppt', 'zh');
+                 CREATE TABLE versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT NULL, semver TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL, basis_revision INTEGER NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, published_ms INTEGER NOT NULL DEFAULT 0, fragment_hash TEXT NOT NULL, page_count INTEGER NOT NULL, pages_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'normal', lang TEXT NOT NULL DEFAULT '');
+                 INSERT INTO versions VALUES('v1', 'rd1', '1.0.0', 1, 0, 0, 1, 'tester', 1, 1, 'h1', 1, '[]', 'normal', 'zh');
+                 CREATE TABLE version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
+                 INSERT INTO version_use_sel VALUES('u1', 'rd1', 'v1');
+                 CREATE TABLE version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(unit_id, version_id, lang));
+                 INSERT INTO version_lang_mounts VALUES('u1', 'v1', 'en', 'mounted');
+                 CREATE TABLE indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 INSERT INTO indexes_tbl VALUES('i1', 'legacy index', NULL, 'g1', 'tester', 1);
+                 CREATE TABLE index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, PRIMARY KEY(index_id, name));
+                 INSERT INTO index_branches VALUES('i1', 'main', 'c1');
+                 CREATE TABLE index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
+                 INSERT INTO index_commits VALUES('c1', 'i1', 'main', 'tester', 'legacy', 1, '[]');
+                 CREATE TABLE index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL);
+                 INSERT INTO index_tags VALUES('tg1', 'i1', 'main', 'v1', 'c1');
+                 CREATE TABLE page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 INSERT INTO page_bindings VALUES('pb1', 'u1', 'v1', 0, 'v1', 0, 'tester', 1);
+                 CREATE TABLE pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL);
+                 INSERT INTO pages VALUES('pg1', 'fp1', 'h1');
+                 CREATE TABLE page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 INSERT INTO page_aliases VALUES('pg-old', 'pg1', 'tester', 1);
+                 CREATE TABLE page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 INSERT INTO page_variants VALUES('pv1', 'pg1', 'fp2', 'h2', 1);",
             )
             .unwrap();
         }
@@ -1739,7 +1669,7 @@ mod retired_table_guard_tests {
             store
                 .conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assemblies', 'showroom_pins', 'pending_imports', 'version_tags', 'version_renumbers', 'product_folders')",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assemblies', 'showroom_pins', 'pending_imports', 'version_tags', 'version_renumbers', 'product_folders', 'unit_publications', 'units', 'renditions', 'versions', 'version_use_sel', 'version_lang_mounts', 'indexes_tbl', 'index_branches', 'index_commits', 'index_tags', 'page_bindings', 'pages', 'page_aliases', 'page_variants')",
                     [],
                     |row| row.get(0),
                 )
