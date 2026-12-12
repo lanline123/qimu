@@ -543,6 +543,55 @@ impl Store {
             || self.share_reaches_user(user, "module_index", &index.id)?)
     }
 
+    /// The canonical versions one canon-anchored showroom item
+    /// presents, entry by entry through the standing
+    /// presentation read (`read_showroom_canon_entries`: pin
+    /// board first, anchored commit as fallback — the same
+    /// chain the published face serves), each with the
+    /// presented language and exactly that language group's
+    /// page entity ids. Only active formal versions present:
+    /// a resolution landing on a draft or a trashed version
+    /// contributes nothing (the guest funnel's standing rule,
+    /// carried to the canonical arm). A legacy-anchored item,
+    /// or an anchor that no longer resolves, presents nothing
+    /// here — fail-closed, never a partial widening. This is
+    /// the one canonical source-fact read both the derived
+    /// visibility funnel and the guest funnel consume, so the
+    /// two can never disagree about what a published canonical
+    /// presentation shows.
+    pub(crate) fn canon_presented_versions(
+        &self,
+        item: &ShowroomRec,
+    ) -> Vec<(crate::module_model::ModuleVersion, String, Vec<String>)> {
+        let Some(canon_index_id) = &item.canon_index_id else {
+            return Vec::new();
+        };
+        let Ok(entries) = self.read_showroom_canon_entries(
+            canon_index_id,
+            item.canon_commit_id.as_deref(),
+            None,
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let Ok(Some(version)) = self.get_module_version(&entry.version_id) else {
+                continue;
+            };
+            if version.kind != crate::module_model::VersionKind::Formal
+                || version.trashed_ms.is_some()
+            {
+                continue;
+            }
+            let pages = self
+                .list_module_pages(&version.id, &entry.language)
+                .map(|ps| ps.into_iter().map(|pg| pg.id).collect())
+                .unwrap_or_default();
+            out.push((version, entry.language, pages));
+        }
+        out
+    }
+
     /// Guest (anonymous) visibility of a showroom item (org-model
     /// G2/G3): live, and carrying the org_public scope. That is the
     /// whole of the anonymous visible set this phase (DESIGN §2.3).
@@ -604,6 +653,52 @@ impl Store {
                         return Ok(true);
                     }
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The canonical twin of `guest_published_version`: whether
+    /// a canonical module version is among the versions some
+    /// live org_public canon-anchored showroom item presents.
+    /// Same funnel, same caliber — a guest reaches a canonical
+    /// version only through a published presentation's source
+    /// chain, never by bare version id, and only the exact
+    /// formal version the presentation resolves to.
+    pub fn guest_canon_published_version(&self, version_id: &str) -> SResult<bool> {
+        for item in self.list_showroom(Some("live"))? {
+            if !scope_allows_guest(&item.scope) {
+                continue;
+            }
+            if self
+                .canon_presented_versions(&item)
+                .iter()
+                .any(|(v, _, _)| v.id == version_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Page-level guest reach on the canonical arm: the page
+    /// entity must sit in the presented language group of a
+    /// version a live org_public canon-anchored item presents.
+    /// A sibling page of the same version in another language
+    /// group, or in no presented group, stays unreachable —
+    /// the presentation shows exactly these pages and the
+    /// guest funnel grants exactly what it shows.
+    pub fn guest_canon_published_page(&self, page_id: &str) -> SResult<bool> {
+        for item in self.list_showroom(Some("live"))? {
+            if !scope_allows_guest(&item.scope) {
+                continue;
+            }
+            if self
+                .canon_presented_versions(&item)
+                .iter()
+                .any(|(_, _, pages)| pages.iter().any(|p| p == page_id))
+            {
+                return Ok(true);
             }
         }
         Ok(false)

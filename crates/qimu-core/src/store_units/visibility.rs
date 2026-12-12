@@ -1,28 +1,42 @@
 //! Module visibility derivation (relay-model convergence
-//! DESIGN §1, gaps G1/G2/G3): what a named user may consume of
-//! the module library is DERIVED at read time from source
-//! facts — never stored as a mark on units or versions.
+//! DESIGN §1, gaps G1/G2/G3; canonical anchor rebuild,
+//! retire batch 3): what a named user may consume of the
+//! module library is DERIVED at read time from source
+//! facts — never stored as a mark on modules or versions.
 //!
-//! The source facts are exactly three:
-//!   (a) `unit_publications` rows — a module / version / page
-//!       published on its own and approved at a tier;
-//!   (b) live showroom items (decks) — the versions their
-//!       pinned commit resolution names, at the item's scope;
-//!   (c) index tags — the versions the tagged commit's entries
-//!       resolve to, at the index's scope.
-//! A source contributes only when its scope reaches the viewer
-//! (`scope_reaches_user`, anchored on the owner's departments),
-//! and only the exact versions — and, for excerpt entries, the
-//! exact pages — the source names. Retracting a source (deck
-//! leaves `live`, tag deleted, publication withdrawn) removes
-//! its contribution from the next derivation with no reverse
-//! write anywhere. Multiple sources union.
+//! The source facts are exactly two:
+//!   (b) live showroom items (decks) — legacy-anchored items
+//!       contribute the versions their pinned commit
+//!       resolution names; canon-anchored items contribute
+//!       the canonical formal versions their presentation
+//!       (pin board first, anchored commit as fallback)
+//!       resolves to, with exactly the presented language
+//!       groups' pages; both at the item's scope;
+//!   (c) legacy index tags — the versions the tagged
+//!       commit's entries resolve to, at the index's scope.
+//! (The former (a) source — `unit_publications` rows, a
+//! module published on its own — was retired in batch 3:
+//! no production path ever wrote the table, and a canonical
+//! module reaches an audience through a published
+//! presentation, the one standing publish road. A canonical
+//! index's pin board alone names no audience — it carries
+//! no scope fact — so it contributes only through the live
+//! showroom item that publishes it, at that item's scope.)
+//! A source contributes only when its scope reaches the
+//! viewer (`scope_reaches_user`, anchored on the owner's
+//! departments), and only the exact versions — and, for
+//! excerpt entries and canonical presentations, the exact
+//! pages — the source names. Retracting a source (deck
+//! leaves `live`, tag deleted) removes its contribution
+//! from the next derivation with no reverse write anywhere.
+//! Multiple sources union.
 //!
 //! The invariant that keeps this honest: the cascade set is
 //! computed with the containers' own viewing resolution
-//! (decks: pins materialized onto entries, then the standing
-//! entry resolver; indexes: the tagged commit's entries through
-//! the same resolver) — never a parallel approximation.
+//! (legacy decks and tagged indexes: the standing entry
+//! resolver; canonical decks: `canon_presented_versions`,
+//! the presentation read itself) — never a parallel
+//! approximation.
 
 use super::*;
 use std::collections::HashSet;
@@ -85,114 +99,6 @@ fn vis_add(
 }
 
 impl Store {
-    // ---------- unit_publications: the (a) source record ----------
-
-    /// Record a module publication decision (DESIGN §1.3):
-    /// `version_id` empty publishes the whole module (every
-    /// published version), a `page_id` on top of a version
-    /// publishes exactly that page. The scope is validated with
-    /// the same rules a showroom submission faces (tier
-    /// vocabulary, group membership, department presence), so a
-    /// publication can never name a range its owner does not
-    /// have. The row is born `live`; the review chain (L4)
-    /// writes it at its approval gate, an administrator's direct
-    /// publish writes the same row.
-    pub fn record_unit_publication(
-        &self,
-        unit_id: &str,
-        version_id: &str,
-        page_id: &str,
-        scope: &str,
-        owner_id: &str,
-        decided_by: &str,
-    ) -> SResult<UnitPublicationRec> {
-        self.get_unit(unit_id)?;
-        let scope = self.validate_showroom_scope(scope, owner_id)?;
-        if !version_id.is_empty() {
-            let version = self.get_version(version_id)?;
-            let rend = self.get_rendition(&version.rendition_id)?;
-            if rend.unit_id != unit_id {
-                return Err("版本不属于该模块".into());
-            }
-            if !page_id.is_empty() && !version.pages.iter().any(|p| p.id == page_id) {
-                return Err("页不存在于该版本".into());
-            }
-        } else if !page_id.is_empty() {
-            return Err("单页发布必须指定版本".into());
-        }
-        let rec = UnitPublicationRec {
-            id: new_id("upub"),
-            unit_id: unit_id.to_string(),
-            version_id: version_id.to_string(),
-            page_id: page_id.to_string(),
-            scope,
-            owner_id: owner_id.to_string(),
-            decided_by: decided_by.to_string(),
-            decided_ms: now_ms(),
-            state: "live".to_string(),
-        };
-        self.conn
-            .execute(
-                "INSERT INTO unit_publications(id, unit_id, version_id, page_id, scope, owner_id, decided_by, decided_ms, state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    rec.id,
-                    rec.unit_id,
-                    rec.version_id,
-                    rec.page_id,
-                    rec.scope,
-                    rec.owner_id,
-                    rec.decided_by,
-                    rec.decided_ms,
-                    rec.state
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(rec)
-    }
-
-    /// Retract a publication: the row stays for the record with
-    /// state `withdrawn`, and the derivation skips it from the
-    /// next read on — the cascade it fed disappears with no
-    /// other write.
-    pub fn withdraw_unit_publication(&self, id: &str) -> SResult<()> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE unit_publications SET state='withdrawn' WHERE id=?1",
-                params![id],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("发布记录不存在".into());
-        }
-        Ok(())
-    }
-
-    fn live_unit_publications(&self) -> SResult<Vec<UnitPublicationRec>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, unit_id, version_id, page_id, scope, owner_id, decided_by, decided_ms, state FROM unit_publications WHERE state='live'")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(UnitPublicationRec {
-                    id: r.get(0)?,
-                    unit_id: r.get(1)?,
-                    version_id: r.get(2)?,
-                    page_id: r.get(3)?,
-                    scope: r.get(4)?,
-                    owner_id: r.get(5)?,
-                    decided_by: r.get(6)?,
-                    decided_ms: r.get(7)?,
-                    state: r.get(8)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
     // ---------- the derivation ----------
 
     /// One pass over every source fact, filtered to this
@@ -217,6 +123,30 @@ impl Store {
                 || item.submitted_by == user.id
                 || self.scope_reaches_user(user, &item.scope, &item.submitted_by)?;
             if !reachable {
+                continue;
+            }
+            // Canonical anchor: the presentation's resolved
+            // formal versions enter the canonical arm of the
+            // derived set, page-restricted to the presented
+            // language groups. The reachability rule above is
+            // the legacy arm's own (super / submitter / scope)
+            // — the canonical arm widens nothing beyond what a
+            // legacy deck at the same scope already granted.
+            if item.canon_index_id.is_some() {
+                for (version, language, pages) in self.canon_presented_versions(&item) {
+                    vis.canon_modules
+                        .entry(version.module_id.clone())
+                        .or_default()
+                        .insert(version.id.clone());
+                    vis.canon_pages
+                        .entry(version.id.clone())
+                        .or_default()
+                        .extend(pages);
+                    vis.canon_languages
+                        .entry(version.id.clone())
+                        .or_default()
+                        .insert(language);
+                }
                 continue;
             }
             let Some(commit) = self.guest_item_commit(&item)? else {
@@ -276,44 +206,6 @@ impl Store {
             }
         }
 
-        // (a) Modules published on their own: the recorded
-        // decisions, at their recorded scope.
-        for pub_rec in self.live_unit_publications()? {
-            let reachable = super_user
-                || pub_rec.owner_id == user.id
-                || self.scope_reaches_user(user, &pub_rec.scope, &pub_rec.owner_id)?;
-            if !reachable {
-                continue;
-            }
-            if pub_rec.version_id.is_empty() {
-                // Whole module: every published version of
-                // every rendition line.
-                for rend in self.list_renditions(&pub_rec.unit_id)? {
-                    for version in self.list_versions(&rend.id)? {
-                        vis_add(&mut vis, &pub_rec.unit_id, &version, None);
-                    }
-                }
-            } else {
-                let Ok(version) = self.get_version(&pub_rec.version_id) else {
-                    continue;
-                };
-                let rend = self.get_rendition(&version.rendition_id)?;
-                if rend.unit_id != pub_rec.unit_id {
-                    continue;
-                }
-                let pages = if pub_rec.page_id.is_empty() {
-                    None
-                } else {
-                    Some(
-                        [pub_rec.page_id.clone()]
-                            .into_iter()
-                            .collect::<HashSet<String>>(),
-                    )
-                };
-                vis_add(&mut vis, &pub_rec.unit_id, &version, pages);
-            }
-        }
-
         Ok(vis)
     }
 
@@ -369,6 +261,56 @@ impl Store {
                 Some(p) => set.contains(p),
                 None => false,
             },
+        })
+    }
+
+    /// The canonical twin of `unit_access_derived`: whether
+    /// any live canon-anchored presentation makes a version
+    /// of this canonical module derived-visible to the user.
+    /// Consumption funnels ask this; the work face (group
+    /// visibility) stays `can_see_group` — a derived grant
+    /// never becomes a work grant.
+    pub fn canon_module_access_derived(
+        &self,
+        user: &UserRec,
+        module_id: &str,
+    ) -> SResult<bool> {
+        if user.role == "super" {
+            return Ok(true);
+        }
+        let vis = self.derived_module_vis(user)?;
+        Ok(vis
+            .canon_modules
+            .get(module_id)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false))
+    }
+
+    /// Version/page-level derived access on the canonical
+    /// arm, for the canonical read funnels (version, language
+    /// list, page list, page content): a whole-version
+    /// request (`page: None`) succeeds when the version is
+    /// presented at all — the payload discipline (only the
+    /// presented language groups and pages) is the caller's
+    /// prune, exactly as the legacy unit payload prune works;
+    /// a page request succeeds only for a presented page.
+    pub fn canon_version_access_derived(
+        &self,
+        user: &UserRec,
+        version_id: &str,
+        page: Option<&str>,
+    ) -> SResult<bool> {
+        if user.role == "super" {
+            return Ok(true);
+        }
+        let vis = self.derived_module_vis(user)?;
+        Ok(match page {
+            None => vis.canon_pages.contains_key(version_id),
+            Some(pg) => vis
+                .canon_pages
+                .get(version_id)
+                .map(|set| set.contains(pg))
+                .unwrap_or(false),
         })
     }
 
@@ -600,36 +542,6 @@ mod tests {
         o.store.unit_access_derived(user, unit).unwrap()
     }
 
-    /// V1: a module published on its own at department tier
-    /// (anchored on A) reaches A and its sub-department A1,
-    /// never B. Written with `dept_sub`: the DESIGN's D2
-    /// recommendation maps 「部门内」 to the subtree tier —
-    /// the strict `dept` tier is pinned separately below.
-    #[test]
-    fn v1_own_publication_department_scope() {
-        let o = org("v1");
-        let m = mk_unit(&o, "M1", &o.alice.id);
-        let v1 = mk_version(&o, &m.id, "1.0.0", &["pg_a"]);
-        o.store
-            .record_unit_publication(&m.id, "", "", "dept_sub", &o.alice.id, &o.lead.id)
-            .unwrap();
-        assert!(sees(&o, &o.alice, &v1.id));
-        assert!(sees(&o, &o.a1m, &v1.id));
-        assert!(!sees(&o, &o.bob, &v1.id));
-        assert!(!sees_unit(&o, &o.bob, &m));
-        assert!(sees(&o, &o.root_user, &v1.id));
-
-        // The strict `dept` tier reaches direct members only:
-        // A1 is NOT in range — the two tiers are not synonyms.
-        let m2 = mk_unit(&o, "M1b", &o.alice.id);
-        let w1 = mk_version(&o, &m2.id, "1.0.0", &["pg_a"]);
-        o.store
-            .record_unit_publication(&m2.id, "", "", "dept", &o.alice.id, &o.lead.id)
-            .unwrap();
-        assert!(sees(&o, &o.alice, &w1.id));
-        assert!(!sees(&o, &o.a1m, &w1.id));
-    }
-
     /// V2 + V6: a dept-scoped live deck cascades exactly its
     /// locked version — the module's other versions (older and
     /// newer alike) never leak through the container.
@@ -712,15 +624,6 @@ mod tests {
         o.store.set_showroom_state(&item.id, "rejected").unwrap();
         assert!(!sees(&o, &o.bob, &v1.id));
 
-        let m2 = mk_unit(&o, "M5b", &o.alice.id);
-        let w1 = mk_version(&o, &m2.id, "1.0.0", &["pg_a"]);
-        let rec = o
-            .store
-            .record_unit_publication(&m2.id, "", "", "org_public", &o.alice.id, &o.root_user.id)
-            .unwrap();
-        assert!(sees(&o, &o.bob, &w1.id));
-        o.store.withdraw_unit_publication(&rec.id).unwrap();
-        assert!(!sees(&o, &o.bob, &w1.id));
     }
 
     /// V7: an excerpt entry cascades only the excerpted pages
@@ -839,77 +742,213 @@ mod tests {
         assert!(sees(&o, &o.a1m, &v1.id));
     }
 
-    /// V12: a single-page publication exposes exactly that
-    /// page — not its sibling pages, not the whole version,
-    /// not the module's other versions.
-    #[test]
-    fn v12_single_page_publication() {
-        let o = org("v12");
-        let m = mk_unit(&o, "M12", &o.alice.id);
-        let v1 = mk_version(&o, &m.id, "1.0.0", &["pg_a", "pg_b", "pg_c"]);
-        let v2 = mk_version(&o, &m.id, "2.0.0", &["pg_a"]);
-        o.store
-            .record_unit_publication(
-                &m.id,
-                &v1.id,
-                "pg_c",
-                "org_public",
-                &o.alice.id,
-                &o.root_user.id,
+    // ---------- canonical arm (retire batch 3) ----------
+
+    /// A canonical module in the grantless group with one
+    /// formal version holding zh pages `zh_pages` and en
+    /// pages `en_pages`; returns (module_id, version_id,
+    /// zh page ids, en page ids).
+    fn mk_canon_module(
+        o: &mut Org,
+        name: &str,
+        zh_pages: usize,
+        en_pages: usize,
+    ) -> (String, String, Vec<String>, Vec<String>) {
+        let module = o
+            .store
+            .create_module_in_group(name, "", "grp1", "")
+            .unwrap();
+        let draft = o
+            .store
+            .create_module_version(
+                &module.id,
+                crate::module_model::VersionKind::Draft,
+                None,
             )
             .unwrap();
-        assert!(sees_page(&o, &o.bob, &v1.id, "pg_c"));
-        assert!(!sees_page(&o, &o.bob, &v1.id, "pg_a"));
-        assert!(!sees(&o, &o.bob, &v1.id));
-        assert!(!sees(&o, &o.bob, &v2.id));
+        let mut zh = Vec::new();
+        for i in 0..zh_pages {
+            let pg = o
+                .store
+                .append_module_page(&draft.id, "zh", &format!("h-zh-{i}"), "页", "")
+                .unwrap();
+            zh.push(pg.id);
+        }
+        let mut en = Vec::new();
+        for i in 0..en_pages {
+            let pg = o
+                .store
+                .append_module_page(&draft.id, "en", &format!("h-en-{i}"), "Page", "")
+                .unwrap();
+            en.push(pg.id);
+        }
+        let formal = o
+            .store
+            .formalize_module_version(&draft.id, crate::semver::Increment::Patch)
+            .unwrap();
+        (module.id, formal.id, zh, en)
     }
 
-    /// V13: two sources over one module union per viewer, and
-    /// withdrawing one source leaves the other standing.
-    #[test]
-    fn v13_union_and_partial_withdrawal() {
-        let o = org("v13");
-        let m = mk_unit(&o, "M13", &o.alice.id);
-        let v1 = mk_version(&o, &m.id, "1.0.0", &["pg_a"]);
-        let v2 = mk_version(&o, &m.id, "2.0.0", &["pg_a"]);
-        o.store
-            .record_unit_publication(&m.id, &v1.id, "", "dept_sub", &o.alice.id, &o.lead.id)
-            .unwrap();
-        let org_rec = o
+    /// A canon-anchored showroom item publishing `version_id`
+    /// (fixed entry, zh) through a fresh canonical index with
+    /// its pin board frozen — the standing publish shape.
+    fn mk_canon_deck(
+        o: &mut Org,
+        submitter: &UserRec,
+        scope: &str,
+        state: &str,
+        module_id: &str,
+        version_id: &str,
+    ) -> ShowroomRec {
+        let index = o
             .store
-            .record_unit_publication(
-                &m.id,
-                &v2.id,
+            .create_module_index_in_group("演示索引", "grp1", "")
+            .unwrap();
+        let entry = crate::module_model::ModuleIndexEntry {
+            version_id: version_id.to_string(),
+            language: "zh".to_string(),
+            policy_json: "{\"mode\":\"fixed\"}".to_string(),
+            entry_json: serde_json::json!({
+                "entry_id": "e1",
+                "module_id": module_id,
+                "version_id": version_id,
+            })
+            .to_string(),
+        };
+        let commit = o
+            .store
+            .commit_module_index_entries(&index.id, "main", &submitter.id, "c1", &[entry])
+            .unwrap();
+        o.store.set_module_index_pins(&index.id, &commit).unwrap();
+        o.store
+            .insert_showroom_canonical(
+                "演示",
                 "",
-                "org_public",
-                &o.alice.id,
-                &o.root_user.id,
+                &index.id,
+                &commit,
+                &submitter.id,
+                state,
+                None,
+                scope,
             )
-            .unwrap();
-        assert!(sees(&o, &o.alice, &v1.id));
-        assert!(sees(&o, &o.alice, &v2.id));
-        assert!(!sees(&o, &o.bob, &v1.id));
-        assert!(sees(&o, &o.bob, &v2.id));
-        o.store.withdraw_unit_publication(&org_rec.id).unwrap();
-        assert!(!sees(&o, &o.bob, &v2.id));
-        assert!(sees(&o, &o.alice, &v1.id));
+            .unwrap()
     }
 
-    /// V14 (derivation side): a publication decided at the
-    /// department gate (decided_by = the dept_admin) with a
-    /// department scope is visible inside the department with
-    /// no administrator involvement in the record.
+    fn canon_sees(o: &Org, user: &UserRec, version_id: &str) -> bool {
+        o.store
+            .canon_version_access_derived(user, version_id, None)
+            .unwrap()
+    }
+
+    fn canon_sees_page(o: &Org, user: &UserRec, version_id: &str, page: &str) -> bool {
+        o.store
+            .canon_version_access_derived(user, version_id, Some(page))
+            .unwrap()
+    }
+
+    /// C1: a dept_sub canon-anchored live deck cascades
+    /// exactly its presented formal version and presented
+    /// (zh) pages to the submitter's department subtree —
+    /// never across departments, never the same version's
+    /// unpresented en pages, never the module's other
+    /// versions. This is the batch-3 少给 fix: before it, a
+    /// canonical presentation contributed nothing here.
     #[test]
-    fn v14_department_gate_publication() {
-        let o = org("v14");
-        let m = mk_unit(&o, "M14", &o.alice.id);
-        let v1 = mk_version(&o, &m.id, "1.0.0", &["pg_a"]);
-        let rec = o
+    fn c1_canon_deck_department_scope() {
+        let mut o = org("c1");
+        let (module_id, v1, zh, en) = mk_canon_module(&mut o, "CM1", 2, 1);
+        // A second formal version of the same module, not
+        // presented by the deck.
+        let draft2 = o
             .store
-            .record_unit_publication(&m.id, "", "", "dept_sub", &o.alice.id, &o.lead.id)
+            .create_module_version(
+                &module_id,
+                crate::module_model::VersionKind::Draft,
+                None,
+            )
             .unwrap();
-        assert_eq!(rec.decided_by, o.lead.id);
-        assert!(sees(&o, &o.a1m, &v1.id));
-        assert!(!sees(&o, &o.bob, &v1.id));
+        o.store
+            .append_module_page(&draft2.id, "zh", "h-v2", "页", "")
+            .unwrap();
+        let v2 = o
+            .store
+            .formalize_module_version(&draft2.id, crate::semver::Increment::Patch)
+            .unwrap();
+        let alice = o.alice.clone();
+        mk_canon_deck(&mut o, &alice, "dept_sub", "live", &module_id, &v1);
+        assert!(canon_sees(&o, &o.alice, &v1));
+        assert!(canon_sees(&o, &o.a1m, &v1));
+        assert!(!canon_sees(&o, &o.bob, &v1));
+        assert!(canon_sees_page(&o, &o.a1m, &v1, &zh[0]));
+        assert!(canon_sees_page(&o, &o.a1m, &v1, &zh[1]));
+        // The unpresented language group stays unreachable.
+        assert!(!canon_sees_page(&o, &o.a1m, &v1, &en[0]));
+        // The unpresented version stays unreachable.
+        assert!(!canon_sees(&o, &o.a1m, &v2.id));
+        assert!(o
+            .store
+            .canon_module_access_derived(&o.a1m, &module_id)
+            .unwrap());
+        assert!(!o
+            .store
+            .canon_module_access_derived(&o.bob, &module_id)
+            .unwrap());
+    }
+
+    /// C2: an org_public canon deck reaches every member and
+    /// the guest funnel — version and presented pages only.
+    #[test]
+    fn c2_canon_deck_org_public_and_guest() {
+        let mut o = org("c2");
+        let (module_id, v1, zh, en) = mk_canon_module(&mut o, "CM2", 1, 1);
+        let alice = o.alice.clone();
+        mk_canon_deck(&mut o, &alice, "org_public", "live", &module_id, &v1);
+        assert!(canon_sees(&o, &o.bob, &v1));
+        assert!(o.store.guest_canon_published_version(&v1).unwrap());
+        assert!(o.store.guest_canon_published_page(&zh[0]).unwrap());
+        assert!(!o.store.guest_canon_published_page(&en[0]).unwrap());
+    }
+
+    /// C3: a canon deck that is not live cascades nothing —
+    /// not to members, not to guests.
+    #[test]
+    fn c3_pending_canon_deck_cascades_nothing() {
+        let mut o = org("c3");
+        let (module_id, v1, zh, _en) = mk_canon_module(&mut o, "CM3", 1, 0);
+        let alice = o.alice.clone();
+        mk_canon_deck(&mut o, &alice, "org_public", "pending", &module_id, &v1);
+        assert!(!canon_sees(&o, &o.bob, &v1));
+        assert!(!canon_sees(&o, &o.a1m, &v1));
+        assert!(!o.store.guest_canon_published_version(&v1).unwrap());
+        assert!(!o.store.guest_canon_published_page(&zh[0]).unwrap());
+    }
+
+    /// C4: retracting the canon deck (leaves `live`) removes
+    /// the derived visibility at the next read.
+    #[test]
+    fn c4_canon_retraction_removes_cascade() {
+        let mut o = org("c4");
+        let (module_id, v1, _zh, _en) = mk_canon_module(&mut o, "CM4", 1, 0);
+        let alice = o.alice.clone();
+        let item = mk_canon_deck(&mut o, &alice, "org_public", "live", &module_id, &v1);
+        assert!(canon_sees(&o, &o.bob, &v1));
+        o.store.set_showroom_state(&item.id, "rejected").unwrap();
+        assert!(!canon_sees(&o, &o.bob, &v1));
+        assert!(!o.store.guest_canon_published_version(&v1).unwrap());
+    }
+
+    /// C5: a private-scope canon deck grants the submitter
+    /// only — scope caliber is the legacy arm's own, the
+    /// canonical arm widens nothing.
+    #[test]
+    fn c5_private_canon_deck_submitter_only() {
+        let mut o = org("c5");
+        let (module_id, v1, _zh, _en) = mk_canon_module(&mut o, "CM5", 1, 0);
+        let alice = o.alice.clone();
+        mk_canon_deck(&mut o, &alice, "private", "live", &module_id, &v1);
+        assert!(canon_sees(&o, &o.alice, &v1));
+        assert!(!canon_sees(&o, &o.a1m, &v1));
+        assert!(!canon_sees(&o, &o.bob, &v1));
+        assert!(!o.store.guest_canon_published_version(&v1).unwrap());
     }
 }

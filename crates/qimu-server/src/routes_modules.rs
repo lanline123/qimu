@@ -235,13 +235,60 @@ pub(crate) fn module_for_access(st: &St, user: &UserRec, module_id: &str, cap: &
     Ok(module)
 }
 
+/// Consumption read gate for a canonical module (retire
+/// batch 3, derived visibility canonical anchor): the work
+/// face (group visibility) OR the derived publication grant
+/// (a live canon-anchored presentation whose scope reaches
+/// the caller presents a version of this module). Returns
+/// whether the grant is the work face — a derived-only
+/// caller gets payloads pruned to the presented versions,
+/// language groups and pages, exactly the legacy unit
+/// payload discipline. Write paths and work-face source
+/// reads keep `module_for_access`; a derived grant never
+/// becomes a work grant.
+fn module_consumption_gate(
+    st: &St,
+    user: &UserRec,
+    module_id: &str,
+) -> Result<(qimu_core::module_model::Module, bool), (StatusCode, Json<Value>)> {
+    let store = st.store.lock().unwrap();
+    let module = store
+        .get_module_record(module_id)
+        .map_err(bad)?
+        .ok_or_else(not_found)?;
+    if store.can_see_group(user, &module.group_id).map_err(bad)? {
+        return Ok((module, true));
+    }
+    if store
+        .canon_module_access_derived(user, module_id)
+        .map_err(bad)?
+    {
+        return Ok((module, false));
+    }
+    Err(forbidden())
+}
+
 pub(crate) async fn list_modules_v2(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let modules = {
         let store = st.store.lock().unwrap();
+        // Work face (group visibility) plus the derived
+        // publication grant (batch 3): a module a live
+        // canon-anchored presentation shows this caller is
+        // listed — before the canonical anchor rebuild it
+        // contributed nothing and the module was missing here
+        // even though the presentation itself was readable.
+        let vis = store.derived_module_vis(&user).map_err(bad)?;
         let mut visible = Vec::new();
         for module in store.list_module_records().map_err(bad)? {
-            if !module.group_id.is_empty() && store.can_see_group(&user, &module.group_id).map_err(bad)? {
+            let work = !module.group_id.is_empty()
+                && store.can_see_group(&user, &module.group_id).map_err(bad)?;
+            let derived = vis
+                .canon_modules
+                .get(&module.id)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if work || derived {
                 visible.push(module);
             }
         }
@@ -269,8 +316,14 @@ pub(crate) async fn get_module_v2(
     Path(id): Path<String>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let module = module_for_access(&st, &user, &id, "read")?;
-    let versions = st.store.lock().unwrap().list_module_versions(&id).map_err(bad)?;
+    let (module, work) = module_consumption_gate(&st, &user, &id)?;
+    let mut versions = st.store.lock().unwrap().list_module_versions(&id).map_err(bad)?;
+    if !work {
+        // Derived-only: exactly the presented versions.
+        let vis = st.store.lock().unwrap().derived_module_vis(&user).map_err(bad)?;
+        let presented = vis.canon_modules.get(&id).cloned().unwrap_or_default();
+        versions.retain(|v| presented.contains(&v.id));
+    }
     Ok(Json(json!({ "module": module, "versions": versions })))
 }
 
@@ -356,8 +409,17 @@ pub(crate) async fn get_module_version_v2(
         let store = st.store.lock().unwrap();
         store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
     };
-    let module = module_for_access(&st, &user, &version.module_id, "read")?;
-    let languages = st.store.lock().unwrap().list_module_languages(&version_id).map_err(bad)?;
+    let (module, work) = module_consumption_gate(&st, &user, &version.module_id)?;
+    let mut languages = st.store.lock().unwrap().list_module_languages(&version_id).map_err(bad)?;
+    if !work {
+        // Derived-only: this version must be presented, and
+        // only its presented language groups are named.
+        let vis = st.store.lock().unwrap().derived_module_vis(&user).map_err(bad)?;
+        let Some(presented) = vis.canon_languages.get(&version_id) else {
+            return Err(forbidden());
+        };
+        languages.retain(|l| presented.contains(&l.language));
+    }
     Ok(Json(json!({ "module": module, "version": version, "languages": languages })))
 }
 
@@ -371,8 +433,15 @@ pub(crate) async fn list_module_languages_v2(
         let store = st.store.lock().unwrap();
         store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
     };
-    module_for_access(&st, &user, &version.module_id, "read")?;
-    let languages = st.store.lock().unwrap().list_module_languages(&version_id).map_err(bad)?;
+    let (_module, work) = module_consumption_gate(&st, &user, &version.module_id)?;
+    let mut languages = st.store.lock().unwrap().list_module_languages(&version_id).map_err(bad)?;
+    if !work {
+        let vis = st.store.lock().unwrap().derived_module_vis(&user).map_err(bad)?;
+        let Some(presented) = vis.canon_languages.get(&version_id) else {
+            return Err(forbidden());
+        };
+        languages.retain(|l| presented.contains(&l.language));
+    }
     Ok(Json(json!({ "version_id": version_id, "languages": languages })))
 }
 
@@ -529,7 +598,7 @@ pub(crate) async fn list_module_pages_v2(
         let store = st.store.lock().unwrap();
         store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
     };
-    module_for_access(&st, &user, &version.module_id, "read")?;
+    let (_module, work) = module_consumption_gate(&st, &user, &version.module_id)?;
     let language = query.get("language").map(String::as_str).unwrap_or("");
     if language.is_empty() {
         return Err(bad("language 参数不能为空"));
@@ -543,7 +612,21 @@ pub(crate) async fn list_module_pages_v2(
     let resolved = st.store.lock().unwrap()
         .resolve_module_language_with_fallback(&version_id, language, base_languages.as_deref())
         .map_err(bad)?.ok_or_else(|| bad("当前版本没有请求语言或任何可用基准语言"))?;
-    let pages = st.store.lock().unwrap().list_module_pages(&version_id, &resolved.language).map_err(bad)?;
+    let mut pages = st.store.lock().unwrap().list_module_pages(&version_id, &resolved.language).map_err(bad)?;
+    if !work {
+        // Derived-only: the resolved language group must be
+        // a presented one, and only presented pages remain.
+        let vis = st.store.lock().unwrap().derived_module_vis(&user).map_err(bad)?;
+        let presented_langs = vis.canon_languages.get(&version_id);
+        if !presented_langs
+            .map(|s| s.contains(&resolved.language))
+            .unwrap_or(false)
+        {
+            return Err(forbidden());
+        }
+        let presented_pages = vis.canon_pages.get(&version_id).cloned().unwrap_or_default();
+        pages.retain(|pg| presented_pages.contains(&pg.id));
+    }
     Ok(Json(json!({
         "version_id": version_id,
         "requested_language": language,
@@ -667,7 +750,23 @@ pub(crate) async fn get_module_page_content_v2(
     headers: HeaderMap,
     Path(page_id): Path<String>,
 ) -> Api<Value> {
-    let user = auth(&st, &headers)?;
+    // Named caller: work face on any referencing module, or
+    // the derived publication grant for exactly this page.
+    // Guest session: the canonical guest funnel — the page
+    // must sit in a presented language group of a live
+    // org_public canon-anchored item, never reachable by
+    // bare page id alone (batch 3; the legacy version
+    // resource funnel's caliber carried to canonical pages).
+    let user = match auth(&st, &headers) {
+        Ok(user) => Some(user),
+        Err(e) => {
+            if has_guest_session(&st, &headers) {
+                None
+            } else {
+                return Err(e);
+            }
+        }
+    };
     let page_versions = {
         let store = st.store.lock().unwrap();
         store.get_module_versions_for_page(&page_id).map_err(bad)?
@@ -675,13 +774,33 @@ pub(crate) async fn get_module_page_content_v2(
     if page_versions.is_empty() {
         return Err(not_found());
     }
-    let mut visible = false;
-    for version in &page_versions {
-        if module_for_access(&st, &user, &version.module_id, "read").is_ok() {
-            visible = true;
-            break;
+    let visible = match &user {
+        Some(user) => {
+            let mut visible = false;
+            for version in &page_versions {
+                if module_for_access(&st, user, &version.module_id, "read").is_ok() {
+                    visible = true;
+                    break;
+                }
+            }
+            if !visible {
+                visible = page_versions.iter().any(|version| {
+                    st.store
+                        .lock()
+                        .unwrap()
+                        .canon_version_access_derived(user, &version.id, Some(&page_id))
+                        .unwrap_or(false)
+                });
+            }
+            visible
         }
-    }
+        None => st
+            .store
+            .lock()
+            .unwrap()
+            .guest_canon_published_page(&page_id)
+            .map_err(bad)?,
+    };
     if !visible { return Err(forbidden()); }
     let bytes = st.store.lock().unwrap()
         .get_module_page_content(&page_id)

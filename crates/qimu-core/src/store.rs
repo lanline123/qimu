@@ -1459,59 +1459,36 @@ pub struct ShowroomRec {
     pub canon_commit_id: Option<String>,
 }
 
-/// One recorded publication decision for a module (relay-model
-/// convergence DESIGN §1.3, gap G1): the source fact that the
-/// module-visibility derivation reads for the "published on its
-/// own" arm. This is a record of a decision, NOT a visibility
-/// mark — the visible set itself is never stored; it is derived
-/// at read time from these rows plus live showroom items and
-/// index tags (decks and indexes do NOT get rows here; their
-/// source facts are the showroom row and the tag themselves).
-///
-/// Granularity: an empty `version_id` publishes the whole module
-/// (every published version); a `page_id` on top of a version
-/// publishes exactly that one page of that version. `state` is
-/// `live` while the decision stands and `withdrawn` after a
-/// retraction — the row stays for the record, the derivation
-/// skips it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitPublicationRec {
-    pub id: String,
-    pub unit_id: String,
-    /// Empty = the whole module (all published versions).
-    #[serde(default)]
-    pub version_id: String,
-    /// Non-empty = exactly this page (page entity id) of
-    /// `version_id`.
-    #[serde(default)]
-    pub page_id: String,
-    /// Publication tier (§7.8 vocabulary), anchored on
-    /// `owner_id`'s departments exactly like a showroom scope.
-    pub scope: String,
-    /// The user whose departments anchor the scope (the
-    /// publisher / applicant).
-    pub owner_id: String,
-    /// Who made the decision (reviewer or direct publisher).
-    pub decided_by: String,
-    pub decided_ms: i64,
-    /// live | withdrawn
-    pub state: String,
-}
-
 /// The derived visible set of modules for one viewer
-/// (relay-model convergence DESIGN §1.3): computed at read time
-/// from the source facts (unit_publications rows, live showroom
-/// items, index tags), never persisted. `versions` maps a unit
-/// to its visible version ids; `pages` maps a version to its
-/// visible page entity ids, where a `None` page set means the
-/// whole version is visible (only excerpt-derived sources
-/// produce a restricted set; a restricted set unioned with a
-/// whole-version source collapses to whole).
+/// (relay-model convergence DESIGN §1.3; canonical anchor
+/// rebuild, retire batch 3): computed at read time from the
+/// source facts (live showroom items — legacy- and
+/// canon-anchored alike — and legacy index tags), never
+/// persisted. `versions` maps a legacy unit to its visible
+/// version ids; `pages` maps a legacy version to its visible
+/// page entity ids, where a `None` page set means the whole
+/// version is visible (only excerpt-derived sources produce a
+/// restricted set; a restricted set unioned with a
+/// whole-version source collapses to whole). The canonical
+/// arm is keyed apart so the two identity spaces never mix:
+/// `canon_modules` maps a canonical module to the formal
+/// version ids a live canon-anchored presentation resolves
+/// to for this viewer, `canon_pages` maps such a version to
+/// exactly the page entity ids its presentation shows (the
+/// presented language groups only — never the whole version
+/// by default), and `canon_languages` records which language
+/// groups of the version the presentation presented.
 #[derive(Debug, Clone, Default)]
 pub struct DerivedModuleVis {
     pub versions: std::collections::HashMap<String, std::collections::HashSet<String>>,
     pub pages:
         std::collections::HashMap<String, Option<std::collections::HashSet<String>>>,
+    pub canon_modules:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub canon_pages:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub canon_languages:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
 
 /// The tier every connection of the organization — named or
@@ -2059,7 +2036,6 @@ CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT);
-CREATE TABLE IF NOT EXISTS unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '', page_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, owner_id TEXT NOT NULL, decided_by TEXT NOT NULL, decided_ms INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'live');
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL, gate TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', versions_json TEXT NOT NULL DEFAULT '[]', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
@@ -2181,7 +2157,10 @@ impl Store {
         // Retired old-model tables, one-time DROP (batch 7,
         // user ruling D10, 2026-12-06; version_tags and
         // version_renumbers joined in retire batch 1,
-        // 2026-12-12 — both write sides dead): assemblies (the R11
+        // 2026-12-12 — both write sides dead; unit_publications
+        // joined in retire batch 3, 2026-12-12 — its derivation
+        // arm was the last reader of a table no production path
+        // wrote): assemblies (the R11
         // retirement left only its DDL), showroom_pins (the
         // legacy pin rows of the old showroom anchor — the
         // canonical publish path writes module-index pins,
@@ -2202,7 +2181,8 @@ impl Store {
              DROP TABLE IF EXISTS pending_imports;
              DROP TABLE IF EXISTS version_tags;
              DROP TABLE IF EXISTS version_renumbers;
-             DROP TABLE IF EXISTS product_folders;",
+             DROP TABLE IF EXISTS product_folders;
+             DROP TABLE IF EXISTS unit_publications;",
         );
         // Version-number uniqueness (audit L1), relaxed by
         // the binding same-number ruling (user, 2026-12-03):
