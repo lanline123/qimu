@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn canonical_list_id(&self) -> crate::page_ref_state::ListId {
+    pub(in crate::index) fn canonical_list_id(&self) -> crate::page_ref_state::ListId {
         canonical_list_id_for(
             &self.index.canonical_selected_id.clone().unwrap_or_default(),
             &self.index.canonical_branch,
@@ -17,7 +17,7 @@ impl App {
     /// the pages read. Empty when the preference chain resolves
     /// to no group of this version at all; callers then fall
     /// back to the version's first group as the creation record.
-    pub(super) fn canonical_resolved_landing_language(&mut self, version_id: &str) -> String {
+    pub(in crate::index) fn canonical_resolved_landing_language(&mut self, version_id: &str) -> String {
         let pref = self.pref_lang();
         if pref.is_empty() || version_id.is_empty() {
             return String::new();
@@ -35,7 +35,7 @@ impl App {
     /// Commit a full stored-entry set through the canonical
     /// commit door. Rows are built from stored entries verbatim
     /// (entry IDs ride along; the core keeps or mints them).
-    pub(super) fn canonical_commit_entries(&mut self, index_id: &str, rows: Vec<Value>, message: &str) -> bool {
+    pub(in crate::index) fn canonical_commit_entries(&mut self, index_id: &str, rows: Vec<Value>, message: &str) -> bool {
         let branch = self.index.canonical_branch.clone();
         let body = json!({ "message": message, "entries": rows });
         match self.call_work(
@@ -73,7 +73,7 @@ impl App {
     /// with no formal version / no usable language,
     /// refuses the whole confirm with nothing written
     /// and the session standing for correction.
-    pub(super) fn canonical_reselect_finish(&mut self) -> bool {
+    pub(in crate::index) fn canonical_reselect_finish(&mut self) -> bool {
         let Some(session) = self.build_index.clone() else {
             return false;
         };
@@ -179,7 +179,7 @@ impl App {
     /// true — the empty index stands locally and can be
     /// filled from its own face, and the message says
     /// exactly that.
-    pub(super) fn canonical_perform_create_index(
+    pub(in crate::index) fn canonical_perform_create_index(
         &mut self,
         name: &str,
         folder: &str,
@@ -271,7 +271,7 @@ impl App {
     /// it — which is what a history record must carry. The
     /// template copy reads a template's main head through
     /// this same door (line YW, index/template.rs).
-    pub(super) fn canonical_stored_entries_on(
+    pub(in crate::index) fn canonical_stored_entries_on(
         &mut self,
         index_id: &str,
         branch: &str,
@@ -296,7 +296,7 @@ impl App {
     /// becomes ONE history entry on the shared stack, next to
     /// the page-reference records; there is no second history.
     /// A change whose before equals its after is not recorded.
-    pub(super) fn canonical_record_entry_history(
+    pub(in crate::index) fn canonical_record_entry_history(
         &self,
         changes: Vec<(String, String, Vec<Value>, Vec<Value>)>,
     ) {

@@ -26,7 +26,8 @@ use qimu_core::module_model::entry_policy_is_latest;
 // workspace / panels / work_face / faces / lineage_merge /
 // seats / actions / pasteboard, plus the test body. Items keep
 // their original visibility relative to this module and are
-// re-exported to `index` exactly as before.
+// re-exported to `index` exactly as before (originally-pub(super)
+// items spell it pub(in crate::index) from one level deeper).
 
 mod helpers;
 mod sections;

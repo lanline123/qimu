@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
+    pub(in crate::index) fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
                 CanonicalAction::SelectIndex(id) => {

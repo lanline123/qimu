@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::index) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
         // The wall's list reads, cached on the library's
         // change stamp (perf batch 2026-12-12): this face
         // used to re-run both full-list dispatches — SQL,

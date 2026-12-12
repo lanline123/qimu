@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
+    pub(in crate::index) fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
         let branch = self.index.canonical_branch.clone();
         // The resolved half answers in the presentation language
         // (the global preference, line L2), so acts that read it

@@ -64,7 +64,7 @@ pub(super) struct EntryCardEdit<'a> {
 /// removed again (user ruling 2026-12-12: 全部都移除） —
 /// the active pill alone names the face.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum CanonicalDetailFace {
+pub(in crate::index) enum CanonicalDetailFace {
     Work,
     Submissions,
     History,
@@ -75,7 +75,7 @@ pub(super) enum CanonicalDetailFace {
     Merge,
 }
 
-pub(super) fn canonical_detail_face(
+pub(in crate::index) fn canonical_detail_face(
     pins_open: bool,
     compare_open: bool,
     history_open: bool,
@@ -103,7 +103,7 @@ pub(super) fn canonical_detail_face(
     }
 }
 
-pub(super) enum CanonicalAction {
+pub(in crate::index) enum CanonicalAction {
     SelectIndex(String),
     /// A wall card's single click (user ruling
     /// 2026-12-06 21:42): select the index on the wall

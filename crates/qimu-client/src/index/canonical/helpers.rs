@@ -7,7 +7,7 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 /// An entry's JSON payload object (entry identity lives here).
-pub(super) fn canonical_entry_payload(entry: &Value) -> Value {
+pub(in crate::index) fn canonical_entry_payload(entry: &Value) -> Value {
     entry
         .get("entry_json")
         .and_then(Value::as_str)
@@ -17,7 +17,7 @@ pub(super) fn canonical_entry_payload(entry: &Value) -> Value {
 
 /// The stable entry ID (line O). Every commit hands back exactly
 /// the ID it read; the core keeps it or mints a fresh one.
-pub(super) fn canonical_entry_id(entry: &Value) -> String {
+pub(in crate::index) fn canonical_entry_id(entry: &Value) -> String {
     canonical_entry_payload(entry)
         .get("entry_id")
         .and_then(Value::as_str)
@@ -26,7 +26,7 @@ pub(super) fn canonical_entry_id(entry: &Value) -> String {
 }
 
 /// The module an entry belongs to, from its payload.
-pub(super) fn canonical_entry_module_id(entry: &Value) -> String {
+pub(in crate::index) fn canonical_entry_module_id(entry: &Value) -> String {
     canonical_entry_payload(entry)
         .get("module_id")
         .and_then(Value::as_str)
@@ -43,7 +43,7 @@ pub(super) fn canonical_entry_module_id(entry: &Value) -> String {
 /// number. The two kinds never collide, not even when the
 /// latest entry currently resolves to the very version a fixed
 /// entry pins: they are different reference strategies.
-pub(super) fn canonical_entry_slot(
+pub(in crate::index) fn canonical_entry_slot(
     module_id: &str,
     version_id: &str,
     policy_json: &str,
@@ -56,7 +56,7 @@ pub(super) fn canonical_entry_slot(
 }
 
 /// The slot of a stored entry (or a commit row of one).
-pub(super) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
+pub(in crate::index) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
     canonical_entry_slot(
         &canonical_entry_module_id(entry),
         &s(entry, "version_id"),
@@ -73,7 +73,7 @@ pub(super) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
 /// exactly as the index holds it. A module holding both
 /// slots seeds both picks; the wall card reads active
 /// while any of its picks stands.
-pub(super) fn canonical_reselect_seed_picks(entries: &[Value]) -> Vec<CanonicalPick> {
+pub(in crate::index) fn canonical_reselect_seed_picks(entries: &[Value]) -> Vec<CanonicalPick> {
     entries
         .iter()
         .map(|entry| CanonicalPick {
@@ -93,7 +93,7 @@ pub(super) fn canonical_reselect_seed_picks(entries: &[Value]) -> Vec<CanonicalP
 /// payload must not collide with itself either). Callers fail
 /// the whole operation on a hit: a duplicate slot is a
 /// duplicate entry, never a silent overwrite (SS7.2).
-pub(super) fn canonical_first_slot_collision(
+pub(in crate::index) fn canonical_first_slot_collision(
     taken: &[(String, String)],
     candidates: &[(String, String)],
 ) -> Option<(String, String)> {
@@ -113,7 +113,7 @@ pub(super) fn canonical_first_slot_collision(
 /// the same slot space `canonical_entry_slot` keys stored
 /// entries by, so panel pre-checks and the core commit check
 /// speak one language.
-pub(super) fn canonical_pick_slot(
+pub(in crate::index) fn canonical_pick_slot(
     module_id: &str,
     version_id: Option<&str>,
 ) -> (String, String) {
@@ -135,7 +135,7 @@ pub(super) fn canonical_pick_slot(
 /// the core slot check in `commit_index_entries` stays the
 /// authoritative backstop (the panel builds no second
 /// duplicate logic of its own; it reads the same slot keys).
-pub(super) fn canonical_pick_block_reason(
+pub(in crate::index) fn canonical_pick_block_reason(
     taken: &[(String, String)],
     module_id: &str,
     version_id: Option<&str>,
@@ -160,13 +160,13 @@ pub(super) fn canonical_pick_block_reason(
 /// honest not-inserted outcome when the user has moved
 /// on (another index open, or the insert panel in use),
 /// in which case the modules simply stand in the library.
-pub(super) enum CanonicalImportInsertPlan {
+pub(in crate::index) enum CanonicalImportInsertPlan {
     Nothing,
     InsertHere(Vec<CanonicalPick>),
     NotInserted,
 }
 
-pub(super) fn canonical_import_insert_plan(
+pub(in crate::index) fn canonical_import_insert_plan(
     ticket: &CanonicalImportInsert,
     open_index: Option<&str>,
     landed_modules: &[String],
@@ -196,7 +196,7 @@ pub(super) fn canonical_import_insert_plan(
 /// commit's 已提交 is not a note), or they did not land,
 /// carrying the reason the receipt names (the insertion's
 /// own failure wording, or why it never ran).
-pub(super) enum CanonicalImportInsertOutcome {
+pub(in crate::index) enum CanonicalImportInsertOutcome {
     Inserted(Option<String>),
     NotInserted(String),
 }
@@ -207,7 +207,7 @@ pub(super) enum CanonicalImportInsertOutcome {
 /// not-inserted form always names where the new modules
 /// stand — the import half is never rolled back by the
 /// insertion half's outcome.
-pub(super) fn canonical_import_insert_receipt(
+pub(in crate::index) fn canonical_import_insert_receipt(
     import_msg: &str,
     outcome: &CanonicalImportInsertOutcome,
 ) -> String {
@@ -227,7 +227,7 @@ pub(super) fn canonical_import_insert_receipt(
 /// Parse-and-patch an entry payload's embedded version ID (line
 /// O's invariant: patch the payload, never rebuild it, so the
 /// entry ID and every other field survive verbatim).
-pub(super) fn canonical_patch_payload_version(entry_json: &str, version_id: &str) -> String {
+pub(in crate::index) fn canonical_patch_payload_version(entry_json: &str, version_id: &str) -> String {
     let mut payload: Value = serde_json::from_str(entry_json).unwrap_or_else(|_| json!({}));
     payload["version_id"] = json!(version_id);
     payload.to_string()
@@ -238,7 +238,7 @@ pub(super) fn canonical_patch_payload_version(entry_json: &str, version_id: &str
 /// triple. Both route faces treat an absent field as empty,
 /// so a confirm that sent only the field it edited would
 /// blank the other two.
-pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &str) -> Value {
+pub(in crate::index) fn canonical_index_update_body(name: &str, folder_id: &str, note: &str) -> Value {
     json!({ "name": name, "folder_id": folder_id, "note": note })
 }
 
@@ -247,7 +247,7 @@ pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &st
 /// copies the source branch's current head, so the new
 /// branch starts life showing exactly what the user was
 /// looking at when they created it.
-pub(super) fn canonical_branch_create_body(name: &str, from_branch: &str) -> Value {
+pub(in crate::index) fn canonical_branch_create_body(name: &str, from_branch: &str) -> Value {
     json!({ "name": name, "from_branch": from_branch })
 }
 
@@ -266,7 +266,7 @@ pub(super) fn canonical_branch_create_body(name: &str, from_branch: &str) -> Val
 /// empty intro or note sends nothing. There is no private
 /// tier to freeze: an index that is not submitted is not
 /// public at all.
-pub(super) fn canonical_submission_body(
+pub(in crate::index) fn canonical_submission_body(
     submission: &CanonicalSubmission,
     manifest: &Value,
     files: &Value,
@@ -304,7 +304,7 @@ pub(super) fn canonical_submission_body(
 /// map `create_submission`'s exact-coverage check reads
 /// (every manifest-named hash present, nothing undeclared
 /// riding along).
-pub(super) fn canonical_submission_files(files: &[(String, Vec<u8>)]) -> Value {
+pub(in crate::index) fn canonical_submission_files(files: &[(String, Vec<u8>)]) -> Value {
     let mut map = serde_json::Map::new();
     for (hash, bytes) in files {
         map.insert(hash.clone(), Value::String(crate::b64e(bytes)));
@@ -323,7 +323,7 @@ pub(super) fn canonical_submission_files(files: &[(String, Vec<u8>)]) -> Value {
 /// explicit act — submit the index to the organization;
 /// the scope is chosen at submission time (publish
 /// retired, user ruling 2026-12-07 03:29).
-pub(super) fn canonical_create_index_body(name: &str, folder_id: &str) -> Value {
+pub(in crate::index) fn canonical_create_index_body(name: &str, folder_id: &str) -> Value {
     let mut body = json!({ "name": name });
     if !folder_id.is_empty() {
         body["folder_id"] = json!(folder_id);
@@ -345,7 +345,7 @@ pub(super) fn canonical_create_index_body(name: &str, folder_id: &str) -> Value 
 /// 02:15/02:19), so face and core speak one language. An
 /// empty selection builds an empty row set: the name-only
 /// create.
-pub(super) fn canonical_create_entries(
+pub(in crate::index) fn canonical_create_entries(
     prepared: &[(CanonicalPick, Vec<Value>, String)],
 ) -> Result<Vec<Value>, String> {
     let slots: Vec<(String, String)> = prepared
@@ -370,7 +370,7 @@ pub(super) fn canonical_create_entries(
 
 /// One commit row built from a stored entry, verbatim: the
 /// caller hands back exactly what it read, entry_id included.
-pub(super) fn canonical_commit_row(entry: &Value) -> Value {
+pub(in crate::index) fn canonical_commit_row(entry: &Value) -> Value {
     json!({
         "version_id": s(entry, "version_id"),
         "language": s(entry, "language"),
@@ -382,7 +382,7 @@ pub(super) fn canonical_commit_row(entry: &Value) -> Value {
 /// One stored entry in the history layer's shape (line G9):
 /// the same four fields the commit row carries, as the core
 /// struct the entry-set records hold.
-pub(super) fn canonical_history_entry(
+pub(in crate::index) fn canonical_history_entry(
     entry: &Value,
 ) -> qimu_core::module_model::ModuleIndexEntry {
     qimu_core::module_model::ModuleIndexEntry {
@@ -397,7 +397,7 @@ pub(super) fn canonical_history_entry(
 /// whole commit row's fields, so a later paste can rebuild
 /// the row verbatim (a move) or stripped of its identity (a
 /// copy).
-pub(super) fn canonical_clip_entry(entry: &Value) -> crate::page_ref_state::ClipEntry {
+pub(in crate::index) fn canonical_clip_entry(entry: &Value) -> crate::page_ref_state::ClipEntry {
     crate::page_ref_state::ClipEntry {
         entry_id: canonical_entry_id(entry),
         module_id: canonical_entry_module_id(entry),
@@ -413,7 +413,7 @@ pub(super) fn canonical_clip_entry(entry: &Value) -> crate::page_ref_state::Clip
 /// incoming ID is honoured only when the parent head holds
 /// it, and a copy must be born with a fresh one (line O).
 /// Parse-and-patch, never rebuild (line O's invariant).
-pub(super) fn canonical_copied_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
+pub(in crate::index) fn canonical_copied_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
     let mut payload: Value =
         serde_json::from_str(&clip.entry_json).unwrap_or_else(|_| json!({}));
     if let Some(object) = payload.as_object_mut() {
@@ -433,7 +433,7 @@ pub(super) fn canonical_copied_entry_row(clip: &crate::page_ref_state::ClipEntry
 /// move); across indexes the same rule mints a fresh ID
 /// there while the source entry is removed by the follow-up
 /// commit.
-pub(super) fn canonical_moved_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
+pub(in crate::index) fn canonical_moved_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
     json!({
         "version_id": clip.version_id,
         "language": clip.language,
@@ -449,7 +449,7 @@ pub(super) fn canonical_moved_entry_row(clip: &crate::page_ref_state::ClipEntry)
 /// apply here; the user named this version). The payload
 /// starts empty; the core stamps module/version/language
 /// and a fresh entry_id into it at commit.
-pub(super) fn canonical_version_paste_row(version_id: &str, language: &str) -> Value {
+pub(in crate::index) fn canonical_version_paste_row(version_id: &str, language: &str) -> Value {
     json!({
         "version_id": version_id,
         "language": language,
@@ -463,13 +463,13 @@ pub(super) fn canonical_version_paste_row(version_id: &str, language: &str) -> V
 /// requested preference walked through the base-language
 /// chain), as opposed to any group the version merely carries
 /// first in storage order (line L2 / audit G-11).
-pub(super) fn canonical_landing_language(pages: Option<&Value>) -> String {
+pub(in crate::index) fn canonical_landing_language(pages: Option<&Value>) -> String {
     pages.map(|p| s(p, "language")).unwrap_or_default()
 }
 
 /// Splice `new_rows` into `rows` at `at` (clamped to the
 /// list), preserving the incoming order (SS5.1/SS7.1).
-pub(super) fn canonical_spliced_rows(rows: &[Value], at: usize, new_rows: &[Value]) -> Vec<Value> {
+pub(in crate::index) fn canonical_spliced_rows(rows: &[Value], at: usize, new_rows: &[Value]) -> Vec<Value> {
     let at = at.min(rows.len());
     let mut out = Vec::with_capacity(rows.len() + new_rows.len());
     out.extend_from_slice(&rows[..at]);
@@ -485,7 +485,7 @@ pub(super) fn canonical_spliced_rows(rows: &[Value], at: usize, new_rows: &[Valu
 /// releases back to follow-latest with its stored anchor
 /// untouched. The stored entry supplies identity and payload;
 /// only the lock target comes from the resolved row.
-pub(super) fn canonical_toggled_entry(stored: &Value, resolved: &Value) -> Value {
+pub(in crate::index) fn canonical_toggled_entry(stored: &Value, resolved: &Value) -> Value {
     let mut row = canonical_commit_row(stored);
     if entry_policy_is_latest(&s(stored, "policy_json")) {
         let pinned = s(resolved, "version_id");
@@ -513,7 +513,7 @@ pub(super) fn canonical_toggled_entry(stored: &Value, resolved: &Value) -> Value
 /// itself never blocks its own toggle: its current slot is the
 /// other kind by construction, and it is excluded by ID
 /// regardless.
-pub(super) fn canonical_toggle_block_reason(
+pub(in crate::index) fn canonical_toggle_block_reason(
     stored_entries: &[Value],
     stored: &Value,
     resolved: &Value,
@@ -537,7 +537,7 @@ pub(super) fn canonical_toggle_block_reason(
 /// The module's latest active formal version ID: the greatest
 /// version number among the formal rows of a module detail read
 /// (trashed and consumed rows never reach the listing).
-pub(super) fn canonical_latest_formal(versions: &[Value]) -> Option<String> {
+pub(in crate::index) fn canonical_latest_formal(versions: &[Value]) -> Option<String> {
     versions
         .iter()
         .filter(|v| s(v, "kind") == "formal")
@@ -551,7 +551,7 @@ pub(super) fn canonical_latest_formal(versions: &[Value]) -> Option<String> {
 /// follow-latest entry; landing anywhere older pins that
 /// version. Drafts are never a landing (fixed-purity, ruling
 /// 2026-12-06 00:12), so a draft choice yields None.
-pub(super) fn canonical_landing_entry(
+pub(in crate::index) fn canonical_landing_entry(
     versions: &[Value],
     chosen_version_id: &str,
     language: &str,
@@ -585,7 +585,7 @@ pub(super) fn canonical_landing_entry(
 /// formal with a follow-latest policy. Drafts are never a
 /// fixed pick (fixed-purity): they yield None, as does an
 /// unknown version ID.
-pub(super) fn canonical_pick_entry(
+pub(in crate::index) fn canonical_pick_entry(
     versions: &[Value],
     version_id: Option<&str>,
     language: &str,
@@ -623,7 +623,7 @@ pub(super) fn canonical_pick_entry(
 /// None when the module has no free slot (or no formal at
 /// all) — the name click then changes nothing, and every
 /// option under the module renders greyed with its reason.
-pub(super) fn canonical_pick_default(
+pub(in crate::index) fn canonical_pick_default(
     taken: &[(String, String)],
     module_id: &str,
     versions: &[Value],
@@ -646,7 +646,7 @@ pub(super) fn canonical_pick_default(
 /// the presentation language — whether the pinned version lacks
 /// the language or no version carries it at all, the card wears
 /// the same single mark.
-pub(super) fn canonical_missing_translation(resolved: &Value, presentation_language: &str) -> bool {
+pub(in crate::index) fn canonical_missing_translation(resolved: &Value, presentation_language: &str) -> bool {
     let want = presentation_language.trim().to_ascii_lowercase();
     if want.is_empty() {
         return false;
@@ -659,7 +659,7 @@ pub(super) fn canonical_missing_translation(resolved: &Value, presentation_langu
 /// entry_id (position is only a fallback for rows that carry no
 /// ID). The working face renders the resolved row and commits
 /// from the stored row; the pair is the unit of the card.
-pub(super) fn canonical_pair_entries(stored: &[Value], resolved: &[Value]) -> Vec<(Value, Value)> {
+pub(in crate::index) fn canonical_pair_entries(stored: &[Value], resolved: &[Value]) -> Vec<(Value, Value)> {
     let mut used = vec![false; resolved.len()];
     let mut pairs = Vec::with_capacity(stored.len());
     for (i, stored_entry) in stored.iter().enumerate() {

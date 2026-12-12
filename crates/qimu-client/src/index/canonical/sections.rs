@@ -8,7 +8,7 @@ use super::*;
 
 /// This face's list identity in the shared state layer: the
 /// index workspace's entry list for one branch.
-pub(super) fn canonical_list_id_for(index_id: &str, branch: &str) -> crate::page_ref_state::ListId {
+pub(in crate::index) fn canonical_list_id_for(index_id: &str, branch: &str) -> crate::page_ref_state::ListId {
     crate::page_ref_state::ListId::new(
         crate::page_ref_state::WorkspaceKind::Index,
         format!("{index_id}#{branch}"),
@@ -22,7 +22,7 @@ pub(super) fn canonical_list_id_for(index_id: &str, branch: &str) -> crate::page
 /// another list — yields None, and the paste fails: never a
 /// default append to the end. Position only; executing the
 /// paste is the operation service's job (service seam below).
-pub(super) fn canonical_paste_position(
+pub(in crate::index) fn canonical_paste_position(
     entries: &[Value],
     target: &crate::page_ref_state::ActivationTarget,
     list: &crate::page_ref_state::ListId,
@@ -66,7 +66,7 @@ pub(super) fn canonical_paste_position(
 /// what marks a section as having no real folder behind
 /// it, so the empty-folder placeholder never paints for
 /// them.
-pub(super) type CanonicalIndexSection = index_controls::FolderSection;
+pub(in crate::index) type CanonicalIndexSection = index_controls::FolderSection;
 
 /// Group canonical indexes into folder sections for the
 /// list (line DF3, gap G1): the legacy wall's partition
@@ -91,7 +91,7 @@ pub(super) type CanonicalIndexSection = index_controls::FolderSection;
 /// 未分类 seat — user ruling 2026-12-12), then follow the
 /// folder tree; a dangling-folder bucket sits after every
 /// known folder.
-pub(super) fn canonical_index_sections(
+pub(in crate::index) fn canonical_index_sections(
     indexes: &[Value],
     folders: &[Value],
     priority: &[String],
@@ -152,7 +152,7 @@ pub(super) fn canonical_index_sections(
 /// makes no call) or when the seam names a dragged card
 /// itself. `group` is the home group's index ids in
 /// display order.
-pub(super) fn canonical_wall_reseat_order(
+pub(in crate::index) fn canonical_wall_reseat_order(
     group: &[String],
     dragged: &[String],
     before: Option<&str>,
@@ -194,7 +194,7 @@ pub(super) fn canonical_wall_reseat_order(
 /// id keeps its slot. `presented` must be a permutation
 /// of the presented ids within `full` (the resolve's
 /// group is drawn from the same partition).
-pub(super) fn canonical_wall_splice_order(full: &[String], presented: &[String]) -> Vec<String> {
+pub(in crate::index) fn canonical_wall_splice_order(full: &[String], presented: &[String]) -> Vec<String> {
     let presented_set: std::collections::HashSet<&String> = presented.iter().collect();
     let mut next = presented.iter();
     full.iter()
@@ -214,7 +214,7 @@ pub(super) fn canonical_wall_splice_order(full: &[String], presented: &[String])
 /// indices are pre-move coordinates — seam k sits in
 /// front of card k — the same convention the painted
 /// seams and MoveEntryTo speak.
-pub(super) fn canonical_entry_drag_target(
+pub(in crate::index) fn canonical_entry_drag_target(
     card_rects: &[(usize, egui::Rect)],
     pos: egui::Pos2,
 ) -> usize {
@@ -231,7 +231,7 @@ pub(super) fn canonical_entry_drag_target(
 /// face tabs and the backbar's far-right seats are built
 /// from. Active paints ACCENT with white text; inactive is
 /// transparent with weak text. Returns true on click.
-pub(super) fn canonical_pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+pub(in crate::index) fn canonical_pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let btn = egui::Button::new(egui::RichText::new(label).size(12.5).color(if active {
         egui::Color32::WHITE
     } else {
