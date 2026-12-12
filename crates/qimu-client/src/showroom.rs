@@ -3139,7 +3139,32 @@ impl App {
         // the std_title channel as the edit's lang stamp.
         let rename = StdTitleRename::Deck;
         let switched = st.view_lang.is_some();
-        self.std_title_chan(ui, &mut st.item, rename, st.view_lang.clone(), |_app, ui| {
+        // The deck's own mark and its source index's mark
+        // ride the title row beside the name (ruling
+        // 2026-12-12: in the original tag position, never
+        // a row of its own; version marks ride their
+        // segments in the page wall below), read live so
+        // the toolbar toggle lands in the same frame.
+        let title_chip = self.propagated_review_source(
+            &[],
+            &{
+                let canon = s(&item, "canon_index_id");
+                if canon.is_empty() {
+                    s(&item, "source_index_id")
+                } else {
+                    canon
+                }
+            },
+            &s(&item, "id"),
+            "",
+        );
+        self.std_title_chan_chip(
+            ui,
+            &mut st.item,
+            rename,
+            st.view_lang.clone(),
+            title_chip,
+            |_app, ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_enabled_ui(!switched, |ui| {
                 if in_library && already_cached {
@@ -3166,7 +3191,8 @@ impl App {
             // detail body carries no action buttons — play /
             // reading / presenter / export live in the bottom
             // deck bar, which resolves this frame as its target.
-        });
+            },
+        );
         // No meta line under the title (user ruling
         // 2026-11-28, superseding the 2026-11-25 in-page
         // display of the back-reference line): the prototype
@@ -3185,26 +3211,6 @@ impl App {
         match act {
             Some("cache") => self.cache_showroom_deck(&item),
             _ => {}
-        }
-        // Bottom-to-top review chip (ruling 2026-12-12):
-        // the deck's own mark and its source index's mark
-        // stand under the title; version marks ride their
-        // segments in the page wall below.
-        if self.paint_propagated_review_chip(
-            ui,
-            &[],
-            &{
-                let canon = s(&item, "canon_index_id");
-                if canon.is_empty() {
-                    s(&item, "source_index_id")
-                } else {
-                    canon
-                }
-            },
-            &s(&item, "id"),
-            "",
-        ) {
-            ui.add_space(6.0);
         }
         self.showroom_deck_pages(ui, st, &item);
     }
@@ -3321,34 +3327,57 @@ impl App {
                                 // counterpart exists, 对偶散居
                                 // where counterparts exist but
                                 // share no single version.
-                                if let Some(scattered) = missing {
-                                    chip(
-                                        ui,
-                                        if scattered { "对偶散居" } else { "缺译" },
-                                        CHIP_ORANGE_FG,
-                                        CHIP_ORANGE_BG,
-                                    );
-                                }
-                                if deck_page_unavailable(st, index) {
-                                    chip(ui, "不在本地库", CHIP_GRAY_FG, CHIP_GRAY_BG);
-                                }
-                                // Review mark (user ruling
-                                // 2026-12-04 22:38): the
+                                // The tile's chips share
+                                // ONE wrapped row (ruling
+                                // 2026-12-12: the review
+                                // tag in the original tag
+                                // position, never a row of
+                                // its own): 缺译 / 对偶散居，
+                                // 不在本地库， and the
+                                // review mark (user ruling
+                                // 2026-12-04 22:38 — the
                                 // mark is the VERSION's, not
                                 // the page's, so it rides
-                                // once per version — under
+                                // once per version, under
                                 // the first tile of the
-                                // version's segment of the
-                                // wall. The pages here are
-                                // the presented ones (a
-                                // switched view's pages ARE
-                                // the counterparts), so the
+                                // version's segment; the
+                                // pages here are the
+                                // presented ones, so the
                                 // chip follows the version
-                                // actually on screen.
+                                // actually on screen), read
+                                // live so the toolbar
+                                // toggle lands in the same
+                                // frame.
                                 let seg_head = index == 0
                                     || pages[index - 1].version_id != page.version_id;
-                                if seg_head {
-                                    self.paint_review_chip_for(ui, &page.version_id);
+                                if missing.is_some()
+                                    || deck_page_unavailable(st, index)
+                                    || seg_head
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(scattered) = missing {
+                                            chip(
+                                                ui,
+                                                if scattered { "对偶散居" } else { "缺译" },
+                                                CHIP_ORANGE_FG,
+                                                CHIP_ORANGE_BG,
+                                            );
+                                        }
+                                        if deck_page_unavailable(st, index) {
+                                            chip(
+                                                ui,
+                                                "不在本地库",
+                                                CHIP_GRAY_FG,
+                                                CHIP_GRAY_BG,
+                                            );
+                                        }
+                                        if seg_head {
+                                            self.paint_review_chip_for(
+                                                ui,
+                                                &page.version_id,
+                                            );
+                                        }
+                                    });
                                 }
                             });
                         }

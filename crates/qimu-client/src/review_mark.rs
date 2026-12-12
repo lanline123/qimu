@@ -496,6 +496,27 @@ impl App {
         deck_id: &str,
         product_id: &str,
     ) -> bool {
+        match self.propagated_review_source(version_ids, index_id, deck_id, product_id) {
+            Some(source) => {
+                Self::paint_review_chip(ui, &source);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The propagated chip's source alone, for seats that
+    /// paint inside a component row (the std_title title
+    /// chip): the same ladder read as
+    /// `paint_propagated_review_chip`, live from the local
+    /// library every frame.
+    pub(crate) fn propagated_review_source(
+        &self,
+        version_ids: &[String],
+        index_id: &str,
+        deck_id: &str,
+        product_id: &str,
+    ) -> Option<String> {
         fn merge(found: Option<String>, source: Option<String>) -> Option<String> {
             match (found, source) {
                 (Some(f), _) if f == "manual" => Some(f),
@@ -515,13 +536,7 @@ impl App {
             found = merge(found, self.object_review_mark_source("deck", deck_id));
             found = merge(found, self.object_review_mark_source("product", product_id));
         }
-        match found {
-            Some(source) => {
-                Self::paint_review_chip(ui, &source);
-                true
-            }
-            None => false,
-        }
+        found
     }
 
     /// The propagated chip for one deck payload (wall card
@@ -535,6 +550,17 @@ impl App {
         item: &Value,
         cover_vid: &str,
     ) -> bool {
+        match self.deck_review_source(item, cover_vid) {
+            Some(source) => {
+                Self::paint_review_chip(ui, &source);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The deck chip's source alone (the std_title seat).
+    pub(crate) fn deck_review_source(&self, item: &Value, cover_vid: &str) -> Option<String> {
         let mut vids: Vec<String> = Vec::new();
         if !cover_vid.is_empty() {
             vids.push(cover_vid.to_string());
@@ -563,6 +589,6 @@ impl App {
                 canon
             }
         };
-        self.paint_propagated_review_chip(ui, &vids, &index_id, &s(item, "id"), "")
+        self.propagated_review_source(&vids, &index_id, &s(item, "id"), "")
     }
 }

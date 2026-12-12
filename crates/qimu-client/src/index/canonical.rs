@@ -2614,11 +2614,23 @@ impl App {
                             "id": index_id,
                             "title": s(current, "name"),
                         });
-                        self.std_title_chan(
+                        // The index's OWN review mark
+                        // (bottom-to-top ruling
+                        // 2026-12-12) rides the title
+                        // row beside the name (ruling
+                        // 2026-12-12: in the original
+                        // tag position, never a row of
+                        // its own), read live so the
+                        // toolbar toggle lands in the
+                        // same frame.
+                        let title_chip =
+                            self.object_review_mark_source("index", &index_id);
+                        self.std_title_chan_chip(
                             ui,
                             &mut title_item,
                             StdTitleRename::CanonicalIndex,
                             None,
+                            title_chip,
                             |app, ui| {
                             // Right-to-left: 重选页面 renders
                             // first, so it lands far right;
@@ -2839,14 +2851,6 @@ impl App {
                         );
                     }
                 });
-            // The index's OWN review mark (bottom-to-top
-            // ruling 2026-12-12) stands under its title: the
-            // mark is the index's, so it shows on the index
-            // face itself — and on decks referencing it,
-            // never on the entry cards below.
-            if self.paint_object_review_chip_for(ui, "index", &index_id) {
-                ui.add_space(6.0);
-            }
             ui.add_space(15.0);
             match canonical_detail_face(
                 self.index.canonical_pins_open,
@@ -4028,6 +4032,34 @@ impl App {
                                         CHIP_GRAY_BG,
                                     );
                                 }
+                                // The marks ride this same
+                                // chip row (user ruling
+                                // 2026-12-12: the review
+                                // tag in the original tag
+                                // position, never a row of
+                                // its own): the draft mark
+                                // (a resolved draft — read
+                                // off the presented
+                                // version's number, never
+                                // stored on the entry) and
+                                // the presented version's
+                                // review mark borrowed onto
+                                // the card (ruling
+                                // 2026-12-04 22:38), read
+                                // live so the toolbar
+                                // toggle lands in the same
+                                // frame.
+                                if card.version_number.is_empty()
+                                    && !card.resolved_version_id.is_empty()
+                                {
+                                    chip(
+                                        ui,
+                                        tr("草稿"),
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                self.paint_review_chip_for(ui, &card.resolved_version_id);
                                 // The card's action cluster,
                                 // right-aligned on the same
                                 // row (the original's seats):
@@ -4160,32 +4192,6 @@ impl App {
                                         }
                                     },
                                 );
-                            });
-                            // Marks row: the draft mark (a
-                            // resolved draft — read off the
-                            // presented version's number,
-                            // never stored on the entry) and
-                            // the presented version's review
-                            // mark borrowed onto the card
-                            // (ruling 2026-12-04 22:38). The
-                            // original's remaining marks
-                            // were its language-switch
-                            // dispositions; canonical's one
-                            // shared 缺译 mark above covers
-                            // the fallback family and the
-                            // rest have no counterpart.
-                            ui.horizontal_wrapped(|ui| {
-                                if card.version_number.is_empty()
-                                    && !card.resolved_version_id.is_empty()
-                                {
-                                    chip(
-                                        ui,
-                                        tr("草稿"),
-                                        palette_color(CHIP_ORANGE_FG),
-                                        CHIP_ORANGE_BG,
-                                    );
-                                }
-                                self.paint_review_chip_for(ui, &card.resolved_version_id);
                             });
                             // Version quick strip (the
                             // original's .entry-quick): one
@@ -4419,8 +4425,9 @@ impl App {
                                         CHIP_GRAY_BG,
                                     );
                                 }
-                            });
-                            ui.horizontal_wrapped(|ui| {
+                                // The review chip rides
+                                // this chip row (ruling
+                                // 2026-12-12), read live.
                                 self.paint_review_chip_for(ui, version_id);
                             });
                             if let Some(note) = note {

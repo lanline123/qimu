@@ -997,6 +997,26 @@ impl App {
         lang: Option<String>,
         right: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
+        self.std_title_chan_chip(ui, item, rename, lang, None, right);
+    }
+
+    /// The std_title row carrying the host object's own
+    /// review chip beside the title (user ruling
+    /// 2026-12-12: the 「需复核」 tag stands in the
+    /// original tag position, never on a row of its own —
+    /// the product detail's title-row posture). The chip
+    /// source is read live by the caller each frame, so a
+    /// toolbar toggle shows or clears it in the same
+    /// frame's draw.
+    pub(super) fn std_title_chan_chip(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &mut Value,
+        rename: StdTitleRename,
+        lang: Option<String>,
+        title_chip: Option<String>,
+        right: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
         let item_id = s(item, "id");
         // The displayed name resolves through the host's
         // language context (names-by-language): the
@@ -1070,6 +1090,9 @@ impl App {
                     });
                     self.deck_title_edit_focus = true;
                 }
+            }
+            if let Some(source) = &title_chip {
+                Self::paint_review_chip(ui, source);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 right(self, ui);

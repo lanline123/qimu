@@ -3879,32 +3879,7 @@ impl App {
                             CardVariant::Normal
                         },
                     },
-                    |_app, ui| {
-                        if v.review_mark.is_some() || mark_pos.is_some() {
-                            ui.horizontal(|ui| {
-                                if let Some(source) = &v.review_mark {
-                                    App::paint_review_chip(ui, source);
-                                }
-                                // The §4.5 clipboard mark
-                                // as a fact on the face
-                                // (its toggle lives in the
-                                // card's right-click menu):
-                                // the number is the
-                                // version's place in the
-                                // payload's selection order
-                                // (§7.1) — what you mark is
-                                // what pastes, in this
-                                // order.
-                                if let Some(pos) = mark_pos {
-                                    chip(
-                                        ui,
-                                        &format!("✓{}", pos + 1),
-                                        palette_color(CHIP_GRAY_FG),
-                                        CHIP_GRAY_BG,
-                                    );
-                                }
-                            });
-                        }
+                    |app, ui| {
                         // The tag row (line YA, user rulings
                         // 2026-12-07 10:01/10:02; the button's
                         // semantics completed by line YC,
@@ -3955,6 +3930,44 @@ impl App {
                                 );
                             }
                             card_tags(ui, &version_tags);
+                            // The review chip stands IN
+                            // the tag row with the rest
+                            // (user ruling 2026-12-12),
+                            // never on a row of its own;
+                            // read live from the local
+                            // library, not the snapshot's
+                            // `review_mark`, so the
+                            // toolbar toggle shows or
+                            // clears it in the same
+                            // frame — the snapshot copy
+                            // only refreshes on reload,
+                            // which read as "needs a
+                            // refresh" on the device.
+                            let review_source = app
+                                .review_mark_source(&vid)
+                                .or_else(|| v.review_mark.clone());
+                            if let Some(source) = &review_source {
+                                App::paint_review_chip(ui, source);
+                            }
+                            // The §4.5 clipboard mark as
+                            // a fact on the face (its
+                            // toggle lives in the card's
+                            // right-click menu): the
+                            // number is the version's
+                            // place in the payload's
+                            // selection order (§7.1) —
+                            // what you mark is what
+                            // pastes, in this order. It
+                            // rides the tag row beside
+                            // the review chip.
+                            if let Some(pos) = mark_pos {
+                                chip(
+                                    ui,
+                                    &format!("✓{}", pos + 1),
+                                    palette_color(CHIP_GRAY_FG),
+                                    CHIP_GRAY_BG,
+                                );
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {

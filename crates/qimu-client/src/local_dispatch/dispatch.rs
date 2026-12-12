@@ -1853,14 +1853,16 @@ fn review_mark_toggle(
             // candidate may name a canonical module version,
             // whose marks live in the same
             // version_review_marks table (marks are keyed by
-            // version id alone). Only the legacy
-            // rendition-derived `units` refresh list stays
-            // legacy-only; canonical faces re-read their
-            // state every frame.
+            // version id alone). The `units` refresh list
+            // carries the owning module/unit id for BOTH
+            // models: the open #31 frame holds its version
+            // chips in a snapshot, so without its module id
+            // here the toggle never reloaded it and the chip
+            // only appeared after a manual refresh (user
+            // report 2026-12-12).
             let version = store.get_version(vid).ok();
-            let held = version.is_some()
-                || matches!(store.get_module_version(vid), Ok(Some(_)));
-            if !held {
+            let module_version = store.get_module_version(vid).ok().flatten();
+            if version.is_none() && module_version.is_none() {
                 refused += 1;
                 continue;
             }
@@ -1873,6 +1875,11 @@ fn review_mark_toggle(
                     if !units.contains(&rend.unit_id) {
                         units.push(rend.unit_id);
                     }
+                }
+            }
+            if let Some(mv) = module_version {
+                if !units.contains(&mv.module_id) {
+                    units.push(mv.module_id);
                 }
             }
         }
