@@ -4686,28 +4686,32 @@ impl App {
     /// (unified content model, user ruling 2026-11-25): the
     /// showroom holds a published index, not a standalone
     /// product, and its surfaces name the index it came from.
-    /// The index's name when the local index list knows it,
-    /// else the id's short form; "—" for source-less items
+    /// A canon-anchored item (line SR1-b) names its module
+    /// index through the canonical channel read; a miss —
+    /// and a legacy `source_index_id` anchor, whose table
+    /// retire batch 2 no longer consults — lands on the
+    /// id's short form; "—" for source-less items
     /// (hand-made assemblies).
     pub(super) fn deck_source_label(&self, item: &Value) -> String {
+        let canon_sid = s(item, "canon_index_id");
+        if !canon_sid.is_empty() {
+            if let Ok(v) = self.call_work(
+                "GET",
+                &format!("/v1/module-indexes/{canon_sid}"),
+                None,
+            ) {
+                let name = s(&v["index"], "name");
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+            return canon_sid.chars().take(8).collect();
+        }
         let legacy_sid = s(item, "source_index_id");
-        // Canon-anchored items (line SR1-b) name their
-        // module index under the canonical anchor key; the
-        // name lookup below covers the legacy list, so a
-        // module index lands on the short-id form.
-        let sid = if legacy_sid.is_empty() {
-            s(item, "canon_index_id")
-        } else {
-            legacy_sid
-        };
-        if sid.is_empty() {
+        if legacy_sid.is_empty() {
             return "—".to_string();
         }
-        self.indexes
-            .iter()
-            .find(|x| s(x, "id") == sid)
-            .map(|x| s(x, "name"))
-            .unwrap_or_else(|| sid.chars().take(8).collect())
+        legacy_sid.chars().take(8).collect()
     }
 
     /// The published-commit label of a showroom item: the

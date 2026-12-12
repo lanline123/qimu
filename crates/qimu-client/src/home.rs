@@ -233,17 +233,25 @@ impl App {
 
     /// 「打开示例项目」: the server seeds groups and folders but no
     /// sample deck, so the sample is whatever the deployment
-    /// prepared — an index or showroom item named 示例 first, else
-    /// the first live showroom item; the empty case says so plainly.
+    /// prepared — a canonical index or showroom item named 示例
+    /// first, else the first live showroom item; the empty case
+    /// says so plainly.
     pub(super) fn open_sample_project(&mut self) {
-        if let Some(idx) = self
-            .indexes
-            .iter()
-            .find(|x| s(x, "name").contains("示例"))
-            .cloned()
-        {
+        // Retire batch 2: the sample index is looked up on
+        // the canonical channel (the legacy App cache is
+        // being deleted), and selected as it opens — the
+        // face alone left the user on the wall.
+        let sample = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .find(|x| s(x, "name").contains("示例"));
+        if let Some(idx) = sample {
             self.deep_source = Some(Page::Home);
             self.page = Page::Index;
+            self.index.canonical_selected_id = Some(s(&idx, "id"));
             self.open_index_face();
             return;
         }

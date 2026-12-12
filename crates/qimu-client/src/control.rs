@@ -371,6 +371,13 @@ impl App {
     }
 
     fn control_status_json(&self) -> Value {
+        // Retire batch 2: the counts read the canonical
+        // lists directly — the App-level legacy caches are
+        // being deleted. The wire keys keep their names;
+        // a failed read counts zero rather than failing
+        // the whole status answer.
+        let indexes = self.control_canonical_indexes().unwrap_or_default();
+        let units = self.control_canonical_modules().unwrap_or_default();
         json!({
             "app": "qimu-client",
             "version": env!("CARGO_PKG_VERSION"),
@@ -383,8 +390,8 @@ impl App {
             },
             "server": self.current_server_name,
             "counts": {
-                "indexes": self.indexes.len(),
-                "units": self.units.len(),
+                "indexes": indexes.len(),
+                "units": units.len(),
                 "decks": self.showroom_live.len() + self.local_showroom.len(),
             },
         })
@@ -435,47 +442,67 @@ impl App {
         v
     }
 
+    /// The canonical index list (id / name rows) behind
+    /// the `index` kind — retire batch 2 re-sourced this
+    /// face off the legacy App caches onto the canonical
+    /// channel; the kind names on the wire are unchanged.
+    fn control_canonical_indexes(&self) -> Result<Vec<Value>, String> {
+        let v = self.call_work("GET", "/v1/module-indexes", None)?;
+        Ok(v.get("indexes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// The canonical module list behind the `unit` kind
+    /// (the same re-source as above).
+    fn control_canonical_modules(&self) -> Result<Vec<Value>, String> {
+        let v = self.call_work("GET", "/v1/modules", None)?;
+        Ok(v.get("modules")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Object summaries for the driver's orientation — ids and
     /// names only, capped; `total` always reports the full count
     /// so a capped list is never mistaken for the whole library.
     fn control_list_json(&self, kind: &str) -> Result<Value, String> {
         const CAP: usize = 200;
-        let items: Vec<Value> = match kind {
-            "index" => self
-                .indexes
-                .iter()
-                .take(CAP)
-                .map(|x| json!({ "id": s(x, "id"), "name": s(x, "name") }))
-                .collect(),
-            "unit" => self
-                .units
-                .iter()
-                .take(CAP)
-                .map(|x| {
-                    let u = x.get("unit").cloned().unwrap_or(Value::Null);
-                    json!({ "id": s(&u, "id"), "name": s(&u, "name") })
-                })
-                .collect(),
-            "deck" => self
-                .showroom_live
-                .iter()
-                .map(|x| (x, "live"))
-                .chain(self.local_showroom.iter().map(|x| (x, "local")))
-                .take(CAP)
-                .map(|(x, src)| {
-                    json!({ "id": s(x, "id"), "title": s(x, "title"), "source": src })
-                })
-                .collect(),
+        let (total, items): (usize, Vec<Value>) = match kind {
+            "index" | "unit" => {
+                let rows = if kind == "index" {
+                    self.control_canonical_indexes()?
+                } else {
+                    self.control_canonical_modules()?
+                };
+                let total = rows.len();
+                let items = rows
+                    .iter()
+                    .take(CAP)
+                    .map(|x| json!({ "id": s(x, "id"), "name": s(x, "name") }))
+                    .collect();
+                (total, items)
+            }
+            "deck" => {
+                let total = self.showroom_live.len() + self.local_showroom.len();
+                let items = self
+                    .showroom_live
+                    .iter()
+                    .map(|x| (x, "live"))
+                    .chain(self.local_showroom.iter().map(|x| (x, "local")))
+                    .take(CAP)
+                    .map(|(x, src)| {
+                        json!({ "id": s(x, "id"), "title": s(x, "title"), "source": src })
+                    })
+                    .collect();
+                (total, items)
+            }
             other => {
                 return Err(format!(
                     "unknown list kind `{other}` (index | unit | deck)"
                 ))
             }
-        };
-        let total = match kind {
-            "index" => self.indexes.len(),
-            "unit" => self.units.len(),
-            _ => self.showroom_live.len() + self.local_showroom.len(),
         };
         Ok(json!({
             "kind": kind,
@@ -491,16 +518,25 @@ impl App {
     fn control_open(&mut self, kind: &str, id: &str) -> Result<(), String> {
         match kind {
             "index" => {
-                if !self.indexes.iter().any(|x| s(x, "id") == id) {
+                if !self
+                    .control_canonical_indexes()?
+                    .iter()
+                    .any(|x| s(x, "id") == id)
+                {
                     return Err(format!("index not found: {id}"));
                 }
                 self.page = Page::Index;
+                // Select the opened index as well — opening
+                // the face alone left the driver on the
+                // wall (retire batch 2).
+                self.index.canonical_selected_id = Some(id.to_string());
                 self.open_index_face();
             }
             "unit" => {
-                let found = self.units.iter().any(|x| {
-                    x.get("unit").map(|u| s(u, "id") == id).unwrap_or(false)
-                });
+                let found = self
+                    .control_canonical_modules()?
+                    .iter()
+                    .any(|x| s(x, "id") == id);
                 if !found {
                     return Err(format!("unit not found: {id}"));
                 }

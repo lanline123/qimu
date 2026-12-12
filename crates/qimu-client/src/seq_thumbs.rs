@@ -120,10 +120,10 @@ impl App {
 
     /// The 大图预览 (105) context for a page sequence, collected from
     /// every payload the client already holds: the open index
-    /// detail, the showroom item collections
+    /// detail and the showroom item collections
     /// (find_showroom_item's universe, share records
-    /// included) and the content units' rendition versions.
-    /// Shared with the notes slot's Pages builder (view
+    /// included; the legacy units cache arm retired with
+    /// batch 2). Shared with the notes slot's Pages builder (view
     /// slots, phase 2), whose save base and row titles come
     /// from these same held version payloads.
     pub(super) fn held_ctx(
@@ -149,32 +149,6 @@ impl App {
             if let Some(items) = space["items"].as_array() {
                 for item in items {
                     Self::collect_ctx(item, &needed, &mut map);
-                }
-            }
-        }
-        for item in &self.units {
-            let uid = item
-                .get("unit")
-                .map(|u| s(u, "id"))
-                .unwrap_or_default();
-            let Some(rends) = item.get("renditions").and_then(Value::as_array)
-            else {
-                continue;
-            };
-            for rend in rends {
-                let Some(obj) = rend.as_object() else {
-                    continue;
-                };
-                for version in obj.values() {
-                    let vid = s(version, "id");
-                    if vid.is_empty()
-                        || !needed.contains(&vid)
-                        || map.contains_key(&vid)
-                        || version.get("page_count").is_none()
-                    {
-                        continue;
-                    }
-                    map.insert(vid, (uid.clone(), version.clone()));
                 }
             }
         }

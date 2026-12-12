@@ -974,7 +974,6 @@ async fn main() {
         .route("/v1/folders/:id/delete", post(delete_folder_mode))
         .route("/v1/folders/:id/color", post(set_folder_color))
         .route("/v1/folders/:id/main-index", post(set_folder_main_index))
-        .route("/v1/units", get(list_units))
         .route("/v1/units/:id", get(get_unit))
         .route("/v1/pages/unmerge", post(page_unmerge))
         .route("/v1/pages/:id/variants", get(page_variants))
@@ -984,7 +983,6 @@ async fn main() {
             "/v1/versions/:id/scripts",
             axum::routing::put(put_version_scripts),
         )
-        .route("/v1/indexes", get(list_indexes))
         .route("/v1/indexes/:id", get(get_index))
         .route("/v1/indexes/:id/export", post(export_index))
         .route(

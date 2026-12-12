@@ -224,7 +224,7 @@ impl App {
                         },
                     );
                     self.trash.loaded = false;
-                    self.changed(Change::Units);
+                    self.changed(Change::IndexMeta);
                     self.changed(Change::Trash);
                 }
                 let mut lines: Vec<String> = Vec::new();

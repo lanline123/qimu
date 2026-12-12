@@ -1689,7 +1689,7 @@ impl App {
         };
         let uid = pe.unit_id.clone();
         self.reload_unit_detail(&uid);
-        self.changed(Change::Units);
+        self.changed(Change::IndexMeta);
         reloaded
     }
 

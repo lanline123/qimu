@@ -91,12 +91,11 @@ impl App {
                 // (The per-kind set is delete-freeze round 2's
                 // narrowing, in event form.)
                 match kind {
-                    "unit" => self.changed(Change::Units),
-                    "index" => self.changed(Change::Indexes),
+                    "unit" => self.changed(Change::IndexMeta),
+                    "index" => self.changed(Change::IndexMeta),
                     "showroom" => self.changed(Change::ShowroomLive),
                     _ => {
-                        self.changed(Change::Units);
-                        self.changed(Change::Indexes);
+                        self.changed(Change::IndexMeta);
                     }
                 }
                 self.changed(Change::Trash);
@@ -217,42 +216,22 @@ impl App {
     /// Post-delete refresh for the bottom-bar batch, scoped to
     /// the kinds that were deleted (the delete-freeze line's
     /// rule: a delete re-reads only the slices it can have
-    /// changed — never a fresh refresh_all). Units and versions
-    /// share the units list (its rows carry the version strips);
-    /// indexes reload their list and drop the overview graphs;
-    /// showroom entries re-run refresh_org's live arm verbatim
+    /// changed — never a fresh refresh_all). Module/version
+    /// and index deletes prune the wall selection against
+    /// the canonical module list and re-run the cover meta
+    /// pass (the canonical walls themselves re-read per
+    /// frame; retire batch 2 removed the legacy list
+    /// re-reads and their REST fallback arms); showroom
+    /// entries re-run refresh_org's live arm verbatim
     /// (fetch → cache staleness reconciliation → cover
     /// resolution, cache backfill when the fetch fails).
-    /// P4 sync-registered: the REST re-reads below are only
-    /// the no-local-library fallback arms (with a library
-    /// open, the local lists answer); the GETs ride the
-    /// backoff gate.
     pub(crate) fn refresh_after_trash_delete(&mut self, kinds: &[&str]) {
-        if kinds.iter().any(|k| *k == "unit" || *k == "version") {
-            if let Some(local) = self.local.clone() {
-                self.units = local.list_units();
-            } else if let Ok(v) = self.call("GET", "/v1/units", None) {
-                self.units = v
-                    .get("units")
-                    .and_then(|f| f.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            self.units_gen += 1;
+        if kinds
+            .iter()
+            .any(|k| *k == "unit" || *k == "version" || *k == "index" || *k == "module")
+        {
             self.prune_wall_selection();
-        }
-        if kinds.iter().any(|k| *k == "index") {
-            if let Some(local) = self.local.clone() {
-                self.indexes = local.list_indexes();
-                self.indexes_gen += 1;
-            } else if let Ok(v) = self.call("GET", "/v1/indexes", None) {
-                self.indexes = v
-                    .get("indexes")
-                    .and_then(|f| f.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                self.indexes_gen += 1;
-            }
+            self.reread_index_meta_local(None);
         }
         if kinds.iter().any(|k| *k == "showroom") {
             // Offline, the refresh is the cache backfill below:
@@ -320,7 +299,7 @@ impl App {
                 // module walls re-read, and the bin marks
                 // itself (its page reloads on the marks when
                 // it is up, and on entry otherwise).
-                self.changed(Change::Units);
+                self.changed(Change::IndexMeta);
                 self.changed(Change::Trash);
             }
             Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),
@@ -392,7 +371,7 @@ impl App {
                 self.trash.loaded = false;
                 // The module is live stock again: the walls
                 // re-read, and the bin marks itself.
-                self.changed(Change::Units);
+                self.changed(Change::IndexMeta);
                 self.changed(Change::Trash);
             }
             Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),

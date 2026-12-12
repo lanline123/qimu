@@ -38,31 +38,6 @@ pub(crate) fn presented_unit_name(
     })
 }
 
-pub(crate) async fn list_indexes(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    // Member consumption follows the org face (G2,
-    // DESIGN §1.4): work-face grants still list, and a
-    // member with no grant sees an index only once it is
-    // tagged and its scope reaches them — the tag is the
-    // publish act. Super keeps the unfiltered list.
-    let indexes = if user.role == "super" {
-        store.list_indexes(None).map_err(bad)?
-    } else {
-        store
-            .list_indexes(None)
-            .map_err(bad)?
-            .into_iter()
-            .filter(|x| store.index_org_visible(&user, x).unwrap_or(false))
-            .collect::<Vec<_>>()
-    };
-    let indexes: Vec<Value> = indexes
-        .iter()
-        .map(|x| payload_with_names(&store, "index", &x.id, json!(x)))
-        .collect();
-    Ok(Json(json!({ "indexes": indexes })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct BranchQuery {
     branch: Option<String>,

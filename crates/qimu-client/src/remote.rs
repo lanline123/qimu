@@ -278,12 +278,8 @@ pub(super) enum RemoteKind {
     // ---- Refresh sweep slices (async P1-A, DESIGN §5-P1):
     // one kind per `reread_*` / table slice of refresh.rs;
     // their fill-ins all live in `App::on_sweep_event`. The
-    // per-index kinds carry the index id in their res_key
-    // (`index-meta:{id}` / `index-cover:{id}`).
-    SweepFolders,
-    SweepGroups,
-    SweepUnits,
-    SweepIndexes,
+    // per-index cover kind carries the index id in its
+    // res_key (`index-cover:{id}`).
     SweepOrgTree,
     SweepShowroomLive,
     SweepReviewQueue,
@@ -298,7 +294,6 @@ pub(super) enum RemoteKind {
     SweepCompanyProfile,
     SweepLanguages,
     SweepAiStatus,
-    SweepIndexMeta,
     SweepIndexCover,
     // (The content-write kinds (async P2-A) retired with
     // the #31 old body, line R3: their only submitters were
@@ -1879,11 +1874,7 @@ impl App {
             | RemoteKind::SettingsStorageMigration => self.on_settings_read_landed(ev),
             // The refresh sweep's kinds share one fill-in
             // dispatcher in refresh.rs (async P1-A).
-            RemoteKind::SweepFolders
-            | RemoteKind::SweepGroups
-            | RemoteKind::SweepUnits
-            | RemoteKind::SweepIndexes
-            | RemoteKind::SweepOrgTree
+            RemoteKind::SweepOrgTree
             | RemoteKind::SweepShowroomLive
             | RemoteKind::SweepReviewQueue
             | RemoteKind::SweepMySubmissions
@@ -1897,7 +1888,6 @@ impl App {
             | RemoteKind::SweepCompanyProfile
             | RemoteKind::SweepLanguages
             | RemoteKind::SweepAiStatus
-            | RemoteKind::SweepIndexMeta
             | RemoteKind::SweepIndexCover => {
                 self.on_sweep_event(ev.kind, ev.res_key, ev.outcome)
             }

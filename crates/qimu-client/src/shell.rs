@@ -890,8 +890,9 @@ impl App {
     }
 
     /// A drilled block's display name, from its own frame
-    /// payload (the units cache is only the fallback — a deep
-    /// jump can open a block the wall list never loaded).
+    /// payload alone (retire batch 2: the legacy units
+    /// cache fallback is gone); an empty payload name
+    /// falls back to the unit id.
     fn unit_frame_name(&self, st: &UnitState) -> String {
         // No display language is reachable for a #31
         // frame from this seat, so the name resolves on
@@ -900,7 +901,7 @@ impl App {
         if !name.is_empty() {
             return name;
         }
-        self.unit_name(&st.unit_id)
+        st.unit_id.clone()
     }
 
     /// A drilled block's page number: always 31 (user

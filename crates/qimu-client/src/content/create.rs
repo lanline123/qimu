@@ -1,9 +1,9 @@
 use super::*;
 
 // 块只读助手：新建/粘贴建块/字节发布已随 R0 抽到 crate 根
-// unit_create.rs（中性安家），此处只剩 unit_latest_* /
-// unit_name / version_fragment_bytes 助手（旧墙加号卡已随
-// 旧墙退役，线 R2）。
+// unit_create.rs（中性安家）；旧墙的两个只读助手随退役批2
+// 删除（读的是将被删的旧缓存），此处只剩
+// version_fragment_bytes。
 
 impl App {
     // ---------------- PPT clipboard (PPT 剪贴板) ----------------
@@ -17,35 +17,6 @@ impl App {
     // serialization. Copy/cut always fill the in-app clipboard;
     // the host leg is best-effort and the status message says
     // honestly whether it happened.
-
-    pub(crate) fn unit_name(&self, uid: &str) -> String {
-        for item in &self.units {
-            if let Some(unit) = item.get("unit") {
-                if s(unit, "id") == uid {
-                    return s(unit, "name");
-                }
-            }
-        }
-        uid.to_string()
-    }
-
-    pub(crate) fn unit_latest_version(&self, uid: &str) -> Option<Value> {
-        for item in &self.units {
-            let Some(unit) = item.get("unit") else {
-                continue;
-            };
-            if s(unit, "id") != uid {
-                continue;
-            }
-            let rends = item.get("renditions")?.as_array()?;
-            let latest = rends.first()?.get("latest")?;
-            if !latest.is_object() || s(latest, "id").is_empty() {
-                return None;
-            }
-            return Some(latest.clone());
-        }
-        None
-    }
 
     pub(crate) fn version_fragment_bytes(&mut self, vid: &str) -> Result<Vec<u8>, String> {
         let resp = self

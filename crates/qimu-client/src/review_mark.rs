@@ -135,9 +135,13 @@ impl App {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(_) => true,
                 ContentFrame::Wall(_) => {
-                    !self.wall_bar_targets().is_empty()
-                        || (self.content.module_selected_id.is_some()
-                            && !self.content.cache_open)
+                    // The canonical #30 selection — the
+                    // multi set when it stands, else the
+                    // single selected module (retire batch
+                    // 2: the legacy wall arm is gone).
+                    (!self.content.module_multi.is_empty()
+                        || self.content.module_selected_id.is_some())
+                        && !self.content.cache_open
                 }
             },
             Page::Index => {
@@ -159,16 +163,14 @@ impl App {
 
     /// Collect the current selection as a ReviewAsk — the
     /// twin of `collect_translate_ask`, minus the names.
-    /// Direct module versions resolve HERE, from the
-    /// payloads on screen — the #31 frame's shown version,
-    /// and for wall cards the cover pair (`wall_cover_row`:
-    /// the same three-key in-use derivation the card face
-    /// itself runs, so the flipped version is the very
-    /// version the card shows; a draft-only block falls back
-    /// to its working draft, the version its detail would
-    /// show). Containers travel as ids or as the version
-    /// references their held payloads already carry; the
-    /// dispatch arm resolves the rest.
+    /// Direct module versions resolve HERE — the #31
+    /// frame's shown version, and for wall cards the
+    /// canonical seat read (`canonical_wall_seat_targets`:
+    /// the version each selected module's card face
+    /// presents, so the flipped version is the very
+    /// version the card shows). Containers travel as ids
+    /// or as the version references their held payloads
+    /// already carry; the dispatch arm resolves the rest.
     fn collect_review_ask(&self) -> ReviewAsk {
         let mut ask = ReviewAsk::default();
         match self.page {
@@ -195,49 +197,30 @@ impl App {
                     }
                 }
                 ContentFrame::Wall(_) => {
-                    let prio = self.lang_priority_codes();
-                    for uid in self.wall_bar_targets() {
-                        let Some(item) = self.units.iter().find(|it| {
-                            it.get("unit")
-                                .map(|u| s(u, "id") == uid)
-                                .unwrap_or(false)
-                        }) else {
-                            continue;
-                        };
-                        let rends = item
-                            .get("renditions")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some((_, v)) = wall_cover_row(&prio, &rends) {
-                            let vid = s(&v, "id");
-                            if !vid.is_empty() {
-                                ask.direct.push(vid);
-                                continue;
-                            }
-                        }
-                        // A draft-only block: its working
-                        // draft is the version on show.
-                        for row in &rends {
-                            if let Some(w) = row.get("working") {
-                                let vid = s(w, "id");
-                                if !vid.is_empty() {
-                                    ask.direct.push(vid);
-                                    break;
-                                }
-                            }
-                        }
-                    }
                     // The canonical #30 workspace's own
-                    // selection (line UB, gap G-U1): the
-                    // twin of the translation seat's arm.
+                    // selection (line UB, gap G-U1; multi
+                    // since retire batch 2): the multi set
+                    // when it stands, else the single
+                    // selected module — the twin of the
+                    // translation seat's arm. The cache_open
+                    // gate stands: while the cache face is
+                    // open the wall selection is not the
+                    // object on show.
                     if !self.content.cache_open {
-                        if let Some(mid) = self.content.module_selected_id.clone() {
-                            if let Some((vid, _)) =
-                                self.canonical_module_seat_target(&mid)
+                        let ids: Vec<String> =
+                            if !self.content.module_multi.is_empty() {
+                                self.content.module_multi.clone()
+                            } else if let Some(mid) =
+                                &self.content.module_selected_id
                             {
-                                ask.direct.push(vid);
-                            }
+                                vec![mid.clone()]
+                            } else {
+                                Vec::new()
+                            };
+                        for (_, vid, _) in
+                            self.canonical_wall_seat_targets(&ids)
+                        {
+                            ask.direct.push(vid);
                         }
                     }
                 }
@@ -362,7 +345,7 @@ impl App {
                     parts.push(tr("未找到可标记的对象").to_string());
                 }
                 self.say(parts.join("；"));
-                self.changed(Change::Units);
+                self.changed(Change::IndexMeta);
                 let open_unit = match self.content.stack.top() {
                     ContentFrame::Unit(st) => Some(st.unit_id.clone()),
                     _ => None,
@@ -384,36 +367,23 @@ impl App {
 
 impl App {
     /// The review mark standing on one version, as its
-    /// source wording ("machine" / "manual"). The units
-    /// payload answers first — every row is the local
-    /// dispatcher's `unit_json`, whose `review_marks` map
-    /// is keyed by version id. That map joins the LEGACY
-    /// versions/renditions tables, so a canonical module
-    /// version's mark never appears in it: the seat
-    /// flipped the mark in core's table and no card face
-    /// ever painted the chip (only the toast showed —
-    /// user report 2026-12-12 on #20.1.1). The fallback
-    /// reads core's mark table through the local library
+    /// source wording ("machine" / "manual"), read from
+    /// core's mark table through the local library
     /// directly, so canonical versions surface their chip
     /// on every face below — entry cards, wall cards,
     /// deck cards, product faces (user ruling 2026-12-04
     /// 22:37/22:38: the display propagates up every
-    /// level). Marks are only ever written on locally
-    /// held versions (the toggle's materialize-first
-    /// rule), so a version this library does not hold
-    /// still reads None.
+    /// level). Retire batch 2 dropped the legacy units
+    /// payload's `review_marks` pre-read: that map joined
+    /// the legacy versions/renditions tables and never
+    /// carried a canonical version's mark anyway (the
+    /// 2026-12-12 #20.1.1 chip report). Marks are only
+    /// ever written on locally held versions (the
+    /// toggle's materialize-first rule), so a version
+    /// this library does not hold still reads None.
     pub(crate) fn review_mark_source(&self, vid: &str) -> Option<String> {
         if vid.is_empty() {
             return None;
-        }
-        for item in &self.units {
-            if let Some(mark) = item
-                .get("review_marks")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(vid))
-            {
-                return Some(s(mark, "source"));
-            }
         }
         self.local
             .as_ref()

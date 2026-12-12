@@ -796,55 +796,6 @@ fn prune_unit_json(vis: &DerivedModuleVis, payload: &mut Value) {
     }
 }
 
-pub(crate) async fn list_units(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    if user.role == "super" {
-        let units = {
-            let store = st.store.lock().unwrap();
-            store.list_units(None).map_err(bad)?
-        };
-        let out: Vec<Value> = units.iter().map(|u| unit_json(&st, u, false)).collect();
-        return Ok(Json(json!({ "units": out })));
-    }
-    // Members see group-visible units PLUS the units the
-    // publication derivation makes visible to them (G3);
-    // derived-only units ship pruned to the derived set.
-    let (units, vis) = {
-        let store = st.store.lock().unwrap();
-        let groups = store.visible_groups(&user).map_err(bad)?;
-        let vis = store.derived_module_vis(&user).map_err(bad)?;
-        let all = store.list_units(None).map_err(bad)?;
-        let units: Vec<UnitRec> = all
-            .into_iter()
-            .filter(|u| {
-                groups
-                    .as_ref()
-                    .map(|g| g.contains(&u.group_id))
-                    .unwrap_or(true)
-                    || vis
-                        .versions
-                        .get(&u.id)
-                        .map(|s| !s.is_empty())
-                        .unwrap_or(false)
-            })
-            .collect();
-        (units, vis)
-    };
-    let mut out: Vec<Value> = Vec::new();
-    for u in &units {
-        let mut payload = unit_json(&st, u, false);
-        let work = {
-            let store = st.store.lock().unwrap();
-            store.unit_access(&user, u).map_err(bad)?
-        };
-        if !work {
-            prune_unit_json(&vis, &mut payload);
-        }
-        out.push(payload);
-    }
-    Ok(Json(json!({ "units": out })))
-}
-
 pub(crate) async fn get_unit(State(st): State<St>, headers: HeaderMap, Path(id): Path<String>) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let unit = {

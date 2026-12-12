@@ -40,7 +40,7 @@ pub use crate::library_discovery::{
 };
 use crate::local_dispatch::{
     EntrySetPage, UnitPagesSpec, build_deck_local, entries_deck_spec, entry_set_entries,
-    payload_with_names, resolved_entries, spec_pages_for, unit_json, unit_pages_entries,
+    payload_with_names, resolved_entries, spec_pages_for, unit_pages_entries,
 };
 use crate::tr;
 
@@ -275,25 +275,6 @@ impl LocalStore {
         store.list_groups().map(values_of).unwrap_or_default()
     }
 
-    /// GET /v1/indexes shape: bare index records.
-    pub fn list_indexes(&self) -> Vec<Value> {
-        let store = self.lock_timed("list_indexes");
-        store
-            .list_indexes(None)
-            .map(|xs| {
-                xs.iter()
-                    .map(|x| {
-                        payload_with_names(
-                            &store,
-                            "index",
-                            &x.id,
-                            serde_json::to_value(x).unwrap_or(Value::Null),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 
     /// GET /v1/showroom shape for THIS library's own showroom
     /// rows (the local showroom surface): rows the bundled-server
@@ -1032,38 +1013,47 @@ impl LocalStore {
         self.save_canonical_showroom_copy(title, intro, &index_id)
     }
 
-    /// One-lock snapshot of the four working-data lists
-    /// (folders / groups / units / indexes — the same shapes the
-    /// individual list methods return), taken with `try_lock`:
-    /// when the store is busy — an import worker holding it
-    /// through a stage — this returns None instead of queueing
-    /// behind the lock. The import `Opened` beat refreshes
-    /// through here so the UI thread never parks on the import's
-    /// lock (see `App::refresh_opened` in main.rs).
-    pub fn try_snapshot(&self) -> Option<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>)> {
+    /// One-lock snapshot of the folders/groups lists (the
+    /// same shapes the individual list methods return),
+    /// taken with `try_lock`: when the store is busy — an
+    /// import worker holding it through a stage — this
+    /// returns None instead of queueing behind the lock.
+    /// The import `Opened` beat refreshes through here so
+    /// the UI thread never parks on the import's lock (see
+    /// `App::refresh_opened` in refresh.rs). (Retire batch
+    /// 2: the legacy units/indexes lists this snapshot
+    /// used to carry are gone; the canonical walls read
+    /// their own lists per frame.)
+    pub fn try_snapshot(&self) -> Option<(Vec<Value>, Vec<Value>)> {
         let store = self.store.try_lock().ok()?;
-        let folders = store.list_folders().map(values_of).unwrap_or_default();
+        let folders = store
+            .list_folders()
+            .map(|fs| {
+                fs.iter()
+                    .map(|f| {
+                        payload_with_names(
+                            &store,
+                            "folder",
+                            &f.id,
+                            serde_json::to_value(f).unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let groups = store.list_groups().map(values_of).unwrap_or_default();
-        let units: Vec<Value> = store
-            .list_units(None)
-            .unwrap_or_default()
-            .iter()
-            .map(|u| unit_json(&store, u))
-            .collect();
-        let indexes = store.list_indexes(None).map(values_of).unwrap_or_default();
-        Some((folders, groups, units, indexes))
+        Some((folders, groups))
     }
 
-    /// GET /v1/units shape: the server's `unit_json` wrapper —
-    /// `{unit, renditions: [{rendition, latest, versions}]}`.
-    /// (The REST list endpoint leaves `versions` empty and only
-    /// its detail endpoint fills it; the local face fills it in
-    /// both — P1 — because the version strips read it from the
-    /// list data.)
-    pub fn list_units(&self) -> Vec<Value> {
-        let store = self.lock_timed("list_units");
-        let units = store.list_units(None).unwrap_or_default();
-        units.iter().map(|u| unit_json(&store, u)).collect()
+    /// Whether a legacy version id still exists in this
+    /// library — the cover map's liveness lookup (refresh
+    /// `drop_dead_covers`), one primary-key read.
+    pub fn version_exists(&self, version_id: &str) -> bool {
+        if version_id.is_empty() {
+            return false;
+        }
+        let store = self.store.lock().unwrap();
+        store.get_version(version_id).is_ok()
     }
 
     /// One version's review mark source ("machine" /

@@ -814,7 +814,7 @@ impl App {
             })
         } else if self.page == Page::Content {
             match self.content.stack.top() {
-                ContentFrame::Wall(w) => {
+                ContentFrame::Wall(_) => {
                     // The canonical wall's subject (line
                     // XT-4, gap G6): the wall's own
                     // selection (ContentState) resolved by
@@ -825,72 +825,7 @@ impl App {
                     // dark after the wall went canonical; it
                     // stands for the frame's remaining
                     // legacy consumers.
-                    let canon_subject = canonical_wall_share_subject(&wall_seats);
-                    if canon_subject.is_some() {
-                        canon_subject
-                    } else {
-                    // The effective selection (the multi
-                    // set, else the anchor as a one-block
-                    // set — the copy/cut target rule),
-                    // sequenced in WALL order: card_rects is
-                    // rebuilt in display order every render;
-                    // selected blocks the virtualized wall
-                    // never built keep their selection order
-                    // at the tail.
-                    let wanted: Vec<String> = if !w.multi.is_empty() {
-                        w.multi.clone()
-                    } else if let Some(sel) = &w.selected {
-                        vec![sel.clone()]
-                    } else {
-                        Vec::new()
-                    };
-                    let mut ordered: Vec<String> = Vec::new();
-                    for (uid, _, _) in &w.card_rects {
-                        if wanted.contains(uid) && !ordered.contains(uid) {
-                            ordered.push(uid.clone());
-                        }
-                    }
-                    for uid in &wanted {
-                        if !ordered.contains(uid) {
-                            ordered.push(uid.clone());
-                        }
-                    }
-                    let mut pages: Vec<ShowroomPage> = Vec::new();
-                    let mut blocks = 0usize;
-                    for uid in &ordered {
-                        if let Some(version) = self.unit_latest_version(uid) {
-                            let vp = version_pages(&version);
-                            if !vp.is_empty() {
-                                blocks += 1;
-                                pages.extend(vp);
-                            }
-                        }
-                    }
-                    if pages.is_empty() {
-                        None
-                    } else {
-                        Some(crate::share_dialogs::ShareSubject::Pages {
-                            title: if ordered.len() == 1 {
-                                self.unit_name(&ordered[0])
-                            } else {
-                                format!("所选 {blocks} 个模块")
-                            },
-                            meta: format!("{} 页", pages.len()),
-                            pages,
-                            // A selection of exactly one block
-                            // is that unit: the share dialog's
-                            // server forms can share it by
-                            // reference. A multi-block sequence
-                            // has no single referent and rides
-                            // the link form only.
-                            unit_id: if ordered.len() == 1 {
-                                Some(ordered[0].clone())
-                            } else {
-                                None
-                            },
-                        })
-                    }
-                    }
+                    canonical_wall_share_subject(&wall_seats)
                 }
                 ContentFrame::Unit(st) => {
                     // The canonical frame's subject (line

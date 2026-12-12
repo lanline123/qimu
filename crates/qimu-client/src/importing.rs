@@ -1854,8 +1854,7 @@ impl App {
                     }
                     self.thumbs.clear();
                     self.msg = "已合并为同一页".into();
-                    self.changed(Change::Units);
-                    self.changed(Change::Indexes);
+                    self.changed(Change::IndexMeta);
                 }
                 Err(e) => self.msg = format!("合并失败：{e}"),
             }

@@ -113,11 +113,6 @@ impl App {
                         return Some(UnitExportCtx::Unit);
                     }
                 }
-                ContentFrame::Wall(w) => {
-                    if !w.multi.is_empty() || w.selected.is_some() {
-                        return Some(UnitExportCtx::Wall);
-                    }
-                }
                 _ => {}
             }
         }
@@ -125,32 +120,14 @@ impl App {
     }
 
     /// Resolve the export spec list + file stem for the
-    /// context unit_export_context named. The three faces'
-    /// selection reads:
-    /// - #105 (a Unit light): the host unit frame's standing
-    ///   page targets when the light stands over its own
-    ///   frame on the frame's shown version; else the light's
-    ///   single page when it is a single-page light; else the
-    ///   whole language line the language priority order
-    ///   reaches first among the block's renditions (its
-    ///   shown version, all pages — user ruling 2026-12-02
-    ///   22:40).
-    /// - #31: the page wall's effective targets
-    ///   (unit_page_targets) of the shown version; with no
-    ///   page picked, the bar version whole
-    ///   (resolve_unit_bar_version — a picked version card
-    ///   exports its version, the standing resolution).
-    /// - #30: the effectively selected cards (a
-    ///   multi-selection in wall display order, else the
-    ///   anchor card), each contributing its shown version
-    ///   whole — the first rendition's latest, the wall
-    ///   card's own payload resolution (unit_latest_version's
-    ///   read), concatenated in that order into one file.
+    /// context unit_export_context named (#105 light and
+    /// #31 frame reads; the #30 wall exports through the
+    /// canonical wall seats in actions.rs — its legacy
+    /// export arm retired in batch 2).
     pub(crate) fn resolve_unit_export(&mut self) -> Option<(Vec<UnitPagesSpec>, String)> {
         match self.unit_export_context()? {
             UnitExportCtx::Light => self.resolve_light_export(),
             UnitExportCtx::Unit => self.resolve_unit31_export(),
-            UnitExportCtx::Wall => self.resolve_wall30_export(),
         }
     }
 
@@ -321,84 +298,6 @@ impl App {
             name,
         ))
     }
-
-    fn resolve_wall30_export(&mut self) -> Option<(Vec<UnitPagesSpec>, String)> {
-        let w = match self.content.stack.top() {
-            ContentFrame::Wall(w) => w,
-            _ => return None,
-        };
-        // The effective selection in wall display order —
-        // bar_view_target's wall sequencing: rendered cards
-        // in display order first, unrendered selected ids in
-        // selection order at the tail; a lone anchor card is
-        // the selection when no multi-selection stands.
-        let mut ordered: Vec<String> = Vec::new();
-        if w.multi.len() > 1 {
-            for (uid, _, _) in &w.card_rects {
-                if w.multi.contains(uid) && !ordered.contains(uid) {
-                    ordered.push(uid.clone());
-                }
-            }
-            for uid in &w.multi {
-                if !ordered.contains(uid) {
-                    ordered.push(uid.clone());
-                }
-            }
-        } else if w.multi.len() == 1 {
-            ordered.push(w.multi[0].clone());
-        } else if let Some(uid) = &w.selected {
-            ordered.push(uid.clone());
-        }
-        let mut specs = Vec::new();
-        let mut names = Vec::new();
-        for uid in &ordered {
-            // The wall card's shown version: the wall-display
-            // rendition's latest (language priority — the
-            // rendition the card itself shows), with its
-            // rendition beside it.
-            let Some(item) = self
-                .units
-                .iter()
-                .find(|x| x.get("unit").map(|u| s(u, "id")).as_deref() == Some(uid.as_str()))
-            else {
-                continue;
-            };
-            let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) else {
-                continue;
-            };
-            let Some(rend) =
-                crate::content::wall_display_rendition(&self.lang_priority_codes(), rends)
-            else {
-                continue;
-            };
-            let latest = rend.get("latest").cloned().unwrap_or(Value::Null);
-            if !latest.is_object() || s(&latest, "id").is_empty() {
-                continue;
-            }
-            let rendition_id = rend
-                .get("rendition")
-                .map(|r| s(r, "id"))
-                .unwrap_or_default();
-            names.push(item.get("unit").map(|u| s(u, "name")).unwrap_or_default());
-            specs.push(UnitPagesSpec {
-                unit_id: uid.clone(),
-                rendition_id,
-                version_id: s(&latest, "id"),
-                slots: None,
-            });
-        }
-        if specs.is_empty() {
-            return None;
-        }
-        let stem = if specs.len() == 1 {
-            names.into_iter().next().unwrap_or_default()
-        } else {
-            craft_i18n::fmt(tr("所选 {n} 个模块"), &[("n", &specs.len().to_string())])
-        };
-        Some((specs, stem))
-    }
-
-
 
     /// 导出 PPTX for a resolved page selection (#30 / #31 /
     /// #105): the production rides a TM flight (async P3);

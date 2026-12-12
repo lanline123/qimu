@@ -4,35 +4,6 @@ use crate::*;
 use super::*;
 
 impl App {
-    /// The #30 wall's effective block targets: the multi
-    /// set when it is non-empty, else the anchor selection
-    /// as a one-block set; empty on any other frame or page.
-    /// (This resolver predates the clipboard domain's
-    /// retirement — phase 6 line R4 — and survives it: the
-    /// toolbar's translate / review-mark seats, extracted to
-    /// translate_service.rs / review_mark.rs by line R0,
-    /// resolve their wall selection through it. The deck
-    /// bar's own copy / cut slots that also read it retired
-    /// in R4. unit_page_bar_ctx, the page-face sibling, had
-    /// no surviving consumer and retired in R4.)
-    pub(crate) fn wall_bar_targets(&self) -> Vec<String> {
-        if self.page != Page::Content {
-            return Vec::new();
-        }
-        match self.content.stack.top() {
-            ContentFrame::Wall(w) => {
-                if !w.multi.is_empty() {
-                    w.multi.iter().cloned().collect()
-                } else if let Some(sel) = &w.selected {
-                    vec![sel.clone()]
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
     /// sdDel's targets for the current context (user ruling
     /// 2026-11-25: clickable whenever anything is selected, on
     /// any page). Resolution per page:
@@ -125,7 +96,7 @@ impl App {
                         label: name,
                     }]
                 }
-                ContentFrame::Wall(w) => {
+                ContentFrame::Wall(_w) => {
                     // Canonical wall first (line XT-6, gap G5):
                     // the #30 wall's live selection is the
                     // ContentState pair, and it names MODULE
@@ -167,30 +138,7 @@ impl App {
                                 .collect();
                         }
                     }
-                    let ids: Vec<String> = if !w.multi.is_empty() {
-                        w.multi.clone()
-                    } else if let Some(sel) = &w.selected {
-                        vec![sel.clone()]
-                    } else {
-                        Vec::new()
-                    };
-                    ids.into_iter()
-                        .map(|id| {
-                            let label = self
-                                .units
-                                .iter()
-                                .find_map(|it| {
-                                    let u = it.get("unit")?;
-                                    (s(u, "id") == id).then(|| s(u, "name"))
-                                })
-                                .unwrap_or_default();
-                            DelTarget {
-                                kind: "unit",
-                                id,
-                                label,
-                            }
-                        })
-                        .collect()
+                    Vec::new()
                 }
             },
             Page::Index => {

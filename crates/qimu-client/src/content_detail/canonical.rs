@@ -2450,8 +2450,7 @@ impl App {
         self.reload_folders();
         self.trash.loaded = false;
         self.changed(Change::Trash);
-        self.changed(Change::Units);
-        self.changed(Change::Indexes);
+        self.changed(Change::IndexMeta);
     }
 
     /// Whether the face in front takes the application

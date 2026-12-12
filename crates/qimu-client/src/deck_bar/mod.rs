@@ -25,7 +25,7 @@ pub(crate) use keys::*;
 pub(crate) use delete::*;
 
 /// Which content face's page selection the bottom bar's
-/// export buttons act on (#30 / #31 / #105, user ruling
+/// export buttons act on (#31 / #105, user ruling
 /// 2026-12-02) — see App::unit_export_context.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum UnitExportCtx {
@@ -33,8 +33,6 @@ pub(super) enum UnitExportCtx {
     Light,
     /// The #31 unit detail frame.
     Unit,
-    /// The #30 pages wall, with a card selection standing.
-    Wall,
 }
 
 /// One target of a wall export (user ruling 2026-12-02:
@@ -242,77 +240,12 @@ impl App {
             None
         } else if self.page == Page::Content {
             match self.content.stack.top() {
-                ContentFrame::Wall(w) => {
-                    if w.multi.len() > 1 {
-                        // Multi-select play (user ruling
-                        // 2026-11-30): the picked blocks play
-                        // as one temporary index — their latest
-                        // versions' pages concatenated in WALL
-                        // order (card_rects is rebuilt in display
-                        // order every render; blocks the
-                        // virtualized wall never built keep their
-                        // selection order at the tail — the #6
-                        // share resolution's own sequencing).
-                        let mut ordered: Vec<String> = Vec::new();
-                        for (uid, _, _) in &w.card_rects {
-                            if w.multi.contains(uid) && !ordered.contains(uid) {
-                                ordered.push(uid.clone());
-                            }
-                        }
-                        for uid in &w.multi {
-                            if !ordered.contains(uid) {
-                                ordered.push(uid.clone());
-                            }
-                        }
-                        let mut pages: Vec<ShowroomPage> = Vec::new();
-                        let mut blocks = 0usize;
-                        let mut only_title = String::new();
-                        for uid in &ordered {
-                            if let Some(version) = self.unit_latest_version(uid) {
-                                let vp = version_pages(&version);
-                                if !vp.is_empty() {
-                                    blocks += 1;
-                                    only_title = self.unit_name(uid);
-                                    pages.extend(vp);
-                                }
-                            }
-                        }
-                        if pages.is_empty() {
-                            None
-                        } else {
-                            Some(BarViewTarget::Pages {
-                                title: if blocks == 1 {
-                                    only_title
-                                } else {
-                                    format!("所选 {blocks} 个模块")
-                                },
-                                pages,
-                            })
-                        }
-                    } else {
-                        let selected = if w.multi.len() == 1 {
-                            w.multi.first().cloned()
-                        } else {
-                            w.selected.clone()
-                        };
-                        selected.and_then(|uid| {
-                            let version = self.unit_latest_version(&uid)?;
-                            (i(&version, "page_count") >= 1).then(|| BarViewTarget::Unit {
-                                unit_id: uid.clone(),
-                                title: self.unit_name(&uid),
-                                version,
-                                from: 0,
-                                // A wall card is a content
-                                // block: it plays its version's
-                                // pages in order (a one-page
-                                // block plays its one page) —
-                                // never just the first page
-                                // (user ruling 2026-11-30).
-                                single_page: false,
-                            })
-                        })
-                    }
-                }
+                // The canonical wall's selection seats the
+                // five views through wall_seats in actions.rs
+                // (line WC); the legacy wall arm that read
+                // WallState here retired in batch 2 — the
+                // canonical wall never writes those fields.
+                ContentFrame::Wall(_) => None,
                 ContentFrame::Unit(st) => {
                     // A canonical module frame (line VB): the
                     // page-scoped target is the ACTIVE version's

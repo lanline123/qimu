@@ -734,21 +734,11 @@ struct App {
     msg: String,
     folders: Vec<Value>,
     groups: Vec<Value>,
-    units: Vec<Value>,
-    indexes: Vec<Value>,
-    /// Replacement generations of the two tables above:
-    /// bumped by every landing that assigns `folders` /
-    /// `indexes` (the refresh.rs funnels, the folder sync,
-    /// the trash restore, the in-place title write-back).
-    /// The index overview's partition cache keys on these:
-    /// a generation move is the one signal that the display
-    /// order's inputs may have changed (see OverviewState).
+    /// Replacement generation of the `folders` table:
+    /// bumped by every landing that assigns `folders` (the
+    /// refresh.rs funnels, the folder sync, the logout
+    /// clear).
     folders_gen: u64,
-    indexes_gen: u64,
-    /// Replacement generation of the `units` table: bumped by
-    /// every landing that assigns `units` (the refresh.rs
-    /// funnels, the trash-delete re-read, the logout clear).
-    units_gen: u64,
     org: Value,
     grants: Vec<Value>,
     showroom_live: Vec<Value>,
@@ -1411,11 +1401,7 @@ impl App {
             msg: String::new(),
             folders: vec![],
             groups: vec![],
-            units: vec![],
-            indexes: vec![],
             folders_gen: 0,
-            indexes_gen: 0,
-            units_gen: 0,
             org: json!({}),
             grants: vec![],
             showroom_live: vec![],
@@ -1655,18 +1641,18 @@ impl App {
             }
         }
         // Local library failed to open (hole 3, 2026-11-30
-        // librescue line): the walls are about to be fed by
-        // the server face, which must never pass silently for
-        // a healthy local library — the user's imported
-        // content is not in the server data, and its absence
-        // has to be explained at startup, not discovered. The
-        // settings page carries the same error, rendered as
-        // an error (see settings_ui's local-library section).
+        // librescue line): working data has no other feed —
+        // the REST fallback that used to stand in was
+        // abolished (user ruling 2026-12-12) — so the local
+        // faces stand empty and the absence has to be
+        // explained at startup, not discovered. The settings
+        // page carries the same error, rendered as an error
+        // (see settings_ui's local-library section).
         if let Some(e) = app.local_open_error.clone() {
             app.overlays.push(Overlay::Confirm(ConfirmState {
                 title: "本地库打开失败".to_string(),
                 body: format!(
-                    "本地库（{}）这次没能打开：{e}。现在界面显示的是服务器数据，你本地导入的单页、PPT 和索引不在其中——它们没有丢，还在本地库里，只是这次打不开。处理办法在设置页「数据目录」一节（错误详情也在那里），或先重启软件再试。",
+                    "本地库（{}）这次没能打开：{e}。本地内容这次不可用，模块和索引页面为空——它们没有丢，还在本地库里，只是这次打不开；组织面仍可查看。处理办法在设置页「数据目录」一节（错误详情也在那里），或先重启软件再试。",
                     local_store::library_dir().display()
                 ),
                 confirm_label: "知道了".to_string(),
@@ -1690,17 +1676,29 @@ impl App {
             // Screenshot helper: QIMU_OPEN=index|unit opens the first item's detail.
             match std::env::var("QIMU_OPEN").as_deref() {
                 Ok("index") => {
-                    if let Some(first) = app.indexes.first() {
-                        let id = s(first, "id");
+                    if app
+                        .call_work("GET", "/v1/module-indexes", None)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("indexes").and_then(Value::as_array).cloned()
+                        })
+                        .map(|xs| !xs.is_empty())
+                        .unwrap_or(false)
+                    {
                         app.open_index_face();
                     }
                 }
                 Ok("unit") => {
-                    if let Some(first) = app.units.first() {
-                        if let Some(u) = first.get("unit") {
-                            let id = s(u, "id");
-                            app.open_unit_detail(&id);
-                        }
+                    let first = app
+                        .call_work("GET", "/v1/modules", None)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("modules").and_then(Value::as_array).cloned()
+                        })
+                        .and_then(|xs| xs.first().cloned());
+                    if let Some(first) = first {
+                        let id = s(&first, "id");
+                        app.open_unit_detail(&id);
                     }
                 }
                 _ => {}
@@ -1819,11 +1817,14 @@ impl App {
                 // Test hook: open the in-client PDF preview for one
                 // attachment without a click (parent detail first, so the
                 // preview renders inside its attachments section).
-                if let Some(first) = app.units.first() {
-                    if let Some(u) = first.get("unit") {
-                        let id = s(u, "id");
-                        app.open_unit_detail(&id);
-                    }
+                let first = app
+                    .call_work("GET", "/v1/modules", None)
+                    .ok()
+                    .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+                    .and_then(|xs| xs.first().cloned());
+                if let Some(first) = first {
+                    let id = s(&first, "id");
+                    app.open_unit_detail(&id);
                 }
                 app.pdf_open(&json!({ "id": att_id, "filename": "preview.pdf" }));
             }
@@ -2497,8 +2498,7 @@ impl eframe::App for App {
                         // apply_dirty's local group. (Gray-off
                         // mode refreshed synchronously above, so
                         // it still prunes here.)
-                        self.changed(Change::Units);
-                        self.changed(Change::Indexes);
+                        self.changed(Change::IndexMeta);
                         self.changed(Change::IndexMeta);
                         if !refresh_v2_enabled() {
                             self.prune_wall_selection();
@@ -2544,8 +2544,7 @@ impl eframe::App for App {
                         // import may still have landed stage-1
                         // parts — conservatively mark both lists,
                         // but no IndexMeta.
-                        self.changed(Change::Units);
-                        self.changed(Change::Indexes);
+                        self.changed(Change::IndexMeta);
                         if !refresh_v2_enabled() {
                             self.prune_wall_selection();
                         }
@@ -2586,8 +2585,7 @@ impl eframe::App for App {
                     // A canonical lazy import resumed at
                     // startup finished landing (line P5-4):
                     // refresh the walls so its pages show.
-                    self.changed(Change::Units);
-                    self.changed(Change::Indexes);
+                    self.changed(Change::IndexMeta);
                 }
             }
             ctx.request_repaint();

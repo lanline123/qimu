@@ -85,6 +85,28 @@ pub(super) fn env_autologin_requested() -> bool {
 pub(super) fn env_autologin_requested() -> bool {
     false
 }
+/// Canonical working-data path shapes (modules and their
+/// versions/pages, module indexes): the local library is
+/// their only road — see the no-library guard in
+/// `call_work`.
+fn is_canonical_work_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    [
+        "/v1/modules",
+        "/v1/module-indexes",
+        "/v1/module-versions",
+        "/v1/module-pages",
+    ]
+    .iter()
+    .any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .map(|rest| rest.starts_with('/'))
+                .unwrap_or(false)
+    })
+}
+
 impl App {
     /// P4 SYNC WHITELIST (async close-out, 2026-12-03):
     /// `call` / `call_k` / `call_work` are closed to new remote
@@ -238,6 +260,14 @@ impl App {
             }
         } else if crate::local_dispatch::claimed_write(method, path) {
             return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
+        } else if is_canonical_work_path(path) {
+            // Canonical working data has exactly one road —
+            // the local library (user ruling 2026-12-12
+            // abolishing the REST fallback). With the
+            // library closed these reads must not fall
+            // through to the server's canonical lists and
+            // dress server data up as the local walls.
+            return Err(tr("本地库未打开，本地内容不可用").to_string());
         }
         self.call(method, path, body)
     }
@@ -1208,10 +1238,10 @@ impl App {
     /// working lists while it is open, the offline cache, the
     /// PPT clipboard, the trash — local content belongs to this
     /// machine, not to whichever account happens to be active.
-    /// Only in the REST-fallback mode (the local library failed
-    /// to open, so the working lists are server-fed) do the
-    /// working lists clear here too — and in that mode the trash
-    /// is server-fed as well, so it resets here too (audit H3).
+    /// Only with no local library open (its open failed; the
+    /// REST fallback that used to feed the working lists was
+    /// abolished 2026-12-12) do the working lists and the
+    /// trash reset here too (audit H3).
     /// Async workers and armed confirmations belong to the
     /// context that spawned them and are closed out here as well
     /// (audits H1 / M2 / N4).
@@ -1370,9 +1400,9 @@ impl App {
         // in-flight import too; with the dirt gone nothing would
         // ever clear it and the 50ms retry tick would spin on.
         self.open_refresh_pending = false;
-        // Same for an in-flight folder delete: in REST-fallback
-        // mode it runs against the previous context's server, so
-        // its result must not land here either.
+        // Same for an in-flight folder delete: with no local
+        // library it ran against the previous context, so its
+        // result must not land here either.
         self.folder_deleting = None;
         self.folder_del_gen += 1;
         // The forced-change gate belongs to the identity that
@@ -1383,17 +1413,14 @@ impl App {
         self.pw_change_new2.clear();
         self.pw_change_error.clear();
         // Trash (audit H3): with the local library open, the
-        // trash is this machine's own data and stays. In the
-        // REST fallback it is *server*-fed — the previous
-        // server's list and preview frame must not survive the
-        // switch, or a purge would land on the new server's
-        // trash the user never saw.
+        // trash is this machine's own data and stays. With no
+        // library open the previous context's list and preview
+        // frame must not survive the switch.
         if self.local.is_none() {
             self.trash = TrashState::new();
-            // An in-flight fallback import likewise captured the
-            // previous connection: it would land its deck on the
-            // previous server while reporting success here
-            // (audit N4). In local mode the import targets the
+            // An in-flight import with no library open likewise
+            // captured the previous connection (audit N4). In
+            // local mode the import targets the
             // local library regardless of account and is left
             // running.
             self.importing = None;
@@ -1419,19 +1446,17 @@ impl App {
         // Navigation hygiene for the index and workspace faces
         // (view state only — the data itself is local, below).
         self.workspace_controls = WorkspaceControls::default();
-        // Working lists: local-library property while it is open
-        // (refresh_local owns them); server-fed in the fallback.
+        // Working lists: local-library property while it is
+        // open (refresh_local owns them). With no library
+        // open they stand empty — the REST fallback that
+        // used to feed them was abolished (user ruling
+        // 2026-12-12) — and the clear below is a landing
+        // too: move the generation so gen-keyed caches
+        // never key on the pre-logout table.
         if self.local.is_none() {
             self.folders.clear();
             self.groups.clear();
-            self.units.clear();
-            self.indexes.clear();
-            // The clears above are landings too: move both
-            // generations so gen-keyed caches (the index
-            // overview's partitions, the content wall's derived
-            // structure) never key on the pre-logout tables.
             self.folders_gen += 1;
-            self.units_gen += 1;
         }
     }
 

@@ -15,8 +15,6 @@ use super::*;
 pub(super) enum Change {
     Folders,
     Groups,
-    Units,
-    Indexes,
     IndexMeta,
     OrgTree,
     ShowroomLive,
@@ -37,8 +35,6 @@ pub(super) enum Change {
 // DirtySet slice bits.
 pub(super) const D_FOLDERS: u32 = 1 << 0;
 pub(super) const D_GROUPS: u32 = 1 << 1;
-pub(super) const D_UNITS: u32 = 1 << 2;
-pub(super) const D_INDEXES: u32 = 1 << 3;
 pub(super) const D_INDEX_META: u32 = 1 << 4;
 pub(super) const D_ORG_TREE: u32 = 1 << 5;
 pub(super) const D_SHOWROOM_LIVE: u32 = 1 << 6;
@@ -51,7 +47,7 @@ pub(super) const D_LIBRARY: u32 = 1 << 14;
 pub(super) const D_SESSION_PROFILE: u32 = 1 << 15;
 pub(super) const D_CACHE_INDEX: u32 = 1 << 16;
 pub(super) const D_TRASH: u32 = 1 << 17;
-pub(super) const D_LOCAL_BITS: u32 = D_FOLDERS | D_GROUPS | D_UNITS | D_INDEXES;
+pub(super) const D_LOCAL_BITS: u32 = D_FOLDERS | D_GROUPS;
 pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
     | D_SHOWROOM_LIVE
     | D_REVIEW_QUEUE
@@ -73,7 +69,7 @@ pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
 pub(super) struct DirtySet {
     pub(super) bits: u32,
     pub(super) index_ids: std::collections::HashSet<String>,
-    /// A consistent four-table snapshot was explicitly asked
+    /// A consistent folders/groups snapshot was explicitly asked
     /// for (LocalWork / All), not merely implied by ≥2 L bits.
     pub(super) local_consistent: bool,
 }
@@ -83,8 +79,6 @@ impl DirtySet {
         match c {
             Change::Folders => self.bits |= D_FOLDERS,
             Change::Groups => self.bits |= D_GROUPS,
-            Change::Units => self.bits |= D_UNITS,
-            Change::Indexes => self.bits |= D_INDEXES,
             Change::IndexMeta => self.bits |= D_INDEX_META,
             Change::OrgTree => self.bits |= D_ORG_TREE,
             Change::ShowroomLive => self.bits |= D_SHOWROOM_LIVE,
@@ -148,19 +142,10 @@ impl DirtySet {
 // (150 s, the messages slot's overdue bound) is treated as
 // abandoned and re-submitted over.
 
-/// Chain-step flags a sweep request can carry: follow-up
-/// steps the synchronous body ran inline after its read,
-/// executed when the read lands (on either outcome — the
-/// synchronous body ran them after failed reads too, over
-/// whatever data was current).
-pub(super) const SWEEP_CHAIN_INDEX_META: u8 = 1 << 0;
-pub(super) const SWEEP_CHAIN_PRUNE_UNITS: u8 = 1 << 1;
-
 #[derive(Clone)]
 pub(super) struct SweepReq {
     kind: RemoteKind,
     path: String,
-    chain: u8,
 }
 
 #[derive(Default)]
@@ -178,17 +163,28 @@ impl SweepFlights {
 }
 
 impl App {
-    /// After an import settles, drop wall selection ids whose
-    /// units no longer exist (grouping absorbed the one-page
-    /// wrappers): the bottom bar must not count or act on dead
-    /// ids (audit N1).
+    /// After an import settles or a batch delete lands, drop
+    /// wall selection ids whose modules no longer exist
+    /// (grouping absorbed the one-page wrappers): the bottom
+    /// bar must not count or act on dead ids (audit N1).
+    /// The alive set is the canonical module list — the same
+    /// read the wall itself presents (retire batch 2: the
+    /// legacy units list this used to read is gone).
     pub(super) fn prune_wall_selection(&mut self) {
         let alive: Vec<String> = self
-            .units
+            .call_work("GET", "/v1/modules", None)
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
             .iter()
-            .filter_map(|it| it.get("unit"))
-            .map(|u| s(u, "id"))
+            .map(|m| s(m, "id"))
             .collect();
+        self.content.module_multi.retain(|id| alive.contains(id));
+        if let Some(sel) = &self.content.module_selected_id {
+            if !alive.contains(sel) {
+                self.content.module_selected_id = None;
+            }
+        }
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.multi.retain(|id| alive.contains(id));
             if let Some(sel) = &w.selected {
@@ -199,39 +195,23 @@ impl App {
         }
     }
 
-    /// Refresh dispatcher (local-first P0/P4): working data
-    /// (folders/groups/units/indexes) is fed by the in-process
-    /// local library and only the organization surfaces go over
-    /// REST. The all-REST refresh (refresh_all_rest below) remains
-    /// verbatim as the fallback for a local library that failed
-    /// to open.
-    /// The import `Opened` beat's wall refresh: stage 1 has
-    /// landed every page as a one-page unit and those cards
-    /// should appear NOW, while the grouping stage may still be
-    /// running on the worker thread. Unlike `refresh_all` this
-    /// never blocks the frame: it takes the four working-data
-    /// lists through the store's try-lock snapshot (skipping
-    /// the per-index detail pass and the org sweep — the
-    /// completion refresh covers both) and returns false when
-    /// the lock is held, leaving `open_refresh_pending` set so
-    /// the drain retries on the following frames. (The full
-    /// `refresh_all` here parked the UI thread on the very lock
-    /// the grouping stage holds, so the window froze until the
-    /// whole import finished and only then showed every page
-    /// at once.)
+    /// The import `Opened` beat's non-blocking refresh:
+    /// folders/groups through the store's try-lock snapshot
+    /// (the canonical walls re-read their own lists per
+    /// frame; this beat keeps the sidebar lists current
+    /// without parking the UI thread on the lock the
+    /// grouping stage holds). Returns false when the lock
+    /// is held, leaving `open_refresh_pending` set so the
+    /// drain retries on the following frames.
     pub(super) fn refresh_opened(&mut self) -> bool {
         let Some(local) = self.local.clone() else {
             return true;
         };
         match local.try_snapshot() {
-            Some((folders, groups, units, indexes)) => {
+            Some((folders, groups)) => {
                 self.folders = folders;
                 self.folders_gen += 1;
                 self.groups = groups;
-                self.units = units;
-                self.units_gen += 1;
-                self.indexes = indexes;
-                self.indexes_gen += 1;
                 self.open_refresh_pending = false;
                 true
             }
@@ -248,28 +228,25 @@ impl App {
         }
     }
 
+    /// Refresh dispatcher (local-first P0/P4): working data
+    /// is fed by the in-process local library's canonical
+    /// reads (the walls read them per frame); folders/groups
+    /// ride refresh_local, and only the organization
+    /// surfaces go over REST. With no local library open
+    /// (its open failed) there is no working-data feed at
+    /// all — the REST fallback that used to stand in was
+    /// abolished (user ruling 2026-12-12); the organization
+    /// sweep still runs so org faces stay reachable, and
+    /// the startup modal has already told the user the
+    /// library is closed.
     pub(super) fn refresh_all(&mut self) {
         // M3 summary line (kind=all); a no-op unless perf is on.
         let perf_t = std::time::Instant::now();
         let perf_before = perf_rest_snapshot();
         if self.local.is_some() {
             self.refresh_local();
-            self.refresh_org();
-        } else if self.conns.is_empty() {
-            // No local library AND no server ever configured:
-            // the fallback's REST would aim at the login form's
-            // seed address (127.0.0.1:8730), which nobody ever
-            // asked this client to patrol — a pure-local user
-            // must not poll the built-in default forever
-            // (dead-server freeze fix, 2026-12-02). A configured
-            // server (conns non-empty) keeps the fallback
-            // exactly as before — including a server genuinely
-            // running on this machine at that address, which is
-            // a patrol target precisely because it was
-            // configured.
-        } else {
-            self.refresh_all_rest();
         }
+        self.refresh_org();
         perf_refresh_summary("all", perf_t, perf_before, &[]);
     }
 
@@ -354,46 +331,37 @@ impl App {
     /// stays non-empty, so `cover_fresh` serves a dissolved
     /// version's thumbnail (or an empty placeholder when it
     /// was never rendered) for the rest of the session, and
-    /// only a restart heals it. The local units list is
-    /// authoritative for which versions exist: a cover
-    /// belonging to a LOCAL index whose vid is not among
-    /// them is dead and dropped here; the meta pass that
-    /// follows re-resolves it from the live entries.
-    /// Covers of indexes outside the local list (server-held
-    /// showroom sources) are not ours to judge and stay.
-    /// Local mode only, and never on an empty units list —
-    /// a pass running before the units land must not nuke
-    /// the map. Returns how many covers were dropped.
+    /// only a restart heals it. Covers are consumed only by
+    /// legacy-anchored showroom items, so the sweep judges
+    /// exactly the source indexes those items name: a cover
+    /// whose version no longer exists in this library is
+    /// dead and dropped here; the meta pass that follows
+    /// re-resolves it from the live entries. Covers of
+    /// indexes no standing item names are not ours to judge
+    /// and stay. Local mode only. Returns how many covers
+    /// were dropped. (Retire batch 2: the alive set used to
+    /// be built from the legacy units/indexes lists; it now
+    /// reads the items themselves plus a version-existence
+    /// lookup.)
     pub(super) fn drop_dead_covers(&mut self) -> usize {
-        if self.local.is_none() || self.units.is_empty() {
+        let Some(local) = self.local.clone() else {
+            return 0;
+        };
+        let source_ids: std::collections::HashSet<String> = self
+            .showroom_live
+            .iter()
+            .chain(self.local_showroom.iter())
+            .map(|item| s(item, "source_index_id"))
+            .filter(|id| !id.is_empty())
+            .collect();
+        if source_ids.is_empty() {
             return 0;
         }
-        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for u in &self.units {
-            if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
-                for r in rends {
-                    if let Some(vs) = r.get("versions").and_then(|v| v.as_array()) {
-                        for v in vs {
-                            let id = s(v, "id");
-                            if !id.is_empty() {
-                                live.insert(id);
-                            }
-                        }
-                    }
-                    if let Some(w) = r.get("working") {
-                        let id = s(w, "id");
-                        if !id.is_empty() {
-                            live.insert(id);
-                        }
-                    }
-                }
-            }
-        }
-        let local_ids: std::collections::HashSet<String> =
-            self.indexes.iter().map(|x| s(x, "id")).collect();
         let before = self.index_covers.len();
         self.index_covers.retain(|(xid, _lang), c| {
-            !local_ids.contains(xid) || c.vid.is_empty() || live.contains(&c.vid)
+            !source_ids.contains(xid)
+                || c.vid.is_empty()
+                || local.version_exists(&c.vid)
         });
         before - self.index_covers.len()
     }
@@ -485,7 +453,7 @@ impl App {
         // preference in place.
         self.pd_covers.clear();
         self.products.stale = true;
-        self.refresh_work_lists(false, false, true);
+        self.reread_index_meta_local(None);
         if let Some(local) = self.local.clone() {
             // Assembled through the assembly line's
             // presentation layer at the NEW preference,
@@ -584,134 +552,34 @@ impl App {
         }
     }
 
-    /// Re-read a chosen subset of the working-data lists
-    /// (folders / units / indexes) from whichever face serves
-    /// them — the local library, or REST in fallback mode —
-    /// carrying the same per-list side effects refresh_local /
-    /// refresh_all_rest attach: overview-graph invalidation and
-    /// the per-index cover/tag pass on an indexes re-read (the
-    /// pass only touches indexes whose tags are not remembered
-    /// yet or whose cover is stale under the current language
-    /// preference, so its cost stays bounded), wall-selection pruning on a units
-    /// re-read. Groups are never part of the subset: no delete
-    /// path touches them. The post-delete refresh paths use this
-    /// instead of refresh_all, whose org sweep (14 sequential
-    /// REST GETs in local mode; 18+N round trips in fallback
-    /// mode) cannot be affected by a local delete.
-    pub(super) fn refresh_work_lists(&mut self, folders: bool, units: bool, indexes: bool) {
-        if let Some(local) = self.local.clone() {
-            if folders {
-                self.folders = local.list_folders();
-                self.folders_gen += 1;
-            }
-            if units {
-                self.units = local.list_units();
-                self.units_gen += 1;
-            }
-            if indexes {
-                self.indexes = local.list_indexes();
-                self.indexes_gen += 1;
-                // Merge-cover fix (2026-12-05): same
-                // liveness sweep as the meta pass — the
-                // post-delete paths that land here must not
-                // serve covers of dissolved versions either.
-                self.drop_dead_covers();
-                for x in self.indexes.clone() {
-                    let xid = s(&x, "id");
-                    if xid.is_empty() {
-                        continue;
-                    }
-                    // The pass runs for every index (wall
-                    // language-follow: a promotion must be able
-                    // to re-resolve covers without waiting for
-                    // a fresh sweep).
-                    if let Some(d) = local.index_detail(&xid, "main") {
-                        if !self.cover_fresh(&xid) {
-                            if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
-                                self.put_cover(&xid, vid, fell_back);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // Async P1-A (DESIGN §5-P1): the REST branch submits
-            // through the TM instead of knocking inline; the
-            // fill-ins (`on_sweep_event`) apply each list with
-            // the same side effects the synchronous body ran,
-            // the per-index detail pass chains off the indexes
-            // landing (it iterates the landed list, as the
-            // synchronous loop iterated the just-read one), and
-            // the wall-selection prune below chains off the
-            // units landing.
-            if folders {
-                self.submit_sweep_get(
-                    RemoteKind::SweepFolders,
-                    "sweep:folders",
-                    "/v1/folders".to_string(),
-                    0,
-                );
-            }
-            if units {
-                self.submit_sweep_get(
-                    RemoteKind::SweepUnits,
-                    "sweep:units",
-                    "/v1/units".to_string(),
-                    0,
-                );
-            }
-            if indexes {
-                self.submit_sweep_get(
-                    RemoteKind::SweepIndexes,
-                    "sweep:indexes",
-                    "/v1/indexes".to_string(),
-                    0,
-                );
-                self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
-            }
-        }
-        if units {
-            if self.local.is_some() {
-                self.prune_wall_selection();
-            } else {
-                // REST mode: prune against the units list once
-                // it lands, not against the stale one still on
-                // screen (the synchronous body pruned after its
-                // read; the chain is its landing-time form).
-                self.sweep_chain("sweep:units", SWEEP_CHAIN_PRUNE_UNITS);
-            }
-        }
-    }
 
     /// Post-folder-delete refresh (delete-freeze round 2,
-    /// 2026-11-25). The delete itself already runs on the
-    /// folder_del worker thread, but the drain used to answer it
-    /// with refresh_all: in local mode that is refresh_local's
-    /// four-list sweep — list_units alone expands U×(1+2R) SQL
-    /// statements for the WHOLE library — plus refresh_org's 14
-    /// sequential REST GETs, all on the UI thread in one frame;
-    /// in REST-fallback mode it is 18+N sequential round trips.
-    /// That drain stall, growing with total library size rather
-    /// than with the deleted subtree, is what users still felt
-    /// as "delete freezes" on the build that already carried the
-    /// worker-thread fix. A folder delete can only change the
-    /// folder tree itself and the units / indexes homed in it
-    /// (lifted one level up, or gone to the trash), plus the
-    /// trash page's rows — so re-read exactly those lists, and
-    /// mark the trash stale (its page and sidebar counts reload
-    /// on entry; the trash page is not visible while a sidebar
-    /// folder delete lands). Org surfaces cannot move.
+    /// 2026-11-25): a folder delete can only change the
+    /// folder tree itself and the modules / indexes homed
+    /// in it (lifted one level up, or gone to the trash),
+    /// plus the trash page's rows — so re-read the folders,
+    /// prune the wall selection against the canonical
+    /// module list, re-run the cover meta pass, and mark
+    /// the trash stale (its page and sidebar counts reload
+    /// on entry; the trash page is not visible while a
+    /// sidebar folder delete lands). Org surfaces cannot
+    /// move. (Retire batch 2: the units/indexes list
+    /// re-reads this used to run are gone with those lists;
+    /// the canonical walls re-read per frame.)
     pub(super) fn refresh_after_folder_delete(&mut self, mode: &str) {
-        self.refresh_work_lists(true, true, true);
+        self.reread_folders();
+        self.prune_wall_selection();
+        self.reread_index_meta_local(None);
         if mode == "trash" {
             self.trash.loaded = false;
         }
     }
 
-    /// Working data from the local library: folders/groups/
-    /// units/indexes reads (P0) plus the per-index detail pass
-    /// (covers/tags) assembled locally (P1 — write paths go through
-    /// the dispatch in `call_work`, not through here).
+    /// Working data from the local library: folders/groups
+    /// reads (P0) plus the per-index cover pass assembled
+    /// locally (P1 — write paths go through the dispatch in
+    /// `call_work`, not through here; the canonical walls
+    /// read their own lists per frame).
     pub(super) fn refresh_local(&mut self) {
         let Some(local) = self.local.clone() else {
             return;
@@ -719,10 +587,6 @@ impl App {
         self.folders = local.list_folders();
         self.folders_gen += 1;
         self.groups = local.list_groups();
-        self.units = local.list_units();
-        self.units_gen += 1;
-        self.indexes = local.list_indexes();
-        self.indexes_gen += 1;
         // The content-language list loads FIRST in this
         // function too (the refresh_org discipline, 2026-12-02,
         // extended here by the #20 cover fix, 2026-12-04):
@@ -757,22 +621,25 @@ impl App {
         // badge ride the local refresh, so they are current
         // offline and at first paint.
         self.refresh_messages();
-        // Per-index detail pass (P1): covers and search tags for
-        // local indexes are assembled from the local store,
-        // mirroring the REST loop in refresh_all_rest (which skips
-        // indexes whose tags are already remembered).
+        // Per-index cover pass (P1): covers for the
+        // legacy-anchored showroom items are assembled from
+        // the local store.
         self.reread_index_meta_local(None);
     }
 
-    /// The L5 slice (design §1.1): per-index cover + search-tag
-    /// fill from the local store. `only` restricts the pass to
-    /// the given index ids (the fine-grained dirty set); `None`
-    /// is the full form. An index is skipped only when its
-    /// tags are remembered AND its cover is fresh under the
-    /// current language preference (wall language-follow,
-    /// 2026-12-04): the tags memo alone no longer retires an
-    /// index forever, or a preference promotion could never
-    /// re-resolve its cover.
+    /// The L5 slice (design §1.1): per-index cover fill
+    /// from the local store, for the legacy-anchored
+    /// showroom items standing on the walls (the cover
+    /// map's only consumers). `only` restricts the pass to
+    /// the given index ids (the fine-grained dirty set);
+    /// `None` is the full form. An index is skipped only
+    /// when its cover is fresh under the current language
+    /// preference (wall language-follow, 2026-12-04): a
+    /// preference promotion must be able to re-resolve
+    /// covers without waiting for a fresh sweep. (Retire
+    /// batch 2: the enumeration used to walk the legacy
+    /// indexes list; it now walks the source indexes the
+    /// standing items actually name.)
     pub(super) fn reread_index_meta_local(
         &mut self,
         only: Option<&std::collections::HashSet<String>>,
@@ -784,21 +651,27 @@ impl App {
         // versions a merge dissolved must fall before the
         // freshness skip below, or they read fresh forever.
         self.drop_dead_covers();
-        for x in self.indexes.clone() {
-            let xid = s(&x, "id");
-            if xid.is_empty() {
-                continue;
-            }
+        let mut seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let source_ids: Vec<String> = self
+            .showroom_live
+            .iter()
+            .chain(self.local_showroom.iter())
+            .map(|item| s(item, "source_index_id"))
+            .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+            .collect();
+        for xid in source_ids {
             if let Some(ids) = only {
                 if !ids.contains(&xid) {
                     continue;
                 }
             }
+            if self.cover_fresh(&xid) {
+                continue;
+            }
             if let Some(d) = local.index_detail(&xid, "main") {
-                if !self.cover_fresh(&xid) {
-                    if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
-                        self.put_cover(&xid, vid, fell_back);
-                    }
+                if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                    self.put_cover(&xid, vid, fell_back);
                 }
             }
         }
@@ -953,7 +826,6 @@ impl App {
             RemoteKind::SweepOrgTree,
             "sweep:org",
             "/v1/org".to_string(),
-            0,
         );
     }
 
@@ -993,7 +865,6 @@ impl App {
                 RemoteKind::SweepShowroomLive,
                 &format!("sweep:showroom-live:{bucket}"),
                 url,
-                0,
             );
         }
     }
@@ -1035,7 +906,6 @@ impl App {
                 RemoteKind::SweepReviewQueue,
                 "sweep:review-queue",
                 "/v1/submissions?state=pending".to_string(),
-                0,
             );
         }
     }
@@ -1047,7 +917,6 @@ impl App {
                 RemoteKind::SweepMySubmissions,
                 "sweep:my-submissions",
                 "/v1/submissions?mine=1".to_string(),
-                0,
             );
         }
     }
@@ -1058,7 +927,6 @@ impl App {
             RemoteKind::SweepCachePolicy,
             "sweep:cache-policy",
             "/v1/settings/cache-policy".to_string(),
-            0,
         );
     }
 
@@ -1069,7 +937,6 @@ impl App {
             RemoteKind::SweepEnterpriseStatus,
             "sweep:enterprise-status",
             "/v1/enterprise/status".to_string(),
-            0,
         );
     }
 
@@ -1079,7 +946,6 @@ impl App {
             RemoteKind::SweepInbox,
             "sweep:inbox",
             "/v1/shares/inbox".to_string(),
-            0,
         );
     }
 
@@ -1104,7 +970,6 @@ impl App {
             RemoteKind::SweepGroupSpaces,
             "sweep:group-spaces",
             url,
-            0,
         );
     }
 
@@ -1114,7 +979,6 @@ impl App {
             RemoteKind::SweepMyTeams,
             "sweep:my-teams",
             "/v1/custom-groups".to_string(),
-            0,
         );
     }
 
@@ -1124,7 +988,6 @@ impl App {
             RemoteKind::SweepLibrary,
             "sweep:library",
             "/v1/library".to_string(),
-            0,
         );
     }
 
@@ -1175,7 +1038,6 @@ impl App {
             RemoteKind::SweepLanguages,
             "sweep:languages",
             "/v1/settings/languages".to_string(),
-            0,
         );
     }
 
@@ -1265,134 +1127,27 @@ impl App {
             RemoteKind::SweepProfileMe,
             "sweep:me",
             "/v1/me".to_string(),
-            0,
         );
         self.submit_sweep_get(
             RemoteKind::SweepCompanyProfile,
             "sweep:company-profile",
             "/v1/company-profile".to_string(),
-            0,
         );
         self.load_content_languages();
         self.submit_sweep_get(
             RemoteKind::SweepAiStatus,
             "sweep:ai-status",
             "/v1/ai/status".to_string(),
-            0,
         );
     }
 
-    pub(super) fn refresh_all_rest(&mut self) {
-        self.refresh_tables_rest();
-        self.refresh_org_rest_tail();
-    }
-
-    /// The REST-fallback four-table segment (design §5.1): the
-    /// working lists fed over REST when no local library is
-    /// open. `apply_dirty` upgrades L-slice dirt to exactly this
-    /// segment — never the org sweep below.
-    ///
-    /// Async P1-A: the four GETs submit through the TM (they
-    /// are independent of one another); the fill-ins apply
-    /// them with the same generation bumps and overview-graph
-    /// invalidation the synchronous body ran inline.
-    pub(super) fn refresh_tables_rest(&mut self) {
-        self.submit_sweep_get(
-            RemoteKind::SweepFolders,
-            "sweep:folders",
-            "/v1/folders".to_string(),
-            0,
-        );
-        self.submit_sweep_get(
-            RemoteKind::SweepGroups,
-            "sweep:groups",
-            "/v1/groups".to_string(),
-            0,
-        );
-        self.submit_sweep_get(
-            RemoteKind::SweepUnits,
-            "sweep:units",
-            "/v1/units".to_string(),
-            0,
-        );
-        self.submit_sweep_get(
-            RemoteKind::SweepIndexes,
-            "sweep:indexes",
-            "/v1/indexes".to_string(),
-            0,
-        );
-    }
-
-    /// Everything in the all-REST refresh past the four tables:
-    /// the org sweep in its REST form.
-    ///
-    /// Async P1-A: the tail's blocks were verbatim copies of
-    /// the `reread_*` slices, so the tail now simply submits
-    /// the same slices (in the tail's original order) and lets
-    /// the shared fill-ins apply them. Two positions differ
-    /// from a plain slice sweep, as they did synchronously:
-    /// the per-index meta pass sat here, right after the
-    /// tables — it now chains off the indexes landing (see
-    /// `sweep_chain`), so it still runs over the just-read
-    /// list; and the cache-index read is a local disk read,
-    /// which stays inline. The import-group default at the
-    /// tail also stays inline (it reads the local state the
-    /// groups fill-in maintains; the fill-in re-runs it once
-    /// the fresh groups land).
-    pub(super) fn refresh_org_rest_tail(&mut self) {
-        self.reread_org_tree();
-        self.reread_showroom_live();
-        self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
-        self.reread_review_queue();
-        self.reread_my_submissions();
-        self.reread_cache_policy();
-        self.reread_inbox();
-        self.reread_group_spaces();
-        self.reread_my_teams();
-        self.reread_library();
-        self.reread_cache_index();
-        self.reread_profile_tail();
-        self.default_import_group();
-    }
-
-    /// The L5 slice in REST-fallback mode: per-index cover + tag
-    /// fill over REST, skipping remembered indexes (the REST
-    /// twin of `reread_index_meta_local`, full form only — the
-    /// fallback's per-index GET loop is the unit the legacy code
-    /// already had).
-    ///
-    /// Async P1-A: the pass submits one TM GET per index
-    /// whose tags are not remembered yet or whose cover is
-    /// stale under the current language preference (wall
-    /// language-follow, 2026-12-04 — the tags memo alone no
-    /// longer retires an index, or a promotion could never
-    /// re-resolve its cover); each fill-in applies that
-    /// index's cover + tags. The pass is chained off the
-    /// indexes landing by its callers (the synchronous body
-    /// always ran it over the just-read list), and runs
-    /// directly only when no indexes flight is outstanding.
-    pub(super) fn reread_index_meta_rest(&mut self) {
-        for x in self.indexes.clone() {
-            let xid = s(&x, "id");
-            if xid.is_empty() {
-                continue;
-            }
-            self.submit_sweep_get(
-                RemoteKind::SweepIndexMeta,
-                &format!("index-meta:{xid}"),
-                format!("/v1/indexes/{xid}"),
-                0,
-            );
-        }
-    }
 
     // ---------- Async P1-A: TM submission & fill-in ----------
     // (DESIGN §2/§5-P1: the sweep's reads ride the TaskManager.
     // `remote.rs` routes every landed sweep event to
     // `on_sweep_event` below; the submission discipline —
     // one flight per slice, re-requests re-submitted on
-    // landing, chain steps for the follow-ups the synchronous
-    // body ran inline — lives in this block.)
+    // landing — lives in this block.)
 
     /// Submit one sweep GET through the TM. The submission
     /// point keeps the standing gates: `remote_submit_get`
@@ -1406,9 +1161,8 @@ impl App {
         kind: RemoteKind,
         res_key: &str,
         path: String,
-        chain: u8,
     ) {
-        let req = SweepReq { kind, path, chain };
+        let req = SweepReq { kind, path };
         let in_flight_fresh = self
             .sweep_flights
             .inflight
@@ -1420,18 +1174,9 @@ impl App {
         if in_flight_fresh {
             // Already out: file the re-request; the landing
             // re-submits it (see SweepFlights). A re-request
-            // filed over an earlier one merges its chain
-            // steps in rather than overwriting — the earlier
-            // filer's follow-ups (a chained meta pass, a
-            // prune) are owed by whichever landing comes last.
-            match self.sweep_flights.again.get_mut(res_key) {
-                Some(existing) => existing.chain |= chain,
-                None => {
-                    self.sweep_flights
-                        .again
-                        .insert(res_key.to_string(), req);
-                }
-            }
+            self.sweep_flights
+                .again
+                .insert(res_key.to_string(), req);
             return;
         }
         // Not in flight — or in flight past every bound the
@@ -1453,35 +1198,6 @@ impl App {
         }
     }
 
-    /// Attach a chain step to a sweep request that is already
-    /// outstanding (the re-request if one is filed, else the
-    /// flight). When the request is not outstanding at all —
-    /// already landed, or answered at its submission point —
-    /// the step runs on the current data at once: the
-    /// synchronous body's behavior when its read had already
-    /// failed or finished before the follow-up's turn came.
-    pub(super) fn sweep_chain(&mut self, res_key: &str, chain: u8) {
-        if let Some(req) = self.sweep_flights.again.get_mut(res_key) {
-            req.chain |= chain;
-            return;
-        }
-        if let Some((req, _)) = self.sweep_flights.inflight.get_mut(res_key) {
-            req.chain |= chain;
-            return;
-        }
-        self.run_sweep_chain(chain);
-    }
-
-    /// The follow-up steps themselves, shared by the landing
-    /// path and `sweep_chain`'s not-outstanding path.
-    fn run_sweep_chain(&mut self, chain: u8) {
-        if chain & SWEEP_CHAIN_INDEX_META != 0 {
-            self.reread_index_meta_rest();
-        }
-        if chain & SWEEP_CHAIN_PRUNE_UNITS != 0 {
-            self.prune_wall_selection();
-        }
-    }
 
     /// The O2 slice's cover-resolution pass, in TM form: one
     /// GET per live item whose source index has no cover yet.
@@ -1504,7 +1220,6 @@ impl App {
                 RemoteKind::SweepIndexCover,
                 &format!("index-cover:{src}"),
                 format!("/v1/indexes/{src}"),
-                0,
             );
         }
     }
@@ -1522,76 +1237,15 @@ impl App {
         res_key: String,
         outcome: Result<Value, CallFail>,
     ) {
-        // Close the flight's bookkeeping first: the landed
-        // request's chain steps run after its own application,
-        // and a re-request filed while it was out re-submits
-        // last, so the freshest read is the one still flying
-        // when this handler returns.
-        let mut chain = 0u8;
+        // Close the flight's bookkeeping first: a re-request
+        // filed while it was out re-submits last, so the
+        // freshest read is the one still flying when this
+        // handler returns.
         let mut again: Option<SweepReq> = None;
-        if let Some((req, _)) = self.sweep_flights.inflight.remove(&res_key) {
-            chain = req.chain;
+        if self.sweep_flights.inflight.remove(&res_key).is_some() {
             again = self.sweep_flights.again.remove(&res_key);
         }
         match kind {
-            RemoteKind::SweepFolders => {
-                if let Ok(v) = outcome {
-                    self.folders = v
-                        .get("folders")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    // The products scope rides its own
-                    // owner-filtered face, not this one (the
-                    // server's generic face serves no
-                    // products rows): keep the slice the
-                    // product face last landed, or the
-                    // products tree would blank whenever a
-                    // folders sweep lands in REST-fallback
-                    // mode (left-sidebar convergence, user
-                    // ruling 2026-12-05).
-                    if !self.products.folders.is_empty() {
-                        self.folders.retain(|f| s(f, "scope") != "products");
-                        self.folders
-                            .extend(self.products.folders.iter().cloned());
-                    }
-                    self.folders_gen += 1;
-                }
-            }
-            RemoteKind::SweepGroups => {
-                if let Ok(v) = outcome {
-                    self.groups = v
-                        .get("groups")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    // The REST tail's import-group default read
-                    // the just-read groups list; its
-                    // landing-time form runs here (a no-op once
-                    // a group was ever chosen).
-                    self.default_import_group();
-                }
-            }
-            RemoteKind::SweepUnits => {
-                if let Ok(v) = outcome {
-                    self.units = v
-                        .get("units")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.units_gen += 1;
-                }
-            }
-            RemoteKind::SweepIndexes => {
-                if let Ok(v) = outcome {
-                    self.indexes = v
-                        .get("indexes")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.indexes_gen += 1;
-                }
-            }
             RemoteKind::SweepOrgTree => {
                 if let Ok(v) = outcome {
                     self.org = v;
@@ -1752,18 +1406,6 @@ impl App {
                     self.ai_status = Some(v);
                 }
             }
-            RemoteKind::SweepIndexMeta => {
-                if let Ok(d) = outcome {
-                    if let Some(xid) = res_key.strip_prefix("index-meta:") {
-                        let xid = xid.to_string();
-                        if !self.cover_fresh(&xid) {
-                            if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
-                                self.put_cover(&xid, vid, fell_back);
-                            }
-                        }
-                    }
-                }
-            }
             RemoteKind::SweepIndexCover => {
                 if let Ok(d) = outcome {
                     if let Some(src) = res_key.strip_prefix("index-cover:") {
@@ -1777,12 +1419,9 @@ impl App {
             // the messages kinds keep their own arms there.
             _ => {}
         }
-        if chain != 0 {
-            self.run_sweep_chain(chain);
-        }
         if let Some(req) = again {
-            let SweepReq { kind, path, chain } = req;
-            self.submit_sweep_get(kind, &res_key, path, chain);
+            let SweepReq { kind, path } = req;
+            self.submit_sweep_get(kind, &res_key, path);
         }
     }
 
@@ -1847,120 +1486,77 @@ impl App {
         let mut slices: Vec<String> = Vec::new();
         let mut consumed_any = false;
 
-        // ---- local group (or its REST-fallback upgrade) ----
+        // ---- local group: folders/groups slices plus the
+        // cover meta pass. Working data itself is canonical
+        // and read per frame by its faces; there is no
+        // units/indexes list left to refresh (retire batch
+        // 2), and with no local library open there is no
+        // local feed at all — the REST fallback was
+        // abolished (user ruling 2026-12-12), so local dirt
+        // simply clears.
         let local_bits = self.dirty.bits & D_LOCAL_BITS;
-        let meta_dirty = self.dirty.has(D_INDEX_META);
         if self.local.is_none() {
-            // REST fallback (design §5.1): the L slices are
-            // REST-fed in this mode, so their dirt upgrades to
-            // the four-table REST segment — never the org sweep.
-            if local_bits != 0 || meta_dirty {
-                let t = std::time::Instant::now();
-                self.refresh_tables_rest();
-                if meta_dirty {
-                    // Async P1-A: the meta pass chains off the
-                    // indexes landing the tables submission just
-                    // filed (the synchronous body ran it inline
-                    // over the just-read list).
-                    self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
-                }
-                self.dirty.bits &= !(D_LOCAL_BITS | D_INDEX_META);
-                self.dirty.index_ids.clear();
-                self.dirty.local_consistent = false;
-                self.last_local_reread = Some(std::time::Instant::now());
-                slices.push(format!("LRest:{}ms", t.elapsed().as_millis()));
-                consumed_any = true;
-            }
+            self.dirty.bits &= !(D_LOCAL_BITS | D_INDEX_META);
+            self.dirty.index_ids.clear();
+            self.dirty.local_consistent = false;
         } else {
             if local_bits != 0 {
-                // The lazy-split throttle (design §3.1 point 1)
-                // that used to space grouped-beat re-reads while
-                // a split was running retired with the legacy
-                // lazy import chain (phase 6 batch 1): nothing
-                // produces per-frame grouped beats any more, so
-                // consumption is never throttled.
-                let throttled = false;
-                if !throttled {
-                    let t = std::time::Instant::now();
-                    let touched_wall = local_bits & (D_UNITS | D_INDEXES) != 0;
-                    let consumed = if local_bits.count_ones() >= 2
-                        || self.dirty.local_consistent
-                    {
-                        // Consistent snapshot — refresh_opened's
-                        // body (design §2.5). On lock contention
-                        // it returns false and the bits (plus the
-                        // open_refresh_pending retry latch) stay
-                        // set: no lost update.
-                        // Cross-process visibility (multi-open
-                        // line 3): sample the library stamp
-                        // BEFORE the snapshot's reads and adopt
-                        // it as the poll baseline only once the
-                        // snapshot lands. A sample taken before
-                        // a full four-table read can hide no
-                        // write — anything it covers, the read
-                        // has just taken in — and a write that
-                        // lands after the sample moves the
-                        // stamp again, so the next poll fires.
-                        // On lock contention nothing is adopted:
-                        // the retry re-samples.
-                        let pre_stamp = self.local.as_ref().map(|l| sample_lib_stamp(&l.root));
-                        let ok = self.refresh_opened();
-                        if ok {
-                            if let Some(p) = pre_stamp {
-                                self.ext_stamp = Some(p);
-                            }
+                let t = std::time::Instant::now();
+                let consumed = if local_bits.count_ones() >= 2
+                    || self.dirty.local_consistent
+                {
+                    // Consistent snapshot — refresh_opened's
+                    // body (design §2.5). On lock contention
+                    // it returns false and the bits (plus the
+                    // open_refresh_pending retry latch) stay
+                    // set: no lost update.
+                    // Cross-process visibility (multi-open
+                    // line 3): sample the library stamp
+                    // BEFORE the snapshot's reads and adopt
+                    // it as the poll baseline only once the
+                    // snapshot lands. A sample taken before
+                    // the read can hide no write — anything
+                    // it covers, the read has just taken in —
+                    // and a write that lands after the sample
+                    // moves the stamp again, so the next poll
+                    // fires. On lock contention nothing is
+                    // adopted: the retry re-samples.
+                    let pre_stamp = self.local.as_ref().map(|l| sample_lib_stamp(&l.root));
+                    let ok = self.refresh_opened();
+                    if ok {
+                        if let Some(p) = pre_stamp {
+                            self.ext_stamp = Some(p);
                         }
-                        ok
-                    } else {
-                        if local_bits & D_FOLDERS != 0 {
-                            self.reread_folders();
-                        }
-                        if local_bits & D_GROUPS != 0 {
-                            self.reread_groups();
-                        }
-                        if local_bits & D_UNITS != 0 {
-                            self.reread_units();
-                        }
-                        if local_bits & D_INDEXES != 0 {
-                            self.reread_indexes();
-                        }
-                        true
-                    };
-                    if consumed {
-                        self.dirty.bits &= !D_LOCAL_BITS;
-                        self.dirty.local_consistent = false;
-                        self.last_local_reread = Some(std::time::Instant::now());
-                        if touched_wall {
-                            // Design §3.3 point 4: a replaced
-                            // units/indexes list must not leave
-                            // the wall selection pointing at
-                            // vanished ids.
-                            self.prune_wall_selection();
-                        }
-                        if local_bits & D_UNITS != 0 {
-                            // Merge-cover fix (user ruling
-                            // 2026-12-05): every entry
-                            // re-anchor event — a merge on
-                            // either route, a provisional
-                            // settle, a draft-gone unmark —
-                            // funnels through Change::Units,
-                            // and no other bit tells the cover
-                            // map. Run the meta pass in this
-                            // same frame point: its liveness
-                            // sweep drops covers pointing at
-                            // dissolved versions and the pass
-                            // re-resolves them from the live
-                            // entries, instead of the wall
-                            // serving the dead cover until
-                            // the next restart.
-                            self.reread_index_meta_local(None);
-                        }
-                        slices.push(format!("L:{}ms", t.elapsed().as_millis()));
-                        consumed_any = true;
                     }
+                    ok
+                } else {
+                    if local_bits & D_FOLDERS != 0 {
+                        self.reread_folders();
+                    }
+                    if local_bits & D_GROUPS != 0 {
+                        self.reread_groups();
+                    }
+                    true
+                };
+                if consumed {
+                    self.dirty.bits &= !D_LOCAL_BITS;
+                    self.dirty.local_consistent = false;
+                    self.last_local_reread = Some(std::time::Instant::now());
+                    slices.push(format!("L:{}ms", t.elapsed().as_millis()));
+                    consumed_any = true;
                 }
             }
             if self.dirty.has(D_INDEX_META) {
+                // Merge-cover fix (user ruling 2026-12-05):
+                // every entry re-anchor event — a merge on
+                // either route, a provisional settle, a
+                // draft-gone unmark — marks IndexMeta, and no
+                // other bit tells the cover map. The pass's
+                // liveness sweep drops covers pointing at
+                // dissolved versions and re-resolves them
+                // from the live entries, instead of the wall
+                // serving the dead cover until the next
+                // restart.
                 let t = std::time::Instant::now();
                 let ids = std::mem::take(&mut self.dirty.index_ids);
                 if ids.is_empty() {
@@ -2048,11 +1644,11 @@ impl App {
     /// Own writes need no attribution logic, because the
     /// baseline advances at exactly two places: here, and at
     /// the consistent-snapshot drain (apply_dirty_inner
-    /// samples before its four-table read and adopts the
+    /// samples before its snapshot read and adopts the
     /// sample once the read lands). A partial (single-slice)
     /// own write therefore leaves the stamp ahead of the
     /// baseline, and the next poll fires one LocalWork
-    /// snapshot that re-reads all four tables and
+    /// snapshot that re-reads both tables and
     /// re-baselines — idempotent, at most once per poll
     /// interval per write episode, and the same snapshot is
     /// what catches any external write that landed in the
@@ -2081,10 +1677,8 @@ impl App {
         }
     }
 
-    /// Single-slice local re-reads (design §2.3 step 2): exactly
-    /// one list call each — the saving over the four-table sweep
-    /// is the point (a Units-only change pays the unit_json
-    /// expansion and nothing else).
+    /// Single-slice local re-reads (design §2.3 step 2):
+    /// exactly one list call each.
     pub(super) fn reread_folders(&mut self) {
         if let Some(local) = self.local.clone() {
             self.folders = local.list_folders();
@@ -2098,19 +1692,6 @@ impl App {
         }
     }
 
-    pub(super) fn reread_units(&mut self) {
-        if let Some(local) = self.local.clone() {
-            self.units = local.list_units();
-            self.units_gen += 1;
-        }
-    }
-
-    pub(super) fn reread_indexes(&mut self) {
-        if let Some(local) = self.local.clone() {
-            self.indexes = local.list_indexes();
-            self.indexes_gen += 1;
-        }
-    }
 
 }
 

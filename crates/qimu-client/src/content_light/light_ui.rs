@@ -1285,7 +1285,7 @@ impl App {
                                             Ok(_) => {
                                                 light.variants_for = None;
                                                 self.thumbs.clear();
-                                                self.changed(Change::Units);
+                                                self.changed(Change::IndexMeta);
                                                 self.msg = "已还原为独立页".into();
                                             }
                                             Err(e) => {
@@ -1992,7 +1992,7 @@ impl App {
                 if framed {
                     self.reload_unit_detail(&unit_id);
                 }
-                self.changed(Change::Units);
+                self.changed(Change::IndexMeta);
             }
             Err(e) => {
                 self.msg = format!("拆出失败：{e}");

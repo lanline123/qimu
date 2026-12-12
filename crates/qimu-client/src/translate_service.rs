@@ -332,9 +332,13 @@ impl App {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(_) => true,
                 ContentFrame::Wall(_) => {
-                    !self.wall_bar_targets().is_empty()
-                        || (self.content.module_selected_id.is_some()
-                            && !self.content.cache_open)
+                    // The canonical #30 selection — the
+                    // multi set when it stands, else the
+                    // single selected module (retire batch
+                    // 2: the legacy wall arm is gone).
+                    (!self.content.module_multi.is_empty()
+                        || self.content.module_selected_id.is_some())
+                        && !self.content.cache_open
                 }
             },
             Page::Index => {
@@ -357,16 +361,14 @@ impl App {
     }
 
     /// Collect the current selection as a TranslateAsk.
-    /// Direct module versions resolve HERE, from the
-    /// payloads on screen — the #31 frame's shown version,
-    /// and for wall cards the cover pair (`wall_cover_row`:
-    /// the same three-key in-use derivation the card face
-    /// itself runs, so the translated version is the very
-    /// version the card shows; a draft-only block falls
-    /// back to its working draft, the version its detail
-    /// would show). Containers travel as ids or as the
-    /// version references their held payloads already
-    /// carry; the prep worker resolves the rest.
+    /// Direct module versions resolve HERE — the #31
+    /// frame's shown version, and for wall cards the
+    /// canonical seat read (`canonical_wall_seat_targets`:
+    /// the version each selected module's card face
+    /// presents, so the translated version is the very
+    /// version the card shows). Containers travel as ids
+    /// or as the version references their held payloads
+    /// already carry; the prep worker resolves the rest.
     fn collect_translate_ask(&self) -> TranslateAsk {
         let mut ask = TranslateAsk::default();
         match self.page {
@@ -403,53 +405,30 @@ impl App {
                     }
                 }
                 ContentFrame::Wall(_) => {
-                    let prio = self.lang_priority_codes();
-                    for uid in self.wall_bar_targets() {
-                        let Some(item) = self.units.iter().find(|it| {
-                            it.get("unit")
-                                .map(|u| s(u, "id") == uid)
-                                .unwrap_or(false)
-                        }) else {
-                            continue;
-                        };
-                        let name = self.obj_name(&item["unit"], "name", None);
-                        let rends = item
-                            .get("renditions")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some((_, v)) = wall_cover_row(&prio, &rends) {
-                            let vid = s(&v, "id");
-                            if !vid.is_empty() {
-                                ask.direct.push((uid, vid, name));
-                                continue;
-                            }
-                        }
-                        // A draft-only block: its working
-                        // draft is the version on show.
-                        for row in &rends {
-                            if let Some(w) = row.get("working") {
-                                let vid = s(w, "id");
-                                if !vid.is_empty() {
-                                    ask.direct
-                                        .push((uid.clone(), vid, name.clone()));
-                                    break;
-                                }
-                            }
-                        }
-                    }
                     // The canonical #30 workspace's own
-                    // selection (line UB, gap G-U1): the
-                    // module selected in the workspace list,
-                    // at the version its card face resolves.
+                    // selection (line UB, gap G-U1; multi
+                    // since retire batch 2): the multi set
+                    // when it stands, else the single
+                    // selected module, each at the version
+                    // its card face resolves — the seat
+                    // read's (module, version, name) triples
+                    // are ask.direct's own shape. The
+                    // cache_open gate stands: while the
+                    // cache face is open the wall selection
+                    // is not the object on show.
                     if !self.content.cache_open {
-                        if let Some(mid) = self.content.module_selected_id.clone() {
-                            if let Some((vid, name)) =
-                                self.canonical_module_seat_target(&mid)
+                        let ids: Vec<String> =
+                            if !self.content.module_multi.is_empty() {
+                                self.content.module_multi.clone()
+                            } else if let Some(mid) =
+                                &self.content.module_selected_id
                             {
-                                ask.direct.push((mid, vid, name));
-                            }
-                        }
+                                vec![mid.clone()]
+                            } else {
+                                Vec::new()
+                            };
+                        ask.direct
+                            .extend(self.canonical_wall_seat_targets(&ids));
                     }
                 }
             },
