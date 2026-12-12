@@ -599,72 +599,14 @@ impl Store {
         item.state == "live" && scope_allows_guest(&item.scope)
     }
 
-    /// The commit a showroom item publishes: the one pinned at
-    /// submit time, else the source index's current main head —
-    /// the same resolution export_showroom performs.
-    pub fn guest_item_commit(&self, item: &ShowroomRec) -> SResult<Option<CommitRec>> {
-        match &item.commit_id {
-            Some(cid) => Ok(self.get_commit(cid).ok()),
-            None => match &item.source_index_id {
-                Some(idx) => match self.branch_head(idx, "main")? {
-                    Some(head) => Ok(self.get_commit(&head).ok()),
-                    None => Ok(None),
-                },
-                None => Ok(None),
-            },
-        }
-    }
-
-    /// The newest live org_public item sourced from an index — the
-    /// entry point of the guest source chain for that index.
-    pub fn guest_source_item(&self, index_id: &str) -> SResult<Option<ShowroomRec>> {
-        Ok(self.list_showroom(Some("live"))?.into_iter().find(|i| {
-            i.source_index_id.as_deref() == Some(index_id) && scope_allows_guest(&i.scope)
-        }))
-    }
-
-    /// Whether a version is among the published versions of some
-    /// live org_public showroom item (org-model G2, the entry
-    /// funnel): a guest session may reach a version's resources
-    /// only through a published item's source chain, never by bare
-    /// version id — an unpublished version simply does not
-    /// resolve here.
-    pub fn guest_published_version(&self, version_id: &str) -> SResult<bool> {
-        for item in self.list_showroom(Some("live"))? {
-            if !scope_allows_guest(&item.scope) {
-                continue;
-            }
-            let Some(commit) = self.guest_item_commit(&item)? else {
-                continue;
-            };
-            // The published version set of an item is its
-            // entries' own resolution (the publish-pin layer
-            // was retired with the legacy showroom anchor,
-            // line R6): a version the item's entries do not
-            // resolve to is not guest-reachable through it.
-            for e in commit.entries.iter() {
-                if let Some(v) = self.resolve_entry_version(e)? {
-                    // Published means formally published: a
-                    // resolution landing on a draft (a legacy
-                    // unpinned entry following latest onto an
-                    // unreviewed draft) is not a publication and
-                    // never enters the guest-reachable set.
-                    if v.id == version_id && v.status == "normal" {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// The canonical twin of `guest_published_version`: whether
-    /// a canonical module version is among the versions some
-    /// live org_public canon-anchored showroom item presents.
-    /// Same funnel, same caliber — a guest reaches a canonical
-    /// version only through a published presentation's source
-    /// chain, never by bare version id, and only the exact
-    /// formal version the presentation resolves to.
+    /// Whether a canonical module version is among the versions
+    /// some live org_public canon-anchored showroom item
+    /// presents (the guest funnel's canonical arm; the legacy
+    /// arm retired with the old version routes, retire batch
+    /// 4): a guest reaches a canonical version only through a
+    /// published presentation's source chain, never by bare
+    /// version id, and only the exact formal version the
+    /// presentation resolves to.
     pub fn guest_canon_published_version(&self, version_id: &str) -> SResult<bool> {
         for item in self.list_showroom(Some("live"))? {
             if !scope_allows_guest(&item.scope) {

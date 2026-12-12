@@ -28,26 +28,6 @@ pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Val
     v
 }
 
-/// An entry row's `unit_name` in the face's presented
-/// language (lang-names line B): the unit's name in `lang`
-/// via `Store::object_name`, falling back to the unit's base
-/// name when no name exists for that language. `lang = None`
-/// lets core fall back to the first-priority language, then
-/// the base column.
-pub(crate) fn presented_unit_name(
-    store: &Store,
-    unit: &Option<UnitRec>,
-    lang: Option<&str>,
-) -> Option<String> {
-    unit.as_ref().map(|u| {
-        store
-            .object_name("unit", &u.id, lang)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| u.name.clone())
-    })
-}
-
 /// Org-structure maintenance gate (relay-model convergence,
 /// audit gap G3): on the server store, the folder tree and the
 /// titles / notes of organization content are the
@@ -306,24 +286,6 @@ pub(crate) async fn move_folder(
     Ok(Json(json!({ "ok": true })))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct MoveUnitsReq {
-    ids: Vec<String>,
-    folder_id: Option<String>,
-    before_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct MergePageReq {
-    source_id: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PageThumbPhashReq {
-    page_id: String,
-    phash: String,
-}
-
 /// DELETE /v1/folders/:id — kept for compatibility; equivalent
 /// to POST /v1/folders/:id/delete with mode "lift" (only the
 /// folder goes away, its contents are lifted to the parent).
@@ -375,10 +337,14 @@ pub(crate) struct DeleteFolderReq {
 
 /// POST /v1/folders/:id/delete — the client's delete dialog
 /// (user ruling 2026-11-24) always offers both shapes:
-/// mode "lift" deletes only the folder (child folders, units
-/// and indexes move up to the folder's parent); mode "trash"
-/// deletes the folder subtree and moves every unit, index and
-/// showroom item homed in it to the trash.
+/// mode "lift" deletes only the folder (child folders and
+/// contents move up to the folder's parent); mode "trash"
+/// deletes the folder subtree and moves its contents to the
+/// trash. The trash mode's permission sweep below reads the
+/// canonical contents (modules / module-indexes, retire
+/// batch 4); core's `delete_folder` mechanics still move only
+/// the legacy tables and products — canonical rows keep their
+/// folder_id and present as unfiled once the folder is gone.
 pub(crate) async fn delete_folder_mode(
     State(st): State<St>,
     headers: HeaderMap,
@@ -426,9 +392,12 @@ pub(crate) async fn delete_folder_mode(
         // bulk delete (audit round-2 N1): the caller must hold,
         // for every object in the subtree, the same right that
         // deleting it one by one would take — `manage` on the
-        // object's group for units and indexes (the trash door's
-        // own rule), and ownership-or-super for the showroom
-        // items homed by those indexes.
+        // object's group for canonical modules and module-indexes
+        // (the trash door's own rule; an ungrouped canonical row
+        // fails closed for a non-super caller, as every other
+        // canonical cap check on an empty group does), and
+        // ownership-or-super for the showroom items anchored on
+        // those module-indexes.
         let (groups, item_owners) = {
             let store = st.store.lock().unwrap();
             let all = store.list_folders().map_err(bad)?;
@@ -445,19 +414,17 @@ pub(crate) async fn delete_folder_mode(
                     }
                 }
             }
-            let in_subtree = |fid: &Option<String>| {
-                fid.as_deref()
-                    .map(|f| subtree.iter().any(|x| x.as_str() == f))
-                    .unwrap_or(false)
-            };
+            // Canonical folder_id is a plain string (empty =
+            // unfiled, never a subtree member).
+            let in_subtree = |fid: &str| subtree.iter().any(|x| x.as_str() == fid);
             let mut groups: Vec<String> = Vec::new();
             let mut index_ids: Vec<String> = Vec::new();
-            for u in store.list_units(None).map_err(bad)? {
-                if in_subtree(&u.folder_id) && !groups.contains(&u.group_id) {
-                    groups.push(u.group_id.clone());
+            for m in store.list_module_records().map_err(bad)? {
+                if in_subtree(&m.folder_id) && !groups.contains(&m.group_id) {
+                    groups.push(m.group_id.clone());
                 }
             }
-            for x in store.list_indexes(None).map_err(bad)? {
+            for x in store.list_module_indexes().map_err(bad)? {
                 if in_subtree(&x.folder_id) {
                     index_ids.push(x.id.clone());
                     if !groups.contains(&x.group_id) {
@@ -468,7 +435,7 @@ pub(crate) async fn delete_folder_mode(
             let mut owners: Vec<String> = Vec::new();
             for item in store.list_showroom(None).map_err(bad)? {
                 if item
-                    .source_index_id
+                    .canon_index_id
                     .as_deref()
                     .map(|sid| index_ids.iter().any(|x| x.as_str() == sid))
                     .unwrap_or(false)
@@ -570,539 +537,4 @@ pub(crate) async fn set_folder_main_index(
         None => Value::Null,
     };
     Ok(Json(value))
-}
-
-// ---------------- content library ----------------
-
-pub(crate) fn unit_json(st: &St, unit: &UnitRec, with_versions: bool) -> Value {
-    let store = st.store.lock().unwrap();
-    let mut rends = Vec::new();
-    if let Ok(list) = store.list_renditions(&unit.id) {
-        for r in list {
-            let (working, versions, line_order) = if with_versions {
-                let all = store.list_versions(&r.id).unwrap_or_default();
-                // The unnumbered working draft leaves the
-                // version list and rides its own field: the
-                // history line is numbered versions only.
-                let working = all.iter().find(|v| v.status == "working").cloned();
-                let line_order: Vec<String> = store
-                    .version_line_order(&r.id)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|v| v.id.clone())
-                    .collect();
-                let versions: Vec<_> =
-                    all.into_iter().filter(|v| v.status != "working").collect();
-                (working, versions, line_order)
-            } else {
-                (None, vec![], vec![])
-            };
-            let latest = store.latest_version(&r.id).ok().flatten();
-            let use_sel = store.get_use_sel(&unit.id, &r.id).ok().flatten();
-            rends.push(json!({
-                "rendition": r,
-                "latest": latest,
-                "versions": versions,
-                "working": working,
-                "line_order": line_order,
-                "use_sel": use_sel,
-            }));
-        }
-    }
-    // Badges and mounts are detail-page data: computing them
-    // per row would tax every list surface, so list rows
-    // (with_versions = false) carry empty arrays.
-    let status_badges: Vec<Value> = if with_versions {
-        store
-            .unit_status_badges(&unit.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(kind, text)| json!({ "kind": kind, "text": text }))
-            .collect()
-    } else {
-        vec![]
-    };
-    let lang_mounts = if with_versions {
-        store.list_lang_mounts(&unit.id).unwrap_or_default()
-    } else {
-        vec![]
-    };
-    // Bound-language digest (user ruling 2026-12-02): one
-    // indexed bindings read per unit, carried on list rows
-    // too — the #30 wall card's language labels read their
-    // bound set from here (the local face's unit_json parity).
-    let bound_langs: serde_json::Map<String, Value> = store
-        .bound_langs_by_version(&unit.id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(vid, langs)| {
-            (
-                vid,
-                Value::Array(langs.into_iter().map(Value::String).collect()),
-            )
-        })
-        .collect();
-    json!({
-        "unit": payload_with_names(&store, "unit", &unit.id, json!(unit)),
-        "renditions": rends,
-        "status_badges": status_badges,
-        "lang_mounts": lang_mounts,
-        "bound_langs": Value::Object(bound_langs),
-    })
-}
-
-/// Cut a `unit_json` payload down to one viewer's DERIVED
-/// visible set (relay-model convergence G3, DESIGN §1.3).
-/// The caller runs this only when the viewer holds no
-/// work-face grant on the unit (no group visibility, no
-/// share) — what remains is exactly the versions and pages a
-/// publication source (live deck pin, tagged index entry,
-/// module self-publication) made visible to them. Drafts
-/// never appear, `latest` falls to the newest visible
-/// version, excerpt-limited versions keep only the derived
-/// pages with their per-page scripts pruned in step.
-fn prune_unit_json(vis: &DerivedModuleVis, payload: &mut Value) {
-    fn prune_version_pages(vis: &DerivedModuleVis, v: &mut Value) {
-        let vid = v["id"].as_str().unwrap_or_default().to_string();
-        let Some(Some(set)) = vis.pages.get(&vid) else {
-            return;
-        };
-        let pages = v["pages"].as_array().cloned().unwrap_or_default();
-        let scripts = v["scripts"].as_array().cloned().unwrap_or_default();
-        let mut new_pages: Vec<Value> = Vec::new();
-        let mut new_scripts: Vec<Value> = Vec::new();
-        for (i, p) in pages.iter().enumerate() {
-            let keep = p["id"]
-                .as_str()
-                .map(|id| set.contains(id))
-                .unwrap_or(false);
-            if keep {
-                new_pages.push(p.clone());
-                if let Some(s) = scripts.get(i) {
-                    new_scripts.push(s.clone());
-                }
-            }
-        }
-        let count = new_pages.len();
-        v["pages"] = Value::Array(new_pages);
-        if v["scripts"].is_array() {
-            v["scripts"] = Value::Array(new_scripts);
-        }
-        v["page_count"] = json!(count);
-    }
-
-    let unit_id = payload["unit"]["id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let visible: std::collections::HashSet<String> =
-        vis.versions.get(&unit_id).cloned().unwrap_or_default();
-    if let Some(rends) = payload["renditions"].as_array_mut() {
-        for r in rends.iter_mut() {
-            let mut newest_visible: Option<Value> = None;
-            if let Some(versions) = r["versions"].as_array_mut() {
-                versions.retain(|v| {
-                    v["id"]
-                        .as_str()
-                        .map(|id| visible.contains(id))
-                        .unwrap_or(false)
-                });
-                for v in versions.iter_mut() {
-                    prune_version_pages(vis, v);
-                    if newest_visible.is_none() {
-                        newest_visible = Some(v.clone());
-                    }
-                }
-            }
-            // Drafts are never derived-visible.
-            r["working"] = Value::Null;
-            if let Some(order) = r["line_order"].as_array_mut() {
-                order.retain(|id| {
-                    id.as_str().map(|s| visible.contains(s)).unwrap_or(false)
-                });
-            }
-            let latest_ok = r["latest"]["id"]
-                .as_str()
-                .map(|id| visible.contains(id))
-                .unwrap_or(false);
-            if latest_ok {
-                prune_version_pages(vis, &mut r["latest"]);
-            } else {
-                r["latest"] = newest_visible.unwrap_or(Value::Null);
-            }
-            if let Some(sel) = r["use_sel"].as_str() {
-                if !visible.contains(sel) {
-                    r["use_sel"] = Value::Null;
-                }
-            }
-        }
-    }
-    if let Some(bound) = payload["bound_langs"].as_object_mut() {
-        bound.retain(|vid, _| visible.contains(vid));
-    }
-    if let Some(mounts) = payload["lang_mounts"].as_array_mut() {
-        mounts.retain(|m| {
-            m["version_id"]
-                .as_str()
-                .map(|vid| visible.contains(vid))
-                .unwrap_or(true)
-        });
-    }
-}
-
-pub(crate) async fn get_unit(State(st): State<St>, headers: HeaderMap, Path(id): Path<String>) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    let work = {
-        let store = st.store.lock().unwrap();
-        // Work-face grant (group/share) OR the derived
-        // publication grant (G3); a derived-only viewer gets
-        // the payload pruned to the derived set below.
-        let work = store.unit_access(&user, &unit).map_err(bad)?;
-        if !work && !store.unit_access_derived(&user, &unit).map_err(bad)? {
-            return Err(not_found());
-        }
-        work
-    };
-    let mut payload = unit_json(&st, &unit, true);
-    if !work {
-        let vis = {
-            let store = st.store.lock().unwrap();
-            store.derived_module_vis(&user).map_err(bad)?
-        };
-        prune_unit_json(&vis, &mut payload);
-    }
-    Ok(Json(payload))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct UnitReq {
-    name: String,
-    folder_id: Option<String>,
-    group_id: String,
-    maintainer: Option<String>,
-    lead_lang: Option<String>,
-    description: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PatchUnitReq {
-    name: Option<String>,
-    folder_id: Option<Option<String>>,
-    maintainer: Option<String>,
-    description: Option<String>,
-    #[serde(default)]
-    lang: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PublishReq {
-    form: Option<String>,
-    lang: Option<String>,
-    data_base64: String,
-    bump: Option<String>, // major | minor | patch
-    note: Option<String>,
-    status: Option<String>, // normal | draft
-    new_revision: Option<bool>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PublishDraftReq {
-    note: Option<String>,
-    bump: Option<String>,
-    // Binding same-number: the binding counterpart whose
-    // number this draft takes verbatim at publish.
-    match_version_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PublishNoteReq {
-    note: Option<String>,
-    bump: Option<String>,
-    // Binding same-number (user ruling 2026-12-03): the
-    // binding counterpart whose number a publish-working
-    // formalization takes verbatim, when present.
-    match_version_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct InsertAtReq {
-    base_version_id: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct InsertVersionAtReq {
-    base_version_id: Option<String>,
-    data_base64: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct RenumberReq {
-    semver: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct RejectReq {
-    reason: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct UseSelReq {
-    rendition_id: String,
-    version_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct LangMountReq {
-    version_id: String,
-    lang: String,
-    state: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct VersionLanguageReq {
-    lang: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct MovePagesToLanguageReq {
-    from_version_id: String,
-    page_ids: Vec<String>,
-    lang: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct LineOrderReq {
-    rendition_id: String,
-    version_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ReorderPagesReq {
-    page_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct InsertPagesReq {
-    at: usize,
-    data_base64: String,
-}
-
-pub(crate) async fn version_fragment(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let auth_res = auth(&st, &headers);
-    if auth_res.is_err() && !has_guest_session(&st, &headers) {
-        return Err(auth_res.unwrap_err());
-    }
-    let (ver, group_id, unit_id) = {
-        let store = st.store.lock().unwrap();
-        let ver = store.get_version(&id).map_err(|_| not_found())?;
-        let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-        let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-        (ver, unit.group_id, unit.id)
-    };
-    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id, None)? {
-        return Err(match auth_res {
-            Ok(_) => not_found(),
-            Err(e) => e,
-        });
-    }
-    let store = st.store.lock().unwrap();
-    let bytes = store.version_fragment_bytes(&ver).map_err(bad)?;
-    Ok(Json(json!({ "version": ver, "data_base64": b64e(&bytes) })))
-}
-
-/// DeckCraft rendering is in-process now (qimu-render, the same
-/// library functions the client calls): thumbnails via
-/// `qimu_render::render_frag_thumbs`, the edit preview and PDF
-/// export via the routes_social wrappers over the same crate. The
-/// deckcraft-cli subprocess this server used to spawn — and the
-/// same-directory deployment requirement that came with it — are
-/// gone (user ruling 2026-12-05, following the client's earlier
-/// in-process transplant).
-
-/// GET /v1/versions/:id/thumb/:page — DeckCraft PNG, returned as base64.
-/// Use a fresh cache namespace because older DeckCraft caches can contain
-/// thumbnails produced by the legacy LibreOffice fallback.
-pub(crate) async fn version_thumb(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path((id, page)): Path<(String, usize)>,
-) -> Api<Value> {
-    let auth_res = auth(&st, &headers);
-    if auth_res.is_err() && !has_guest_session(&st, &headers) {
-        return Err(auth_res.unwrap_err());
-    }
-    let (root, ver) = {
-        let (ver, group_id, unit_id, page_entity) = {
-            let store = st.store.lock().unwrap();
-            let ver = store.get_version(&id).map_err(|_| not_found())?;
-            let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-            let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-            // The page entity this thumb names, for the
-            // derived grant's page granularity (G3): an
-            // excerpt-only viewer reaches exactly the derived
-            // pages. Pages without an entity id fall back to
-            // the whole-version question (None), as before.
-            let page_entity = ver
-                .pages
-                .get(page)
-                .map(|p| p.id.clone())
-                .filter(|s| !s.is_empty());
-            (ver, unit.group_id, unit.id, page_entity)
-        };
-        if !version_read_allowed(
-            &st,
-            &headers,
-            &auth_res,
-            &id,
-            &group_id,
-            &unit_id,
-            page_entity.as_deref(),
-        )? {
-            return Err(match auth_res {
-                Ok(_) => not_found(),
-                Err(e) => e,
-            });
-        }
-        let store = st.store.lock().unwrap();
-        (store.root().to_path_buf(), ver)
-    };
-    if page >= ver.page_count.max(0) as usize {
-        return Err(not_found());
-    }
-    // Thumbnail cache key (line ⑤, matching the client's
-    // local_render): the PAGE ENTITY id, not the version id — one
-    // render per page per library, shared by every version that
-    // references the page. A page entity is a single-page package,
-    // so its cache holds exactly one image (`0.png`, under
-    // qimu-render's epoch subdirectory) and a miss
-    // renders just that page's package. Versions whose pages
-    // carry no entity id keep the version-keyed whole-fragment
-    // render below.
-    let page_id = ver
-        .pages
-        .get(page)
-        .map(|p| p.id.clone())
-        .filter(|s| !s.is_empty());
-    let (cache_dir, cache_file, render_bytes) = match page_id {
-        Some(pid) => {
-            let cache_dir = root.join("thumbs").join("deckcraft-v2").join(&pid);
-            let cache_file = qimu_render::epoch_dir(&cache_dir).join("0.png");
-            let render_bytes = if cache_file.exists() {
-                Vec::new()
-            } else {
-                let store = st.store.lock().unwrap();
-                store
-                    .version_page_package(&ver, page)
-                    .and_then(|p| p.to_bytes().map_err(|e| e.to_string()))
-                    .map_err(|_| not_found())?
-            };
-            (cache_dir, cache_file, render_bytes)
-        }
-        None => {
-            let cache_dir = root.join("thumbs").join("deckcraft-v2").join(&id);
-            let cache_file = qimu_render::epoch_dir(&cache_dir).join(format!("{page}.png"));
-            let render_bytes = if cache_file.exists() {
-                Vec::new()
-            } else {
-                let store = st.store.lock().unwrap();
-                store.version_fragment_bytes(&ver).map_err(bad)?
-            };
-            (cache_dir, cache_file, render_bytes)
-        }
-    };
-    if !cache_file.exists() {
-        tokio::task::spawn_blocking(move || {
-            qimu_render::render_frag_thumbs(&render_bytes, &cache_dir)
-        })
-            .await
-            .map_err(|e| bad(e.to_string()))?
-            .map_err(bad)?;
-    }
-    let bytes = std::fs::read(&cache_file).map_err(|_| not_found())?;
-    Ok(Json(json!({ "page": page, "image_base64": b64e(&bytes) })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct VerTagReq {
-    dim: String,
-    value: String,
-    strength: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct VersionSetBindReq {
-    anchor_version_id: String,
-}
-
-#[cfg(test)]
-mod derived_prune_tests {
-    use super::*;
-
-    fn vis_fixture() -> DerivedModuleVis {
-        let mut vis = DerivedModuleVis::default();
-        vis.versions.insert(
-            "u1".to_string(),
-            ["v1".to_string(), "v2".to_string()].into_iter().collect(),
-        );
-        vis.pages.insert("v1".to_string(), None);
-        vis.pages.insert(
-            "v2".to_string(),
-            Some(["pg_b".to_string()].into_iter().collect()),
-        );
-        vis
-    }
-
-    /// G3 payload discipline: a derived-only viewer's unit
-    /// payload keeps exactly the derived versions; an
-    /// excerpt-limited version keeps only its derived pages
-    /// with scripts pruned in step; drafts, the invisible
-    /// `latest`/`use_sel`, and bindings naming invisible
-    /// versions all fall away.
-    #[test]
-    fn prune_keeps_only_derived_versions_and_pages() {
-        let vis = vis_fixture();
-        let mut payload = json!({
-            "unit": {"id": "u1"},
-            "renditions": [{
-                "rendition": {"id": "r1"},
-                "versions": [
-                    {"id": "v1", "pages": [{"id": "pg_a"}, {"id": "pg_b"}], "scripts": ["s1", "s2"], "page_count": 2},
-                    {"id": "v2", "pages": [{"id": "pg_a"}, {"id": "pg_b"}], "scripts": ["s1", "s2"], "page_count": 2},
-                    {"id": "v3", "pages": [{"id": "pg_a"}], "scripts": ["s1"], "page_count": 1}
-                ],
-                "working": {"id": "vdraft"},
-                "latest": {"id": "v3", "pages": [{"id": "pg_a"}], "scripts": ["s1"], "page_count": 1},
-                "use_sel": "v3",
-                "line_order": ["v3", "v2", "v1"]
-            }],
-            "bound_langs": {"v1": "zh", "v3": "en"},
-            "lang_mounts": [{"version_id": "v1"}, {"version_id": "v3"}]
-        });
-        prune_unit_json(&vis, &mut payload);
-        let r = &payload["renditions"][0];
-        let ids: Vec<&str> = r["versions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["v1", "v2"]);
-        assert_eq!(r["versions"][1]["pages"], json!([{"id": "pg_b"}]));
-        assert_eq!(r["versions"][1]["scripts"], json!(["s2"]));
-        assert_eq!(r["versions"][1]["page_count"], json!(1));
-        assert!(r["working"].is_null());
-        assert_eq!(r["latest"]["id"], json!("v1"));
-        assert!(r["use_sel"].is_null());
-        assert_eq!(r["line_order"], json!(["v2", "v1"]));
-        assert_eq!(payload["bound_langs"], json!({"v1": "zh"}));
-        assert_eq!(payload["lang_mounts"], json!([{"version_id": "v1"}]));
-    }
 }

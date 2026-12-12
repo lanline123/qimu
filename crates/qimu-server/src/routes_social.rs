@@ -869,7 +869,7 @@ pub(crate) async fn remove_custom_group_member(
 
 #[derive(Deserialize)]
 pub(crate) struct ShareReq {
-    item_kind: String, // showroom | assembly | unit | index | module_index | product
+    item_kind: String, // showroom | assembly | module_index | product
     item_id: String,
     target_kind: String, // user | dept | group
     target_id: String,
@@ -937,30 +937,6 @@ pub(crate) async fn create_share(
             }
             item.title.clone()
         }
-        "unit" => {
-            let unit = store
-                .list_units(None)
-                .map_err(bad)?
-                .into_iter()
-                .find(|u| u.id == req.item_id)
-                .ok_or_else(|| not_found())?;
-            if !store.unit_access(&user, &unit).map_err(bad)? {
-                return Err(forbidden());
-            }
-            unit.name.clone()
-        }
-        "index" => {
-            let index = store
-                .list_indexes(None)
-                .map_err(bad)?
-                .into_iter()
-                .find(|x| x.id == req.item_id)
-                .ok_or_else(|| not_found())?;
-            if !store.index_access(&user, &index).map_err(bad)? {
-                return Err(forbidden());
-            }
-            index.name.clone()
-        }
         "module_index" => {
             // Canonical index (line SR3-d): the referent is
             // the module index; the sharer must hold it under
@@ -997,8 +973,7 @@ pub(crate) async fn create_share(
             }
             p.name.clone()
         }
-        _ => return Err(bad("item_kind 只能是 showroom、unit、index、module_index 或 product")),
-
+        _ => return Err(bad("item_kind 只能是 showroom、module_index 或 product")),
     };
     validate_share_target(&store, &user, &req.target_kind, &req.target_id)?;
     // Share expiry (share-code ruling 2026-11-30): only group
@@ -1033,13 +1008,13 @@ pub(crate) async fn create_share(
 /// record alone is not proof the content is still there. Showroom
 /// items must still exist and pass the same access funnel the read
 /// surfaces use (`showroom_item_access` — a rejected, deleted or
-/// no-longer-reachable item fails it);
-/// units and indexes must still exist (not deleted or trashed) —
-/// for them, too, the share itself is the access grant, and their
-/// read funnels count it (`unit_access` / `index_access`). A
-/// canonical index share (`module_index`, line SR3-d) revalidates
-/// the same way against the module index's existence; its grant
-/// is counted by `module_index_access`.
+/// no-longer-reachable item fails it). A canonical index share
+/// (`module_index`, line SR3-d) revalidates against the module
+/// index's existence; its grant is counted by
+/// `module_index_access`. Legacy unit/index shares (retire batch
+/// 4) fall through to the showroom arm and fail it — their ids
+/// name no showroom item — so they leave the inbox and refuse
+/// accept/resolve instead of resolving.
 pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
     let item_id = share["item_id"].as_str().unwrap_or("");
     match share["item_kind"].as_str() {
@@ -1049,14 +1024,6 @@ pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Valu
             // at read time.
             Ok(store.get_product(item_id).is_ok())
         }
-        Some("unit") => Ok(store
-            .list_units(None)?
-            .iter()
-            .any(|u| u.id == item_id)),
-        Some("index") => Ok(store
-            .list_indexes(None)?
-            .iter()
-            .any(|x| x.id == item_id)),
         Some("module_index") => Ok(store.get_module_index(item_id)?.is_some()),
         _ => match store.get_showroom(item_id)? {
             Some(item) => store.showroom_item_access(user, &item),
@@ -1175,7 +1142,7 @@ pub(crate) async fn accept_share(
     // The share record alone is not proof: revalidate the payload
     // the way save_to_library does — gone is 404, unreachable is 403.
     match share["item_kind"].as_str() {
-        Some("unit" | "index" | "module_index" | "product") => {
+        Some("module_index" | "product") => {
             if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
                 return Err(not_found());
             }
@@ -1250,16 +1217,6 @@ pub(crate) async fn resolve_share(
     // funnels do not apply here.
     let item_id = share["item_id"].as_str().unwrap_or("");
     let exists = match share["item_kind"].as_str() {
-        Some("unit") => store
-            .list_units(None)
-            .map_err(bad)?
-            .iter()
-            .any(|u| u.id == item_id),
-        Some("index") => store
-            .list_indexes(None)
-            .map_err(bad)?
-            .iter()
-            .any(|x| x.id == item_id),
         Some("module_index") => store
             .get_module_index(item_id)
             .map_err(bad)?

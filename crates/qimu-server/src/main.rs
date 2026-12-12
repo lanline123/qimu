@@ -11,9 +11,7 @@ use axum::{
 };
 use base64::Engine;
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
-use qimu_core::model::{EntryPolicy, Id, IndexEntry};
-use qimu_core::pptx::{self, Package};
-use qimu_core::semver::{Increment, SemVer};
+use qimu_core::pptx::Package;
 use qimu_core::store::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -392,51 +390,6 @@ fn has_guest_session(st: &St, headers: &HeaderMap) -> bool {
     };
     let store = st.store.lock().unwrap();
     matches!(store.session_by_token(&token), Ok(Some(s)) if s.kind == "guest")
-}
-
-/// Read access for the version resource endpoints (org-model G2):
-/// a named user passes the group ACL as before; failing that, a
-/// guest session passes only when a live org_public showroom item
-/// publishes this version — the entry funnel (DESIGN §2.3), never
-/// the bare version id.
-fn version_read_allowed(
-    st: &St,
-    headers: &HeaderMap,
-    auth_res: &Result<UserRec, (StatusCode, Json<Value>)>,
-    version_id: &str,
-    group_id: &str,
-    unit_id: &str,
-    page: Option<&str>,
-) -> Result<bool, (StatusCode, Json<Value>)> {
-    match auth_res {
-        Ok(user) => {
-            let store = st.store.lock().unwrap();
-            // The owning unit's group gate, or a live share of
-            // the unit reaching this user — the share is the
-            // access grant (share extension, user ruling
-            // 2026-11-30), exactly as in `Store::unit_access`.
-            // Or the derived publication grant (relay-model
-            // convergence G3): a version a live deck, a tagged
-            // index or a module publication makes visible to
-            // this user at exactly the requested granularity —
-            // `page: None` asks for the whole version, so an
-            // excerpt-only grant does not cover it.
-            Ok(store.can_see_group(user, group_id).map_err(bad)?
-                || store
-                    .share_reaches_user(user, "unit", unit_id)
-                    .map_err(bad)?
-                || store
-                    .version_access_derived(user, version_id, page)
-                    .map_err(bad)?)
-        }
-        Err(_) => {
-            if !has_guest_session(st, headers) {
-                return Ok(false);
-            }
-            let store = st.store.lock().unwrap();
-            store.guest_published_version(version_id).map_err(bad)
-        }
-    }
 }
 
 fn need_cap(
@@ -974,11 +927,6 @@ async fn main() {
         .route("/v1/folders/:id/delete", post(delete_folder_mode))
         .route("/v1/folders/:id/color", post(set_folder_color))
         .route("/v1/folders/:id/main-index", post(set_folder_main_index))
-        .route("/v1/units/:id", get(get_unit))
-        .route("/v1/versions/:id/fragment", get(version_fragment))
-        .route("/v1/versions/:id/thumb/:page", get(version_thumb))
-        .route("/v1/indexes/:id", get(get_index))
-        .route("/v1/indexes/:id/export", post(export_index))
         .route(
             "/v1/attachments",
             get(list_attachments).post(add_attachment),
@@ -1168,160 +1116,3 @@ async fn main() {
     println!("qimu-server 已关闭");
 }
 
-#[cfg(test)]
-mod derived_funnel_tests {
-    use super::*;
-
-    /// Build a server state over a fresh store: departments
-    /// A and B, alice in A, bob in B, one module in a group
-    /// neither holds any grant in, and a live org_public deck
-    /// submitted by alice pinning version 1.0.0 of the module.
-    /// Returns (state, bob, group_id, unit_id, v1_id, v2_id).
-    fn fixture(tag: &str) -> (St, UserRec, String, String, String, String) {
-        let root = std::env::temp_dir().join(format!(
-            "qimu-server-funnel-{tag}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let store = Store::open(&root).unwrap();
-        let dept_a = store.create_department("A部", None).unwrap();
-        let dept_b = store.create_department("B部", None).unwrap();
-        let alice = store
-            .create_user("alice", "Alice", "test-password", Some(&dept_a.id), "member")
-            .unwrap();
-        let bob = store
-            .create_user("bob", "Bob", "test-password", Some(&dept_b.id), "member")
-            .unwrap();
-        let group = store.create_group("工作组").unwrap();
-        let unit = store
-            .create_unit("模块", None, &group.id, &alice.id, "zh", "")
-            .unwrap();
-        let rend = store
-            .get_or_create_rendition(&unit.id, "标准", "zh")
-            .unwrap();
-        let pages = vec![
-            PageInfo {
-                id: "pg_a".to_string(),
-                fp: "fp-a".to_string(),
-                title: "A".to_string(),
-                desc: String::new(),
-            },
-            PageInfo {
-                id: "pg_b".to_string(),
-                fp: "fp-b".to_string(),
-                title: "B".to_string(),
-                desc: String::new(),
-            },
-        ];
-        let texts = vec![String::new(), String::new()];
-        let scripts = vec![String::new(), String::new()];
-        let v1 = store
-            .insert_version_from_pages(
-                &rend.id,
-                SemVer::parse("1.0.0").unwrap(),
-                1,
-                "alice",
-                "",
-                "normal",
-                &pages,
-                &texts,
-                &scripts,
-                Some(b"frag-1"),
-            )
-            .unwrap();
-        let v2 = store
-            .insert_version_from_pages(
-                &rend.id,
-                SemVer::parse("2.0.0").unwrap(),
-                1,
-                "alice",
-                "",
-                "normal",
-                &pages,
-                &texts,
-                &scripts,
-                Some(b"frag-2"),
-            )
-            .unwrap();
-        let entry = IndexEntry {
-            unit_id: Id(unit.id.clone()),
-            rendition_id: Id(rend.id.clone()),
-            lang: String::new(),
-            policy: EntryPolicy::Locked {
-                version_id: Id(v1.id.clone()),
-            },
-            locked_semver: Some("1.0.0".to_string()),
-            excerpt_slots: None,
-            provisional: None,
-        };
-        let idx = store
-            .create_index("源索引", None, &group.id, &alice.id, "company", vec![entry])
-            .unwrap();
-        let head = store.branch_head(&idx.id, "main").unwrap().unwrap();
-        let _item = store
-            .insert_showroom(
-                "演示",
-                "",
-                Some(&idx.id),
-                Some(&head),
-                &alice.id,
-                "live",
-                None,
-                "org_public",
-            )
-            .unwrap();
-        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
-        let st: St = Arc::new(AppState {
-            store: lock_timing::TimedMutex::new(store, "store"),
-            data_dir: root,
-            standalone: false,
-            login_guard: Mutex::new(HashMap::new()),
-            guest_guard: Mutex::new(HashMap::new()),
-            shutdown: shutdown_tx,
-            migration: MigHub {
-                sessions: Mutex::new(HashMap::new()),
-                notify: tokio::sync::Notify::new(),
-            },
-            stats_last: Mutex::new(None),
-            storage_apply_error: Mutex::new(None),
-            storage_migration: Mutex::new(None),
-            http_port: std::sync::atomic::AtomicU16::new(8730),
-        });
-        (st, bob, group.id, unit.id, v1.id, v2.id)
-    }
-
-    fn allowed(
-        st: &St,
-        user: &UserRec,
-        version_id: &str,
-        group_id: &str,
-        unit_id: &str,
-        page: Option<&str>,
-    ) -> bool {
-        let auth_res: Result<UserRec, (StatusCode, Json<Value>)> = Ok(user.clone());
-        version_read_allowed(
-            st,
-            &HeaderMap::new(),
-            &auth_res,
-            version_id,
-            group_id,
-            unit_id,
-            page,
-        )
-        .unwrap()
-    }
-
-    /// The version-read funnel (G3): a member of another
-    /// department with no group grant reaches exactly the
-    /// version a live org deck pins — and no other version of
-    /// the same module.
-    #[test]
-    fn funnel_admits_derived_version_only() {
-        let (st, bob, group_id, unit_id, v1, v2) = fixture("deck");
-        assert!(allowed(&st, &bob, &v1, &group_id, &unit_id, None));
-        assert!(!allowed(&st, &bob, &v2, &group_id, &unit_id, None));
-    }
-}

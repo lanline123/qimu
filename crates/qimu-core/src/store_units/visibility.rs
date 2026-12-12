@@ -149,7 +149,26 @@ impl Store {
                 }
                 continue;
             }
-            let Some(commit) = self.guest_item_commit(&item)? else {
+            // The legacy deck's published commit: the one
+            // pinned at submit time, else the source index's
+            // current main head. (This resolution was the
+            // guest funnel's `guest_item_commit`; that funnel
+            // retired with the old index/version routes in
+            // retire batch 4, but the derived-visibility
+            // source fact it also fed — a live legacy deck
+            // contributes its resolved versions, batch 3 —
+            // stands, so the resolution inlines here.)
+            let commit = match &item.commit_id {
+                Some(cid) => self.get_commit(cid).ok(),
+                None => match &item.source_index_id {
+                    Some(idx) => match self.branch_head(idx, "main")? {
+                        Some(head) => self.get_commit(&head).ok(),
+                        None => None,
+                    },
+                    None => None,
+                },
+            };
+            let Some(commit) = commit else {
                 continue;
             };
             for entry in &commit.entries {

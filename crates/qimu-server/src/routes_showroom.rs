@@ -1,41 +1,5 @@
 use super::*;
 
-/// Attach the per-language name map (lang-names line B) to an
-/// object payload: when the object carries names in other
-/// languages (`Store::object_names_map` non-empty), the map
-/// rides as a `names` key inside the object's own JSON object,
-/// next to its base name. An empty map adds no key.
-pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Value) -> Value {
-    if let Ok(map) = store.object_names_map(kind, id) {
-        if !map.is_empty() {
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("names".to_string(), Value::Object(map));
-            }
-        }
-    }
-    v
-}
-
-/// An entry row's `unit_name` in the face's presented
-/// language (lang-names line B): the unit's name in `lang`
-/// via `Store::object_name`, falling back to the unit's base
-/// name when no name exists for that language. `lang = None`
-/// lets core fall back to the first-priority language, then
-/// the base column.
-pub(crate) fn presented_unit_name(
-    store: &Store,
-    unit: &Option<UnitRec>,
-    lang: Option<&str>,
-) -> Option<String> {
-    unit.as_ref().map(|u| {
-        store
-            .object_name("unit", &u.id, lang)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| u.name.clone())
-    })
-}
-
 // ---------------- attachments / showroom ----------------
 
 #[derive(Deserialize)]
@@ -48,9 +12,16 @@ pub(crate) struct AttachmentReq {
 
 /// Attachment parent ACL (audit M3): an attachment inherits its
 /// parent object's visibility. unit/index parents resolve to
-/// their group; a showroom parent resolves through the item
+/// their group (legacy parents, kept until retire batch 5);
+/// canonical module/module_index parents resolve the same way
+/// (module: its group is visible, the `module_for_access` read
+/// caliber; module_index: `module_index_access`, group or a
+/// live share); a showroom parent resolves through the item
 /// access rule. Unknown parent types and invisible parents both
 /// answer 404 — attachments never widen access to their parent.
+/// No client face constructs canonical parents yet (retire
+/// batch 4): the arms are the server-side validation seat the
+/// canonical attachment face will land on.
 pub(crate) fn attachment_parent_check(
     st: &St,
     user: &UserRec,
@@ -68,6 +39,24 @@ pub(crate) fn attachment_parent_check(
         "index" => {
             let index = store.get_index(parent_id).map_err(|_| not_found())?;
             if !store.index_access(user, &index).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        "module" => {
+            let module = store
+                .get_module_record(parent_id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.can_see_group(user, &module.group_id).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        "module_index" => {
+            let index = store
+                .get_module_index(parent_id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.module_index_access(user, &index).map_err(bad)? {
                 return Err(not_found());
             }
         }
