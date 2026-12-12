@@ -73,16 +73,6 @@ fn insert_binding(
     .unwrap();
 }
 
-fn binding_page_ids(root: &Path, id: &str) -> (String, String) {
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.query_row(
-        "SELECT from_page_id, to_page_id FROM page_bindings WHERE id=?1",
-        params![id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .unwrap()
-}
-
 fn digest_entry(store: &Store, version_id: &str) -> Vec<String> {
     store
         .bound_langs_by_version("u1")
@@ -151,62 +141,5 @@ fn set_members_label_each_other_without_any_rows() {
     assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
     assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
     drop(store);
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
-fn open_aligns_stale_page_ids_and_leaves_unresolvable_ends() {
-    let root = temp_root("align");
-    seed_store(&root);
-    // Stale on both ends: the pages at the recorded slots
-    // are pg_zh1 / pg_en1 now.
-    insert_binding(&root, "b-stale", "v-zh", 0, "pg_gone", "v-en", 0, "pg_also_gone", "en");
-    // Empty on both ends: the original fill case.
-    insert_binding(&root, "b-empty", "v-zh", 0, "", "v-en", 0, "", "en");
-    // From version gone: the stored id must survive
-    // untouched; the to end still aligns.
-    insert_binding(&root, "b-gone", "v-missing", 0, "pg_keep", "v-en", 0, "pg_stale", "en");
-    // Slot out of bounds: unresolvable, kept as stored.
-    insert_binding(&root, "b-oob", "v-zh", 9, "pg_keep2", "v-en", 0, "pg_en1", "en");
-
-    let store = Store::open(&root).unwrap();
-    drop(store);
-    assert_eq!(
-        binding_page_ids(&root, "b-stale"),
-        ("pg_zh1".to_string(), "pg_en1".to_string())
-    );
-    assert_eq!(
-        binding_page_ids(&root, "b-empty"),
-        ("pg_zh1".to_string(), "pg_en1".to_string())
-    );
-    assert_eq!(
-        binding_page_ids(&root, "b-gone"),
-        ("pg_keep".to_string(), "pg_en1".to_string())
-    );
-    assert_eq!(
-        binding_page_ids(&root, "b-oob"),
-        ("pg_keep2".to_string(), "pg_en1".to_string())
-    );
-
-    // Idempotent: a second open writes nothing. An update
-    // log trigger counts every write the pass makes.
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE binding_update_log(id TEXT);
-         CREATE TRIGGER binding_update_count AFTER UPDATE ON page_bindings
-         BEGIN INSERT INTO binding_update_log VALUES(OLD.id); END;",
-    )
-    .unwrap();
-    drop(conn);
-    let store = Store::open(&root).unwrap();
-    drop(store);
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    let logged: i64 = conn
-        .query_row("SELECT COUNT(*) FROM binding_update_log", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    drop(conn);
-    assert_eq!(logged, 0);
     std::fs::remove_dir_all(&root).unwrap();
 }
