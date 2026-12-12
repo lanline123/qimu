@@ -168,7 +168,7 @@ pub(crate) struct WallState {
     pub(crate) multi: Vec<String>,
     /// Card rects of the current frame's folder flow, in
     /// display order: (unit id, home folder — None for the
-    /// folder-less tail group, rect). Rebuilt by every
+    /// folder-less lead group, rect). Rebuilt by every
     /// content_wall render; the card drag's seam / merge
     /// resolution reads them after the scroll area, the way the
     /// folder tree reads its row rects. Only real-built cards

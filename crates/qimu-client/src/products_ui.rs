@@ -747,8 +747,9 @@ impl App {
         // render as one block under its group header,
         // empty folders head a section too and carry the
         // empty-folder placeholder, and the unfiled
-        // products close the wall under the shared
-        // 「未分组」 header (the product domain's word for
+        // products open the wall under the shared
+        // 「未分组」 header (the sidebar tree's seat — user
+        // ruling 2026-12-12; the product domain's word for
         // the folder-less seat, kept). A folder anchor
         // shows its subtree's folders as one block each
         // (the #30 filter caliber, empty ones included,
@@ -799,7 +800,10 @@ impl App {
                     .cloned()
                     .collect();
                 if !unfiled.is_empty() {
-                    out.push((None, Some(tr("未分组").to_string()), None, 0, unfiled));
+                    out.insert(
+                        0,
+                        (None, Some(tr("未分组").to_string()), None, 0, unfiled),
+                    );
                 }
                 out
             }

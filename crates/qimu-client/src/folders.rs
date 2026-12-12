@@ -548,7 +548,7 @@ impl App {
                 ChromeIcon::Folder
             };
             // The product domain's word for the folder-less
-            // seat is 未分组 (its wall's tail group has
+            // seat is 未分组 (its wall's lead group has
             // always gone by it); every other tree says
             // 未分类.
             let uncat_label = if scope == "products" {

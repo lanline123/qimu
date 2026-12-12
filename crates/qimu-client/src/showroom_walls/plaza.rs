@@ -158,8 +158,9 @@ impl App {
         // anchor's subtree sections per folder, #30's
         // filter caliber; the old flat filter wall and the
         // counted heading are gone with the old form).
-        // Unfiled items close the wall as a header-less
-        // tail group, #30's folder-less tail. Only a
+        // Unfiled items open the wall as a header-less
+        // lead group (the sidebar's 未分类 seat, user
+        // ruling 2026-12-12). Only a
         // client that knows no folders at all keeps the
         // flat wall.
         // Wall width measured outside the scroll area
@@ -184,10 +185,10 @@ impl App {
                 } else {
                     for (gi, (fid, name, note, depth, list)) in groups.iter().enumerate() {
                         if fid.is_empty() {
-                            // The folder-less tail: no
-                            // header, a 14px lead-in when
-                            // it follows a folder block
-                            // (#30's tail rhythm).
+                            // The folder-less lead group:
+                            // no header, a 14px lead-in
+                            // when it follows a folder
+                            // block (filter states).
                             if gi > 0 {
                                 ui.add_space(14.0);
                             }
