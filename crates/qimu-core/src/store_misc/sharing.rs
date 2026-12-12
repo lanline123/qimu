@@ -511,29 +511,13 @@ impl Store {
         Ok(false)
     }
 
-    /// Can this user access a content unit: its group is
-    /// visible to them, or a live share of the unit reaches
-    /// them — the share itself is the access grant, the same
-    /// caliber `showroom_item_access` applies to showroom
-    /// items.
-    pub fn unit_access(&self, user: &UserRec, unit: &UnitRec) -> SResult<bool> {
-        Ok(self.can_see_group(user, &unit.group_id)?
-            || self.share_reaches_user(user, "unit", &unit.id)?)
-    }
-
-    /// The index twin of `unit_access`.
-    pub fn index_access(&self, user: &UserRec, index: &IndexRec) -> SResult<bool> {
-        Ok(self.can_see_group(user, &index.group_id)?
-            || self.share_reaches_user(user, "index", &index.id)?)
-    }
-
-    /// The canonical-index twin of `index_access` (line
-    /// SR3-d): a module index is reachable when its group is
-    /// visible to the user, or when a live share of the index
-    /// itself reaches them — the share is the access grant,
-    /// the same caliber the legacy funnels apply. This is
-    /// the access funnel of the share value domain's
-    /// `module_index` kind (creation, revalidation, export).
+    /// A canonical module index is reachable when its group
+    /// is visible to the user, or when a live share of the
+    /// index itself reaches them — the share is the access
+    /// grant (line SR3-d; the legacy unit/index funnels
+    /// retired in batch 5). This is the access funnel of the
+    /// share value domain's `module_index` kind (creation,
+    /// revalidation, export).
     pub fn module_index_access(
         &self,
         user: &UserRec,

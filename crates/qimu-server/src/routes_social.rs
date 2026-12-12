@@ -1011,10 +1011,10 @@ pub(crate) async fn create_share(
 /// no-longer-reachable item fails it). A canonical index share
 /// (`module_index`, line SR3-d) revalidates against the module
 /// index's existence; its grant is counted by
-/// `module_index_access`. Legacy unit/index shares (retire batch
-/// 4) fall through to the showroom arm and fail it — their ids
-/// name no showroom item — so they leave the inbox and refuse
-/// accept/resolve instead of resolving.
+/// `module_index_access`. Stock legacy unit/index shares fail
+/// explicitly (retire batch 5): no arm names them, so they
+/// leave the inbox and refuse accept/resolve instead of
+/// resolving through a fallthrough.
 pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
     let item_id = share["item_id"].as_str().unwrap_or("");
     match share["item_kind"].as_str() {
@@ -1025,10 +1025,14 @@ pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Valu
             Ok(store.get_product(item_id).is_ok())
         }
         Some("module_index") => Ok(store.get_module_index(item_id)?.is_some()),
-        _ => match store.get_showroom(item_id)? {
+        Some("showroom") => match store.get_showroom(item_id)? {
             Some(item) => store.showroom_item_access(user, &item),
             None => Ok(false),
         },
+        // Stock legacy kinds (unit / index) and anything
+        // unknown: explicitly invalid, never a fallthrough
+        // into the showroom arm.
+        _ => Ok(false),
     }
 }
 
@@ -1147,7 +1151,7 @@ pub(crate) async fn accept_share(
                 return Err(not_found());
             }
         }
-        _ => {
+        Some("showroom") => {
             let item = store
                 .get_showroom(share["item_id"].as_str().unwrap_or(""))
                 .map_err(bad)?
@@ -1156,6 +1160,9 @@ pub(crate) async fn accept_share(
                 return Err(forbidden());
             }
         }
+        // Stock legacy kinds (unit / index): explicitly
+        // refused, never accepted through the showroom arm.
+        _ => return Err(not_found()),
     }
     let lib_id = store
         .add_library_entry(
@@ -1222,7 +1229,10 @@ pub(crate) async fn resolve_share(
             .map_err(bad)?
             .is_some(),
         Some("product") => store.get_product(item_id).is_ok(),
-        _ => store.get_showroom(item_id).map_err(bad)?.is_some(),
+        Some("showroom") => store.get_showroom(item_id).map_err(bad)?.is_some(),
+        // Stock legacy kinds (unit / index): explicitly
+        // gone, never resolved through the showroom arm.
+        _ => false,
     };
     if !exists {
         return Err(bad("分享内容已不存在"));
@@ -1273,7 +1283,7 @@ pub(crate) fn link_token_of(raw: &str) -> Option<String> {
 #[derive(Deserialize)]
 pub(crate) struct CreateLinkShareReq {
     title: String,
-    kind: String, // deck | index | version | pages | product
+    kind: String, // deck | module_index | module_version | pages | product
     note: Option<String>,
     file_name: Option<String>,
     data_base64: String,
@@ -1285,11 +1295,17 @@ pub(crate) async fn create_link_share(
     Json(req): Json<CreateLinkShareReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    // Canonical kind labels (retire batch 5): the client's
+    // producers name a canonical index `module_index` and a
+    // canonical module version `module_version`; the legacy
+    // `index` / `version` labels retired with their subjects.
     if !matches!(
         req.kind.as_str(),
-        "deck" | "index" | "version" | "pages" | "product"
+        "deck" | "module_index" | "module_version" | "pages" | "product"
     ) {
-        return Err(bad("kind 只能是 deck、index、version、pages 或 product"));
+        return Err(bad(
+            "kind 只能是 deck、module_index、module_version、pages 或 product",
+        ));
     }
     let bytes = b64d(&req.data_base64)?;
     if bytes.is_empty() {
@@ -2075,8 +2091,11 @@ mod share_route_tests {
         assert_eq!(exported["page_count"], 2);
 
         // Final state: bob's library carries both canonical
-        // references; the deck never grew legacy pins; no
-        // legacy index rows exist anywhere.
+        // references; the deck never grew legacy pins. (The
+        // no-legacy-index-rows assertion retired with the
+        // list_indexes borrow, batch 5: the chain's canonical
+        // value domain is asserted on the resolved rows
+        // above.)
         let store = st.store.lock().unwrap();
         let library = store.list_library(&bob_id).unwrap();
         assert!(
@@ -2086,10 +2105,6 @@ mod share_route_tests {
         assert!(
             library.iter().any(|e| e["item_kind"] == "showroom" && e["item_id"] == item_id),
             "bob's library must reference the canonical deck: {library:?}"
-        );
-        assert!(
-            store.list_indexes(None).unwrap().is_empty(),
-            "the canonical share chain must not create legacy indexes"
         );
         assert!(store.get_module_index(&index_id).unwrap().is_some());
     }

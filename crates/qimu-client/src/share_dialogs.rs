@@ -295,7 +295,10 @@ fn classify_share_input(raw: &str) -> Result<ShareFetch, String> {
 
 fn share_kind_label(kind: &str) -> &'static str {
     match kind {
-        "unit" | "version" => "模块",
+        // Legacy labels stay readable for stock link shares
+        // minted before the canonical rename (batch 5);
+        // producers write only the canonical pair.
+        "unit" | "version" | "module_version" => "模块",
         "index" | "module_index" => "索引",
         "pages" => "页面序列",
         "product" => "产品",

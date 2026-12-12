@@ -1461,28 +1461,18 @@ pub struct ShowroomRec {
 
 /// The derived visible set of modules for one viewer
 /// (relay-model convergence DESIGN §1.3; canonical anchor
-/// rebuild, retire batch 3): computed at read time from the
-/// source facts (live showroom items — legacy- and
-/// canon-anchored alike — and legacy index tags), never
-/// persisted. `versions` maps a legacy unit to its visible
-/// version ids; `pages` maps a legacy version to its visible
-/// page entity ids, where a `None` page set means the whole
-/// version is visible (only excerpt-derived sources produce a
-/// restricted set; a restricted set unioned with a
-/// whole-version source collapses to whole). The canonical
-/// arm is keyed apart so the two identity spaces never mix:
+/// rebuild, retire batch 3; legacy fields retired batch 5):
+/// computed at read time from the source facts (live
+/// canon-anchored showroom items), never persisted.
 /// `canon_modules` maps a canonical module to the formal
-/// version ids a live canon-anchored presentation resolves
-/// to for this viewer, `canon_pages` maps such a version to
-/// exactly the page entity ids its presentation shows (the
-/// presented language groups only — never the whole version
-/// by default), and `canon_languages` records which language
+/// version ids a live presentation resolves to for this
+/// viewer, `canon_pages` maps such a version to exactly the
+/// page entity ids its presentation shows (the presented
+/// language groups only — never the whole version by
+/// default), and `canon_languages` records which language
 /// groups of the version the presentation presented.
 #[derive(Debug, Clone, Default)]
 pub struct DerivedModuleVis {
-    pub versions: std::collections::HashMap<String, std::collections::HashSet<String>>,
-    pub pages:
-        std::collections::HashMap<String, Option<std::collections::HashSet<String>>>,
     pub canon_modules:
         std::collections::HashMap<String, std::collections::HashSet<String>>,
     pub canon_pages:

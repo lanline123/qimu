@@ -11,17 +11,15 @@ pub(crate) struct AttachmentReq {
 }
 
 /// Attachment parent ACL (audit M3): an attachment inherits its
-/// parent object's visibility. unit/index parents resolve to
-/// their group (legacy parents, kept until retire batch 5);
-/// canonical module/module_index parents resolve the same way
-/// (module: its group is visible, the `module_for_access` read
-/// caliber; module_index: `module_index_access`, group or a
-/// live share); a showroom parent resolves through the item
-/// access rule. Unknown parent types and invisible parents both
-/// answer 404 — attachments never widen access to their parent.
-/// No client face constructs canonical parents yet (retire
-/// batch 4): the arms are the server-side validation seat the
-/// canonical attachment face will land on.
+/// parent object's visibility. Canonical parents only (retire
+/// batch 5 dropped the legacy unit/index arms): module
+/// resolves to its group visibility (the `module_for_access`
+/// read caliber), module_index to `module_index_access`
+/// (group or a live share), showroom through the item access
+/// rule. Unknown parent types and invisible parents both
+/// answer 404 — attachments never widen access to their
+/// parent. The local dispatcher's attachment arms mirror
+/// this value domain.
 pub(crate) fn attachment_parent_check(
     st: &St,
     user: &UserRec,
@@ -30,18 +28,6 @@ pub(crate) fn attachment_parent_check(
 ) -> Result<(), (StatusCode, Json<Value>)> {
     let store = st.store.lock().unwrap();
     match parent_type {
-        "unit" => {
-            let unit = store.get_unit(parent_id).map_err(|_| not_found())?;
-            if !store.unit_access(user, &unit).map_err(bad)? {
-                return Err(not_found());
-            }
-        }
-        "index" => {
-            let index = store.get_index(parent_id).map_err(|_| not_found())?;
-            if !store.index_access(user, &index).map_err(bad)? {
-                return Err(not_found());
-            }
-        }
         "module" => {
             let module = store
                 .get_module_record(parent_id)

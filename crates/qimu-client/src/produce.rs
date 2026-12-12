@@ -578,20 +578,20 @@ pub(super) async fn exec_produce(
                             crate::share_dialogs::ShareSubject::Item(_) => "deck",
                             crate::share_dialogs::ShareSubject::Pages { .. } => "pages",
                             crate::share_dialogs::ShareSubject::ModuleIndex { .. } => {
-                                "index"
+                                "module_index"
                             }
                             crate::share_dialogs::ShareSubject::Product { .. } => "product",
                             // Canonical module subjects (line
-                            // XT-4) ride the link form too; the
-                            // server validates the kind label
-                            // against its fixed set, so each
-                            // takes the label of its nearest
-                            // seated analog: one whole version
-                            // is a "version", picked pages are
+                            // XT-4) ride the link form too, under
+                            // canonical kind labels (retire
+                            // batch 5): one whole version is a
+                            // "module_version", picked pages are
                             // "pages", and several versions
                             // concatenated into one file are a
                             // "deck".
-                            crate::share_dialogs::ShareSubject::ModuleVersion { .. } => "version",
+                            crate::share_dialogs::ShareSubject::ModuleVersion { .. } => {
+                                "module_version"
+                            }
                             crate::share_dialogs::ShareSubject::ModuleVersions { .. } => "deck",
                             crate::share_dialogs::ShareSubject::ModulePages { .. } => "pages",
                         };
