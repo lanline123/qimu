@@ -160,13 +160,11 @@ impl App {
         &self,
         version_id: &str,
     ) -> Result<Vec<u8>, String> {
-        match self.local.as_ref().and_then(|l| {
-            l.assemble_product_material_deck("module_version", version_id)
-        }) {
-            Some(Ok((bytes, _))) => Ok(bytes),
-            Some(Err(e)) => Err(e),
-            None => Err(tr("本地库未打开").to_string()),
-        }
+        canon_version_bytes(
+            self.local.as_deref(),
+            version_id,
+            tr("本地库未打开").to_string(),
+        )
     }
 
     /// Several canonical versions concatenated into one
@@ -180,27 +178,11 @@ impl App {
         &self,
         version_ids: &[String],
     ) -> Result<Vec<u8>, String> {
-        let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
-        for version_id in version_ids {
-            let bytes = self.canon_version_deck_bytes(version_id)?;
-            let package = qimu_core::pptx::Package::load(&bytes)
-                .map_err(|e| format!("读取演示失败：{e}"))?;
-            let count = qimu_core::pptx::slides(&package)
-                .map_err(|e| format!("读取演示失败：{e}"))?
-                .len();
-            for slot in 0..count {
-                singles.push(
-                    qimu_core::pptx::split_one(&package, slot)
-                        .map_err(|e| format!("拆分页面失败：{e}"))?,
-                );
-            }
-        }
-        if singles.is_empty() {
-            return Err(tr("没有可导出的页面").to_string());
-        }
-        let assembled = qimu_core::assemble::assemble(&singles)
-            .map_err(|e| format!("组装演示失败：{e}"))?;
-        assembled.to_bytes().map_err(|e| format!("{e}"))
+        versions_deck_bytes(
+            version_ids,
+            tr("没有可导出的页面").to_string(),
+            |version_id| self.canon_version_deck_bytes(version_id),
+        )
     }
 
     /// Picked pages of one canonical version (line XT-4,
@@ -218,28 +200,12 @@ impl App {
         version_id: &str,
         slots: &[usize],
     ) -> Result<Vec<u8>, String> {
-        if slots.is_empty() {
-            return Err(tr("没有可导出的页面").to_string());
-        }
-        let bytes = self.canon_version_deck_bytes(version_id)?;
-        let package = qimu_core::pptx::Package::load(&bytes)
-            .map_err(|e| format!("读取演示失败：{e}"))?;
-        let count = qimu_core::pptx::slides(&package)
-            .map_err(|e| format!("读取演示失败：{e}"))?
-            .len();
-        let mut singles = Vec::with_capacity(slots.len());
-        for &slot in slots {
-            if slot >= count {
-                return Err(format!("无法提取第 {} 页", slot + 1));
-            }
-            singles.push(
-                qimu_core::pptx::split_one(&package, slot)
-                    .map_err(|e| format!("拆分页面失败：{e}"))?,
-            );
-        }
-        let assembled = qimu_core::assemble::assemble(&singles)
-            .map_err(|e| format!("组装演示失败：{e}"))?;
-        assembled.to_bytes().map_err(|e| format!("{e}"))
+        version_subset_bytes(
+            version_id,
+            slots,
+            tr("没有可导出的页面").to_string(),
+            |version_id| self.canon_version_deck_bytes(version_id),
+        )
     }
 
     /// Write already-acquired deck bytes out as a PPTX

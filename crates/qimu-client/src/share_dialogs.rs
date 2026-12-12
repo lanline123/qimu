@@ -1819,38 +1819,32 @@ Err(error) => {
     /// dropped the notes on the local path only).
     ///
     /// P4 twin note: this synchronous acquisition family
-    /// (share_link_bytes / share_pages_bytes /
-    /// share_index_bytes / share_version_bytes /
-    /// share_product_bytes, over present/hosted.rs's
-    /// load_unit_version_deck) has a worker twin in
-    /// produce.rs (acquire_subject and its *_w helpers),
-    /// audited leg-for-leg equivalent at P4 (2026-12-03) —
-    /// the only differences are the transport seat and the
-    /// twin's added title return. The sync seat remains for
-    /// the callers that consume bytes inline (the LAN share
-    /// form, the present family, the view slots). Any
-    /// change to acquisition semantics must land in BOTH
-    /// seats in the same change.
+    /// has a worker twin in produce.rs (acquire_subject
+    /// and its *_w helpers), audited leg-for-leg
+    /// equivalent at P4 (2026-12-03) — the only
+    /// differences are the transport seat and the twin's
+    /// added title return. The craft both seats share
+    /// (local-first verdict, payload extraction, split /
+    /// assemble) lives in share_bytes.rs since converge
+    /// batch 6; what remains per seat is the transport
+    /// leg itself. The sync seat remains for the callers
+    /// that consume bytes inline (the LAN share form, the
+    /// present family, the view slots).
     fn share_link_bytes(&mut self, item_id: &str) -> Result<Vec<u8>, String> {
-        if let Some(local) = &self.local {
-            match local.assemble_showroom_deck(item_id, true) {
-                Some(Ok((bytes, _page_count))) => return Ok(bytes),
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装分享稿件失败，回退服务端导出：{e}");
-                }
-                None => {}
-            }
+        if let Some((bytes, _)) = local_first(
+            self.local
+                .as_ref()
+                .and_then(|local| local.assemble_showroom_deck(item_id, true)),
+            "本地组装分享稿件失败，回退服务端导出",
+        ) {
+            return Ok(bytes);
         }
         let v = self.call(
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
             Some(json!({ "kind": "personal" })),
         )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
-        b64d(data)
+        server_export_bytes(&v, "服务端导出未返回文件内容")
     }
 
     /// The PPTX bytes behind the link form for a temporary
@@ -1866,31 +1860,9 @@ Err(error) => {
     /// deck-bar views' in-process deck (BarViewTarget::Pages
     /// opens the same bytes; pub(super) for that caller).
     pub(super) fn share_pages_bytes(&mut self, pages: &[ShowroomPage]) -> Result<Vec<u8>, String> {
-        if pages.is_empty() {
-            return Err("没有可分享的页面".into());
-        }
-        let mut decks: std::collections::HashMap<String, qimu_core::pptx::Package> =
-            std::collections::HashMap::new();
-        let mut singles = Vec::with_capacity(pages.len());
-        for page in pages {
-            if !decks.contains_key(&page.version_id) {
-                let bytes = self.canon_version_deck_bytes(&page.version_id)?;
-                let pkg = qimu_core::pptx::Package::load(&bytes)
-                    .map_err(|e| format!("无法读取模块版本：{e}"))?;
-                decks.insert(page.version_id.clone(), pkg);
-            }
-            let full = decks.get(&page.version_id).expect("version deck loaded");
-            let single = qimu_core::pptx::split_one(full, page.slot)
-                .map_err(|e| format!("无法提取第 {} 页：{e}", page.slot + 1))?;
-            singles.push(single);
-        }
-        let mut assembled = qimu_core::assemble::assemble(&singles)?;
-        for (slot, page) in pages.iter().enumerate() {
-            if !page.note.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut assembled, slot, &page.note);
-            }
-        }
-        assembled.to_bytes().map_err(|e| format!("{e}"))
+        pages_deck_bytes(pages, |version_id| {
+            self.canon_version_deck_bytes(version_id)
+        })
     }
 
     /// A canonical product material's deck bytes (line
@@ -1908,25 +1880,20 @@ Err(error) => {
         ref_kind: &str,
         ref_id: &str,
     ) -> Result<Vec<u8>, String> {
-        if let Some(local) = &self.local {
-            match local.assemble_product_material_deck(ref_kind, ref_id) {
-                Some(Ok((bytes, _))) => return Ok(bytes),
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装 canonical 材料失败，回退服务端导出：{e}");
-                }
-                None => {}
-            }
+        if let Some((bytes, _)) = local_first(
+            self.local.as_ref().and_then(|local| {
+                local.assemble_product_material_deck(ref_kind, ref_id)
+            }),
+            "本地组装 canonical 材料失败，回退服务端导出",
+        ) {
+            return Ok(bytes);
         }
         let v = self.call(
             "POST",
             &format!("/v1/products/{product_id}/materials/{material_id}/export"),
             Some(json!({})),
         )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
-        b64d(data)
+        server_export_bytes(&v, "服务端导出未返回文件内容")
     }
 
     /// The bytes behind the link form for a canonical
@@ -1941,25 +1908,20 @@ Err(error) => {
     /// index face spends this same acquisition — one byte
     /// source for share and export alike.
     pub(crate) fn share_module_index_bytes(&mut self, index_id: &str) -> Result<Vec<u8>, String> {
-        if let Some(local) = &self.local {
-            match local.assemble_product_material_deck("module_index", index_id) {
-                Some(Ok((bytes, _))) => return Ok(bytes),
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装 canonical 索引失败，回退服务端导出：{e}");
-                }
-                None => {}
-            }
+        if let Some((bytes, _)) = local_first(
+            self.local.as_ref().and_then(|local| {
+                local.assemble_product_material_deck("module_index", index_id)
+            }),
+            "本地组装 canonical 索引失败，回退服务端导出",
+        ) {
+            return Ok(bytes);
         }
         let v = self.call(
             "POST",
             &format!("/v1/module-indexes/{index_id}/export"),
             Some(json!({})),
         )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
-        b64d(data)
+        server_export_bytes(&v, "服务端导出未返回文件内容")
     }
 
     /// The bytes behind the link form (and the
@@ -1995,23 +1957,9 @@ Err(error) => {
                 )?,
                 _ => continue,
             };
-            let pkg = qimu_core::pptx::Package::load(&bytes)
-                .map_err(|e| format!("无法读取材料稿件：{e}"))?;
-            let count = qimu_core::pptx::slides(&pkg)
-                .map_err(|e| format!("无法读取材料稿件：{e}"))?
-                .len();
-            for slot in 0..count {
-                singles.push(
-                    qimu_core::pptx::split_one(&pkg, slot)
-                        .map_err(|e| format!("无法提取材料第 {} 页：{e}", slot + 1))?,
-                );
-            }
+            singles.extend(material_singles(&bytes)?);
         }
-        if singles.is_empty() {
-            return Err("产品暂无可分享的 PPT 材料，请先添加演示或索引".into());
-        }
-        let assembled = qimu_core::assemble::assemble(&singles)?;
-        assembled.to_bytes().map_err(|e| format!("{e}"))
+        finish_product_deck(&singles)
     }
 
     pub(super) fn open_pull_dialog(&mut self, item: &Value, share_id: Option<String>) {

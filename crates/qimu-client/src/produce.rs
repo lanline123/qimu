@@ -802,14 +802,13 @@ async fn share_item_bytes(
     item_id: &str,
     knocked: &mut bool,
 ) -> Result<Vec<u8>, String> {
-    if let Some(local) = &snap.local {
-        match local.assemble_showroom_deck(item_id, true) {
-            Some(Ok((bytes, _))) => return Ok(bytes),
-            Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装分享稿件失败，回退服务端导出：{e}");
-            }
-            None => {}
-        }
+    if let Some((bytes, _)) = local_first(
+        snap.local
+            .as_ref()
+            .and_then(|local| local.assemble_showroom_deck(item_id, true)),
+        "本地组装分享稿件失败，回退服务端导出",
+    ) {
+        return Ok(bytes);
     }
     let v = client
         .call(
@@ -822,11 +821,7 @@ async fn share_item_bytes(
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
-    let data = v
-        .get("data_base64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
-    b64d(data)
+    server_export_bytes(&v, "服务端导出未返回文件内容")
 }
 
 /// One canonical module version's deck bytes (line
@@ -840,15 +835,11 @@ async fn share_module_version_bytes_w(
     snap: &RouteSnap,
     version_id: &str,
 ) -> Result<Vec<u8>, String> {
-    match snap
-        .local
-        .as_ref()
-        .and_then(|l| l.assemble_product_material_deck("module_version", version_id))
-    {
-        Some(Ok((bytes, _))) => Ok(bytes),
-        Some(Err(e)) => Err(e),
-        None => Err("本地库未打开".to_string()),
-    }
+    canon_version_bytes(
+        snap.local.as_deref(),
+        version_id,
+        "本地库未打开".to_string(),
+    )
 }
 
 /// Several canonical versions concatenated (line XT-4):
@@ -860,27 +851,13 @@ async fn share_module_versions_bytes_w(
     snap: &RouteSnap,
     version_ids: &[String],
 ) -> Result<Vec<u8>, String> {
-    let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
-    for version_id in version_ids {
-        let bytes = share_module_version_bytes_w(snap, version_id).await?;
-        let package = qimu_core::pptx::Package::load(&bytes)
-            .map_err(|e| format!("读取演示失败：{e}"))?;
-        let count = qimu_core::pptx::slides(&package)
-            .map_err(|e| format!("读取演示失败：{e}"))?
-            .len();
-        for slot in 0..count {
-            singles.push(
-                qimu_core::pptx::split_one(&package, slot)
-                    .map_err(|e| format!("拆分页面失败：{e}"))?,
-            );
-        }
-    }
-    if singles.is_empty() {
-        return Err("没有可分享的页面".into());
-    }
-    let assembled = qimu_core::assemble::assemble(&singles)
-        .map_err(|e| format!("组装演示失败：{e}"))?;
-    assembled.to_bytes().map_err(|e| format!("{e}"))
+    versions_deck_bytes(version_ids, "没有可分享的页面".into(), |version_id| {
+        canon_version_bytes(
+            snap.local.as_deref(),
+            version_id,
+            "本地库未打开".to_string(),
+        )
+    })
 }
 
 /// Picked pages of one canonical module version (line
@@ -894,28 +871,18 @@ async fn share_module_pages_bytes_w(
     version_id: &str,
     slots: &[usize],
 ) -> Result<Vec<u8>, String> {
-    if slots.is_empty() {
-        return Err("没有可分享的页面".into());
-    }
-    let bytes = share_module_version_bytes_w(snap, version_id).await?;
-    let package = qimu_core::pptx::Package::load(&bytes)
-        .map_err(|e| format!("读取演示失败：{e}"))?;
-    let count = qimu_core::pptx::slides(&package)
-        .map_err(|e| format!("读取演示失败：{e}"))?
-        .len();
-    let mut singles = Vec::with_capacity(slots.len());
-    for &slot in slots {
-        if slot >= count {
-            return Err(format!("无法提取第 {} 页", slot + 1));
-        }
-        singles.push(
-            qimu_core::pptx::split_one(&package, slot)
-                .map_err(|e| format!("拆分页面失败：{e}"))?,
-        );
-    }
-    let assembled = qimu_core::assemble::assemble(&singles)
-        .map_err(|e| format!("组装演示失败：{e}"))?;
-    assembled.to_bytes().map_err(|e| format!("{e}"))
+    version_subset_bytes(
+        version_id,
+        slots,
+        "没有可分享的页面".into(),
+        |version_id| {
+            canon_version_bytes(
+                snap.local.as_deref(),
+                version_id,
+                "本地库未打开".to_string(),
+            )
+        },
+    )
 }
 
 /// A canonical product material's deck bytes (line
@@ -934,14 +901,13 @@ async fn share_canonical_material_bytes(
     ref_id: &str,
     knocked: &mut bool,
 ) -> Result<Vec<u8>, String> {
-    if let Some(local) = &snap.local {
-        match local.assemble_product_material_deck(ref_kind, ref_id) {
-            Some(Ok((bytes, _))) => return Ok(bytes),
-            Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装 canonical 材料失败，回退服务端导出：{e}");
-            }
-            None => {}
-        }
+    if let Some((bytes, _)) = local_first(
+        snap.local.as_ref().and_then(|local| {
+            local.assemble_product_material_deck(ref_kind, ref_id)
+        }),
+        "本地组装 canonical 材料失败，回退服务端导出",
+    ) {
+        return Ok(bytes);
     }
     let v = client
         .call(
@@ -954,11 +920,7 @@ async fn share_canonical_material_bytes(
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
-    let data = v
-        .get("data_base64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
-    b64d(data)
+    server_export_bytes(&v, "服务端导出未返回文件内容")
 }
 
 /// A canonical index's deck bytes (line SR3-d): the
@@ -973,14 +935,13 @@ async fn share_module_index_bytes_w(
     index_id: &str,
     knocked: &mut bool,
 ) -> Result<Vec<u8>, String> {
-    if let Some(local) = &snap.local {
-        match local.assemble_product_material_deck("module_index", index_id) {
-            Some(Ok((bytes, _))) => return Ok(bytes),
-            Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装 canonical 索引失败，回退服务端导出：{e}");
-            }
-            None => {}
-        }
+    if let Some((bytes, _)) = local_first(
+        snap.local.as_ref().and_then(|local| {
+            local.assemble_product_material_deck("module_index", index_id)
+        }),
+        "本地组装 canonical 索引失败，回退服务端导出",
+    ) {
+        return Ok(bytes);
     }
     let v = client
         .call(
@@ -993,11 +954,7 @@ async fn share_module_index_bytes_w(
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
-    let data = v
-        .get("data_base64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
-    b64d(data)
+    server_export_bytes(&v, "服务端导出未返回文件内容")
 }
 
 /// The share family's acquisition, ported subject by
@@ -1006,13 +963,13 @@ async fn share_module_index_bytes_w(
 /// external-open doors' return).
 ///
 /// P4 twin note: the sync seat (share_dialogs.rs's
-/// share_*_bytes family over present/hosted.rs's
-/// load_unit_version_deck) is still live for the inline
+/// share_*_bytes family) is still live for the inline
 /// consumers; the two seats were audited leg-for-leg
-/// equivalent at P4 (2026-12-03) — transport seat and this
-/// title return are the only differences. Any change to
-/// acquisition semantics must land in BOTH seats in the
-/// same change.
+/// equivalent at P4 (2026-12-03) — transport seat and
+/// this title return are the only differences. The
+/// craft both seats share lives in share_bytes.rs since
+/// converge batch 6; what remains per seat is the
+/// transport leg itself.
 async fn acquire_subject(
     client: &RemoteClient,
     snap: &RouteSnap,
@@ -1054,32 +1011,13 @@ async fn acquire_subject_unchecked(
             Ok((bytes, title))
         }
         ShareSubject::Pages { title, pages, .. } => {
-            if pages.is_empty() {
-                return Err("没有可分享的页面".into());
-            }
-            let mut decks: std::collections::HashMap<String, qimu_core::pptx::Package> =
-                std::collections::HashMap::new();
-            let mut singles = Vec::with_capacity(pages.len());
-            for page in pages {
-                if !decks.contains_key(&page.version_id) {
-                    let bytes =
-                        share_module_version_bytes_w(snap, &page.version_id).await?;
-                    let pkg = qimu_core::pptx::Package::load(&bytes)
-                        .map_err(|e| format!("无法读取模块版本：{e}"))?;
-                    decks.insert(page.version_id.clone(), pkg);
-                }
-                let full = decks.get(&page.version_id).expect("version deck loaded");
-                let single = qimu_core::pptx::split_one(full, page.slot)
-                    .map_err(|e| format!("无法提取第 {} 页：{e}", page.slot + 1))?;
-                singles.push(single);
-            }
-            let mut assembled = qimu_core::assemble::assemble(&singles)?;
-            for (slot, page) in pages.iter().enumerate() {
-                if !page.note.is_empty() {
-                    qimu_core::pptx::set_notes_text(&mut assembled, slot, &page.note);
-                }
-            }
-            let bytes = assembled.to_bytes().map_err(|e| format!("{e}"))?;
+            let bytes = pages_deck_bytes(pages, |version_id| {
+                canon_version_bytes(
+                    snap.local.as_deref(),
+                    version_id,
+                    "本地库未打开".to_string(),
+                )
+            })?;
             Ok((bytes, title.clone()))
         }
         ShareSubject::ModuleIndex {
@@ -1123,24 +1061,9 @@ async fn acquire_subject_unchecked(
                     }
                     _ => continue,
                 };
-                let pkg = qimu_core::pptx::Package::load(&bytes)
-                    .map_err(|e| format!("无法读取材料稿件：{e}"))?;
-                let count = qimu_core::pptx::slides(&pkg)
-                    .map_err(|e| format!("无法读取材料稿件：{e}"))?
-                    .len();
-                for slot in 0..count {
-                    singles.push(
-                        qimu_core::pptx::split_one(&pkg, slot).map_err(|e| {
-                            format!("无法提取材料第 {} 页：{e}", slot + 1)
-                        })?,
-                    );
-                }
+                singles.extend(material_singles(&bytes)?);
             }
-            if singles.is_empty() {
-                return Err("产品暂无可分享的 PPT 材料，请先添加演示或索引".into());
-            }
-            let assembled = qimu_core::assemble::assemble(&singles)?;
-            let bytes = assembled.to_bytes().map_err(|e| format!("{e}"))?;
+            let bytes = finish_product_deck(&singles)?;
             Ok((bytes, title.clone()))
         }
         ShareSubject::ModuleVersion {

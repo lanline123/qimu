@@ -46,6 +46,7 @@ mod palette;
 mod present;
 mod produce;
 mod products_ui;
+mod share_bytes;
 mod share_dialogs;
 mod refresh;
 mod remote;
@@ -121,6 +122,11 @@ use index_controls::swap_lang_row;
 use org_floor::*;
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
+use share_bytes::{
+    canon_version_bytes, finish_product_deck, local_first,
+    material_singles, pages_deck_bytes, server_export_bytes, version_subset_bytes,
+    versions_deck_bytes,
+};
 use share_dialogs::{DialogCtx, NameProbeSite};
 use menu_bar::*;
 use palette::*;
