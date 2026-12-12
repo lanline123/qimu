@@ -1599,69 +1599,25 @@ impl App {
         if !clip.contains(pos) {
             return;
         }
-        // The seat under the pointer: Some(id) seats in
-        // front of that card, None appends to the wall.
-        let mut before: Option<String> = None;
-        let mut target_known = false;
-        if let Some((hid, hrect)) = self
-            .showroom
-            .order_rects
-            .iter()
-            .find(|(_, r)| r.contains(pos))
-            .map(|(id, r)| (id.clone(), *r))
-        {
-            target_known = true;
-            if pos.x < hrect.center().x {
-                before = Some(hid);
-            } else {
-                // After the hovered card: in front of its
-                // successor, or the wall's end.
-                before = self
-                    .showroom
-                    .order_rects
-                    .iter()
-                    .skip_while(|(id, _)| id != &hid)
-                    .nth(1)
-                    .map(|(id, _)| id.clone());
-            }
-        } else if !self.showroom.order_rects.is_empty() {
-            // Off a card but inside the wall: above the
-            // first card aims at its head seat; anywhere
-            // else falls to the wall's end (the single
-            // group's end, the content wall's block rule).
-            target_known = true;
-            let first = self.showroom.order_rects[0].clone();
-            if pos.y < first.1.top() {
-                before = Some(first.0);
-            }
-        }
+        // The seat under the pointer (drag.rs's flat
+        // seam, the shared seat resolution): Some(id)
+        // seats in front of that card, None appends to
+        // the wall.
+        let seat = flat_seam_before(&self.showroom.order_rects, pos);
+        let target_known = seat.is_some();
+        let before = seat.flatten();
         if target_known {
-            match &before {
-                Some(bid) => {
-                    if let Some((_, r)) =
-                        self.showroom.order_rects.iter().find(|(id, _)| id == bid)
-                    {
-                        paint_seam_line_before(ui.painter(), *r, clip);
-                    }
-                }
-                None => {
-                    if let Some((_, r)) = self.showroom.order_rects.last() {
-                        paint_seam_line_after(ui.painter(), *r, clip);
-                    }
-                }
-            }
+            paint_flat_seam(
+                ui.painter(),
+                &self.showroom.order_rects,
+                &before,
+                clip,
+            );
         }
         // The ghost, painted last so it floats over the
         // wall — the shared painter, clamped into the wall
         // the content wall's way.
-        let mut top_left = pos - press.grab;
-        top_left.x = top_left
-            .x
-            .clamp(clip.left(), (clip.right() - press.size.x).max(clip.left()));
-        top_left.y = top_left
-            .y
-            .clamp(clip.top(), (clip.bottom() - press.size.y).max(clip.top()));
-        let ghost = egui::Rect::from_min_size(top_left, press.size);
+        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
         paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
         // Perform the drop on release — on the restored
         // 全部 wall the drop lands on that wall's own

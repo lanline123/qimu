@@ -548,21 +548,12 @@ impl App {
                             // (it takes that card's place),
                             // or behind the last card below
                             // the wall.
-                            if target < page_rects.len() {
-                                paint_seam_line_before(
-                                    ui.painter(),
-                                    page_rects[target].1,
-                                    ui.clip_rect(),
-                                );
-                            } else if let Some((_, last)) =
-                                page_rects.last()
-                            {
-                                paint_seam_line_after(
-                                    ui.painter(),
-                                    *last,
-                                    ui.clip_rect(),
-                                );
-                            }
+                            paint_grid_seam(
+                                ui.painter(),
+                                &page_rects,
+                                target,
+                                ui.clip_rect(),
+                            );
                             if released {
                                 if let Some(from) = refs
                                     .iter()
@@ -622,48 +613,13 @@ impl App {
             // while a page drag is armed (the drag owns
             // the seam then).
             if cu.page_drag.is_none() && !page_rects.is_empty() {
-                let card_rects: Vec<egui::Rect> =
-                    page_rects.iter().map(|(_, r)| *r).collect();
-                let band_top = page_rects.first().map(|(_, r)| r.top() - 12.0);
-                let band_bottom =
-                    page_rects.last().map(|(_, r)| r.bottom() + 12.0);
-                let in_band = |pos: egui::Pos2| {
-                    band_top.is_some_and(|t| pos.y >= t)
-                        && band_bottom.is_some_and(|b| pos.y <= b)
-                };
-                if let Some(pos) = gap_click_pos(ui, &card_rects) {
-                    if in_band(pos) {
-                        if let Some(list) = cu.page_list_id() {
-                            let seam = deck_drag_target(&page_rects, pos);
-                            self.page_ref.target.activate_seam(
-                                crate::page_ref_state::SeamAnchor {
-                                    list,
-                                    before: seam
-                                        .checked_sub(1)
-                                        .and_then(|i| refs.get(i).cloned()),
-                                    after: refs.get(seam).cloned(),
-                                },
-                            );
-                        }
-                    }
-                }
-                let clip = ui.clip_rect();
-                let located = match self.page_ref.target.current() {
-                    crate::page_ref_state::ActivationTarget::Seam(anchor)
-                        if cu.page_list_id().as_ref() == Some(&anchor.list) =>
-                    {
-                        Some(seam_slot_of(&refs, &anchor.before, &anchor.after))
-                    }
-                    _ => None,
-                };
-                if let Some(seam) = located {
-                    paint_grid_seam(ui.painter(), &page_rects, seam, clip);
-                } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
-                    if in_band(pos) {
-                        let seam = deck_drag_target(&page_rects, pos);
-                        paint_grid_seam(ui.painter(), &page_rects, seam, clip);
-                    }
-                }
+                grid_seam_seat(
+                    ui,
+                    &page_rects,
+                    &refs,
+                    cu.page_list_id(),
+                    &mut self.page_ref.target,
+                );
             }
             // Apply the card toggles (membership only,
             // line YA) and the target activation that

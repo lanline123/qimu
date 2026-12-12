@@ -570,18 +570,10 @@ pub(super) fn paint_drag_seam(
     folder: &Option<String>,
     before: &Option<String>,
 ) {
-    let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
     match before {
         Some(bid) => {
             if let Some((_, _, r)) = card_rects.iter().find(|(id, _, _)| id == bid) {
-                let x = (r.left() - 6.0).max(clip.left() + 1.0);
-                painter.line_segment(
-                    [
-                        egui::pos2(x, r.top() + 2.0),
-                        egui::pos2(x, r.bottom() - 2.0),
-                    ],
-                    accent,
-                );
+                paint_seam_line_before(painter, *r, clip);
             }
         }
         None => {
@@ -595,25 +587,7 @@ pub(super) fn paint_drag_seam(
                 .last()
                 .map(|(id, f, r)| (id.clone(), f.clone(), *r));
             if let Some((_, _, r)) = last_in {
-                if r.right() + 12.0 < clip.right() {
-                    let x = r.right() + 6.0;
-                    painter.line_segment(
-                        [
-                            egui::pos2(x, r.top() + 2.0),
-                            egui::pos2(x, r.bottom() - 2.0),
-                        ],
-                        accent,
-                    );
-                } else {
-                    let y = r.bottom() + 6.0;
-                    painter.line_segment(
-                        [
-                            egui::pos2(clip.left() + 4.0, y),
-                            egui::pos2(clip.right() - 4.0, y),
-                        ],
-                        accent,
-                    );
-                }
+                paint_seam_line_after(painter, r, clip);
             } else if let Some((_, r)) = empty_rects.iter().find(|(f, _)| f == folder) {
                 painter.rect_stroke(
                     *r,
@@ -851,4 +825,140 @@ pub(super) fn seam_slot_of(
         return ids.len();
     }
     0
+}
+
+/// The grid walls' insertion-seam seat whole (user
+/// rulings 2026-12-11 / 2026-12-12; converge batch 6
+/// gathered the two hand-rolled copies — the #31 page
+/// wall and the demo deck page wall — into this one
+/// seat): clicking the gap between two cards shows and
+/// locates the seam there — it becomes the activation
+/// target, its line stays lit, and a later paste lands
+/// at that position; hovering a gap previews the seam
+/// line; the located seam repaints from the shared
+/// target every frame. The seat resolution is the page
+/// drag's own deck_drag_target over the collected
+/// slots, inside the wall's band (the first card's top
+/// and the last card's bottom, each widened by the grid
+/// gap). `list` is the wall's page-list identity; a
+/// wall without one (the #31 face before a language
+/// group stands) still previews on hover but locates
+/// nothing. Callers gate the seat themselves: never
+/// while a page drag is armed (the drag owns the seam
+/// then), and only over a non-empty wall.
+pub(super) fn grid_seam_seat(
+    ui: &egui::Ui,
+    slots: &[(usize, egui::Rect)],
+    ids: &[String],
+    list: Option<crate::page_ref_state::ListId>,
+    target: &mut crate::page_ref_state::TargetManager,
+) {
+    let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
+    let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
+    let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
+    let in_band = |pos: egui::Pos2| {
+        band_top.is_some_and(|t| pos.y >= t)
+            && band_bottom.is_some_and(|b| pos.y <= b)
+    };
+    if let Some(pos) = gap_click_pos(ui, &card_rects) {
+        if in_band(pos) {
+            if let Some(list) = &list {
+                let seam = deck_drag_target(slots, pos);
+                target.activate_seam(crate::page_ref_state::SeamAnchor {
+                    list: list.clone(),
+                    before: seam
+                        .checked_sub(1)
+                        .and_then(|i| ids.get(i).cloned()),
+                    after: ids.get(seam).cloned(),
+                });
+            }
+        }
+    }
+    let clip = ui.clip_rect();
+    let located = match target.current() {
+        crate::page_ref_state::ActivationTarget::Seam(anchor)
+            if list.as_ref() == Some(&anchor.list) =>
+        {
+            Some(seam_slot_of(ids, &anchor.before, &anchor.after))
+        }
+        _ => None,
+    };
+    if let Some(seam) = located {
+        paint_grid_seam(ui.painter(), slots, seam, clip);
+    } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
+        if in_band(pos) {
+            let seam = deck_drag_target(slots, pos);
+            paint_grid_seam(ui.painter(), slots, seam, clip);
+        }
+    }
+}
+
+/// The flat (single-list, folder-less) wall's drag seam
+/// target: Some(id) seats in front of that card, None
+/// appends to the wall — the merged showroom walls'
+/// order drag, the content wall's block rule flattened
+/// to one group. The outer None is "no seat known": an
+/// empty wall aims nowhere. A pointer on a card seats
+/// by its half (in front of it, or in front of its
+/// successor); off a card but inside the wall, above
+/// the first card aims at its head seat and anywhere
+/// else falls to the wall's end.
+pub(super) fn flat_seam_before(
+    rects: &[(String, egui::Rect)],
+    pos: egui::Pos2,
+) -> Option<Option<String>> {
+    if let Some((hid, hrect)) = rects
+        .iter()
+        .find(|(_, r)| r.contains(pos))
+        .map(|(id, r)| (id.clone(), *r))
+    {
+        if pos.x < hrect.center().x {
+            return Some(Some(hid));
+        }
+        // After the hovered card: in front of its
+        // successor, or the wall's end.
+        return Some(
+            rects
+                .iter()
+                .skip_while(|(id, _)| id != &hid)
+                .nth(1)
+                .map(|(id, _)| id.clone()),
+        );
+    }
+    if rects.is_empty() {
+        return None;
+    }
+    // Off a card but inside the wall: above the first
+    // card aims at its head seat; anywhere else falls
+    // to the wall's end (the single group's end, the
+    // content wall's block rule).
+    let first = rects[0].clone();
+    if pos.y < first.1.top() {
+        return Some(Some(first.0));
+    }
+    Some(None)
+}
+
+/// Paint a flat wall's drag seam at its seat (see
+/// flat_seam_before): in front of the named card, or
+/// after the wall's last card at the append seat — the
+/// shared seam lines, as every wall paints them.
+pub(super) fn paint_flat_seam(
+    painter: &egui::Painter,
+    rects: &[(String, egui::Rect)],
+    before: &Option<String>,
+    clip: egui::Rect,
+) {
+    match before {
+        Some(bid) => {
+            if let Some((_, r)) = rects.iter().find(|(id, _)| id == bid) {
+                paint_seam_line_before(painter, *r, clip);
+            }
+        }
+        None => {
+            if let Some((_, r)) = rects.last() {
+                paint_seam_line_after(painter, *r, clip);
+            }
+        }
+    }
 }
