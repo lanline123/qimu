@@ -114,18 +114,14 @@ impl App {
         // reads the deck frame, but the view buttons' lit
         // states no longer derive from it — they read the
         // one arbitration in lit_view above.
-        let (item, pages, from, cached) = match self.showroom.stack.top() {
+        let (item, pages, from, held) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
+                let held = self.showroom_is_local(&s(&st.item, "id"));
                 (
                     Some(st.item.clone()),
                     Some(st.pages.clone()),
                     st.selected_page.unwrap_or(0),
-                    cached,
+                    held,
                 )
             }
             _ => (None, None, 0, false),
@@ -683,24 +679,20 @@ impl App {
         } else {
             None
         };
-        // The canonical cache seat (line XT-7, gap G11): a
-        // canon-anchored item this library does not hold is
-        // cached by LANDING it — line VZ's CanonLand
-        // channel, the same flight the #211 detail
-        // toolbar's 落地 button starts (the two seats share
-        // the one operation; no second landing exists). A
-        // held canon item and every legacy deck keep the
-        // standing offline cache in the click branch below.
-        // Organization reachability gates the seat: offline,
-        // the item cannot land, so the button greys rather
-        // than queueing a flight that cannot start.
-        let canon_cache_item: Option<Value> = info_target
+        // The landing seat: an item this library does not
+        // hold is landed into the local library — line VZ's
+        // CanonLand channel, the same flight the #211
+        // detail toolbar's 落地 button starts (the two seats
+        // share the one operation; no second landing
+        // exists). Organization reachability gates the
+        // seat: offline, the item cannot land, so the
+        // button greys rather than queueing a flight that
+        // cannot start.
+        let land_item: Option<Value> = info_target
             .as_ref()
             .map(|(it, _)| it.clone())
             .filter(|it| {
-                showroom_is_canon(it)
-                    && !self.showroom_is_local(&s(it, "id"))
-                    && self.org_online()
+                !self.showroom_is_local(&s(it, "id")) && self.org_online()
             });
         // sdShare target (user ruling 2026-11-30): a page
         // with a current whole object shares the whole when
@@ -1588,19 +1580,11 @@ impl App {
                 self.wall_export(wall_items.clone(), "pdf");
             } else {
                 let item = item.clone().unwrap();
-                if let Some(pages) = self.deck_switched_export_pages() {
-                    // Switched language view (langswitch
-                    // follow-up, user ruling 2026-12-03):
-                    // the deck's displayed (switched) pages,
-                    // through the explicit entry-set channel;
-                    // notes stay out, the standing slides-form
-                    // caliber (try_pdf_local assembles the
-                    // by-id deck the same way).
-                    let stem = s(&item, "title");
-                    self.export_entry_set_pdf(&pages, &stem, false);
-                } else {
-                    self.export_showroom_pdf(&item, "slides", None);
-                }
+                // Standing export. (Known gap, kept named: a
+                // language-switched view's export carries no
+                // language parameter yet — it assembles the
+                // deck's standing presentation.)
+                self.export_showroom_pdf(&item, "slides", None);
             }
         }
         if ChromeIcons
@@ -1638,19 +1622,10 @@ impl App {
                 self.wall_export(wall_items, "pptx");
             } else {
                 let item = item.clone().unwrap();
-                if let Some(pages) = self.deck_switched_export_pages() {
-                    // Switched language view (langswitch
-                    // follow-up, user ruling 2026-12-03):
-                    // the deck's displayed (switched) pages,
-                    // through the explicit entry-set channel;
-                    // notes ride along, the standing deck
-                    // PPTX caliber (export_showroom_pptx
-                    // assembles the by-id deck with notes).
-                    let stem = s(&item, "title");
-                    self.export_entry_set_pptx(&pages, &stem, true);
-                } else {
-                    self.export_showroom_pptx(&item);
-                }
+                // Standing export (the switched-view
+                // language-parameter gap named at the PDF
+                // seat above).
+                self.export_showroom_pptx(&item);
             }
         }
         tool_vsep(ui);
@@ -2136,32 +2111,26 @@ impl App {
                 self.open_module_info(&module_id);
             }
         }
-        // sdCache — the prototype's sdPull slot (T6 ruling
-        // 2026-11-24: the slot is 缓存, not a save-to-library
-        // action — the prototype itself was wrong). Accent-filled
-        // while the open deck sits in the local cache (the same
-        // cache-entry probe the deck header uses); clicking
-        // (re)caches through the deck header's own cache handler.
+        // sdCache — the prototype's sdPull slot, unified
+        // to the landing semantics: an unheld deck lands
+        // into the local library, a held one reports
+        // 已在本地库. Accent-filled while the open deck is
+        // held locally.
         if ChromeIcons
             .tool(
                 ui,
                 ChromeIcon::Cache,
-                "缓存到本地",
-                deck_open || canon_cache_item.is_some(),
-                cached,
+                "落地到本地库",
+                deck_open || land_item.is_some(),
+                held,
                 true,
             )
             .clicked()
         {
-            if let Some(it) = canon_cache_item.clone() {
-                // The CanonLand landing (line VZ, spent by
-                // line XT-7 for gap G11): the presentation
-                // lands into the local library — the
-                // flight's own finish speaks, and the
-                // library refresh follows it.
+            if let Some(it) = land_item.clone() {
                 self.land_presentation(&it);
-            } else if let Some(deck_item) = item.clone() {
-                self.cache_showroom_deck(&deck_item);
+            } else if item.is_some() {
+                self.say("该演示已在本地库");
             }
         }
         // sdShare (user ruling 2026-11-30): the target is

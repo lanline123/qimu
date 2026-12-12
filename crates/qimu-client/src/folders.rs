@@ -1809,7 +1809,7 @@ impl App {
     /// the shadow set even if a stale face still carries it;
     /// a deck the wall has not picked up yet qualifies by its
     /// absence from both faces. The full item payloads are
-    /// kept — the pull-down path (`cache_showroom_deck`)
+    /// kept — the pull-down path (`land_presentation`)
     /// consumes the same item shape the wall hands it. Any
     /// fetch failure empties the list and records the error
     /// for the section to surface; nothing is listed on a
@@ -1896,18 +1896,15 @@ impl App {
 
     /// Pull down the sync dialog's ticked decks (user ruling
     /// 2026-12-02: the bring-back path for locally deleted
-    /// server decks). Each ticked deck goes through the one
-    /// existing cache channel — `cache_showroom_deck`, the
-    /// wall's own 缓存到本地 path: the item's pinned export
-    /// plus its index-and-blocks bundle. A shadowed deck's
-    /// shadow is lifted only once its bundle is really on
-    /// this machine again; a deck that fails keeps its shadow
-    /// (it stays deleted locally) and is reported with the
-    /// cache path's own failure wording. Successes are never
-    /// rolled back for a sibling's failure. Afterwards the
-    /// showroom wall re-reads through the standing refresh
-    /// slice, so restored decks rejoin it at once. Returns
-    /// the summary sentence for the dialog's result message.
+    /// server decks). Each ticked deck is landed into the
+    /// local library through the one landing channel
+    /// (`land_presentation`); a deck this library already
+    /// holds needs only its shadow lifted. The shadow lifts
+    /// as the landing starts — the deck rejoins the wall at
+    /// the next refresh either way, and the landing flight's
+    /// own finish reports its outcome. Offline, an unheld
+    /// deck cannot land and is reported failed. Returns the
+    /// summary sentence for the dialog's result message.
     pub(super) fn run_deck_sync(&mut self) -> String {
         let picks: Vec<Value> = self
             .folder_sync_decks
@@ -1915,7 +1912,8 @@ impl App {
             .filter(|it| self.folder_sync_decks_checked.contains(&s(it, "id")))
             .cloned()
             .collect();
-        let mut synced = 0usize;
+        let mut landed = 0usize;
+        let mut started = 0usize;
         let mut failed: Vec<String> = Vec::new();
         for item in &picks {
             let id = s(item, "id");
@@ -1927,33 +1925,35 @@ impl App {
                     t
                 }
             };
-            let key = format!("sr_{id}");
-            let had = self.cache_entries.iter().any(|e| s(e, "key") == key);
-            self.cache_showroom_deck(item);
-            let has = self.cache_entries.iter().any(|e| s(e, "key") == key);
-            // The cache path reports through `msg`: success is
-            // the bundle's own 已缓存到本地 sentence (an entry
-            // that merely survived a failed re-cache — the
-            // two-phase publish keeps the old bundle — does not
-            // count as this sync landing).
-            let ok = has && (!had || self.msg.starts_with("已缓存到本地"));
-            if ok {
+            if self.showroom_is_local(&id) {
                 if self.org_shadowed.contains(&id) {
                     self.org_shadow_remove(&id);
                 }
-                synced += 1;
+                landed += 1;
+            } else if self.org_online() {
+                if self.org_shadowed.contains(&id) {
+                    self.org_shadow_remove(&id);
+                }
+                self.land_presentation(item);
+                started += 1;
             } else {
-                failed.push(format!("《{title}》（{}）", self.msg.clone()));
+                failed.push(format!("《{title}》（离线，无法落地）"));
             }
         }
-        if synced > 0 {
+        if landed > 0 || started > 0 {
             self.refresh_showroom_live();
         }
         let mut parts: Vec<String> = Vec::new();
-        if synced > 0 {
+        if landed > 0 {
             parts.push(craft_i18n::fmt(
                 tr("已同步 {n} 份演示稿到本地"),
-                &[("n", &synced.to_string())],
+                &[("n", &landed.to_string())],
+            ));
+        }
+        if started > 0 {
+            parts.push(craft_i18n::fmt(
+                tr("已开始落地 {n} 份演示稿"),
+                &[("n", &started.to_string())],
             ));
         }
         if !failed.is_empty() {

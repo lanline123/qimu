@@ -90,13 +90,8 @@ impl App {
                 // here for the slice machinery's bookkeeping.
                 // (The per-kind set is delete-freeze round 2's
                 // narrowing, in event form.)
-                match kind {
-                    "unit" => self.changed(Change::IndexMeta),
-                    "index" => self.changed(Change::IndexMeta),
-                    "showroom" => self.changed(Change::ShowroomLive),
-                    _ => {
-                        self.changed(Change::IndexMeta);
-                    }
+                if kind == "showroom" {
+                    self.changed(Change::ShowroomLive);
                 }
                 self.changed(Change::Trash);
                 true
@@ -231,7 +226,6 @@ impl App {
             .any(|k| *k == "unit" || *k == "version" || *k == "index" || *k == "module")
         {
             self.prune_wall_selection();
-            self.reread_index_meta_local(None);
         }
         if kinds.iter().any(|k| *k == "showroom") {
             // Offline, the refresh is the cache backfill below:
@@ -249,11 +243,6 @@ impl App {
                         .cloned()
                         .unwrap_or_default(),
                 );
-                self.reconcile_cache_staleness();
-                self.index_covers.retain(|_, c| !c.vid.is_empty());
-                self.resolve_showroom_covers();
-            } else {
-                self.backfill_showroom_from_cache();
             }
         }
     }
@@ -299,7 +288,6 @@ impl App {
                 // module walls re-read, and the bin marks
                 // itself (its page reloads on the marks when
                 // it is up, and on entry otherwise).
-                self.changed(Change::IndexMeta);
                 self.changed(Change::Trash);
             }
             Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),
@@ -371,7 +359,6 @@ impl App {
                 self.trash.loaded = false;
                 // The module is live stock again: the walls
                 // re-read, and the bin marks itself.
-                self.changed(Change::IndexMeta);
                 self.changed(Change::Trash);
             }
             Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),

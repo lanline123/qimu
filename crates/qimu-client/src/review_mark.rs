@@ -345,7 +345,6 @@ impl App {
                     parts.push(tr("未找到可标记的对象").to_string());
                 }
                 self.say(parts.join("；"));
-                self.changed(Change::IndexMeta);
                 let open_unit = match self.content.stack.top() {
                     ContentFrame::Unit(st) => Some(st.unit_id.clone()),
                     _ => None,

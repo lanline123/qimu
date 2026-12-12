@@ -4,13 +4,14 @@ use super::*;
 
 impl App {
     /// Content page · local cache management (prototype #6b
-    /// wallCacheView): the same on-device cache the showroom 我的
-    /// zone lists as cards, here as management rows — stats hero,
-    /// capacity bar, and per-entry 打开 / 常驻 / 移除 actions on
-    /// the existing cache machinery (open_cache / remove_cache /
-    /// the persisted cache index). Pinning persists a flag on the
-    /// entry; the client cache has no eviction pass yet, so today
-    /// the flag is state (shown in the stats and the row badge),
+    /// wallCacheView): management rows over the stale cache
+    /// entries older clients left behind — stats hero,
+    /// capacity bar, and per-entry 常驻 / 移除 actions on the
+    /// persisted cache index (the bundle itself is retired;
+    /// organization decks land into the local library
+    /// instead). Pinning persists a flag on the entry; the
+    /// client cache has no eviction pass yet, so today the
+    /// flag is state (shown in the stats and the row badge),
     /// not yet a behavior difference.
     pub(crate) fn content_cache_body(&mut self, ui: &mut egui::Ui) {
         body_frame().show(ui, |ui| {
@@ -78,7 +79,7 @@ impl App {
             if entries.is_empty() {
                 return;
             }
-            // 0 open · 1 toggle pin · 2 remove — applied after the
+            // 1 toggle pin · 2 remove — applied after the
             // render pass, like the review queue's action locals.
             let mut act: Option<(String, u8)> = None;
             egui::ScrollArea::vertical()
@@ -141,9 +142,6 @@ impl App {
                                             {
                                                 act = Some((key.clone(), 1));
                                             }
-                                            if btn_default(ui, tr("打开")).clicked() {
-                                                act = Some((key.clone(), 0));
-                                            }
                                         },
                                     );
                                 });
@@ -169,7 +167,6 @@ impl App {
                 });
             if let Some((key, what)) = act {
                 match what {
-                    0 => self.open_cache(&key),
                     2 => self.remove_cache(&key),
                     _ => {
                         if let Some(e) = self.cache_entries.iter_mut().find(|e| s(e, "key") == key)

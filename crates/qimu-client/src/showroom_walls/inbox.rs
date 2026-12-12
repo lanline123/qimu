@@ -46,12 +46,22 @@ impl App {
         // for the body closure and the context menu below.
         let offline = item["item_kind"] == "showroom"
             && !self.org_online()
-            && !self.sr_bundle_cached(&id);
+            && !self.showroom_is_local(&id);
+        // An unlanded canonical demo paints its cover
+        // through the presentation channel; a landed one
+        // paints the local cover version.
+        let presentation = (item["item_kind"] == "showroom"
+            && !self.showroom_is_local(&id)
+            && self
+                .find_showroom_item(&id)
+                .is_some_and(|it| showroom_is_canon(&it)))
+        .then(|| id.clone());
         let cover_response = self.showroom_card(
             ui,
             width,
             &title,
             &cover,
+            presentation.as_deref(),
             if self.showroom.multi.is_empty() {
                 self.showroom.selected_card.as_deref() == Some(id.as_str())
             } else {
@@ -296,11 +306,41 @@ impl App {
         }
     }
 
+    /// Whether a share record presents canonical content
+    /// (legacy-format retirement): the share walls show
+    /// canonical shares only. A module-index / module-
+    /// version / product / LAN share is canonical by
+    /// construction; a showroom share is canonical when
+    /// the record itself carries the canonical anchor
+    /// (group-bucket rows) or the item it references
+    /// resolves — live, pending, local, or group space —
+    /// to a canon-anchored demo. Legacy unit / index
+    /// shares, and showroom shares whose demo no longer
+    /// resolves (delisted or legacy), do not present.
+    pub(crate) fn share_is_canon(&self, item: &Value) -> bool {
+        match s(item, "item_kind").as_str() {
+            "module_index" | "module_version" | "product" | "lan" => true,
+            "showroom" => {
+                if showroom_is_canon(item) {
+                    return true;
+                }
+                let id = s(item, "item_id");
+                self.find_showroom_item(&id)
+                    .or_else(|| self.group_space_item(&id))
+                    .is_some_and(|it| showroom_is_canon(&it))
+            }
+            _ => false,
+        }
+    }
+
     /// Inbox shares not yet saved into my library — the
     /// prototype's unsavedInbox count behind 待保存 · N.
+    /// Counts the presented (canonical) shares only, the
+    /// wall's own set.
     pub(crate) fn inbox_unsaved_count(&self) -> usize {
         self.inbox
             .iter()
+            .filter(|item| self.share_is_canon(item))
             .filter(|item| !self.share_in_library(item))
             .count()
     }
@@ -327,6 +367,7 @@ impl App {
             .map(|a| self.folder_subtree_set("inbox", a));
         self.inbox
             .iter()
+            .filter(|item| self.share_is_canon(item))
             .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
             .filter(|item| !self.showroom.inbox_unsaved_only || !self.share_in_library(item))
             .filter(|item| match &anchor_set {

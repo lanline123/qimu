@@ -450,9 +450,10 @@ impl App {
     /// Real slide thumbnail, resolved on a background thread: a
     /// version that lives in the local library is rendered
     /// in-process (transplant T0, local_render) and served from the
-    /// shared deckcraft-v2 cache; anything else is fetched from the
-    /// server, which renders it once via DeckCraft and caches it on
-    /// disk under the same layout.
+    /// shared deckcraft-v2 cache. A version the library does not
+    /// hold paints nothing here — org content not yet landed is
+    /// served by `presentation_thumb` (the canonical channel),
+    /// never by the retired legacy version-thumb route.
     pub(super) fn thumb(&mut self, version_id: &str, page: usize) -> Option<egui::TextureHandle> {
         self.thumb_lang(version_id, page, None)
     }
@@ -495,18 +496,13 @@ impl App {
             }
             _ => {
                 self.thumbs.insert(key.clone(), ThumbState::Loading);
-                let (server, token, tx) = (
-                    self.server.clone(),
-                    self.token.clone(),
-                    self.thumb_tx.clone(),
-                );
-                let url = format!("{server}/v1/versions/{version_id}/thumb/{page}");
-                // Transplant T0: with the local library open, try the
-                // in-process render first; a version that is not
-                // local (org content) or a local failure falls back
-                // to the server fetch below, unchanged.
+                let tx = self.thumb_tx.clone();
+                // Transplant T0: the in-process render is the
+                // only leg — a version that is not local (org
+                // content not yet landed) resolves through
+                // `presentation_thumb`, never a server fetch
+                // of the legacy version thumb.
                 let local = self.local.clone();
-                let bundle = self.cache_bundle_block(version_id);
                 let version_id = version_id.to_string();
                 let lang = lang.map(str::to_string);
                 let job_key = key.clone();
@@ -538,39 +534,8 @@ impl App {
                                 {
                                     return Some(bytes);
                                 }
-                            } else if lang.is_some() {
-                                return None;
                             }
-                            // Offline cache bundle (T1): a cached deck's
-                            // blocks render in-process from their cached
-                            // fragments when the server is unreachable.
-                            if let Some((frag_file, thumb_dir)) = &bundle {
-                                let frag = cache_key().and_then(|ck| {
-                                    std::fs::read(frag_file)
-                                        .ok()
-                                        .and_then(|data| decrypt_bytes(&ck, &data))
-                                });
-                                if let Some(frag) = frag {
-                                    if let Some(bytes) =
-                                        local_render::cached_thumb(&frag, thumb_dir, page)
-                                    {
-                                        return Some(bytes);
-                                    }
-                                }
-                            }
-                            let mut req = thumb_agent().get(&url);
-                            if let Some(t) = &token {
-                                req = req.set("Authorization", &format!("Bearer {t}"));
-                            }
-                            req.call()
-                                .ok()
-                                .and_then(|r| r.into_json::<Value>().ok())
-                                .and_then(|v| {
-                                    v.get("image_base64")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::to_string)
-                                })
-                                .and_then(|s| b64d(&s).ok())
+                            None
                         },
                     ));
                     // Perf P2: decode on this worker thread —
@@ -603,11 +568,15 @@ impl App {
         &mut self,
         item_id: &str,
         page: usize,
+        lang: &str,
     ) -> Option<egui::TextureHandle> {
         if item_id.is_empty() {
             return None;
         }
-        let key = format!("presentation:{item_id}:{page}");
+        // The language rides the key: the same flattened
+        // slot paints a different page under a deck's
+        // language switch than under the preference.
+        let key = format!("presentation:{item_id}:{lang}:{page}");
         match self.thumbs.get(&key) {
             Some(ThumbState::Ready(t)) => {
                 let t = t.clone();
@@ -629,11 +598,7 @@ impl App {
                 );
                 let url = format!(
                     "{server}{}",
-                    crate::canon_present::presentation_thumb_path(
-                        item_id,
-                        page,
-                        &self.pref_lang()
-                    )
+                    crate::canon_present::presentation_thumb_path(item_id, page, lang)
                 );
                 let job_key = key.clone();
                 spawn_render(&job_key, move || {
@@ -683,9 +648,10 @@ impl App {
     /// stage_slide with the canonical language group named
     /// (the #105 rail's group switch): the cache key
     /// carries the language and the local leg renders that
-    /// group's page; the bundle/server fragment legs are
-    /// skipped for a named group, since a fragment cannot
-    /// name one. None is the standing stage_slide.
+    /// group's page. The local render is the only leg —
+    /// the retired bundle/server fragment fallbacks are
+    /// gone, so a version the library does not hold stages
+    /// nothing. None is the standing stage_slide.
     pub(super) fn stage_slide_lang(
         &mut self,
         version_id: &str,
@@ -743,13 +709,8 @@ impl App {
             }
             _ => {
                 self.stage_slides.insert(key.clone(), ThumbState::Loading);
-                let (server, token, tx) = (
-                    self.server.clone(),
-                    self.token.clone(),
-                    self.stage_tx.clone(),
-                );
+                let tx = self.stage_tx.clone();
                 let local = self.local.clone();
-                let bundle = self.cache_bundle_block(version_id);
                 let version_id = version_id.to_string();
                 let lang = lang.map(str::to_string);
                 let ctx = self.egui_ctx.clone();
@@ -768,38 +729,7 @@ impl App {
                                     return Some(img);
                                 }
                             }
-                            if lang.is_some() {
-                                // A named group never falls
-                                // through to a fragment: it
-                                // would paint another
-                                // language's page.
-                                return None;
-                            }
-                            if let Some((frag_file, _thumb_dir)) = &bundle {
-                                let frag = cache_key().and_then(|ck| {
-                                    std::fs::read(frag_file)
-                                        .ok()
-                                        .and_then(|data| decrypt_bytes(&ck, &data))
-                                });
-                                if let Some(frag) = frag {
-                                    if let Some(img) = local_render::render_stage_image(
-                                        &frag,
-                                        page,
-                                        bucket_px,
-                                    ) {
-                                        return Some(img);
-                                    }
-                                }
-                            }
-                            let url = format!("{server}/v1/versions/{version_id}/fragment");
-                            let mut req = thumb_agent().get(&url);
-                            if let Some(t) = &token {
-                                req = req.set("Authorization", &format!("Bearer {t}"));
-                            }
-                            let resp = req.call().ok()?.into_json::<Value>().ok()?;
-                            let data_b64 = resp.get("data_base64").and_then(|x| x.as_str())?;
-                            let frag = b64d(data_b64).ok()?;
-                            local_render::render_stage_image(&frag, page, bucket_px)
+                            None
                         },
                     ));
                     let _ = tx.send((key, work.unwrap_or(None)));
@@ -1024,7 +954,18 @@ impl App {
         width: f32,
         current: bool,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, false)
+        self.thumb_response_impl(
+            ui,
+            version_id,
+            page,
+            width,
+            current,
+            false,
+            None,
+            true,
+            false,
+            None,
+        )
     }
 
     /// thumb_response with a missing-counterpart alert frame
@@ -1048,8 +989,20 @@ impl App {
         width: f32,
         current: bool,
         alert: bool,
+        presentation: Option<(&str, usize, &str)>,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, alert)
+        self.thumb_response_impl(
+            ui,
+            version_id,
+            page,
+            width,
+            current,
+            false,
+            None,
+            true,
+            alert,
+            presentation,
+        )
     }
 
     /// thumb_response with the slide-art placeholder (visual
@@ -1086,6 +1039,7 @@ impl App {
             Some((eyebrow, title)),
             true,
             false,
+            None,
         )
     }
 
@@ -1121,6 +1075,7 @@ impl App {
             Some((eyebrow, title)),
             false,
             false,
+            None,
         )
     }
 
@@ -1136,6 +1091,7 @@ impl App {
         art: Option<(&str, &str)>,
         outline: bool,
         alert: bool,
+        presentation: Option<(&str, usize, &str)>,
     ) -> egui::Response {
         // Every tile allocates the full 16:9 height. (The
         // shorter fit-box variant the native 100 wall used
@@ -1167,7 +1123,15 @@ impl App {
         } else {
             rect
         };
-        if let Some(tex) = self.thumb(version_id, page) {
+        // An unlanded canonical demo's tile paints through
+        // the presentation channel (item id, flattened
+        // page, language); every other tile reads the
+        // local version's thumbnail.
+        let tex = match presentation {
+            Some((item_id, flat, lang)) => self.presentation_thumb(item_id, flat, lang),
+            None => self.thumb(version_id, page),
+        };
+        if let Some(tex) = tex {
             if flush_top {
                 // Flush at the top of a radius-6 / 1.5-stroke
                 // frame: the square Painter::image quad covered

@@ -7,118 +7,39 @@ impl App {
     /// Build the 备注视图 payload (prototype presentDlg,
     /// #212) for a showroom deck: a full-page stream of the
     /// deck's pages, each page's script editable in place.
-    /// The save base (full per-version scripts) comes from
-    /// the same payloads the deck's pages were resolved
-    /// from, in the deck loader's own order: the item
-    /// itself, the offline cache bundle, then the source
-    /// index detail. Builds WITHOUT touching the notes slot
-    /// (the slot discipline: prepare first — a failed build
-    /// returns None and the open view, if any, stays exactly
-    /// as it was).
+    /// The rows are the canonical presentation's pages,
+    /// read through the unified page channel with each
+    /// page's notes_text as its script (line N1); writes go
+    /// through the per-page channel
+    /// (save_present_script's canonical arm), never the
+    /// scripts PUT. A legacy item has no presentation and
+    /// builds nothing. Builds WITHOUT touching the notes
+    /// slot (the slot discipline: prepare first — a failed
+    /// build returns None and the open view, if any, stays
+    /// exactly as it was).
     pub(crate) fn build_deck_notes(
         &mut self,
         item: &Value,
-        pages: &[ShowroomPage],
+        _pages: &[ShowroomPage],
     ) -> Option<SrPresentState> {
-        if showroom_is_canon(item) {
-            // A canon-anchored deck (line UB, gap G-U2): the
-            // item carries no legacy page list at all — its
-            // rows are its canonical entries' pages, read
-            // through the unified page channel with each
-            // page's notes_text as its script (line N1). The
-            // legacy scripts save base stays empty for these
-            // rows: their writes go through the per-page
-            // channel (save_present_script's canonical arm),
-            // never the scripts PUT. Legacy decks build
-            // exactly as before, below.
-            let (pages, titles, canon_notes) = self.canon_notes_pages(item);
-            if pages.is_empty() {
-                self.msg = "该稿件暂无可查看的页面".into();
-                return None;
-            }
-            let edits = pages.iter().map(|p| p.note.clone()).collect();
-            let title = s(item, "title");
-            return Some(SrPresentState {
-                item: item.clone(),
-                pages,
-                titles,
-                scripts: std::collections::HashMap::new(),
-                edits,
-                editing: None,
-                edit_focus: false,
-                edit_failed: None,
-                note_tracks: std::collections::HashMap::new(),
-                canon_notes,
-                page_press: None,
-                page_drag: None,
-                order_locked: false,
-                script_on: true,
-                saved_once: false,
-                home: Page::Showroom,
-                host: NotesHost::Deck,
-                title,
-                view_key: format!("deck:{}", s(item, "id")),
-                index_id: String::new(),
-                branch: String::new(),
-                view_order: None,
-            });
-        }
+        let (pages, titles, canon_notes) = self.canon_notes_pages(item);
         if pages.is_empty() {
             self.msg = "该稿件暂无可查看的页面".into();
             return None;
         }
-        let mut scripts = version_scripts_map(item);
-        let mut titles = showroom_page_titles(item);
-        let uncovered = |scripts: &std::collections::HashMap<String, Vec<String>>| {
-            pages.iter().any(|p| !scripts.contains_key(&p.version_id))
-        };
-        if uncovered(&scripts) || titles.len() < pages.len() {
-            if let Some(v) = self.cached_index_detail(&s(item, "id")) {
-                for (k, arr) in version_scripts_map(&v) {
-                    scripts.entry(k).or_insert(arr);
-                }
-                if titles.len() < pages.len() {
-                    let t = showroom_page_titles(&v);
-                    if t.len() > titles.len() {
-                        titles = t;
-                    }
-                }
-            }
-        }
-        if uncovered(&scripts) || titles.len() < pages.len() {
-            let src = s(item, "source_index_id");
-            if !src.is_empty() {
-                // P4 sync-registered: constructor supplementary
-                // read — local data first, this GET only fills
-                // uncovered scripts/titles and its failure is
-                // tolerated; the state is built inline below.
-                if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
-                    for (k, arr) in version_scripts_map(&v) {
-                        scripts.entry(k).or_insert(arr);
-                    }
-                    if titles.len() < pages.len() {
-                        let t = showroom_page_titles(&v);
-                        if t.len() > titles.len() {
-                            titles = t;
-                        }
-                    }
-                }
-            }
-        }
-        titles.resize(pages.len(), String::new());
         let edits = pages.iter().map(|p| p.note.clone()).collect();
         let title = s(item, "title");
         Some(SrPresentState {
             item: item.clone(),
-            pages: pages.to_vec(),
+            pages,
             titles,
-            scripts,
+            scripts: std::collections::HashMap::new(),
             edits,
             editing: None,
             edit_focus: false,
             edit_failed: None,
             note_tracks: std::collections::HashMap::new(),
-            canon_notes: std::collections::HashMap::new(),
+            canon_notes,
             page_press: None,
             page_drag: None,
             order_locked: false,
@@ -176,16 +97,9 @@ impl App {
     }
 
     /// Adopt the open deck frame's language-switch state
-    /// into a freshly built deck notes payload (lang-switch
-    /// line C's merge, shared since the langviews line by
-    /// the chain entry above and the bottom bar's slot
-    /// entry): a switched deck's counterpart versions are
-    /// covered by neither the item payload nor its
-    /// fallbacks — the scripts fetched at switch time ride
-    /// the deck frame for this merge, and the captions
-    /// follow the switched pages, not the originals. The
+    /// into a freshly built deck notes payload: the
     /// payload's page order locks with the switch
-    /// (langviews line): the switched view is read-only,
+    /// (langviews line) — the switched view is read-only,
     /// so no reorder collected in the view may fold into
     /// the deck frame's working order on close. A frame
     /// that is not this deck, or not switched, leaves the
@@ -196,13 +110,6 @@ impl App {
         };
         if d.view_lang.is_none() || s(&d.item, "id") != s(&st.item, "id") {
             return;
-        }
-        for (k, arr) in d.lang_scripts.clone() {
-            st.scripts.entry(k).or_insert(arr);
-        }
-        if !d.lang_titles.is_empty() {
-            st.titles = d.lang_titles.clone();
-            st.titles.resize(st.pages.len(), String::new());
         }
         st.order_locked = true;
     }
@@ -817,18 +724,13 @@ impl App {
     fn fold_notes_back(&mut self, st: &SrPresentState) {
         match st.host {
             NotesHost::Deck => {
-                // A canon deck has no legacy page list to
-                // fold into (line UB, gap G-U2): its notes
-                // saves already landed on the page entities
-                // themselves, and the frame presents from its
-                // canon entries. Folding the view's rows in
-                // would also corrupt the frame —
-                // sync_present_notes reads any length change
-                // as a working-order reorder, and a canon
-                // frame's page list is empty by construction.
-                if showroom_is_canon(&st.item) {
-                    return;
-                }
+                // The frame's page list is the canonical
+                // presentation's flattened sequence (the
+                // same rows this view was built from), so
+                // the identity fold and the working-order
+                // fold land exactly as they did for legacy
+                // decks; the notes saves themselves already
+                // landed on the page entities.
                 let deck_id = s(&st.item, "id");
                 self.sync_present_notes(&deck_id, st.pages.clone());
             }
@@ -874,49 +776,26 @@ impl App {
         let derived: Option<(Vec<ShowroomPage>, Vec<String>, bool)> = match st.host {
             NotesHost::Deck => match self.showroom.stack.top() {
                 SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
-                    if showroom_is_canon(&d.item) {
-                        // A canon deck (line UB, gap G-U2):
-                        // the frame holds no legacy page list
-                        // to derive from — the rows derive
-                        // from the item's canon entries through
-                        // the unified page channel. An entries
-                        // payload unchanged since the build
-                        // leaves the rows exactly as they stand;
-                        // a changed one (a language switch
-                        // landed or cleared — the switch
-                        // rewrites the frame item's entries)
-                        // re-derives, and the reconciliation
-                        // below carries the buffers by page
-                        // identity as it does for legacy decks.
-                        if d.item.get("canon_entries")
-                            == st.item.get("canon_entries")
-                        {
-                            None
-                        } else {
-                            let (pages, titles, canon) =
-                                self.canon_notes_pages(&d.item);
-                            st.canon_notes = canon;
-                            st.item = d.item.clone();
-                            Some((pages, titles, d.view_lang.is_some()))
-                        }
+                    // The rows derive from the item's canon
+                    // entries through the unified page
+                    // channel. An entries payload unchanged
+                    // since the build leaves the rows exactly
+                    // as they stand; a changed one (a
+                    // language switch landed or cleared — the
+                    // switch rewrites the frame item's
+                    // entries) re-derives, and the
+                    // reconciliation below carries the
+                    // buffers by page identity.
+                    if d.item.get("canon_entries")
+                        == st.item.get("canon_entries")
+                    {
+                        None
                     } else {
-                        let switched = d.view_lang.is_some();
-                        if switched {
-                            for (k, arr) in d.lang_scripts.clone() {
-                                st.scripts.entry(k).or_insert(arr);
-                            }
-                        }
-                        let mut titles = if switched {
-                            if d.lang_titles.is_empty() {
-                                st.titles.clone()
-                            } else {
-                                d.lang_titles.clone()
-                            }
-                        } else {
-                            showroom_page_titles(&d.item)
-                        };
-                        titles.resize(d.pages.len(), String::new());
-                        Some((d.pages.clone(), titles, switched))
+                        let (pages, titles, canon) =
+                            self.canon_notes_pages(&d.item);
+                        st.canon_notes = canon;
+                        st.item = d.item.clone();
+                        Some((pages, titles, d.view_lang.is_some()))
                     }
                 }
                 _ => None,
@@ -1120,9 +999,7 @@ impl App {
         // rebuilt and all three fingerprints recomputed, or
         // the fingerprints blanked pending recompute — never
         // silently left stale). The write is synchronous,
-        // like the canonical faces' own writes: canonical
-        // content is local-first, so the org-copy driver's
-        // materialize-first stages have nothing to stage.
+        // like the canonical faces' own writes.
         // A failure keeps the buffer (the commit discipline
         // above marks the row failed and retries on the next
         // focus loss), exactly as the legacy arm's does.
@@ -1179,28 +1056,8 @@ impl App {
             edited.resize(slot + 1, String::new());
         }
         edited[slot] = new_text.clone();
-        // Async P3: the materialize-first step and the
-        // merged save run as the notes driver's stages;
-        // parked on a build, the edited array stays in the
-        // view (the failure discipline) and the landing
-        // applies through `apply_present_note_save`.
-        let item_id = s(&st.item, "id");
-        let cont = NotesCont {
-            vid: vid.clone(),
-            base: base.clone(),
-            edited: edited.clone(),
-            deck_item: Some(item_id.clone()),
-            deck_done: false,
-            version_done: false,
-            surface: NotesSurface::Present {
-                item_id,
-                slot,
-                idx,
-                text: new_text.clone(),
-            },
-        };
-        match self.drive_notes_inline(cont) {
-            Some(Ok(merged)) => {
+        match self.put_scripts_merged(&vid, &base, &edited) {
+            Ok(merged) => {
                 st.scripts.insert(vid.clone(), merged);
                 st.pages[idx].note = new_text.clone();
                 // Projection write-through: the host
@@ -1212,98 +1069,13 @@ impl App {
                     self.msg = "已就地保存这一页。".into();
                 }
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 st.scripts.insert(vid, edited);
                 self.msg = format!("讲稿保存失败：{e}");
-            }
-            None => {
-                st.scripts.insert(vid, edited);
             }
         }
     }
 
-    /// A parked presenter-notes save's landing (async P3):
-    /// replay save_present_script's arms against the notes
-    /// view slot (matched by item id). The save itself has
-    /// already landed in the library; a slot that moved on
-    /// to another deck only skips the state application.
-    pub(crate) fn apply_present_note_save(
-        &mut self,
-        item_id: &str,
-        vid: &str,
-        slot: usize,
-        idx: usize,
-        text: &str,
-        edited: &[String],
-        result: Result<Vec<String>, String>,
-    ) {
-        let Some(st) = self.view_slots.notes.as_mut() else {
-            if let Err(e) = result {
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-            return;
-        };
-        if s(&st.item, "id") != item_id {
-            if let Err(e) = result {
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-            return;
-        }
-        // The slot-side application runs under the slot's
-        // borrow; the frame write-through (a &mut self call)
-        // is collected and applied after the borrow ends.
-        let mut through = false;
-        match result {
-            Ok(merged) => {
-                st.scripts.insert(vid.to_string(), merged);
-                // The page is addressed by identity, not by
-                // the commit-time index: the projection may
-                // have re-derived the rows while the save
-                // was parked (view ruling 2026-12-04).
-                if let Some(page) = st
-                    .pages
-                    .iter_mut()
-                    .find(|p| p.version_id == vid && p.slot == slot)
-                {
-                    page.note = text.to_string();
-                }
-                let _ = idx;
-                // The held detail takes the note under the
-                // same borrow (it is part of this state).
-                if matches!(st.host, NotesHost::Index) {
-                    if let Some(rows) = st
-                        .item
-                        .get_mut("resolved_entries")
-                        .and_then(Value::as_array_mut)
-                    {
-                        set_note_in_rows(rows, vid, slot, text);
-                    }
-                }
-                through = true;
-                if !st.saved_once {
-                    st.saved_once = true;
-                    self.msg = "已就地保存这一页。".into();
-                }
-            }
-            Err(e) => {
-                st.scripts.insert(vid.to_string(), edited.to_vec());
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-        }
-        let host = st.host;
-        let index_id = st.index_id.clone();
-        if through {
-            match host {
-                NotesHost::Deck => {
-                    self.write_note_to_deck_frame(item_id, vid, slot, text);
-                }
-                NotesHost::Index => {
-                    self.write_note_to_index_frame(&index_id, vid, slot, text);
-                }
-                NotesHost::Plain => {}
-            }
-        }
-    }
 
     /// Fold a closed 讲稿视图's state back into the deck frame
     /// it covered, so the detail the user returns to is current

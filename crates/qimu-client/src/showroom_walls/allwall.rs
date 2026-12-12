@@ -204,6 +204,11 @@ impl App {
             }
         }
         for item in &self.inbox {
+            // Legacy share records do not present (the
+            // inbox wall's own filter).
+            if !self.share_is_canon(item) {
+                continue;
+            }
             let id = s(item, "item_id");
             push(item, id, "inbox", "分享");
         }

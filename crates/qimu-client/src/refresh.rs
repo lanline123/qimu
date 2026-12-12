@@ -15,7 +15,6 @@ use super::*;
 pub(super) enum Change {
     Folders,
     Groups,
-    IndexMeta,
     OrgTree,
     ShowroomLive,
     ReviewQueue,
@@ -35,7 +34,6 @@ pub(super) enum Change {
 // DirtySet slice bits.
 pub(super) const D_FOLDERS: u32 = 1 << 0;
 pub(super) const D_GROUPS: u32 = 1 << 1;
-pub(super) const D_INDEX_META: u32 = 1 << 4;
 pub(super) const D_ORG_TREE: u32 = 1 << 5;
 pub(super) const D_SHOWROOM_LIVE: u32 = 1 << 6;
 pub(super) const D_REVIEW_QUEUE: u32 = 1 << 8;
@@ -68,7 +66,6 @@ pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
 #[derive(Default)]
 pub(super) struct DirtySet {
     pub(super) bits: u32,
-    pub(super) index_ids: std::collections::HashSet<String>,
     /// A consistent folders/groups snapshot was explicitly asked
     /// for (LocalWork / All), not merely implied by ≥2 L bits.
     pub(super) local_consistent: bool,
@@ -79,7 +76,6 @@ impl DirtySet {
         match c {
             Change::Folders => self.bits |= D_FOLDERS,
             Change::Groups => self.bits |= D_GROUPS,
-            Change::IndexMeta => self.bits |= D_INDEX_META,
             Change::OrgTree => self.bits |= D_ORG_TREE,
             Change::ShowroomLive => self.bits |= D_SHOWROOM_LIVE,
             Change::ReviewQueue => self.bits |= D_REVIEW_QUEUE,
@@ -97,28 +93,23 @@ impl DirtySet {
             }
             Change::OrgAll => self.bits |= D_ORG_BITS,
             Change::All => {
-                self.bits |= D_LOCAL_BITS | D_ORG_BITS | D_INDEX_META;
+                self.bits |= D_LOCAL_BITS | D_ORG_BITS;
                 self.local_consistent = true;
             }
         }
     }
 
-    pub(super) fn mark_index(&mut self, id: &str) {
-        self.bits |= D_INDEX_META;
-        self.index_ids.insert(id.to_string());
-    }
 
     pub(super) fn has(&self, bit: u32) -> bool {
         self.bits & bit != 0
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.bits == 0 && self.index_ids.is_empty()
+        self.bits == 0
     }
 
     pub(super) fn clear(&mut self) {
         self.bits = 0;
-        self.index_ids.clear();
         self.local_consistent = false;
     }
 }
@@ -271,160 +262,12 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Is this index's cover resolved and fresh under the
-    /// CURRENT preference? The cover map is keyed by
-    /// (index, language), so a cover resolved under an
-    /// older preference simply does not answer here — the
-    /// fill passes re-resolve it instead of serving stale.
-    pub(super) fn cover_fresh(&self, id: &str) -> bool {
-        self.index_covers
-            .get(&(id.to_string(), self.pref_lang()))
-            .map(|c| !c.vid.is_empty())
-            .unwrap_or(false)
-    }
 
-    /// The cover version this index presents under the
-    /// current preference ("" when unresolved).
-    pub(super) fn cover_vid(&self, id: &str) -> String {
-        self.index_covers
-            .get(&(id.to_string(), self.pref_lang()))
-            .map(|c| c.vid.clone())
-            .unwrap_or_default()
-    }
 
-    /// Whether this index's current-preference cover is a
-    /// fallback presentation (the preference has no
-    /// counterpart; the first language stands in) — the
-    /// fact wall cards mark 缺译 with.
-    pub(super) fn cover_fell_back(&self, id: &str) -> bool {
-        self.index_covers
-            .get(&(id.to_string(), self.pref_lang()))
-            .map(|c| c.fell_back)
-            .unwrap_or(false)
-    }
 
-    /// Record a resolved cover under the current
-    /// preference.
-    pub(super) fn put_cover(&mut self, id: &str, vid: String, fell_back: bool) {
-        self.index_covers.insert(
-            (id.to_string(), self.pref_lang()),
-            IndexCover { vid, fell_back },
-        );
-    }
 
-    /// Record the in-flight placeholder for a cover being
-    /// fetched under the current preference (an empty vid:
-    /// readers treat it as unresolved, the empty-eviction
-    /// retains drop it if the fetch lands nothing).
-    pub(super) fn put_cover_placeholder(&mut self, id: &str) {
-        self.index_covers.insert(
-            (id.to_string(), self.pref_lang()),
-            IndexCover::default(),
-        );
-    }
 
-    /// Liveness sweep for the cover map (merge-cover fix,
-    /// user ruling 2026-12-05): a module merge (either
-    /// route), a provisional settle, or a draft-gone unmark
-    /// re-anchors index entries, but nothing invalidates
-    /// the covers those entries produced — the cached vid
-    /// stays non-empty, so `cover_fresh` serves a dissolved
-    /// version's thumbnail (or an empty placeholder when it
-    /// was never rendered) for the rest of the session, and
-    /// only a restart heals it. Covers are consumed only by
-    /// legacy-anchored showroom items, so the sweep judges
-    /// exactly the source indexes those items name: a cover
-    /// whose version no longer exists in this library is
-    /// dead and dropped here; the meta pass that follows
-    /// re-resolves it from the live entries. Covers of
-    /// indexes no standing item names are not ours to judge
-    /// and stay. Local mode only. Returns how many covers
-    /// were dropped. (Retire batch 2: the alive set used to
-    /// be built from the legacy units/indexes lists; it now
-    /// reads the items themselves plus a version-existence
-    /// lookup.)
-    pub(super) fn drop_dead_covers(&mut self) -> usize {
-        let Some(local) = self.local.clone() else {
-            return 0;
-        };
-        let source_ids: std::collections::HashSet<String> = self
-            .showroom_live
-            .iter()
-            .chain(self.local_showroom.iter())
-            .map(|item| s(item, "source_index_id"))
-            .filter(|id| !id.is_empty())
-            .collect();
-        if source_ids.is_empty() {
-            return 0;
-        }
-        let before = self.index_covers.len();
-        self.index_covers.retain(|(xid, _lang), c| {
-            !source_ids.contains(xid)
-                || c.vid.is_empty()
-                || local.version_exists(&c.vid)
-        });
-        before - self.index_covers.len()
-    }
 
-    /// Resolve one index detail payload's wall cover at
-    /// the current preference: the FIRST resolved entry,
-    /// run through the core counterpart machinery when the
-    /// local library holds its anchor version (the exact
-    /// resolution the detail face's switch performs), so
-    /// the wall shows the preference language's own
-    /// version. When the machinery cannot answer (the
-    /// anchor is not in this library — a server-held
-    /// index), the payload's own-line version stands, and
-    /// the fallback flag derives from the row's own
-    /// language against the preference. None when the
-    /// payload resolves no entry at all.
-    pub(super) fn cover_from_detail(&self, d: &Value) -> Option<(String, bool)> {
-        let row = d
-            .get("resolved_entries")?
-            .as_array()?
-            .first()?
-            .clone();
-        let own_vid = s(&row["resolved"], "id");
-        if own_vid.is_empty() {
-            return None;
-        }
-        let pref = self.pref_lang();
-        if pref.is_empty() {
-            return Some((own_vid, false));
-        }
-        if let Some(local) = self.local.clone() {
-            let pages = row
-                .get("entry")
-                .and_then(|e| e.get("excerpt_slots"))
-                .and_then(|x| x.as_array())
-                .map(|slots| {
-                    slots
-                        .iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect::<Vec<String>>()
-                })
-                .filter(|v| !v.is_empty());
-            // The row's entry policy names the caliber
-            // (pin-by-number model, user ruling
-            // 2026-12-05 13:51): a follow-latest entry's
-            // cover presents the preference language's
-            // own line head, exactly as its detail
-            // switch does.
-            let follow_latest = row
-                .get("entry")
-                .and_then(|e| e.get("policy"))
-                .and_then(|p| p.as_str())
-                == Some("follow_latest");
-            if let Some(pair) =
-                local.index_cover_at_lang(&own_vid, pages, &pref, follow_latest)
-            {
-                return Some(pair);
-            }
-        }
-        let row_lang = s(&row, "lang");
-        let fell_back = !row_lang.is_empty() && lang_code_of(&row_lang) != pref;
-        Some((own_vid, fell_back))
-    }
 
     /// The wall-presentation invalidation for a global
     /// content-language preference change (the toolbar
@@ -446,14 +289,12 @@ impl App {
     /// re-derive on their own rails, so nothing
     /// double-fires.
     pub(super) fn on_content_language_preference_changed(&mut self) {
-        self.index_covers.clear();
         // Product wall covers follow the same rule:
         // the per-language cache retires and the wall
         // re-reads, so its cards present the new
         // preference in place.
         self.pd_covers.clear();
         self.products.stale = true;
-        self.reread_index_meta_local(None);
         if let Some(local) = self.local.clone() {
             // Assembled through the assembly line's
             // presentation layer at the NEW preference,
@@ -569,17 +410,16 @@ impl App {
     pub(super) fn refresh_after_folder_delete(&mut self, mode: &str) {
         self.reread_folders();
         self.prune_wall_selection();
-        self.reread_index_meta_local(None);
         if mode == "trash" {
             self.trash.loaded = false;
         }
     }
 
     /// Working data from the local library: folders/groups
-    /// reads (P0) plus the per-index cover pass assembled
-    /// locally (P1 — write paths go through the dispatch in
-    /// `call_work`, not through here; the canonical walls
-    /// read their own lists per frame).
+    /// reads (P0) and the local showroom rows (write paths
+    /// go through the dispatch in `call_work`, not through
+    /// here; the canonical walls read their own lists per
+    /// frame).
     pub(super) fn refresh_local(&mut self) {
         let Some(local) = self.local.clone() else {
             return;
@@ -588,25 +428,14 @@ impl App {
         self.folders_gen += 1;
         self.groups = local.list_groups();
         // The content-language list loads FIRST in this
-        // function too (the refresh_org discipline, 2026-12-02,
-        // extended here by the #20 cover fix, 2026-12-04):
-        // every presentation resolution below reads the
-        // preference — the showroom rows' head and the cover
-        // pass's (index, language) keys. The pass used to run
-        // BEFORE this load, when lang_options still stood at
-        // its startup default and the preference read as the
-        // built-in fallback head ("zh"): covers were resolved
-        // and keyed under the fallback, the stored list then
-        // landed and re-keyed every lookup to its own head,
-        // and no later automatic pass re-resolved them — on
-        // any install whose stored head is not the fallback,
-        // every wall cover read empty for the whole session
-        // while each code path looked healthy in isolation.
-        // The list's local copy lives in this library's own
-        // settings, so a library switch must re-read it here —
-        // the org sweep that used to carry the load cannot be
-        // relied on (its tail is starved on a standalone
-        // install; see load_content_languages_local).
+        // function too (the refresh_org discipline): the
+        // showroom rows below present in its preference
+        // head. The list's local copy lives in this
+        // library's own settings, so a library switch must
+        // re-read it here — the org sweep that used to
+        // carry the load cannot be relied on (its tail is
+        // starved on a standalone install; see
+        // load_content_languages_local).
         self.load_content_languages_local();
         // The local wall's rows present in the global
         // content-language preference head (wall
@@ -621,67 +450,12 @@ impl App {
         // badge ride the local refresh, so they are current
         // offline and at first paint.
         self.refresh_messages();
-        // Per-index cover pass (P1): covers for the
-        // legacy-anchored showroom items are assembled from
-        // the local store.
-        self.reread_index_meta_local(None);
     }
 
-    /// The L5 slice (design §1.1): per-index cover fill
-    /// from the local store, for the legacy-anchored
-    /// showroom items standing on the walls (the cover
-    /// map's only consumers). `only` restricts the pass to
-    /// the given index ids (the fine-grained dirty set);
-    /// `None` is the full form. An index is skipped only
-    /// when its cover is fresh under the current language
-    /// preference (wall language-follow, 2026-12-04): a
-    /// preference promotion must be able to re-resolve
-    /// covers without waiting for a fresh sweep. (Retire
-    /// batch 2: the enumeration used to walk the legacy
-    /// indexes list; it now walks the source indexes the
-    /// standing items actually name.)
-    pub(super) fn reread_index_meta_local(
-        &mut self,
-        only: Option<&std::collections::HashSet<String>>,
-    ) {
-        let Some(local) = self.local.clone() else {
-            return;
-        };
-        // Merge-cover fix (2026-12-05): covers pointing at
-        // versions a merge dissolved must fall before the
-        // freshness skip below, or they read fresh forever.
-        self.drop_dead_covers();
-        let mut seen: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let source_ids: Vec<String> = self
-            .showroom_live
-            .iter()
-            .chain(self.local_showroom.iter())
-            .map(|item| s(item, "source_index_id"))
-            .filter(|id| !id.is_empty() && seen.insert(id.clone()))
-            .collect();
-        for xid in source_ids {
-            if let Some(ids) = only {
-                if !ids.contains(&xid) {
-                    continue;
-                }
-            }
-            if self.cover_fresh(&xid) {
-                continue;
-            }
-            if let Some(d) = local.index_detail(&xid, "main") {
-                if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
-                    self.put_cover(&xid, vid, fell_back);
-                }
-            }
-        }
-    }
 
     /// The showroom live-wall slice of refresh_org, factored out
     /// verbatim so a single-item change to the wall (a showroom
-    /// item trashed or restored) can re-read just this slice —
-    /// items, cache-staleness reconciliation, cover re-resolution,
-    /// and the offline cache backfill when the fetch fails —
+    /// item trashed or restored) can re-read just this slice
     /// instead of the whole org sweep.
     pub(super) fn refresh_showroom_live(&mut self) {
         // Phase-1 merge note: the verbatim block now lives in
@@ -730,7 +504,6 @@ impl App {
         // cache floor under the showroom wall, the cache index,
         // the import-group default, the message mirror re-read).
         if self.conns.is_empty() {
-            self.backfill_showroom_from_cache();
             self.backfill_org_lists_floor();
             self.reread_cache_index();
             self.default_import_group();
@@ -750,7 +523,6 @@ impl App {
         // the top of this function is ahead of this gate too
         // and keeps loading either way.)
         if self.org_patrol_blocked() {
-            self.backfill_showroom_from_cache();
             self.backfill_org_lists_floor();
             self.reread_cache_index();
             self.default_import_group();
@@ -829,12 +601,9 @@ impl App {
         );
     }
 
-    /// The O2 slice: the organization wall's feed, with its
-    /// three §1.2 side effects (cache staleness
-    /// reconciliation, empty cover eviction + cover
-    /// resolution) and the offline cache backfill when a
-    /// fetch itself fails — all of which run in the fill-in
-    /// when a fetch lands (see `apply_canon_live`).
+    /// The O2 slice: the organization wall's feed; the
+    /// fill-in applies a landed fetch (see
+    /// `apply_canon_live`).
     ///
     /// Line VX: the feed is the P0 member-side channel
     /// (VP), no longer the showroom list — the org wall
@@ -884,13 +653,6 @@ impl App {
             }
         }
         self.showroom_live = self.org_unshadowed(merged);
-        self.reconcile_cache_staleness();
-        // A guest pass earlier in this session may have
-        // parked empty placeholders for covers it could not
-        // resolve; a named session re-resolves instead of
-        // inheriting the blanks.
-        self.index_covers.retain(|_, c| !c.vid.is_empty());
-        self.submit_showroom_covers();
     }
 
     /// The O4 slice: the submission approval queue.
@@ -1056,11 +818,6 @@ impl App {
     /// entry — while the settings text above still lists
     /// every stored name verbatim.
     pub(super) fn apply_languages_payload(&mut self, v: &Value) {
-        // The priority in force before this payload lands:
-        // compared against the outcome below for the cover
-        // self-healing invalidation.
-        let prev_priority = self.lang_priority_codes();
-        let prev_pref = self.pref_lang();
         if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
             let names: Vec<String> = l
                 .iter()
@@ -1094,26 +851,6 @@ impl App {
                 .as_str()
                 .map(str::to_string)
                 .filter(|code| !code.is_empty());
-        }
-        // Cover self-healing (#20 cover fix, 2026-12-04):
-        // wall covers are keyed by (index, preference head),
-        // so a payload that actually MOVES the priority
-        // or the preference retires every cover resolved
-        // under the old head —
-        // clear the map and re-mark the meta slice; the
-        // frame-point pass re-resolves under the new head.
-        // This is the invalidation
-        // on_content_language_preference_changed performs
-        // for the Swap seat, extended to the one
-        // funnel every list load applies through (the local
-        // load, a server list landing, the settings save,
-        // #105's add/remove): a list that lands after a cover
-        // pass already ran can no longer strand the old
-        // head's covers for the rest of the session. A
-        // payload that changes nothing costs nothing.
-        if self.lang_priority_codes() != prev_priority || self.pref_lang() != prev_pref {
-            self.index_covers.clear();
-            self.mark(Change::IndexMeta);
         }
     }
 
@@ -1199,30 +936,6 @@ impl App {
     }
 
 
-    /// The O2 slice's cover-resolution pass, in TM form: one
-    /// GET per live item whose source index has no cover yet.
-    /// (The synchronous body knocked them inline through
-    /// `resolve_showroom_covers`; that function remains in
-    /// session.rs for the guest refresh, a different path.)
-    /// The empty placeholder is parked before the submit,
-    /// exactly as the synchronous pass parked it before its
-    /// knock, so a failed cover is not retried within the
-    /// same pass — the next live landing's empty-cover
-    /// eviction re-arms it.
-    fn submit_showroom_covers(&mut self) {
-        for item in self.showroom_live.clone() {
-            let src = s(&item, "source_index_id");
-            if src.is_empty() || self.cover_fresh(&src) {
-                continue;
-            }
-            self.put_cover_placeholder(&src);
-            self.submit_sweep_get(
-                RemoteKind::SweepIndexCover,
-                &format!("index-cover:{src}"),
-                format!("/v1/indexes/{src}"),
-            );
-        }
-    }
 
     /// The sweep fill-in dispatcher: `remote.rs` routes every
     /// landed sweep event here (generation already validated,
@@ -1270,9 +983,7 @@ impl App {
                     }
                     self.apply_canon_live();
                 }
-                Err(_) => {
-                    self.backfill_showroom_from_cache();
-                }
+                Err(_) => {}
             },
             RemoteKind::SweepReviewQueue => {
                 if let Ok(v) = outcome {
@@ -1406,15 +1117,6 @@ impl App {
                     self.ai_status = Some(v);
                 }
             }
-            RemoteKind::SweepIndexCover => {
-                if let Ok(d) = outcome {
-                    if let Some(src) = res_key.strip_prefix("index-cover:") {
-                        if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
-                            self.put_cover(src, vid, fell_back);
-                        }
-                    }
-                }
-            }
             // Only sweep kinds are routed here (see remote.rs);
             // the messages kinds keep their own arms there.
             _ => {}
@@ -1496,8 +1198,7 @@ impl App {
         // simply clears.
         let local_bits = self.dirty.bits & D_LOCAL_BITS;
         if self.local.is_none() {
-            self.dirty.bits &= !(D_LOCAL_BITS | D_INDEX_META);
-            self.dirty.index_ids.clear();
+            self.dirty.bits &= !D_LOCAL_BITS;
             self.dirty.local_consistent = false;
         } else {
             if local_bits != 0 {
@@ -1545,28 +1246,6 @@ impl App {
                     slices.push(format!("L:{}ms", t.elapsed().as_millis()));
                     consumed_any = true;
                 }
-            }
-            if self.dirty.has(D_INDEX_META) {
-                // Merge-cover fix (user ruling 2026-12-05):
-                // every entry re-anchor event — a merge on
-                // either route, a provisional settle, a
-                // draft-gone unmark — marks IndexMeta, and no
-                // other bit tells the cover map. The pass's
-                // liveness sweep drops covers pointing at
-                // dissolved versions and re-resolves them
-                // from the live entries, instead of the wall
-                // serving the dead cover until the next
-                // restart.
-                let t = std::time::Instant::now();
-                let ids = std::mem::take(&mut self.dirty.index_ids);
-                if ids.is_empty() {
-                    self.reread_index_meta_local(None);
-                } else {
-                    self.reread_index_meta_local(Some(&ids));
-                }
-                self.dirty.bits &= !D_INDEX_META;
-                slices.push(format!("L5:{}ms", t.elapsed().as_millis()));
-                consumed_any = true;
             }
         }
 

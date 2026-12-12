@@ -630,15 +630,8 @@ impl App {
                     self.install_normal_slot(st);
                 }
             }
-            BarViewTarget::Index {
-                index_id,
-                branch,
-                name,
-                from,
-            } => {
-                if let Some(st) = self.build_index_normal(index_id, branch, name, *from) {
-                    self.install_normal_slot(st);
-                }
+            BarViewTarget::Index { .. } => {
+                self.msg = "打开索引失败：旧格式索引已下线".into();
             }
             BarViewTarget::Pages { title, pages } => {
                 if let Some(st) = self.build_pages_normal(title, pages, 0) {

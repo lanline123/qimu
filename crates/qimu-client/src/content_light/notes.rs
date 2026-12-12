@@ -15,10 +15,7 @@ impl App {
     /// from `base` — the slots this site actually edited —
     /// over it, and PUTs the merged array; the merged array
     /// comes back so the caller adopts it as its new base.
-    /// When the re-read cannot be had (a server-resident
-    /// version, outside the local lock's scope) the merge
-    /// degenerates to the caller's own array — the
-    /// pre-phase-2 behavior. A slot BOTH sides edited still
+    /// A slot BOTH sides edited still
     /// goes to the later writer: no merge can reconcile one
     /// slot, and the dispatch gate already refuses outright
     /// while another window holds the version's edit lock.
@@ -28,26 +25,21 @@ impl App {
         base: &[String],
         edited: &[String],
     ) -> Result<Vec<String>, String> {
-        // Async P3: the org-copy gate that stood here (build
-        // the version's copy first through
-        // org_ensure_version_copy) now runs as the notes
-        // driver's version stage (org_copy.rs `drive_notes`)
-        // before this body is ever entered — by the time a
-        // save reaches this seat the copy stands, and the
-        // remap below resolves. A version that cannot be
-        // copied fails in the driver with the honest reason;
-        // the server original is never written (user ruling
-        // 2026-12-02).
-        // A server version whose deck was materialized into
-        // a local copy (org-copy line, user ruling
-        // 2026-12-02) writes its local counterpart instead:
-        // the caller's arrays and bookkeeping stay keyed on
-        // the version it knows — only the wire target
-        // changes, for the re-read and the PUT alike.
-        let wire_id = self
-            .org_local_version(version_id)
-            .unwrap_or_else(|| version_id.to_string());
-        let version_id = wire_id.as_str();
+        // Old-format rows are never written back to the
+        // server: a version this library does not hold is
+        // refused outright (organization content is edited
+        // after landing it into the local library; canonical
+        // rows write through their own page channel and
+        // never reach here).
+        match &self.local {
+            Some(local) if local.has_local_version(version_id) => {}
+            _ => {
+                return Err(
+                    "这份讲稿不在本地库，无法保存；请先将演示落地到本地库再改"
+                        .to_string(),
+                )
+            }
+        }
         let n = base.len().max(edited.len());
         let changed: Vec<usize> = (0..n)
             .filter(|&i| {
@@ -138,28 +130,8 @@ impl App {
             return;
         }
         edited[light.slot] = new_text;
-        // Async P3: the materialize-first step and the
-        // merged save now run as the notes driver's stages
-        // (org_copy.rs `drive_notes`): inline whenever no
-        // build is needed; parked as a pipeline continuation
-        // otherwise — the buffer stays, and the landing
-        // applies the outcome through
-        // `apply_light_note_save`.
-        let deck_item = match &light.ctx {
-            LightCtx::Deck { item } => Some(s(item, "id")),
-            _ => None,
-        };
-        let cont = NotesCont {
-            vid: vid.clone(),
-            base: base.clone(),
-            edited: edited.clone(),
-            deck_item,
-            deck_done: false,
-            version_done: false,
-            surface: NotesSurface::Light,
-        };
-        match self.drive_notes_inline(cont) {
-            Some(Ok(merged)) => {
+        match self.put_scripts_merged(&vid, &base, &edited) {
+            Ok(merged) => {
                 let merged_v: Vec<Value> = merged
                     .iter()
                     .map(|x| Value::String(x.clone()))
@@ -181,10 +153,7 @@ impl App {
                 }
                 light.note_edit = None;
             }
-            Some(Err(e)) => self.msg = format!("讲稿保存失败：{e}"),
-            // Parked on a materialization: the buffer stays
-            // (the failure discipline), the landing applies.
-            None => {}
+            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
         }
     }
 
@@ -197,9 +166,7 @@ impl App {
     /// runs the fingerprint-refresh chain, so a notes edit
     /// never leaves a stale fingerprint behind. The write
     /// is synchronous, like the canonical faces' own
-    /// writes: canonical content is local-first, so the
-    /// org-copy driver's materialize-first stages have
-    /// nothing to stage. A failure keeps the buffer (the
+    /// writes. A failure keeps the buffer (the
     /// next focus loss retries) and reports through the
     /// status line; an unchanged buffer closes without a
     /// request — save_light_note's own discipline.
@@ -286,45 +253,6 @@ impl App {
         }
     }
 
-    /// A parked light save's landing (async P3): replay
-    /// save_light_note's Ok/Err arms against the re-found
-    /// Light overlay (matched by version id). The save
-    /// itself has already landed in the library; if the
-    /// overlay closed meanwhile only the state application
-    /// is skipped.
-    pub(crate) fn apply_light_note_save(
-        &mut self,
-        vid: &str,
-        result: Result<Vec<String>, String>,
-    ) {
-        let merged = match result {
-            Ok(m) => m,
-            Err(e) => {
-                self.msg = format!("讲稿保存失败：{e}");
-                return;
-            }
-        };
-        let merged_v: Vec<Value> = merged
-            .iter()
-            .map(|x| Value::String(x.clone()))
-            .collect();
-        let light = self.overlays.iter_mut().rev().find_map(|o| match o {
-            Overlay::Light(l) if s(&l.version, "id") == vid => Some(l),
-            _ => None,
-        });
-        let Some(light) = light else { return };
-        light.version["scripts"] = Value::Array(merged_v.clone());
-        for page in &mut light.pages {
-            if s(&page.version, "id") == vid {
-                page.version["scripts"] = Value::Array(merged_v.clone());
-                page.note = merged
-                    .get(page.slot)
-                    .cloned()
-                    .unwrap_or_default();
-            }
-        }
-        light.note_edit = None;
-    }
 
     /// Commit the in-stack notes view's buffers (the frame
     /// is inside the content stack here, so the payload is
@@ -351,7 +279,7 @@ impl App {
             }
             _ => None,
         };
-        let Some((unit_id, (vid, base, scripts))) = pending else {
+        let Some((_unit_id, (vid, base, scripts))) = pending else {
             return;
         };
         // Phase 2 merged save: only the slots this view
@@ -365,22 +293,8 @@ impl App {
             .iter()
             .map(|x| x.as_str().unwrap_or("").to_string())
             .collect();
-        // Async P3: the merged save drives through the
-        // notes driver; parked on a materialization, the
-        // buffers stay seeded (the failure discipline) and
-        // the landing applies through
-        // `apply_unit_notes_save`.
-        let cont = NotesCont {
-            vid: vid.clone(),
-            base: base_s,
-            edited: edited_s,
-            deck_item: None,
-            deck_done: false,
-            version_done: false,
-            surface: NotesSurface::UnitTop { unit_id },
-        };
-        match self.drive_notes_inline(cont) {
-            Some(Ok(merged)) => {
+        match self.put_scripts_merged(&vid, &base_s, &edited_s) {
+            Ok(merged) => {
                 let merged_v: Vec<Value> = merged
                     .iter()
                     .map(|x| Value::String(x.clone()))
@@ -391,8 +305,7 @@ impl App {
                     st.scripts_edit = Vec::new();
                 }
             }
-            Some(Err(e)) => self.msg = format!("讲稿保存失败：{e}"),
-            None => {}
+            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
         }
     }
 
@@ -423,25 +336,8 @@ impl App {
             .iter()
             .map(|x| x.as_str().unwrap_or("").to_string())
             .collect();
-        // Async P3: the merged save drives through the
-        // notes driver. Parked on a materialization it
-        // counts as not filed yet — the caller keeps the
-        // row's editor and failure mark, and the landing
-        // applies the save and clears them
-        // (`apply_unit_notes_save`).
-        let cont = NotesCont {
-            vid: vid.clone(),
-            base: base_s,
-            edited: edited_s,
-            deck_item: None,
-            deck_done: false,
-            version_done: false,
-            surface: NotesSurface::UnitHand {
-                unit_id: st.unit_id.clone(),
-            },
-        };
-        match self.drive_notes_inline(cont) {
-            Some(Ok(merged)) => {
+        match self.put_scripts_merged(&vid, &base_s, &edited_s) {
+            Ok(merged) => {
                 let merged_v: Vec<Value> = merged
                     .iter()
                     .map(|x| Value::String(x.clone()))
@@ -451,56 +347,13 @@ impl App {
                 st.scripts_edit = Vec::new();
                 true
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 self.msg = format!("讲稿保存失败：{e}");
                 false
             }
-            None => false,
         }
     }
 
-    /// A parked unit-notes save's landing (async P3):
-    /// replay the commit's Ok arm against the re-found Unit
-    /// frame (by unit id). For the in-hand flavor, also run
-    /// the caller's filed tail — the row editor and failure
-    /// mark the not-filed verdict left behind are cleared
-    /// now that the save has landed.
-    pub(crate) fn apply_unit_notes_save(
-        &mut self,
-        unit_id: &str,
-        vid: &str,
-        result: Result<Vec<String>, String>,
-        clear_marks: bool,
-    ) {
-        let merged = match result {
-            Ok(m) => m,
-            Err(e) => {
-                self.msg = format!("讲稿保存失败：{e}");
-                return;
-            }
-        };
-        let merged_v: Vec<Value> = merged
-            .iter()
-            .map(|x| Value::String(x.clone()))
-            .collect();
-        let st = self.content.stack.iter_mut().rev().find_map(|f| match f {
-            ContentFrame::Unit(st) if st.unit_id == unit_id => Some(st),
-            _ => None,
-        });
-        let Some(st) = st else { return };
-        set_version_scripts(&mut st.detail, vid, &merged_v);
-        st.scripts_for = None;
-        st.scripts_edit = Vec::new();
-        if clear_marks {
-            if let Some(slot) = st.notes_edit_failed {
-                if st.notes_editing == Some(slot) {
-                    st.notes_editing = None;
-                    st.notes_edit_base = None;
-                }
-                st.notes_edit_failed = None;
-            }
-        }
-    }
 
     /// Commit one notes-view row's editor by its track (the
     /// #212 commit_present_row discipline, converged here):

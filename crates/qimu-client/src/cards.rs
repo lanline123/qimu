@@ -482,6 +482,13 @@ pub(super) struct StdCard<'a> {
     /// instead of the preference chain. None = the
     /// standing resolution every wall card uses.
     pub(super) cover_lang: Option<&'a str>,
+    /// The canonical presentation (showroom item id) the
+    /// cover paints when the cover version is not in the
+    /// local library — an org demo not yet landed: its
+    /// first flattened page through `presentation_thumb`.
+    /// None = the local cover version is the only source
+    /// (every non-showroom wall, and landed demos).
+    pub(super) cover_presentation: Option<&'a str>,
     pub(super) selected: bool,
     pub(super) scope: Option<egui::Color32>,
     pub(super) variant: CardVariant,
@@ -627,13 +634,18 @@ impl App {
         page: usize,
         width: f32,
     ) {
-        self.std_card_cover_lang(ui, cover, page, width, None)
+        self.std_card_cover_lang(ui, cover, page, width, None, None)
     }
 
     /// std_card_cover with the cover page's language group
     /// named (StdCard::cover_lang): a canonical bundle's
     /// non-presentation group page paints its own pixels,
     /// never the preference group's page at the same slot.
+    /// `presentation` (StdCard::cover_presentation) names
+    /// the canonical presentation an unlanded org demo's
+    /// cover paints through when the cover version is not
+    /// local stock: the presentation's flattened page
+    /// `page` (the wall cover is page 0).
     pub(super) fn std_card_cover_lang(
         &mut self,
         ui: &mut egui::Ui,
@@ -641,12 +653,19 @@ impl App {
         page: usize,
         width: f32,
         lang: Option<&str>,
+        presentation: Option<&str>,
     ) {
         let h = width * 9.0 / 16.0;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
         let inner = cover_top_rect(rect);
         let painter = ui.painter();
-        if !cover.is_empty() {
+        if let Some(item_id) = presentation {
+            let lang = self.pref_lang();
+            if let Some(tex) = self.presentation_thumb(item_id, page, &lang) {
+                paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
+                return;
+            }
+        } else if !cover.is_empty() {
             if let Some(tex) = self.thumb_lang(cover, page, lang) {
                 paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
                 return;
@@ -686,7 +705,14 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let cover_rect = ui
                 .allocate_ui(egui::vec2(card.width, card.width * 9.0 / 16.0), |ui| {
-                    self.std_card_cover_lang(ui, card.cover, card.cover_page, card.width, card.cover_lang);
+                    self.std_card_cover_lang(
+                        ui,
+                        card.cover,
+                        card.cover_page,
+                        card.width,
+                        card.cover_lang,
+                        card.cover_presentation,
+                    );
                 })
                 .response
                 .rect;
@@ -1150,13 +1176,9 @@ impl App {
         match rename {
             StdTitleRename::Deck => {
                 // A deck this library does not hold is a
-                // server deck. A member's rename lands on
-                // its materialized local copy (org-copy
-                // line, user ruling 2026-12-02) — the server
-                // original is never written — and the view
-                // switches to the copy (deck_switch_pending),
-                // so the user keeps working on the deck that
-                // carries the new name.
+                // server deck. A member never writes the
+                // server original: the rename is refused
+                // with the landing instruction below.
                 // Admin in place (relay model, user ruling
                 // 2026-12-04; retired by line VZ and
                 // restored by line ZG, user ruling
@@ -1173,8 +1195,7 @@ impl App {
                 // department does not cover the row's
                 // submitter is refused by the server and
                 // the refusal speaks as the rename failure.
-                // Members keep the materialization path
-                // below verbatim.
+                // Members are refused below.
                 if !self.showroom_is_local(&item_id)
                     && self.org_admin_in_place()
                 {
@@ -1197,42 +1218,8 @@ impl App {
                     );
                     return None;
                 }
-                // Async P3: the materialization drives
-                // through the TM pipeline — Ready finishes
-                // inline below; Needed parks the rename as a
-                // pipeline continuation (finish_deck_rename
-                // runs it on the landing, through this same
-                // tail); the commit's own write-back seat is
-                // skipped on the parked path, and the view
-                // converges through apply_deck_title /
-                // deck_switch_pending instead.
-                if self.local.is_some() && !self.showroom_is_local(&item_id)
-                {
-                    match self.org_mat_gate(&item_id) {
-                        MatGate::Ready(copy_id) => {
-                            self.finish_deck_rename(
-                                &item_id,
-                                &name,
-                                edit_lang.clone(),
-                                Ok(copy_id),
-                            );
-                        }
-                        MatGate::Failed(e) => {
-                            self.msg = format!("重命名失败：{e}");
-                        }
-                        MatGate::Needed(it) => {
-                            if let Err((_, e)) = self.org_mat_submit(
-                                &it,
-                                MatCont::DeckRename {
-                                    item_id: item_id.clone(),
-                                    name: name.clone(),
-                                    lang: edit_lang.clone(),
-                                },
-                            ) {
-                                self.msg = format!("重命名失败：{e}");
-                            }
-                        }
-                    }
+                if !self.showroom_is_local(&item_id) {
+                    self.say("组织演示不能直接改名，请先「落地到本地库」再改");
                     return None;
                 }
                 let rename_id = item_id.clone();
@@ -1314,56 +1301,6 @@ impl App {
         }
     }
 
-    /// The deck rename's tail (async P3): run the rename
-    /// against the materialized copy once it stands — the
-    /// sync seat's Ok arm verbatim, including the view
-    /// switch to the copy. A materialization failure lands
-    /// in the same 重命名失败 seat.
-    pub(super) fn finish_deck_rename(
-        &mut self,
-        item_id: &str,
-        name: &str,
-        lang: Option<String>,
-        result: Result<String, String>,
-    ) {
-        let copy_id = match result {
-            Ok(id) => id,
-            Err(e) => {
-                self.msg = format!("重命名失败：{e}");
-                return;
-            }
-        };
-        let mut rename_id = item_id.to_string();
-        let mut switch_copy: Option<Value> = None;
-        if copy_id != item_id {
-            rename_id = copy_id.clone();
-            switch_copy = self
-                .local_showroom
-                .iter()
-                .find(|x| s(x, "id") == copy_id)
-                .cloned();
-        }
-        let mut body = json!({ "name": name });
-        if let Some(l) = &lang {
-            body["lang"] = json!(l);
-        }
-        match self.call_work(
-            "POST",
-            &format!("/v1/showroom/{rename_id}/rename"),
-            Some(body),
-        ) {
-            Ok(_) => {
-                self.msg = "已重命名".into();
-                self.apply_deck_title(&rename_id, name);
-                if let Some(mut copy) = switch_copy {
-                    copy["title"] = json!(name);
-                    self.deck_switch_pending = Some(copy);
-                    self.refresh_local();
-                }
-            }
-            Err(e) => self.msg = format!("重命名失败：{e}"),
-        }
-    }
 
     /// Write a renamed deck's title into every in-memory
     /// copy the walls and pages render from: the three wall

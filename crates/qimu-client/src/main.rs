@@ -137,10 +137,6 @@ use ext_open::*;
 use fonts::*;
 use index_controls::swap_lang_row;
 use org_floor::*;
-use org_copy::{
-    MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,
-    ResolveThen,
-};
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
 use share_dialogs::{DialogCtx, NameProbeSite};
@@ -450,19 +446,16 @@ enum ConfirmAction {
     },
 }
 
-/// One wall cover, resolved for one presentation language
-/// (wall language-follow line, user ruling 2026-12-04):
-/// the version whose thumbnail the card shows, and
-/// whether that presentation fell back — the cover stands
-/// in a language other than the one it was resolved for
-/// (the preference has no counterpart, the first language
-/// stands in), so wall cards mark it 缺译. The
-/// `index_covers` key carries the language dimension —
-/// (index id, language code) — so a cover answers only
-/// the preference it was resolved under: a preference
-/// change re-keys every lookup and the fill passes
-/// re-resolve, instead of the old fill-once-sticky map
-/// that never invalidated short of logout.
+/// One product-wall cover, resolved for one presentation
+/// language (wall language-follow line, user ruling
+/// 2026-12-04): the version whose thumbnail the card
+/// shows, and whether that presentation fell back — the
+/// cover stands in a language other than the one it was
+/// resolved for (the preference has no counterpart, the
+/// first language stands in), so wall cards mark it 缺译.
+/// The `pd_covers` key carries the language dimension —
+/// (product id, language code) — so a cover answers only
+/// the preference it was resolved under.
 #[derive(Clone, Default)]
 struct IndexCover {
     vid: String,
@@ -693,15 +686,6 @@ struct App {
     /// submission withdrawal (see review.rs). Same Pending
     /// discipline as the org writes.
     review_write_ctx: std::collections::HashMap<u64, ReviewWriteCtx>,
-    /// In-flight materialization pipelines (async P3): TM
-    /// token → the waiting entrances' continuations (see
-    /// org_copy.rs). Several entrances can ride one flight
-    /// (attach-or-submit); the entry retires at landing.
-    mat_ctx: std::collections::HashMap<u64, MatCtx>,
-    /// Attach-or-submit bookkeeping for materialization
-    /// (async P3): showroom item id → the in-flight TM token
-    /// whose `mat_ctx` entry collects the continuations.
-    mat_in_flight: std::collections::HashMap<String, u64>,
     /// In-flight byte-production pipelines (async P3): TM
     /// token → the export/share landing context (see
     /// produce.rs). Same retire-at-landing discipline.
@@ -710,9 +694,6 @@ struct App {
     /// the share-resolve / push-open / server-probe landing
     /// context (see share_dialogs.rs and session.rs).
     dialog_ctx: std::collections::HashMap<u64, DialogCtx>,
-    /// Async P3: view-constructor supplementary-read
-    /// continuations, keyed by flight token (showroom.rs).
-    ctor_ctx: std::collections::HashMap<u64, CtorCtx>,
     /// Async P3: product-cache two-leg continuations, keyed
     /// by flight token (products_ui.rs).
     pd_cache_ctx: std::collections::HashMap<u64, PdCacheCtx>,
@@ -803,22 +784,11 @@ struct App {
     /// first). Carries the deck's item id so a stale request
     /// dies with its deck.
     deck_page_pending: Option<(String, DeckView)>,
-    /// A deck switch parked by a rename that landed on a
-    /// materialized local copy (org-copy line): the copy's
-    /// row (list_local_showroom shape); showroom_body swaps
-    /// the deck frame on top for the copy's frame once the
-    /// frame is back on the stack, so the user keeps working
-    /// on the deck that carries their change.
-    deck_switch_pending: Option<Value>,
     /// Server showroom items deleted through the local-copy
     /// path (org-copy line; see load_org_shadowed): the wall
     /// lists filter these out, so a refresh never resurrects
     /// a deck whose local copy sits in the trash.
     org_shadowed: std::collections::HashSet<String>,
-    /// Materialized local copies of server decks (org-copy
-    /// line; see load_org_copies): server item id → the
-    /// copy's record (copy id + server→local version map).
-    org_copies: std::collections::HashMap<String, Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
     /// The P0 channel's raw scope-bucket rows (line VX):
@@ -932,11 +902,10 @@ struct App {
     lan_pending: Vec<Value>,
     lan_saving: std::collections::HashSet<String>,
     lan_import: Option<(u64, String)>,
-    index_covers: std::collections::HashMap<(String, String), IndexCover>,
     /// Product wall covers resolved per presentation
-    /// language, keyed exactly like `index_covers` —
-    /// (product id, language code) — so a preference
-    /// change re-keys every lookup (products_ui.rs).
+    /// language, keyed (product id, language code) so a
+    /// preference change re-keys every lookup
+    /// (products_ui.rs).
     pd_covers: std::collections::HashMap<(String, String), IndexCover>,
     content: ContentState,
     rendering_unit: Option<String>,
@@ -1373,11 +1342,8 @@ impl App {
             sweep_flights: SweepFlights::default(),
             org_write_ctx: std::collections::HashMap::new(),
             review_write_ctx: std::collections::HashMap::new(),
-            mat_ctx: std::collections::HashMap::new(),
-            mat_in_flight: std::collections::HashMap::new(),
             produce_ctx: std::collections::HashMap::new(),
             dialog_ctx: std::collections::HashMap::new(),
-            ctor_ctx: std::collections::HashMap::new(),
             pd_cache_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
@@ -1413,9 +1379,7 @@ impl App {
             showroom: ShowroomState::default(),
             products: ProductsState::default(),
             deck_page_pending: None,
-            deck_switch_pending: None,
             org_shadowed: load_org_shadowed(),
-            org_copies: load_org_copies(),
             inbox: vec![],
             group_spaces: vec![],
             canon_org_rows: vec![],
@@ -1444,7 +1408,6 @@ impl App {
             ext_open_ctx: None,
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
-            index_covers: std::collections::HashMap::new(),
             pd_covers: std::collections::HashMap::new(),
             content: ContentState::default(),
             rendering_unit: None,
@@ -1665,12 +1628,6 @@ impl App {
         // records — a deck left mid-split by the last session
         // finishes landing in the background.
         app.module_lazy_resume();
-        // Plaza wall backfill (2026-11-25): seed the showroom
-        // wall from the local cache index before any refresh
-        // runs, so a cold start with no reachable server still
-        // shows the decks this machine holds cached; the first
-        // successful live fetch replaces the list wholesale.
-        app.backfill_showroom_from_cache();
         if env_autologin_requested() && !app.password.is_empty() {
             app.do_login();
             // Screenshot helper: QIMU_OPEN=index|unit opens the first item's detail.
@@ -1745,42 +1702,10 @@ impl App {
                     app.settings.section = n;
                 }
             }
-            if let Ok(key) = std::env::var("QIMU_OPEN_CACHE") {
-                // Test hook: open a cached deck (decrypts it into
-                // cache/open/) without a click.
-                app.open_cache(&key);
-            }
             if std::env::var("QIMU_PASTE_TEST").is_ok() {
                 // Test hook: run the add-card paste flow once (the
                 // fragment comes from QIMU_PASTE_FRAGMENT).
                 app.create_unit_from_paste();
-            }
-            if let Ok(item_id) = std::env::var("QIMU_CACHE_DECK") {
-                // Test hook: run the plaza "cache locally" flow for one
-                // showroom item without a click.
-                if let Some(item) = app
-                    .showroom_live
-                    .iter()
-                    .find(|x| s(x, "id") == item_id)
-                    .cloned()
-                {
-                    let src = s(&item, "source_index_id");
-                    let title = s(&item, "title");
-                    // P4 sync-registered: automation test hook
-                    // (env-gated), not a user path.
-                    if let Ok(v) = app.call(
-                        "POST",
-                        &format!("/v1/indexes/{src}/export"),
-                        Some(json!({ "branch": "main", "kind": "personal" })),
-                    ) {
-                        if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
-                            if let Ok(bytes) = b64d(data) {
-                                let pages = i(&v, "page_count");
-                                app.cache_deck(&format!("sr_{item_id}"), &title, &bytes, pages);
-                            }
-                        }
-                    }
-                }
             }
             if let Ok(open) = std::env::var("QIMU_OPEN") {
                 if let Some(uid) = open.strip_prefix("unit:") {
@@ -2491,15 +2416,9 @@ impl eframe::App for App {
                         self.importing = None;
                         self.open_refresh_pending = false;
                         self.say(m.clone());
-                        // Phase-1 (design §3.1 point 3): the
-                        // event payload carries no new-index id
-                        // set, so IndexMeta goes in its full form;
-                        // the wall-selection prune rides along in
-                        // apply_dirty's local group. (Gray-off
-                        // mode refreshed synchronously above, so
-                        // it still prunes here.)
-                        self.changed(Change::IndexMeta);
-                        self.changed(Change::IndexMeta);
+                        // The wall-selection prune (gray-off
+                        // mode refreshed synchronously above,
+                        // so it still prunes here).
                         if !refresh_v2_enabled() {
                             self.prune_wall_selection();
                         }
@@ -2540,11 +2459,6 @@ impl eframe::App for App {
                         self.say(format!(
                             "{m}（已落库的部分不会回滚，墙面已按实际状态刷新）"
                         ));
-                        // Phase-1 (design §3.1 point 4): a failed
-                        // import may still have landed stage-1
-                        // parts — conservatively mark both lists,
-                        // but no IndexMeta.
-                        self.changed(Change::IndexMeta);
                         if !refresh_v2_enabled() {
                             self.prune_wall_selection();
                         }
@@ -2585,7 +2499,6 @@ impl eframe::App for App {
                     // A canonical lazy import resumed at
                     // startup finished landing (line P5-4):
                     // refresh the walls so its pages show.
-                    self.changed(Change::IndexMeta);
                 }
             }
             ctx.request_repaint();

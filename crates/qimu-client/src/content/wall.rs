@@ -224,7 +224,6 @@ impl App {
                         },
                     );
                     self.trash.loaded = false;
-                    self.changed(Change::IndexMeta);
                     self.changed(Change::Trash);
                 }
                 let mut lines: Vec<String> = Vec::new();
@@ -1701,6 +1700,7 @@ impl App {
                                             cell_w,
                                             sort_drag == Some(idx),
                                             false,
+                                            None,
                                         );
                                         rects.push((idx, response.rect));
                                         ui.label(
@@ -2247,6 +2247,7 @@ impl App {
                                                     cover: &cover,
                                                     cover_page: 0,
                                                     cover_lang: None,
+                                                    cover_presentation: None,
                                                     selected,
                                                     scope: None,
                                                     variant: CardVariant::Normal,

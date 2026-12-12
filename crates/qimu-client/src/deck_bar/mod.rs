@@ -178,10 +178,16 @@ impl App {
                 .selected_card
                 .as_deref()
                 .and_then(|id| self.find_showroom_item(id))
-                .map(|item| BarViewTarget::Showroom {
-                    pages: showroom_pages(&item),
-                    item,
-                    from: 0,
+                .map(|item| {
+                    let pages = self
+                        .canon_item_presentation(&item)
+                        .map(|pres| canon_presentation_rows(&pres).0)
+                        .unwrap_or_default();
+                    BarViewTarget::Showroom {
+                        pages,
+                        item,
+                        from: 0,
+                    }
                 });
             if !self.showroom.multi.is_empty() {
                 // Multi-select play (user ruling
@@ -195,7 +201,10 @@ impl App {
                 let mut only_title = String::new();
                 for id in &self.showroom.multi {
                     if let Some(item) = self.sr_resolve_item(id) {
-                        let deck_pages = showroom_pages(&item);
+                        let deck_pages = self
+                            .canon_item_presentation(&item)
+                            .map(|pres| canon_presentation_rows(&pres).0)
+                            .unwrap_or_default();
                         if !deck_pages.is_empty() {
                             decks += 1;
                             only_title = s(&item, "title");
@@ -229,7 +238,10 @@ impl App {
                     .as_deref()
                     .and_then(|id| self.sr_resolve_item(id))
                     .and_then(|item| {
-                        let pages = showroom_pages(&item);
+                        let pages = self
+                            .canon_item_presentation(&item)
+                            .map(|pres| canon_presentation_rows(&pres).0)
+                            .unwrap_or_default();
                         (!pages.is_empty()).then(|| BarViewTarget::Pages {
                             title: s(&item, "title"),
                             pages,

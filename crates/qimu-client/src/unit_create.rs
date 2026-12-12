@@ -99,7 +99,6 @@ impl App {
         match local.land_paste_fragment("未命名模块", &bytes, None) {
             Ok(landing) => {
                 self.msg = "已粘贴新建模块".to_string();
-                self.changed_now(Change::IndexMeta);
                 self.open_unit_detail(&landing.module_id);
             }
             Err(e) => self.say(format!("粘贴失败：{e}")),

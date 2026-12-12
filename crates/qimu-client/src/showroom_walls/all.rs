@@ -72,10 +72,7 @@ impl App {
     /// Resolve a wall selection id to the deck the deck
     /// bar's views play: the live / local / pending item
     /// of that id, else the inbox or group share record
-    /// carrying it as its item_id (a share record carries
-    /// its own resolved page list — showroom_pages reads
-    /// it, the same call the shared card's page count
-    /// uses).
+    /// carrying it as its item_id.
     pub(crate) fn sr_resolve_item(&self, id: &str) -> Option<Value> {
         if let Some(item) = self.find_showroom_item(id) {
             return Some(item);

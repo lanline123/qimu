@@ -27,10 +27,8 @@ impl App {
             return;
         };
         let item_id = s(item, "id");
-        let (display, values) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
-                (deck_display_pages(d), version_value_map(&d.item))
-            }
+        let display = match self.showroom.stack.top() {
+            SrFrame::Deck(d) if s(&d.item, "id") == item_id => deck_display_pages(d),
             _ => return,
         };
         let cur_id = light
@@ -47,16 +45,15 @@ impl App {
         let new_pages: Vec<LightPage> = display
             .iter()
             .map(|p| {
-                let version = values
-                    .get(&p.version_id)
-                    .cloned()
-                    .or_else(|| {
-                        light
-                            .pages
-                            .iter()
-                            .find(|lp| s(&lp.version, "id") == p.version_id)
-                            .map(|lp| lp.version.clone())
-                    })
+                // The payload the light already holds for
+                // this version, else the minimal placeholder
+                // (the builder's discipline — a canonical
+                // deck carries no legacy version payloads).
+                let version = light
+                    .pages
+                    .iter()
+                    .find(|lp| s(&lp.version, "id") == p.version_id)
+                    .map(|lp| lp.version.clone())
                     .unwrap_or_else(|| json!({ "id": p.version_id }));
                 LightPage {
                     version,
@@ -1285,7 +1282,6 @@ impl App {
                                             Ok(_) => {
                                                 light.variants_for = None;
                                                 self.thumbs.clear();
-                                                self.changed(Change::IndexMeta);
                                                 self.msg = "已还原为独立页".into();
                                             }
                                             Err(e) => {
@@ -1723,6 +1719,7 @@ impl App {
                                                         } else {
                                                             None
                                                         },
+                                                        cover_presentation: None,
                                                         selected: card_selected,
                                                         scope: None,
                                                         variant: CardVariant::Normal,
@@ -1992,7 +1989,6 @@ impl App {
                 if framed {
                     self.reload_unit_detail(&unit_id);
                 }
-                self.changed(Change::IndexMeta);
             }
             Err(e) => {
                 self.msg = format!("拆出失败：{e}");

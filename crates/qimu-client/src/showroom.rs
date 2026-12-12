@@ -552,20 +552,10 @@ pub(super) struct DeckState {
     /// written; closing the frame forgets the switch (no
     /// memory across openings). While `view_lang` is set the
     /// detail page is read-only (its write actions grey out)
-    /// and `pages` holds the switched sequence; `pages_orig`
-    /// keeps the pre-switch sequence verbatim for the switch
-    /// back.
+    /// and `pages` holds the switched sequence;
+    /// `canon_entries_orig` keeps the pre-switch
+    /// entries verbatim for the switch back.
     pub(super) view_lang: Option<String>,
-    pub(super) pages_orig: Option<Vec<ShowroomPage>>,
-    /// The per-entry resolve inputs for the switch (the
-    /// lang-resolve route's `items`, built from the item
-    /// payload's resolved entries at open) with `lang_spans`
-    /// giving each entry's (start, len) segment of the page
-    /// sequence. None when the deck's pages did not come
-    /// from the item payload itself (source-index / cache
-    /// fallback decks) — those decks cannot be switched
-    /// entry-wise and their Swap slot renders disabled.
-    pub(super) lang_src: Option<Vec<Value>>,
     pub(super) lang_spans: Vec<(usize, usize)>,
     /// The open-time probe's available languages (codes in
     /// discovery order; the toolbar sorts them by the global
@@ -585,22 +575,18 @@ pub(super) struct DeckState {
     /// deck, answered or not: an unanswered probe (the
     /// index is not in this library) keeps `lang_avail`
     /// None and the Swap seat renders its standing
-    /// not-in-this-library wording. `lang_src` stays None
-    /// for such decks — it names the LEGACY resolve inputs
-    /// and a canon deck has none.
+    /// not-in-this-library wording.
     pub(super) lang_canon: bool,
     /// A canon deck's own language, captured by the probe
     /// from the pre-switch presentation: once a switch
     /// replaces the frame's `canon_entries`, the item no
     /// longer reports it, but the toolbar's way-back row
-    /// still names it (the legacy deck reads its own
-    /// language off its never-rewritten resolved rows;
-    /// this is the canon deck's equivalent record).
+    /// still names it.
     pub(super) lang_own: Option<String>,
     /// A canon deck's pre-switch `canon_entries`, kept
-    /// verbatim for the switch back — the canon twin of
-    /// `pages_orig`: clearing the switch restores exactly
-    /// what the open presented, never a re-resolution.
+    /// verbatim for the switch back: clearing the switch
+    /// restores exactly what the open presented, never a
+    /// re-resolution.
     pub(super) canon_entries_orig: Option<Vec<Value>>,
     /// Preference auto-presentation (user ruling
     /// 2026-12-04): the open-time default has fired for
@@ -610,25 +596,8 @@ pub(super) struct DeckState {
     /// language in the same pick, so it never re-fires
     /// against the user.
     pub(super) lang_auto_pref: bool,
-    /// Async P1-B: the source-index GET backing this deck's
-    /// pages is still in flight (the item payload carried no
-    /// pages); the fill-in settles the pages (server payload,
-    /// then the offline cache) and only then runs the
-    /// language probe, as the synchronous open sequenced it.
-    pub(super) pages_pending: bool,
-    /// Async P3: the language-switch APPLICATION in flight
-    /// for this deck (the resolve + home-unit GETs pipeline)
-    /// as (TM token, target language); the landing checks
-    /// the token and `lang_apply_seq` before it may rebuild
-    /// the pages (DESIGN §5.2: a superseded application's
-    /// late result never lands).
-    pub(super) lang_apply_flight: Option<(u64, String)>,
-    /// Async P3: bumped by every application submit and by
-    /// every switch back to the original — a landing whose
-    /// captured sequence no longer matches is void.
-    pub(super) lang_apply_seq: u64,
     /// Per-entry kept-original flags under the current
-    /// switch (parallel to lang_src): true where the entry
+    /// switch (parallel to lang_spans): true where the entry
     /// stayed in its original language because no usable
     /// counterpart exists (missing) — the wall marks those
     /// pages 缺译. `lang_scattered` is the
@@ -636,23 +605,6 @@ pub(super) struct DeckState {
     /// co-located in one version （对偶散居）.
     pub(super) lang_kept: Vec<bool>,
     pub(super) lang_scattered: Vec<bool>,
-    /// The unavailable subset of the kept-original entries
-    /// (parallel to lang_src): the entry's own resolved
-    /// version does not stand in this library, so the
-    /// resolve never looked for a counterpart — the wall
-    /// marks those pages with the grey 不在本地库 chip and
-    /// NO orange frame (split out of the 缺译 mark,
-    /// unified with the index side 2026-12-03).
-    pub(super) lang_unavail: Vec<bool>,
-    /// Counterpart versions' full scripts arrays, fetched at
-    /// switch time: the note base the deck's views merge
-    /// over the item payload's own map (which only covers
-    /// the original versions).
-    pub(super) lang_scripts: std::collections::HashMap<String, Vec<String>>,
-    /// Per-page titles under the switch, parallel to
-    /// `pages` while switched (the item payload's titles
-    /// belong to the original pages).
-    pub(super) lang_titles: Vec<String>,
 }
 
 /// 普通视图状态（用户裁定 2026-11-30「页码按视图定」：普通视图是
@@ -688,8 +640,7 @@ pub(super) struct SrNormalState {
     pub(super) src: NormalSrc,
     /// The host index's id / branch (Index source only;
     /// empty otherwise): the projection matches the open
-    /// detail frame on this pair, the build_index_normal
-    /// discipline.
+    /// detail frame on this pair.
     pub(super) index_id: String,
     pub(super) branch: String,
     /// A view-local working order (page identities) left by
@@ -775,6 +726,12 @@ pub(super) struct SrNormalState {
     /// note belongs to the version on screen, switched
     /// or not (the line-C caliber).
     pub(super) order_locked: bool,
+    /// The deck host's language switch target while this
+    /// view stands switched (Deck source only): the rail
+    /// tiles of an unlanded demo paint through the
+    /// presentation channel at this language. None = the
+    /// preference language.
+    pub(super) view_lang: Option<String>,
 }
 
 /// The deck's view pages (user ruling 2026-11-30: a page
@@ -941,22 +898,13 @@ pub(super) fn canon_presentation_rows(
     (pages, titles, canon)
 }
 
-/// The page count a wall card presents for an item. Legacy
-/// items flatten their pinned rows into the page sequence
-/// and present its length, exactly as before. A
-/// canon-anchored item's list payload carries entries, not
-/// pages — its page sequence is assembled from the
-/// canonical page store (line SR1-c) — so the card
-/// presents the count only where the row itself carries
-/// one: the P0 channel's rows stamp the presentation's
-/// page count on the row (line VX), and a row without the
-/// stamp (a local mirror row) presents no count rather
+/// The page count a wall card presents for an item: the
+/// count the row itself carries (the P0 channel's rows
+/// stamp the presentation's page count on the row, line
+/// VX). A row without the stamp presents no count rather
 /// than a fabricated zero.
 pub(super) fn showroom_card_pages(item: &Value) -> Option<i64> {
-    if showroom_is_canon(item) {
-        return item["page_count"].as_i64();
-    }
-    Some(showroom_pages(item).len() as i64)
+    item["page_count"].as_i64()
 }
 
 /// The flattened page sequence over one resolved-entries
@@ -994,26 +942,11 @@ pub(super) fn showroom_pages_of_rows(entries: &[Value]) -> Vec<ShowroomPage> {
 }
 
 /// The deck's own language (lang-switch line C): the first
-/// resolved entry's language — its row stamp first, the
-/// resolved version's stamp behind it — normalized to a
+/// canonical entry's reported language, normalized to a
 /// code. A deck's entries ride one source index, so the
 /// first entry names the deck; the zh fallback only covers
 /// payloads that carry no language at all.
 pub(super) fn deck_own_lang(item: &Value) -> String {
-    for entry in item["resolved_entries"].as_array().into_iter().flatten() {
-        let code = lang_code_of(&s(entry, "lang"));
-        if !code.is_empty() {
-            return code;
-        }
-        let code = lang_code_of(&s(&entry["resolved"], "lang"));
-        if !code.is_empty() {
-            return code;
-        }
-    }
-    // Canon-anchored items (line SR1-b) carry no legacy
-    // rows: their own language is the first canonical
-    // entry's reported language — the language its
-    // resolution actually landed in.
     for entry in item["canon_entries"].as_array().into_iter().flatten() {
         let code = lang_code_of(&s(entry, "language"));
         if !code.is_empty() {
@@ -1027,8 +960,7 @@ pub(super) fn deck_own_lang(item: &Value) -> String {
 /// original language under the current switch (line C):
 /// Some(scattered) for a missing entry's page — the wall
 /// marks it 缺译， or 对偶散居 when `scattered` — and None
-/// for switched pages, for unavailable pages (see
-/// `deck_page_unavailable`) and for the unswitched deck.
+/// for switched pages and for the unswitched deck.
 pub(super) fn deck_page_missing(st: &DeckState, index: usize) -> Option<bool> {
     if st.view_lang.is_none() {
         return None;
@@ -1044,28 +976,6 @@ pub(super) fn deck_page_missing(st: &DeckState, index: usize) -> Option<bool> {
     }
 }
 
-/// Whether the page at `index` belongs to an entry whose
-/// own resolved version does not stand in this library
-/// under the current switch: the resolve returned
-/// `unavailable` for it, so it stayed in its original
-/// language without a counterpart ever being looked up —
-/// the wall marks it 不在本地库 (grey, no orange frame),
-/// the deck twin of the index side's Unavailable mark.
-/// Same spans derivation as `deck_page_missing`, split
-/// from the same per-entry flags `deck_lang_switch` fills.
-pub(super) fn deck_page_unavailable(st: &DeckState, index: usize) -> bool {
-    if st.view_lang.is_none() {
-        return false;
-    }
-    let Some(entry) = st
-        .lang_spans
-        .iter()
-        .position(|(start, len)| index >= *start && index < start + len)
-    else {
-        return false;
-    };
-    st.lang_unavail.get(entry).copied().unwrap_or(false)
-}
 
 /// One version's full page sequence as ShowroomPages
 /// (the content wall's share resolution, user ruling
@@ -1257,22 +1167,6 @@ pub(super) fn version_scripts_map_of_rows(
     map
 }
 
-/// Full version payloads per resolved version id — the
-/// scripts map's sibling: the #406 convergence's deck light
-/// needs the whole version (page_count, pages, scripts),
-/// not just its scripts.
-pub(super) fn version_value_map(detail: &Value) -> std::collections::HashMap<String, Value> {
-    let mut map = std::collections::HashMap::new();
-    for entry in detail["resolved_entries"].as_array().into_iter().flatten() {
-        let version = &entry["resolved"];
-        let version_id = s(version, "id");
-        if version_id.is_empty() || map.contains_key(&version_id) {
-            continue;
-        }
-        map.insert(version_id, version.clone());
-    }
-    map
-}
 impl App {
 
     /// Can this share / library reference be opened from a wall
@@ -1284,7 +1178,7 @@ impl App {
     /// face, whose reads run over the same connection.
     pub(super) fn share_ref_openable(&self, item: &Value, item_id: &str) -> bool {
         match item["item_kind"].as_str() {
-            Some("showroom") => self.org_online() || self.sr_bundle_cached(item_id),
+            Some("showroom") => self.org_online() || self.showroom_is_local(item_id),
             Some("unit") | Some("index") | Some("module_index") => self.org_online(),
             _ => false,
         }
@@ -1402,157 +1296,41 @@ impl App {
             page_drag: None,
             jump_to: None,
             view_lang: None,
-            pages_orig: None,
-            lang_src: None,
             lang_spans: Vec::new(),
             lang_avail: None,
             lang_canon: false,
             lang_own: None,
             canon_entries_orig: None,
             lang_auto_pref: false,
-            pages_pending: false,
-            lang_apply_flight: None,
-            lang_apply_seq: 0,
             lang_kept: Vec::new(),
             lang_scattered: Vec::new(),
-            lang_unavail: Vec::new(),
-            lang_scripts: std::collections::HashMap::new(),
-            lang_titles: Vec::new(),
         }));
-        let item_pages = showroom_pages(item);
-        if !item_pages.is_empty() {
-            if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                d.pages = item_pages;
-                d.titles = showroom_page_titles(item);
-            }
-            self.settle_deck_pages();
-            return;
-        }
-        if showroom_is_canon(item) {
-            // Canonical decks (line VY): the item payload
-            // carries entries, not pages — the frame's page
-            // sequence is the canonical presentation
-            // object's, read through the one channel
-            // (`canon_item_presentation`: local dispatch for
-            // items this library holds, the server for
-            // organization items). A failed read leaves the
-            // wall empty — the honest posture for a deck
-            // whose content this client cannot read, the
-            // same face an unreadable legacy deck presents.
-            if let Some(pres) = self.canon_item_presentation(item) {
-                let (pages, titles, _) = canon_presentation_rows(&pres);
-                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                    d.pages = pages;
-                    d.titles = titles;
-                }
-            }
-            self.settle_deck_pages();
-            return;
-        }
-        let src = s(item, "source_index_id");
-        if src.is_empty() {
-            self.settle_deck_pages();
-            return;
-        }
-        // Retirement (line XK, rulings 2026-12-06 23:28 +
-        // 2026-12-07 01:06): the source-index read that used
-        // to settle a legacy deck's pages here — the work
-        // channel, local dispatch first and the server for
-        // an organization deck this library does not hold —
-        // is retired with the old-format organization
-        // content. A legacy deck whose payload carries no
-        // pages settles with the offline cache or stands
-        // empty, exactly like the branches above.
-        self.settle_deck_pages();
-    }
-
-    /// The deck open's tail (async P1-B): the offline cache
-    /// fallback for pages still unsettled, then the language
-    /// probe. Runs synchronously when the item payload
-    /// settled the pages itself, and from the DeckPages
-    /// fill-in otherwise — the synchronous open's order
-    /// (server payload, cache last, probe after the pages
-    /// settle) is preserved either way.
-    fn settle_deck_pages(&mut self) {
-        // Offline: the deck's cache bundle carries the index, so
-        // its pages (and their speaker scripts) still resolve.
-        // The cache lookup borrows `self`, so it runs before the
-        // mutable borrow of the deck frame; it stays gated on the
-        // same condition, read through the immutable `top()`: the
-        // top frame is a deck whose pages are still empty.
-        let item = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => d.item.clone(),
-            _ => return,
-        };
-        let pages_empty = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => d.pages.is_empty(),
-            _ => false,
-        };
-        let cached = if pages_empty {
-            self.cached_index_detail(&s(&item, "id"))
-        } else {
-            None
-        };
-        if let Some(detail) = cached {
-            let pages = showroom_pages(&detail);
-            let titles = showroom_page_titles(&detail);
+        // Canonical decks (line VY): the item payload
+        // carries entries, not pages — the frame's page
+        // sequence is the canonical presentation object's,
+        // read through the one channel
+        // (`canon_item_presentation`: local dispatch for
+        // items this library holds, the server for
+        // organization items). A failed read — and a
+        // legacy item, which has no presentation — leaves
+        // the wall empty: the honest posture for a deck
+        // whose content this client cannot read.
+        if let Some(pres) = self.canon_item_presentation(item) {
+            let (pages, titles, _) = canon_presentation_rows(&pres);
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 d.pages = pages;
                 d.titles = titles;
             }
         }
-        // 整份语言切换 (line C): with the pages settled, probe
-        // the deck's switchable languages once, here at open —
-        // the toolbar's Swap slot reads the stored outcome
-        // and never calls from a render.
+        // 整份语言切换 (line C): with the pages settled,
+        // probe the deck's switchable languages once, here
+        // at open — the toolbar's Swap slot reads the
+        // stored outcome and never calls from a render.
         self.probe_deck_lang();
     }
 
-    /// The showroom read fill-ins (async P1-B): the deck
-    /// pages leg settles the open deck and runs its tail;
-    /// the language probe leg completes the frame's probe
-    /// trio from its stash. Both re-check the standing deck
-    /// is the one the read was submitted for.
-    pub(super) fn on_deck_read_landed(&mut self, ev: RemoteEvent) {
-        match ev.kind {
-            RemoteKind::DeckPages => {
-                let item_id = ev.res_key.clone();
-                let standing = matches!(self.showroom.stack.top(), SrFrame::Deck(d) if s(&d.item, "id") == item_id && d.pages_pending);
-                if !standing {
-                    return;
-                }
-                if let Ok(v) = ev.outcome {
-                    if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                        d.pages = showroom_pages(&v);
-                        d.titles = showroom_page_titles(&v);
-                    }
-                }
-                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                    d.pages_pending = false;
-                }
-                self.settle_deck_pages();
-            }
-            _ => {}
-        }
-    }
 
-    /// Probe the top deck frame's switchable languages:
-    /// canonical decks resolve through the canonical
-    /// channel (`probe_deck_lang_canon`). Legacy decks are
-    /// not probed — the lang-resolve harvest retired with
-    /// line R8, so a legacy deck's `lang_avail` stays None
-    /// and the toolbar's Swap seat renders its standing
-    /// not-switchable wording: a legacy deck presents in
-    /// its own language only.
-    pub(super) fn probe_deck_lang(&mut self) {
-        let item = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => d.item.clone(),
-            _ => return,
-        };
-        if showroom_is_canon(&item) {
-            self.probe_deck_lang_canon(&item);
-        }
-    }
+
     /// The canonical deck's language probe (line SR1-e):
     /// the frame is marked as a canonical-channel deck and
     /// its own language is captured from the presentation
@@ -1569,7 +1347,12 @@ impl App {
     /// here at open; the preference auto-presentation then
     /// fires under the same once-per-open discipline as
     /// the legacy probe's landing.
-    fn probe_deck_lang_canon(&mut self, item: &Value) {
+    pub(super) fn probe_deck_lang(&mut self) {
+        let item = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => d.item.clone(),
+            _ => return,
+        };
+        let item = &item;
         let index_id = s(item, "canon_index_id");
         let commit_id = s(item, "canon_commit_id");
         let avail = self.local.as_ref().and_then(|local| {
@@ -1610,24 +1393,6 @@ impl App {
         }
     }
 
-    /// Apply (or, with None, clear) the top deck's
-    /// whole-deck language switch: canonical decks re-read
-    /// the anchored index's presentation at the target
-    /// language through the canonical channel
-    /// (`deck_lang_switch_canon`). Legacy decks have no
-    /// switch: their application rode the lang-resolve
-    /// chain, retired with line R8 — the call simply does
-    /// not land, the posture the legacy probe outcome
-    /// (lang_avail None) already renders at the seat.
-    pub(super) fn deck_lang_switch(&mut self, target: Option<String>) {
-        let is_canon = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => showroom_is_canon(&d.item),
-            _ => false,
-        };
-        if is_canon {
-            self.deck_lang_switch_canon(target);
-        }
-    }
     /// Apply (or, with None, clear) a canonical deck's
     /// language switch (line SR1-e): the frame's
     /// `canon_entries` are replaced by the anchored
@@ -1647,7 +1412,7 @@ impl App {
     /// switch — its probe never answered, so the seat
     /// never offers a pick; a stale call lands here and
     /// gets the honest failure instead.
-    fn deck_lang_switch_canon(&mut self, target: Option<String>) {
+    pub(super) fn deck_lang_switch(&mut self, target: Option<String>) {
         let Some(target) = target else {
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 if let Some(orig) = d.canon_entries_orig.take() {
@@ -1755,78 +1520,6 @@ impl App {
         }
     }
 
-    /// The switched view's display pages as an explicit
-    /// entry set (langswitch follow-up, user ruling
-    /// 2026-12-03): what an export of the open deck must
-    /// assemble while a switched view stands — the frame's
-    /// `pages` IS the switched sequence (bound segments
-    /// rebuilt onto the counterparts' home versions, kept
-    /// / missing segments in place), so the set is the
-    /// pages themselves, in wall order, duplicates and
-    /// all. None when the top frame is not a switched
-    /// deck. The unit id rides each segment's SOURCE entry
-    /// (lang_spans' alignment over the item's resolved
-    /// entries, the resolve-input assembly's skip of version-less rows
-    /// mirrored) as the client's best knowledge — the
-    /// export channel derives the owning unit from each
-    /// version record, so a bound segment's home unit is
-    /// authoritative where it is assembled, not here.
-    pub(super) fn deck_switched_export_pages(
-        &self,
-    ) -> Option<Vec<crate::local_dispatch::EntrySetPage>> {
-        let st = match self.showroom.stack.top() {
-            SrFrame::Deck(d) if d.view_lang.is_some() => d,
-            _ => return None,
-        };
-        // Canonical decks (line SR1-e): there is no
-        // switched page sequence to name — a canon deck's
-        // pages never stood in this frame (its presentation
-        // is the anchored index's resolved entries), and
-        // its export assembles through the canonical
-        // channel (line SR1-c) at the publish freeze's own
-        // landing, switched view or not. Returning the
-        // frame's (empty) page list here would export an
-        // empty deck under the switched seat, so the
-        // switched set declines and the caller takes the
-        // standing assembly.
-        if showroom_is_canon(&st.item) {
-            return None;
-        }
-        let mut seg_units: Vec<String> = Vec::new();
-        if let Some(entries) = st.item.get("resolved_entries").and_then(|r| r.as_array()) {
-            for row in entries {
-                let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
-                if s(&ver, "id").is_empty() {
-                    continue;
-                }
-                seg_units.push(
-                    row.get("entry")
-                        .map(|e| s(e, "unit_id"))
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        let pages = st
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(at, page)| {
-                let seg = st
-                    .lang_spans
-                    .iter()
-                    .position(|(start, len)| at >= *start && at < start + len);
-                crate::local_dispatch::EntrySetPage {
-                    unit_id: seg
-                        .and_then(|k| seg_units.get(k))
-                        .cloned()
-                        .unwrap_or_default(),
-                    version_id: page.version_id.clone(),
-                    page_idx: page.slot,
-                }
-            })
-            .collect();
-        Some(pages)
-    }
 
     /// Open the 普通视图 page (#216) for the deck frame on
     /// top of the showroom stack: the prototype's normal
@@ -1854,7 +1547,7 @@ impl App {
     /// fully before the old one closes — a failed build
     /// leaves the open view exactly as it was).
     pub(super) fn build_deck_normal(&mut self) -> Option<SrNormalState> {
-        let (item, pages, selected, rail_w, notes_h, lang_scripts, order_locked) =
+        let (item, pages, selected, rail_w, notes_h, order_locked, view_lang) =
             match self.showroom.stack.top() {
                 SrFrame::Deck(d) => (
                     d.item.clone(),
@@ -1862,12 +1555,8 @@ impl App {
                     d.selected_page.unwrap_or(0),
                     d.normal_rail_w,
                     d.normal_notes_h,
-                    if d.view_lang.is_some() {
-                        d.lang_scripts.clone()
-                    } else {
-                        std::collections::HashMap::new()
-                    },
                     d.view_lang.is_some(),
+                    d.view_lang.clone(),
                 ),
                 _ => return None,
             };
@@ -1875,45 +1564,16 @@ impl App {
             self.msg = "该稿件暂无可查看的页面".into();
             return None;
         }
-        // The note save base, built with the 讲稿视图's own
-        // fallback chain (build_deck_notes): the item
-        // itself, then the offline cache bundle — a version
-        // left uncovered stays read-only in the notes box.
-        // (The source index detail leg that used to fill
-        // the rest from the server was retired with the
-        // old-format organization content, line XK.)
-        let mut scripts = version_scripts_map(&item);
-        let uncovered = |scripts: &std::collections::HashMap<String, Vec<String>>| {
-            pages.iter().any(|p| !scripts.contains_key(&p.version_id))
-        };
-        if uncovered(&scripts) {
-            if let Some(v) = self.cached_index_detail(&s(&item, "id")) {
-                for (k, arr) in version_scripts_map(&v) {
-                    scripts.entry(k).or_insert(arr);
-                }
-            }
-        }
-        // 整份语言切换 (line C): a switched deck's pages
-        // include counterpart versions the item payload's
-        // map cannot cover — the scripts fetched at switch
-        // time ride the frame for exactly this merge, so the
-        // counterpart pages' notes box reads (and saves
-        // against) their own versions' scripts.
-        for (k, arr) in lang_scripts {
-            scripts.entry(k).or_insert(arr);
-        }
-        // Canonical decks (line VY): the scripts map above
-        // is the legacy save base and stays empty for them —
-        // their rows' save base is the presentation
-        // object's per-page entity refs, the #212
-        // constructor's own read of the same object.
-        let canon_notes = if showroom_is_canon(&item) {
-            self.canon_item_presentation(&item)
-                .map(|pres| canon_presentation_rows(&pres).2)
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
+        // The rows' note save base is the canonical
+        // presentation object's per-page entity refs; the
+        // legacy scripts map stays empty (old-format rows
+        // are read-only in the notes box and their save is
+        // refused by put_scripts_merged).
+        let scripts = std::collections::HashMap::new();
+        let canon_notes = self
+            .canon_item_presentation(&item)
+            .map(|pres| canon_presentation_rows(&pres).2)
+            .unwrap_or_default();
         let selected_page = selected.min(pages.len() - 1);
         Some(SrNormalState {
             item,
@@ -1938,89 +1598,11 @@ impl App {
             switch_to: None,
             order_changed: false,
             order_locked,
+            view_lang,
         })
     }
 
-    /// Build the normal-view state for one index by id.
-    /// RETIRED (line XK, rulings 2026-12-06 23:28 +
-    /// 2026-12-07 01:06): the by-id detail read this
-    /// constructor rode — the old /v1/indexes face, local
-    /// dispatch first and the server behind it — went
-    /// offline with the old-format index content, and the
-    /// Index view target that reached this constructor is
-    /// no longer produced by any face (canonical indexes
-    /// open through page-sequence targets). The constructor
-    /// refuses in the read's own words; its construction
-    /// tail below stays for the (now unsubmitted) ctor
-    /// landing arm.
-    pub(super) fn build_index_normal(
-        &mut self,
-        index_id: &str,
-        branch: &str,
-        name: &str,
-        from: usize,
-    ) -> Option<SrNormalState> {
-        let _ = (index_id, branch, name, from);
-        self.msg = "打开索引失败：旧格式索引已下线".into();
-        None
-    }
 
-    /// build_index_normal's construction tail (the sync
-    /// body after its detail read, verbatim).
-    fn finish_index_normal(
-        &mut self,
-        detail: Value,
-        view_switched: bool,
-        index_id: &str,
-        branch: &str,
-        name: &str,
-        from: usize,
-    ) -> Option<SrNormalState> {
-        let pages = showroom_pages(&detail);
-        if pages.is_empty() {
-            self.msg = "该索引暂无可查看的页面".into();
-            return None;
-        }
-        let mut title = s(&detail["index"], "name");
-        if title.is_empty() {
-            title = name.to_string();
-        }
-        if title.is_empty() {
-            title = "索引".to_string();
-        }
-        // The note save base: the detail payload's resolved
-        // entries carry every pinned version's full scripts
-        // array (version_scripts_map eats this shape — the
-        // #212 constructor's base). A version left uncovered
-        // stays read-only in the notes box, the state's own
-        // discipline.
-        let scripts = version_scripts_map(&detail);
-        let selected_page = from.min(pages.len() - 1);
-        Some(SrNormalState {
-            item: json!({ "id": index_id, "title": title }),
-            src: NormalSrc::Index,
-            index_id: index_id.to_string(),
-            branch: branch.to_string(),
-            view_order: None,
-            home: Page::Index,
-            pages,
-            selected_page,
-            rail_w: 150.0,
-            notes_h: 132.0,
-            scripts,
-            canon_notes: std::collections::HashMap::new(),
-            note_edit: None,
-            note_edit_page: 0,
-            note_edit_focus: false,
-            saved_once: false,
-            page_press: None,
-            page_drag: None,
-            closed: false,
-            switch_to: None,
-            order_changed: false,
-            order_locked: view_switched,
-        })
-    }
 
     /// Build the #216 payload for a multi-select temporary
     /// sequence (a Pages target): the flattened pages ARE
@@ -2066,6 +1648,7 @@ impl App {
             switch_to: None,
             order_changed: false,
             order_locked: false,
+            view_lang: None,
         })
     }
 
@@ -2337,23 +1920,21 @@ impl App {
         let Some(mut st) = self.view_slots.normal.take() else {
             return;
         };
-        let derived: Option<(Vec<ShowroomPage>, bool)> = match st.src {
+        let derived: Option<(Vec<ShowroomPage>, bool, Option<String>)> = match st.src {
             NormalSrc::Deck => match self.showroom.stack.top() {
-                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
-                    if d.view_lang.is_some() {
-                        for (k, arr) in d.lang_scripts.clone() {
-                            st.scripts.entry(k).or_insert(arr);
-                        }
-                    }
-                    Some((deck_display_pages(d), d.view_lang.is_some()))
-                }
+                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => Some((
+                    deck_display_pages(d),
+                    d.view_lang.is_some(),
+                    d.view_lang.clone(),
+                )),
                 _ => None,
             },
             NormalSrc::Index => None,
             NormalSrc::Pages => None,
         };
-        if let Some((mut pages, locked)) = derived {
+        if let Some((mut pages, locked, view_lang)) = derived {
             st.order_locked = locked;
+            st.view_lang = view_lang;
             if let Some(order) = &st.view_order {
                 pages = permute_pages_by_order(pages, order);
             }
@@ -2621,28 +2202,8 @@ impl App {
             edited.resize(slot + 1, String::new());
         }
         edited[slot] = text.clone();
-        // Async P3: the materialize-first step and the
-        // merged save run as the notes driver's stages;
-        // parked on a build, the buffer restores exactly
-        // like a failure (the landing applies the outcome
-        // through `apply_deck_note_save`).
-        let item_id = s(&st.item, "id");
-        let cont = NotesCont {
-            vid: vid.clone(),
-            base: base.clone(),
-            edited: edited.clone(),
-            deck_item: Some(item_id.clone()),
-            deck_done: false,
-            version_done: false,
-            surface: NotesSurface::DeckNormal {
-                item_id,
-                slot,
-                idx,
-                text: text.clone(),
-            },
-        };
-        match self.drive_notes_inline(cont) {
-            Some(Ok(merged)) => {
+        match self.put_scripts_merged(&vid, &base, &edited) {
+            Ok(merged) => {
                 st.scripts.insert(vid.clone(), merged);
                 st.pages[idx].note = text.clone();
                 // Projection write-through: the saved note
@@ -2664,97 +2225,14 @@ impl App {
                     self.msg = "已就地保存这一页。".into();
                 }
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 st.scripts.insert(vid, edited);
                 st.note_edit = Some(text);
                 self.msg = format!("讲稿保存失败：{e}");
-            }
-            None => {
-                st.scripts.insert(vid, edited);
-                st.note_edit = Some(text);
             }
         }
     }
 
-    /// A parked normal-view note save's landing (async P3):
-    /// replay commit_normal_note's arms against the normal
-    /// view slot (matched by item id). On success the
-    /// restored buffer is released when it still holds this
-    /// save's text; on failure it stays for the retry.
-    pub(super) fn apply_deck_note_save(
-        &mut self,
-        item_id: &str,
-        vid: &str,
-        slot: usize,
-        idx: usize,
-        text: &str,
-        edited: &[String],
-        result: Result<Vec<String>, String>,
-    ) {
-        let Some(st) = self.view_slots.normal.as_mut() else {
-            if let Err(e) = result {
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-            return;
-        };
-        if s(&st.item, "id") != item_id {
-            if let Err(e) = result {
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-            return;
-        }
-        // The slot-side application runs under the slot's
-        // borrow; the projection write-through (a &mut self
-        // call into the host frames) is collected here and
-        // applied after the borrow ends.
-        let mut through: Option<(NormalSrc, String)> = None;
-        match result {
-            Ok(merged) => {
-                st.scripts.insert(vid.to_string(), merged);
-                // The page is addressed by identity, not by
-                // the commit-time index: the projection may
-                // have re-derived the sequence while the
-                // save was parked (view ruling 2026-12-04).
-                if let Some(page) = st
-                    .pages
-                    .iter_mut()
-                    .find(|p| p.version_id == vid && p.slot == slot)
-                {
-                    page.note = text.to_string();
-                }
-                let _ = idx;
-                through = Some((st.src, st.index_id.clone()));
-                if st.note_edit.as_deref() == Some(text) {
-                    st.note_edit = None;
-                }
-                if !st.saved_once {
-                    st.saved_once = true;
-                    self.msg = "已就地保存这一页。".into();
-                }
-            }
-            Err(e) => {
-                st.scripts.insert(vid.to_string(), edited.to_vec());
-                if st.note_edit.is_none() {
-                    st.note_edit = Some(text.to_string());
-                }
-                self.msg = format!("讲稿保存失败：{e}");
-            }
-        }
-        // Projection write-through, commit_normal_note's
-        // discipline: the host document takes the note too,
-        // so the next derivation keeps it.
-        if let Some((src, index_id)) = through {
-            match src {
-                NormalSrc::Deck => {
-                    self.write_note_to_deck_frame(item_id, vid, slot, text);
-                }
-                NormalSrc::Index => {
-                    self.write_note_to_index_frame(&index_id, vid, slot, text);
-                }
-                NormalSrc::Pages => {}
-            }
-        }
-    }
 
     /// Fold the 普通视图 page's state back into the deck
     /// frame it covered: the page it stopped on becomes the
@@ -2989,18 +2467,18 @@ impl App {
             self.save_showroom_to_library(&item);
         }
         // Canonical presentation operations (line VZ, VG
-        // items 11/12): a canon-anchored deck can be copied
-        // into a new local presentation (its entry sequence
-        // copied by reference on the canonical object), and
-        // an organization deck can be LANDED into the local
+        // items 11/12): a deck can be copied into a new
+        // local presentation (its entry sequence copied by
+        // reference on the canonical object), and an
+        // organization deck can be LANDED into the local
         // library (VP's member-side channel + core's
         // single-transaction landing) — the landed copy is
         // local stock, edited and re-published from here;
-        // the source is never written back. Legacy decks
-        // carry no canonical object: neither seat shows.
-        let canon_deck = showroom_is_canon(&item);
+        // the source is never written back. A legacy item
+        // carries no canonical object: the produce channel
+        // refuses it honestly at click time.
         let local_deck = self.showroom_is_local(&item_id);
-        if canon_deck && !local_deck {
+        if !local_deck {
             if self.tool_slot(
                 ui,
                 !switched && from_org,
@@ -3011,16 +2489,14 @@ impl App {
                 self.land_presentation(&item);
             }
         }
-        if canon_deck {
-            if self.tool_slot(
-                ui,
-                !switched && (local_deck || self.org_online()),
-                false,
-                "复制为新演示",
-                ChromeIcon::CopyPpt,
-            ) {
-                self.copy_presentation(&item);
-            }
+        if self.tool_slot(
+            ui,
+            !switched && (local_deck || self.org_online()),
+            false,
+            "复制为新演示",
+            ChromeIcon::CopyPpt,
+        ) {
+            self.copy_presentation(&item);
         }
         if reorder_changed {
             if self.tool_slot(
@@ -3067,21 +2543,12 @@ impl App {
         // two actions the crumb's first segment performed
         // (close the page preview, else pop the frame).
         let mut act: Option<&'static str> = None;
-        let cache_key = format!("sr_{}", s(&item, "id"));
-        // A stale entry (the formal version moved on or the item
-        // was taken down after caching) does not count as cached:
-        // the control below offers a fresh 缓存 instead of
-        // claiming the current formal version is already held.
-        let already_cached = self.cache_entries.iter().any(|e| {
-            s(e, "key") == cache_key
-                && e.get("stale").and_then(|v| v.as_bool()) != Some(true)
-        });
+        // Landing state (the cache bundle retired): a deck
+        // this library holds is 已在本地库； one it does not
+        // hold offers 落地到本地库.
+        let held_locally = self.showroom_is_local(&s(&item, "id"));
         // The save-to-library action lives in the top toolbar. This
-        // header keeps only the cache state for decks already saved.
-        let in_library = self
-            .library_refs
-            .iter()
-            .any(|e| s(e, "item_kind") == "showroom" && s(e, "item_id") == s(&item, "id"));
+        // header keeps only the landing state.
         // No extra space above the title row (user ruling
         // 2026-11-30): the A segment is the body frame's top
         // margin alone — 20, the prototype's value. The former
@@ -3091,10 +2558,9 @@ impl App {
         // ruling 2026-12-01): the cache cluster below is this
         // page's own right-side element, filled through the
         // component's right closure.
-        // 整份语言切换: the cache buttons grey out in the
-        // switched view (a cache written now would file
-        // the counterpart pages under this deck's own
-        // key), but the title's rename stays open
+        // 整份语言切换: the landing button greys out in
+        // the switched view, but the title's rename stays
+        // open
         // (names-by-language, user ruling 2026-12-04): a
         // rename made while switched writes only the
         // switched language's name slot, carried through
@@ -3109,14 +2575,7 @@ impl App {
         // the toolbar toggle lands in the same frame.
         let title_chip = self.propagated_review_source(
             &[],
-            &{
-                let canon = s(&item, "canon_index_id");
-                if canon.is_empty() {
-                    s(&item, "source_index_id")
-                } else {
-                    canon
-                }
-            },
+            &s(&item, "canon_index_id"),
             &s(&item, "id"),
             "",
         );
@@ -3129,12 +2588,12 @@ impl App {
             |_app, ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_enabled_ui(!switched, |ui| {
-                if in_library && already_cached {
-                    if btn_primary(ui, "已缓存（点击更新缓存）").clicked() {
-                        act = Some("cache");
+                if held_locally {
+                    if btn_primary(ui, "已在本地库").clicked() {
+                        act = Some("held");
                     }
-                } else if in_library && btn_default(ui, "缓存").clicked() {
-                    act = Some("cache");
+                } else if btn_default(ui, "落地到本地库").clicked() {
+                    act = Some("land");
                 }
             });
             // No view-page switch or page count on this
@@ -3171,7 +2630,8 @@ impl App {
         // whole-deck PDF forms lost their only entry with this
         // row — see this line's REPORT.)
         match act {
-            Some("cache") => self.cache_showroom_deck(&item),
+            Some("land") => self.land_presentation(&item),
+            Some("held") => self.say("该演示已在本地库"),
             _ => {}
         }
         self.showroom_deck_pages(ui, st, &item);
@@ -3213,6 +2673,21 @@ impl App {
         // #212 the guard has nothing left to exclude.)
         ui.add_space(15.0);
         ui.spacing_mut().item_spacing.y = 0.0;
+        // An unlanded canonical demo's tiles paint through
+        // the presentation channel at the frame's language
+        // (the switch target, else the preference); a
+        // landed demo paints its local versions. The
+        // flattened page is the tile page's identity
+        // position in the pinned sequence — a reorder in
+        // flight moves the tile, never its picture (a
+        // repeated page resolves to its first occurrence).
+        let pres_item = (showroom_is_canon(item)
+            && !self.showroom_is_local(&s(item, "id")))
+        .then(|| s(item, "id"));
+        let pres_lang = st
+            .view_lang
+            .clone()
+            .unwrap_or_else(|| self.pref_lang());
         // Wall width measured outside the scroll area
         // (the #30 wrap discipline, 2026-12-11): inside,
         // available_width can ratchet wider than the
@@ -3266,6 +2741,17 @@ impl App {
                                 // take the grey 不在本地库 chip
                                 // below and keep the plain frame.
                                 let missing = deck_page_missing(st, index);
+                                let presentation = pres_item.as_deref().map(|id| {
+                                    let flat = st
+                                        .pages
+                                        .iter()
+                                        .position(|p| {
+                                            p.version_id == page.version_id
+                                                && p.slot == page.slot
+                                        })
+                                        .unwrap_or(index);
+                                    (id, flat, pres_lang.as_str())
+                                });
                                 let response = self.page_tile_captioned(
                                     ui,
                                     page,
@@ -3275,6 +2761,7 @@ impl App {
                                     index + 1,
                                     11.0,
                                     0.0,
+                                    presentation,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -3312,10 +2799,7 @@ impl App {
                                 // frame.
                                 let seg_head = index == 0
                                     || pages[index - 1].version_id != page.version_id;
-                                if missing.is_some()
-                                    || deck_page_unavailable(st, index)
-                                    || seg_head
-                                {
+                                if missing.is_some() || seg_head {
                                     ui.horizontal_wrapped(|ui| {
                                         if let Some(scattered) = missing {
                                             chip(
@@ -3323,14 +2807,6 @@ impl App {
                                                 if scattered { "对偶散居" } else { "缺译" },
                                                 CHIP_ORANGE_FG,
                                                 CHIP_ORANGE_BG,
-                                            );
-                                        }
-                                        if deck_page_unavailable(st, index) {
-                                            chip(
-                                                ui,
-                                                "不在本地库",
-                                                CHIP_GRAY_FG,
-                                                CHIP_GRAY_BG,
                                             );
                                         }
                                         if seg_head {
@@ -3384,12 +2860,6 @@ impl App {
                                             .titles
                                             .get(*idx)
                                             .cloned()
-                                            .filter(|t| !t.is_empty())
-                                            .or_else(|| {
-                                                showroom_page_titles(item)
-                                                    .get(*idx)
-                                                    .cloned()
-                                            })
                                             .unwrap_or_default(),
                                         gate: LongPressGate::start(now, origin),
                                         grab: origin - rect.min,
@@ -3647,6 +3117,25 @@ impl App {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let tile_w = rail_w - 14.0;
+                            // An unlanded canonical demo's
+                            // rail tiles paint through the
+                            // presentation channel at the
+                            // view's language (the deck
+                            // host's switch target, else the
+                            // preference); the flattened page
+                            // is the tile's own position —
+                            // the rail order is the pinned
+                            // sequence, or the working order
+                            // whose tiles keep their
+                            // identity's first occurrence.
+                            let pres_item = (matches!(st.src, NormalSrc::Deck)
+                                && showroom_is_canon(&st.item)
+                                && !self.showroom_is_local(&s(&st.item, "id")))
+                            .then(|| s(&st.item, "id"));
+                            let pres_lang = st
+                                .view_lang
+                                .clone()
+                                .unwrap_or_else(|| self.pref_lang());
                             let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                             for (index, page) in st.pages.iter().enumerate() {
                                 // Caption a notch larger and set
@@ -3657,6 +3146,17 @@ impl App {
                                 // flush against the tile at
                                 // 11px; it now reads 12.5px with
                                 // a 4px gap above it.
+                                let presentation = pres_item.as_deref().map(|id| {
+                                    let flat = st
+                                        .pages
+                                        .iter()
+                                        .position(|p| {
+                                            p.version_id == page.version_id
+                                                && p.slot == page.slot
+                                        })
+                                        .unwrap_or(index);
+                                    (id, flat, pres_lang.as_str())
+                                });
                                 let response = self.page_tile_captioned(
                                     ui,
                                     page,
@@ -3666,6 +3166,7 @@ impl App {
                                     index + 1,
                                     12.5,
                                     4.0,
+                                    presentation,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -3710,9 +3211,14 @@ impl App {
                                             {
                                                 st.page_press = Some(PagePress {
                                                     slot: *idx,
-                                                    title: showroom_page_titles(&st.item)
-                                                        .get(*idx)
-                                                        .cloned()
+                                                    title: self
+                                                        .canon_item_presentation(&st.item)
+                                                        .map(|pres| {
+                                                            canon_presentation_rows(&pres).1
+                                                        })
+                                                        .and_then(|titles| {
+                                                            titles.get(*idx).cloned()
+                                                        })
                                                         .unwrap_or_default(),
                                                     gate: LongPressGate::start(now, origin),
                                                     grab: origin - rect.min,
@@ -4061,6 +3567,11 @@ impl App {
         }
     }
 
+    /// One deck page tile. `presentation` names the
+    /// canonical presentation an unlanded org demo's tile
+    /// paints through (item id, flattened page, language);
+    /// landed and local pages pass None and paint the
+    /// local version's thumbnail.
     pub(super) fn showroom_page_thumbnail(
         &mut self,
         ui: &mut egui::Ui,
@@ -4068,9 +3579,18 @@ impl App {
         width: f32,
         selected: bool,
         alert: bool,
+        presentation: Option<(&str, usize, &str)>,
     ) -> egui::Response {
-        self.thumb_response_alert(ui, &page.version_id, page.slot, width, selected, alert)
-            .on_hover_text("单击选定，双击预览")
+        self.thumb_response_alert(
+            ui,
+            &page.version_id,
+            page.slot,
+            width,
+            selected,
+            alert,
+            presentation,
+        )
+        .on_hover_text("单击选定，双击预览")
     }
 
     /// The standard page tile, captioned (user ruling
@@ -4102,8 +3622,10 @@ impl App {
         no: usize,
         caption_size: f32,
         caption_gap: f32,
+        presentation: Option<(&str, usize, &str)>,
     ) -> egui::Response {
-        let response = self.showroom_page_thumbnail(ui, page, width, selected, alert);
+        let response =
+            self.showroom_page_thumbnail(ui, page, width, selected, alert, presentation);
         if caption_gap > 0.0 {
             ui.add_space(caption_gap);
         }
@@ -4141,22 +3663,11 @@ impl App {
             self.msg = "该稿件暂无可查看的页面".to_string();
             return;
         }
-        let mut values = version_value_map(&item);
-        let uncovered = |values: &std::collections::HashMap<String, Value>| {
-            pages.iter().any(|p| !values.contains_key(&p.version_id))
-        };
-        if uncovered(&values) {
-            if let Some(cached) = self.cached_index_detail(&s(&item, "id")) {
-                for (vid, v) in version_value_map(&cached) {
-                    values.entry(vid).or_insert(v);
-                }
-            }
-        }
-        // The supplementary source-index read that used
-        // to fill the rest from the server was retired
-        // with the old-format organization content (line
-        // XK): the light builds with what is held — the
-        // posture a failed read always kept.
+        // Each page's payload is the minimal placeholder:
+        // the stage renders by (version id, slot) and the
+        // note shows the flattened text read-only — the
+        // #212 uncovered rule, not a gap.
+        let values = std::collections::HashMap::new();
         self.finish_deck_light(item, pages, values, index);
     }
 
@@ -4243,22 +3754,7 @@ impl App {
         if st.home == Page::Showroom {
             let item = st.item.clone();
             let pages = &st.pages;
-            let mut values = version_value_map(&item);
-            let uncovered = |values: &std::collections::HashMap<String, Value>| {
-                pages.iter().any(|p| !values.contains_key(&p.version_id))
-            };
-            if uncovered(&values) {
-                if let Some(cached) = self.cached_index_detail(&s(&item, "id")) {
-                    for (vid, v) in version_value_map(&cached) {
-                        values.entry(vid).or_insert(v);
-                    }
-                }
-            }
-            // The supplementary source-index read that
-            // used to fill the rest from the server was
-            // retired with the old-format organization
-            // content (line XK): the light builds with
-            // what is held, as a failed read always did.
+            let values = std::collections::HashMap::new();
             self.finish_normal_deck_light(item, pages.clone(), values, index);
         } else {
             // The canonical construction (line VM): the
@@ -4380,20 +3876,12 @@ impl App {
         } else {
             title
         };
-        // Canon-anchored deck (line SR1-d): the working
-        // order is already in canonical addresses (canonical
-        // version, group slot) — it materializes through the
-        // canonical composition, which reads this library's
-        // own entities and fails honestly when it does not
-        // hold the deck's content.
-        if showroom_is_canon(&st.item) {
-            self.finish_canonical_reordered_copy(st, &local, &title, &order);
-            return;
-        }
-        // Legacy-anchored deck: the reorder copy's legacy
-        // composition was retired with the old anchor (line
-        // R6, ruling D6) — there is no legacy copy to save.
-        self.msg = "另存失败：旧版演示已退役，无法另存调序副本".into();
+        // The working order is already in canonical
+        // addresses (canonical version, group slot) — it
+        // materializes through the canonical composition,
+        // which reads this library's own entities and fails
+        // honestly when it does not hold the deck's content.
+        self.finish_canonical_reordered_copy(st, &local, &title, &order);
     }
 
     /// The canonical reorder copy's finish (line SR1-d):
@@ -4498,19 +3986,6 @@ impl App {
         // Frame-state take-out, same pattern as content/index.
         // The deck view carries its own header (title + icon
         // actions); no "演示厅" heading above it (James 2026-11-15).
-        // A deck switch parked by a rename that landed on a
-        // materialized local copy (org-copy line, user ruling
-        // 2026-12-02): the deck frame on top still shows the
-        // server item — swap it for the copy's frame, so the
-        // user is looking at the deck that now carries their
-        // change. The server original stays untouched. A
-        // request whose deck frame is gone dies here.
-        if let Some(copy) = self.deck_switch_pending.take() {
-            if matches!(self.showroom.stack.top(), SrFrame::Deck(_)) {
-                self.showroom.stack.pop();
-                self.push_showroom_deck(&copy);
-            }
-        }
         // A view-page switch the deck bar parked while a view
         // frame was closing (deck_page_pending): it lands once
         // the deck frame is back on top — the closing frame's
@@ -4694,24 +4169,20 @@ impl App {
     /// (hand-made assemblies).
     pub(super) fn deck_source_label(&self, item: &Value) -> String {
         let canon_sid = s(item, "canon_index_id");
-        if !canon_sid.is_empty() {
-            if let Ok(v) = self.call_work(
-                "GET",
-                &format!("/v1/module-indexes/{canon_sid}"),
-                None,
-            ) {
-                let name = s(&v["index"], "name");
-                if !name.is_empty() {
-                    return name;
-                }
-            }
-            return canon_sid.chars().take(8).collect();
-        }
-        let legacy_sid = s(item, "source_index_id");
-        if legacy_sid.is_empty() {
+        if canon_sid.is_empty() {
             return "—".to_string();
         }
-        legacy_sid.chars().take(8).collect()
+        if let Ok(v) = self.call_work(
+            "GET",
+            &format!("/v1/module-indexes/{canon_sid}"),
+            None,
+        ) {
+            let name = s(&v["index"], "name");
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        canon_sid.chars().take(8).collect()
     }
 
     /// The published-commit label of a showroom item: the
@@ -4721,14 +4192,7 @@ impl App {
     /// with no pinned commit follows its source index's
     /// current head, and the label says so.
     pub(super) fn deck_commit_label(&self, item: &Value) -> String {
-        let legacy_cid = s(item, "commit_id");
-        // Canon-anchored items (line SR1-b) freeze their
-        // commit under the canonical anchor key.
-        let cid = if legacy_cid.is_empty() {
-            s(item, "canon_commit_id")
-        } else {
-            legacy_cid
-        };
+        let cid = s(item, "canon_commit_id");
         if cid.is_empty() {
             return tr("跟随索引最新").to_string();
         }
@@ -4998,95 +4462,6 @@ impl App {
     }
 }
 
-/// Async P3: what a view-constructor supplementary-read
-/// flight carries home — the construction inputs the sync
-/// seats held on their stack while they read.
-pub(super) enum CtorCtx {
-    IndexNormal {
-        index_id: String,
-        branch: String,
-        name: String,
-        from: usize,
-    },
-    DeckLight {
-        item: Value,
-        pages: Vec<ShowroomPage>,
-        values: std::collections::HashMap<String, Value>,
-        index: usize,
-    },
-    NormalLight {
-        item: Value,
-        pages: Vec<ShowroomPage>,
-        values: std::collections::HashMap<String, Value>,
-        index: usize,
-    },
-}
-
-impl App {
-    /// The view constructors' supplementary-read landing
-    /// (async P3): run each constructor's construction with
-    /// the landed payload. The light constructors keep the
-    /// sync `if let Ok` posture — a failed read builds with
-    /// what is held.
-    pub(super) fn on_ctor_read_landed(
-        &mut self,
-        ev: RemoteEvent,
-        ctx: Option<CtorCtx>,
-    ) {
-        let Some(ctx) = ctx else { return };
-        match ctx {
-            CtorCtx::IndexNormal {
-                index_id,
-                branch,
-                name,
-                from,
-            } => match ev.outcome {
-                Ok(detail) => {
-                    if let Some(st) = self.finish_index_normal(
-                        detail,
-                        false,
-                        &index_id,
-                        &branch,
-                        &name,
-                        from,
-                    ) {
-                        self.install_normal_slot(st);
-                    }
-                }
-                Err(f) => {
-                    self.msg = format!("打开索引失败：{}", f.into_string());
-                }
-            },
-            CtorCtx::DeckLight {
-                item,
-                pages,
-                mut values,
-                index,
-            } => {
-                if let Ok(fresh) = ev.outcome {
-                    for (vid, v) in version_value_map(&fresh) {
-                        values.entry(vid).or_insert(v);
-                    }
-                }
-                self.finish_deck_light(item, pages, values, index);
-            }
-            CtorCtx::NormalLight {
-                item,
-                pages,
-                mut values,
-                index,
-            } => {
-                if let Ok(fresh) = ev.outcome {
-                    for (vid, v) in version_value_map(&fresh) {
-                        values.entry(vid).or_insert(v);
-                    }
-                }
-                self.finish_normal_deck_light(item, pages, values, index);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod canon_presentation_tests {
     use super::*;
@@ -5119,7 +4494,7 @@ mod canon_presentation_tests {
     }
 
     #[test]
-    fn legacy_items_present_exactly_as_before() {
+    fn legacy_items_present_no_card_pages() {
         let legacy = json!({
             "id": "shr-2",
             "resolved_entries": [
@@ -5128,7 +4503,7 @@ mod canon_presentation_tests {
         });
         assert!(!showroom_is_canon(&legacy));
         assert!(showroom_canon_entries(&legacy).is_empty());
-        assert_eq!(showroom_card_pages(&legacy), Some(3));
+        assert_eq!(showroom_card_pages(&legacy), None);
         assert_eq!(showroom_pages(&legacy).len(), 3);
     }
 }

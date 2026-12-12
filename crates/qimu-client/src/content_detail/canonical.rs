@@ -2450,7 +2450,6 @@ impl App {
         self.reload_folders();
         self.trash.loaded = false;
         self.changed(Change::Trash);
-        self.changed(Change::IndexMeta);
     }
 
     /// Whether the face in front takes the application
@@ -3276,6 +3275,7 @@ impl App {
                             cover: &version_id,
                             cover_page: slot,
                             cover_lang: None,
+                            cover_presentation: None,
                             selected: is_selected,
                             scope: None,
                             variant: CardVariant::Normal,
@@ -3927,6 +3927,7 @@ impl App {
                         cover: &vid,
                         cover_page: 0,
                         cover_lang: None,
+                        cover_presentation: None,
                         selected: is_selected,
                         scope: None,
                         variant: if is_draft {

@@ -739,22 +739,6 @@ pub(super) fn pin_fingerprint(commit_id: &str, version_ids: &[String]) -> String
     format!("{h:016x}")
 }
 
-/// The pin fingerprint of a showroom item payload, from the
-/// fields the list payload carries (the item's pinned commit and
-/// its pinned resolution rows). Empty when the payload carries
-/// neither — nothing verifiable to compare against.
-pub(super) fn item_pin_fingerprint(item: &Value) -> String {
-    let commit = s(item, "commit_id");
-    let ids: Vec<String> = item
-        .get("resolved_entries")
-        .and_then(|r| r.as_array())
-        .map(|rows| rows.iter().map(|row| s(&row["resolved"], "id")).collect())
-        .unwrap_or_default();
-    if commit.is_empty() && ids.iter().all(|i| i.is_empty()) {
-        return String::new();
-    }
-    pin_fingerprint(&commit, &ids)
-}
 
 
 /// Plaza folder assignments (user ruling 2026-11-25, option (a)):
@@ -980,25 +964,6 @@ pub(super) fn save_light_note_closed(closed: bool) {
     save_client_settings(json!({ "light_note_closed": closed }));
 }
 
-/// The materialized local copies of server decks (org-copy
-/// line, user ruling 2026-12-02), persisted in
-/// client-settings.json under `org_copies` as
-/// { server_item_id: { "copy_id": local_item_id, "versions":
-/// { server_version_id: local_version_id } } }. The version
-/// map is what lets a later modification of the server deck —
-/// a speaker-script save above all — land on the copy's
-/// versions instead of the server's.
-pub(super) fn load_org_copies() -> std::collections::HashMap<String, Value> {
-    let mut out = std::collections::HashMap::new();
-    if let Some(obj) = client_settings()["org_copies"].as_object() {
-        for (item_id, rec) in obj {
-            if !item_id.is_empty() {
-                out.insert(item_id.clone(), rec.clone());
-            }
-        }
-    }
-    out
-}
 
 pub(super) fn load_cache_auto() -> bool {
     client_settings()["auto_cache"].as_bool().unwrap_or(false)

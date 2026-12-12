@@ -987,6 +987,11 @@ impl App {
         }
     }
 
+    /// The cover version of a live item: the first
+    /// canonical entry's resolved version. Legacy items
+    /// carry no canonical presentation and resolve no
+    /// cover — the old source-index cover sweep is
+    /// retired with the legacy format.
     pub(super) fn showroom_cover(&self, item_id: &str) -> String {
         let item = self
             .showroom_live
@@ -1000,17 +1005,13 @@ impl App {
         let Some(item) = item else {
             return String::new();
         };
-        // Canon-anchored items (line SR1-b) have no legacy
-        // source index to take a cover from: the cover
-        // version is the first canonical entry's resolved
-        // version.
-        if showroom_is_canon(&item) {
-            return showroom_canon_entries(&item)
-                .first()
-                .map(|e| s(e, "version_id"))
-                .unwrap_or_default();
+        if !showroom_is_canon(&item) {
+            return String::new();
         }
-        self.cover_vid(&s(&item, "source_index_id"))
+        showroom_canon_entries(&item)
+            .first()
+            .map(|e| s(e, "version_id"))
+            .unwrap_or_default()
     }
 
     /// Whether a live item's wall cover is a fallback
@@ -1030,67 +1031,41 @@ impl App {
         let Some(item) = item else {
             return false;
         };
-        // Canon-anchored items (line SR1-b): the presented
-        // entry's reported language against the caller's
-        // preference, the local_row_cover derivation.
-        if showroom_is_canon(&item) {
-            let pref = self.pref_lang();
-            return showroom_canon_entries(&item)
-                .first()
-                .map(|e| {
-                    let lang = s(e, "language");
-                    !pref.is_empty()
-                        && !lang.is_empty()
-                        && lang_code_of(&lang) != pref
-                })
-                .unwrap_or(false);
+        if !showroom_is_canon(&item) {
+            return false;
         }
-        self.cover_fell_back(&s(&item, "source_index_id"))
+        // The presented entry's reported language against
+        // the caller's preference, the local_row_cover
+        // derivation.
+        let pref = self.pref_lang();
+        showroom_canon_entries(&item)
+            .first()
+            .map(|e| {
+                let lang = s(e, "language");
+                !pref.is_empty()
+                    && !lang.is_empty()
+                    && lang_code_of(&lang) != pref
+            })
+            .unwrap_or(false)
     }
 
     /// Cover for a library （收藏） row whose item is no longer
     /// in `showroom_live` (delisted items stay in the library):
-    /// the live lookup first, then the item's own cached bundle
-    /// (its first block's version renders through the ordinary
-    /// thumb machinery, offline included), then a local
-    /// showroom row of the same id (locally submitted items
-    /// never enter `showroom_live`). Empty only when no source
-    /// exists at all. The second element is the fallback flag
-    /// the card marks 缺译 with, from whichever source
-    /// answered (a cached bundle's own block carries no
-    /// language presentation and never marks).
+    /// the live lookup first, then a local showroom row of
+    /// the same id (locally submitted items never enter
+    /// `showroom_live`). Empty only when no source exists at
+    /// all. The second element is the fallback flag the card
+    /// marks 缺译 with, from whichever source answered.
     pub(super) fn library_cover(&self, item_id: &str) -> (String, bool) {
         let cover = self.showroom_cover(item_id);
         if !cover.is_empty() {
             return (cover, self.showroom_cover_fell_back(item_id));
         }
-        let key = format!("sr_{item_id}");
-        if let Some(e) = self.cache_entries.iter().find(|e| s(e, "key") == key) {
-            if let Some(vid) = e
-                .get("blocks")
-                .and_then(|b| b.as_array())
-                .and_then(|a| a.first())
-                .map(|b| s(b, "version_id"))
-                .filter(|v| !v.is_empty())
-            {
-                return (vid, false);
-            }
-            let src = s(e, "source_index_id");
-            let cover = self.cover_vid(&src);
-            if !cover.is_empty() {
-                return (cover, self.cover_fell_back(&src));
-            }
-        }
         if let Some(e) = self.local_showroom.iter().find(|e| s(e, "id") == item_id) {
-            let (cover, fell_back) = match local_row_cover(e, &self.pref_lang()) {
-                Some(pair) => pair,
-                None => {
-                    let src = s(e, "source_index_id");
-                    (self.cover_vid(&src), self.cover_fell_back(&src))
+            if let Some(pair) = local_row_cover(e, &self.pref_lang()) {
+                if !pair.0.is_empty() {
+                    return pair;
                 }
-            };
-            if !cover.is_empty() {
-                return (cover, fell_back);
             }
         }
         (String::new(), false)
@@ -1129,12 +1104,18 @@ impl App {
         ui.spacing_mut().item_spacing = prev_spacing;
     }
 
+    /// One showroom wall card. `presentation` names the
+    /// canonical presentation an unlanded org demo's cover
+    /// paints through (`presentation_thumb`); landed and
+    /// local demos pass None and paint the local cover
+    /// version.
     pub(super) fn showroom_card(
         &mut self,
         ui: &mut egui::Ui,
         width: f32,
         title: &str,
         cover: &str,
+        presentation: Option<&str>,
         selected: bool,
         variant: CardVariant,
         body: impl FnOnce(&mut Self, &mut egui::Ui),
@@ -1154,6 +1135,7 @@ impl App {
                 cover,
                 cover_page: 0,
                 cover_lang: None,
+                cover_presentation: presentation,
                 selected,
                 scope: None,
                 variant,
@@ -2104,7 +2086,7 @@ impl App {
     /// its own legacy block — retired with the legacy
     /// clipboard domain, line R4; see the body.)
     pub(super) fn paste_into_deck_wall(&mut self, bytes: &[u8]) {
-        let Some((seat, item, display)) = (|| {
+        let Some((seat, item)) = (|| {
             let SrFrame::Deck(st) = self.showroom.stack.top() else {
                 return None;
             };
@@ -2113,29 +2095,17 @@ impl App {
                 .selected_page
                 .map(|sel| (sel + 1).min(display.len()))
                 .unwrap_or(display.len());
-            Some((seat, st.item.clone(), display))
+            Some((seat, st.item.clone()))
         })() else {
             return;
         };
-        // Canon-anchored deck (line SR1-d): the fragment's
-        // pages land as canonical content and join the
-        // working order as canonical page references — the
-        // legacy per-page block publish below is the legacy
-        // deck's channel only, and a canonical deck never
-        // mints old units through it.
-        if showroom_is_canon(&item) {
-            self.paste_into_canon_deck_wall(bytes, seat, &item);
-            return;
-        }
-        // Line R4: the legacy deck's channel — the per-page
-        // legacy-block publish (paste_pages_as_refs) and its
-        // entity-sequence duplicate guard — retired with the
-        // legacy clipboard domain (ruling D3): it minted
-        // legacy units, and the legacy deck face itself is
-        // line R10's retirement scope. A paste onto a legacy
-        // deck now explains instead of landing.
-        let _ = (seat, display);
-        self.say("粘贴失败：旧格式演示不支持页面粘贴");
+        // The fragment's pages land as canonical content
+        // and join the working order as canonical page
+        // references. A legacy deck's content is not held
+        // canonically, so the landing fails honestly there
+        // — the legacy per-page block publish retired with
+        // the old format.
+        self.paste_into_canon_deck_wall(bytes, seat, &item);
     }
 
     /// Ctrl+V landing on a CANON-anchored deck's page wall
@@ -2341,48 +2311,22 @@ fn seq_has_run(target: &[String], frag: &[String]) -> bool {
 }
 
 /// The cover a local showroom row's own payload presents:
-/// its first resolved entry's version, plus whether that
-/// presentation fell back at `pref` (wall language-follow,
-/// user ruling 2026-12-04). The payload is the deck's
-/// pinned assembly, presented by the assembly line's
-/// language layer: the fallback flag comes first from the
-/// row's explicit `lang_fell_back` boolean (the assembly
-/// line's field — sparse, absent means no fallback; an
-/// item-level namesake is honored too), and otherwise —
-/// an unpresented payload, e.g. from a server that
-/// predates the presentation parameters — derives from
-/// the row's own language against the preference. None
-/// when the payload resolves no entry — the caller then
-/// falls back to the source index's cover.
+/// its first canonical entry's resolved version, plus
+/// whether that presentation fell back at `pref` (wall
+/// language-follow, user ruling 2026-12-04) — the entry's
+/// reported language against the preference. None when
+/// the payload carries no canonical entry (a legacy row
+/// resolves no cover; the legacy resolved-entries cover
+/// is retired with the old format).
 pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
-    // Canon-anchored rows (line SR1-b) carry no legacy
-    // rows: the cover version is the first canonical
-    // entry's resolved version, and the fallback flag is
-    // that entry's reported language against the
-    // preference — the same derivation the legacy row
-    // below performs from its own fields.
-    if let Some(first) = e["canon_entries"].as_array().and_then(|a| a.first()) {
-        let vid = s(first, "version_id");
-        if !vid.is_empty() {
-            let lang = s(first, "language");
-            let fell_back =
-                !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref;
-            return Some((vid, fell_back));
-        }
-    }
-    let row = e["resolved_entries"].as_array()?.first()?;
-    let vid = s(&row["resolved"], "id");
+    let first = e["canon_entries"].as_array().and_then(|a| a.first())?;
+    let vid = s(first, "version_id");
     if vid.is_empty() {
         return None;
     }
-    let fell_back = row
-        .get("lang_fell_back")
-        .and_then(|v| v.as_bool())
-        .or_else(|| e.get("lang_fell_back").and_then(|v| v.as_bool()))
-        .unwrap_or_else(|| {
-            let lang = s(row, "lang");
-            !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref
-        });
+    let lang = s(first, "language");
+    let fell_back =
+        !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref;
     Some((vid, fell_back))
 }
 

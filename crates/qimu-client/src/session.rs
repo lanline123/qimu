@@ -1147,14 +1147,11 @@ impl App {
         }
     }
 
-    /// refresh_guest's floor (the sync tail for a pass with
-    /// no live list, verbatim).
+    /// refresh_guest's floor: reload the stale-cache index
+    /// (its entries remain removable in the cache manager);
+    /// the wall itself stands on the local library's rows.
     fn guest_floor(&mut self) {
         self.cache_entries = load_cache_index();
-        // No live list this pass: if none has landed yet
-        // this session either, floor the wall with the
-        // local cache index instead of leaving it empty.
-        self.backfill_showroom_from_cache();
     }
 
     /// The guest live fetch's landing (async P3): the sync
@@ -1169,63 +1166,13 @@ impl App {
                         .cloned()
                         .unwrap_or_default(),
                 );
-                self.reconcile_cache_staleness();
-                // Same failed-cover recovery as the named path
-                // (refresh_org): drop empty placeholders so a cover
-                // that failed once is retried on the next refresh
-                // instead of staying blank for the whole guest
-                // session (audit L5).
-                self.index_covers.retain(|_, c| !c.vid.is_empty());
-                self.resolve_showroom_covers();
                 self.cache_entries = load_cache_index();
             }
             Err(_) => self.guest_floor(),
         }
     }
 
-    /// Plaza card covers: resolve each live item's source index to
-    /// its first resolved version id (the thumb source). Shared by
-    /// the named and guest refresh paths — what a guest actually
-    /// receives is bounded by the server's guest read surface, so
-    /// on a server that does not (yet) serve index reads
-    /// anonymously the lookups fail soft and covers stay blank
-    /// until it does; no client change is needed when it expands.
-    pub(super) fn resolve_showroom_covers(&mut self) {
-        for item in self.showroom_live.clone() {
-            let src = s(&item, "source_index_id");
-            if src.is_empty() || self.cover_fresh(&src) {
-                continue;
-            }
-            // The placeholder lands before the fetch, exactly
-            // as the sync seat marked it (async P3: the read
-            // itself rides a TM flight; the fill runs in
-            // `on_showroom_cover_landed`).
-            self.put_cover_placeholder(&src);
-            let _ = self.remote_submit_get(
-                RemoteKind::ShowroomCover,
-                &format!("cover:{src}"),
-                format!("/v1/indexes/{src}"),
-            );
-        }
-    }
 
-    /// One cover read's landing (async P3): the sync seat's
-    /// fill, in the language-follow form — the payload's
-    /// first resolved entry, resolved at the current
-    /// preference by `cover_from_detail`; a failed read
-    /// leaves the empty placeholder (the refresh paths'
-    /// retain pass retries it on a later refresh).
-    pub(super) fn on_showroom_cover_landed(&mut self, ev: RemoteEvent) {
-        let Some(src) = ev.res_key.strip_prefix("cover:") else {
-            return;
-        };
-        let src = src.to_string();
-        if let Ok(d) = ev.outcome {
-            if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
-                self.put_cover(&src, vid, fell_back);
-            }
-        }
-    }
 
     /// Account-context reset — THE single point every identity
     /// change routes through (activate, do_login, logout,
@@ -1442,7 +1389,6 @@ impl App {
         self.showroom.library_anchor = None;
         self.showroom.inbox_anchor = None;
         // Derived caches (refetched / rebuilt on next refresh).
-        self.index_covers.clear();
         // Navigation hygiene for the index and workspace faces
         // (view state only — the data itself is local, below).
         self.workspace_controls = WorkspaceControls::default();

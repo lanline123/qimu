@@ -106,24 +106,6 @@ pub(super) enum CallReq {
     WorkChain {
         steps: Vec<ChainStep>,
     },
-    /// The materialization pipeline (async P3): the
-    /// org-copy chain's remote legs (fetch + import/open +
-    /// import/group), executed by `org_copy`'s own worker
-    /// body; see `org_copy::MatJob` for the stage contract.
-    MatPipeline(Box<crate::org_copy::MatJob>),
-    /// The showroom cache bundle pull (async P3): the export
-    /// POST and the bundle's GET legs, executed by
-    /// `showroom_cache`'s own worker body. `gated` snapshots
-    /// the backoff gate at submission: while it stands, the
-    /// synchronous seat's GET legs would each have been
-    /// refused by `call_k`'s gate, so the worker skips them
-    /// (the bundle is not built; the export POST — never
-    /// gated — still runs).
-    CachePull {
-        item: Value,
-        source: String,
-        gated: bool,
-    },
     /// A byte-production pipeline (async P3): local assembly
     /// and/or remote fetch legs producing a file's bytes (or
     /// a render verdict over them), executed by `produce`'s
@@ -191,10 +173,6 @@ pub(super) enum RemoteKind {
     /// #20.1.1 related load: the exports list GET:
     /// res_key = index id.
     IndexExports,
-    /// Showroom deck open: the source index GET that backs a
-    /// deck whose item payload carries no pages
-    /// (`push_showroom_deck`): res_key = the item id.
-    DeckPages,
     /// Products wall: the local product list GET
     /// (`reread_products` first leg).
     ProductsList,
@@ -294,7 +272,6 @@ pub(super) enum RemoteKind {
     SweepCompanyProfile,
     SweepLanguages,
     SweepAiStatus,
-    SweepIndexCover,
     // (The content-write kinds (async P2-A) retired with
     // the #31 old body, line R3: their only submitters were
     // the old face's publish/insert arms.)
@@ -322,13 +299,6 @@ pub(super) enum RemoteKind {
     SettingsAiStatusSilent,
     // ---- Pipelines and semantically sensitive chains
     // (async P3, DESIGN §5-P3) ----
-    /// Materialization pipeline (org_copy.rs): res_key = the
-    /// showroom item id; the continuations ride
-    /// `App::mat_ctx`.
-    MatPipeline,
-    /// Showroom cache bundle pull (showroom_cache.rs):
-    /// res_key = the showroom item id.
-    CachePull,
     /// Single showroom PPTX export (showroom.rs
     /// `export_showroom_pptx`'s server/local production):
     /// res_key = the item id; the tail rides `App::produce_ctx`.
@@ -384,26 +354,12 @@ pub(super) enum RemoteKind {
     /// `reload_contacts` leg): a plain REST GET whose landing
     /// rewrites the open dialog's contact rows.
     ContactsReread,
-    /// Showroom view constructors (showroom.rs): the index
-    /// detail GET behind `build_index_normal`; res_key = the
-    /// source index id, the deck item rides the frame state.
-    IndexNormalBuild,
-    /// Showroom view constructors: the index GET behind
-    /// `open_deck_light`; res_key = the item id.
-    DeckLightOpen,
-    /// Showroom view constructors: the index GET behind
-    /// `open_normal_light`; res_key = the item id.
-    NormalLightOpen,
     /// Product cache pull (products_ui.rs `pd_cache_product`):
     /// res_key = the product id.
     ProductCache,
     /// Guest wall refresh (session.rs `refresh_guest`): the
     /// live showroom GET for the anonymous surface.
     GuestShowroom,
-    /// One cover resolution for the guest/named showroom
-    /// walls (session.rs `resolve_showroom_covers`): a plain
-    /// GET /v1/indexes/{src}; res_key = the source index id.
-    ShowroomCover,
     /// The add-server name probe (session.rs): a `Probe`
     /// request against the typed address; the dialog state
     /// rides `App::dialog_ctx`.
@@ -428,11 +384,6 @@ pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
     )
 }
 
-/// Whether a kind is the materialization pipeline (P3): its
-/// continuations ride `App::mat_ctx`, same take-out rule.
-pub(super) fn is_mat_kind(kind: RemoteKind) -> bool {
-    matches!(kind, RemoteKind::MatPipeline)
-}
 
 /// Whether a kind is one of the byte-production pipelines
 /// (P3): its landing context rides `App::produce_ctx`, same
@@ -792,14 +743,6 @@ async fn exec_on_worker(
             }
             (knocked, Ok(json!({ "steps": done })))
         }
-        CallReq::MatPipeline(job) => {
-            crate::org_copy::exec_mat_pipeline(client, snap, *job).await
-        }
-        CallReq::CachePull {
-            item,
-            source,
-            gated,
-        } => crate::showroom_cache::exec_cache_pull(client, snap, item, source, gated).await,
         CallReq::Produce(job) => crate::produce::exec_produce(client, snap, *job).await,
         CallReq::Probe { server, path } => {
             let r = client.call(&server, None, "GET", &path, None).await;
@@ -1704,11 +1647,6 @@ impl App {
         // a landing the generation check voids must still
         // retire its context, or the surface that submitted
         // would wait on a landing that never comes.
-        let mat_ctx = if is_mat_kind(ev.kind) {
-            self.mat_ctx.remove(&ev.token)
-        } else {
-            None
-        };
         let produce_ctx = if is_produce_kind(ev.kind) {
             self.produce_ctx.remove(&ev.token)
         } else {
@@ -1716,16 +1654,6 @@ impl App {
         };
         let dialog_ctx = if is_dialog_kind(ev.kind) {
             self.dialog_ctx.remove(&ev.token)
-        } else {
-            None
-        };
-        let ctor_ctx = if matches!(
-            ev.kind,
-            RemoteKind::IndexNormalBuild
-                | RemoteKind::DeckLightOpen
-                | RemoteKind::NormalLightOpen
-        ) {
-            self.ctor_ctx.remove(&ev.token)
         } else {
             None
         };
@@ -1843,9 +1771,6 @@ impl App {
             | RemoteKind::IndexRelatedUnit
             | RemoteKind::IndexCommits
             | RemoteKind::IndexExports => {}
-            RemoteKind::DeckPages => {
-                self.on_deck_read_landed(ev)
-            }
             RemoteKind::ProductsList
             | RemoteKind::ProductsDispatched
             | RemoteKind::ProductsFolders
@@ -1888,7 +1813,7 @@ impl App {
             | RemoteKind::SweepCompanyProfile
             | RemoteKind::SweepLanguages
             | RemoteKind::SweepAiStatus
-            | RemoteKind::SweepIndexCover => {
+            => {
                 self.on_sweep_event(ev.kind, ev.res_key, ev.outcome)
             }
             // Org/showroom writes (async P2-C): one fill-in in
@@ -1906,8 +1831,6 @@ impl App {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
-            RemoteKind::MatPipeline => self.on_mat_landed(ev.outcome, mat_ctx),
-            RemoteKind::CachePull => self.on_cache_pull_landed(ev),
             RemoteKind::ProduceShowroomPptx
             | RemoteKind::ProduceShowroomPdf
             | RemoteKind::ProduceIndexFile
@@ -1928,12 +1851,8 @@ impl App {
                 self.on_dialog_landed(ev.kind, ev.outcome, dialog_ctx)
             }
             RemoteKind::ContactsReread => self.on_contacts_reread_landed(ev),
-            RemoteKind::IndexNormalBuild | RemoteKind::DeckLightOpen | RemoteKind::NormalLightOpen => {
-                self.on_ctor_read_landed(ev, ctor_ctx)
-            }
             RemoteKind::ProductCache => self.on_product_cache_landed(ev, pd_ctx),
             RemoteKind::GuestShowroom => self.on_guest_showroom_landed(ev),
-            RemoteKind::ShowroomCover => self.on_showroom_cover_landed(ev),
         }
     }
 }

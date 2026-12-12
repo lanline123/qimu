@@ -2191,6 +2191,7 @@ impl App {
                                                     cover,
                                                     cover_page: 0,
                                                     cover_lang: None,
+                                                    cover_presentation: None,
                                                     selected,
                                                     scope: None,
                                                     variant: CardVariant::Normal,

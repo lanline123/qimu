@@ -27,9 +27,7 @@ impl App {
         // with no match draws nothing, header and
         // separator alike.
         let fav_items = self.showroom_wall_search_filter(self.library_refs.clone());
-        let cache_items = self.showroom_wall_search_filter(self.cache_entries.clone());
         let fav_nonempty = !fav_items.is_empty();
-        let cache_nonempty = !cache_items.is_empty();
         // Local decks are the library tree's filing species
         // (move-to-folder, user ruling 2026-12-02). Under
         // the dual-state tree (user ruling 2026-12-04) the
@@ -103,11 +101,21 @@ impl App {
                         } else {
                             app.showroom.multi.contains(&item_id)
                         };
+                        // An unlanded canonical demo paints
+                        // its cover through the presentation
+                        // channel; a landed one paints the
+                        // local cover version.
+                        let presentation = (!app.showroom_is_local(&item_id)
+                            && app
+                                .find_showroom_item(&item_id)
+                                .is_some_and(|it| showroom_is_canon(&it)))
+                        .then(|| item_id.clone());
                         let cover_rect = app.showroom_card(
                             ui,
                             width,
                             &app.obj_name(e, "title", None),
                             &cover,
+                            presentation.as_deref(),
                             selected,
                             CardVariant::Normal,
                             |app, ui| {
@@ -144,11 +152,11 @@ impl App {
                                     app.paint_deck_review_chip(ui, &deck_item, &cover);
                                     if s(&e, "item_kind") == "showroom"
                                         && !app.org_online()
-                                        && !app.sr_bundle_cached(&item_id)
+                                        && !app.showroom_is_local(&item_id)
                                     {
-                                        // Offline with no complete
-                                        // local bundle (T3 ruling):
-                                        // a status chip, not an
+                                        // Offline and not held
+                                        // locally (T3 ruling): a
+                                        // status chip, not an
                                         // action — opening would
                                         // land on an empty deck.
                                         chip(
@@ -220,88 +228,7 @@ impl App {
                         }
                     },
                 );
-                if fav_nonempty && cache_nonempty {
-                    ui.add_space(18.0);
-                }
-                if cache_nonempty {
-                    group_header(ui, tr("本地缓存"), None, 0, |_| {});
-                }
-                self.showroom_cards(
-                    ui,
-                    wall_w,
-                    &cache_items,
-                    |app, ui, e, width| {
-                        let key = s(&e, "key");
-                        let cover = app.cache_cover(e);
-                        let cover_rect = app.showroom_card(
-                            ui,
-                            width,
-                            &app.obj_name(e, "title", None),
-                            &cover,
-                            false,
-                            CardVariant::Normal,
-                            |app, ui| {
-                                let tags = CardTags {
-                                    pages: Some(i(&e, "page_count")),
-                                    ..Default::default()
-                                };
-                                card_tag_row(ui, &tags, |ui| {
-                                    if e.get("stale").and_then(|v| v.as_bool())
-                                        == Some(true)
-                                    {
-                                        chip(
-                                            ui,
-                                            tr("已过期"),
-                                            palette_color(ROSE),
-                                            ROSE_SOFT_BG,
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(
-                                                tr("正式版已更新或条目已下架"),
-                                            )
-                                            .small()
-                                            .weak(),
-                                        );
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(fmt_time(i(
-                                            &e, "cached_ms",
-                                        )))
-                                        .small()
-                                        .weak(),
-                                    );
-                                });
-                            },
-                        );
-                        // Prototype #3 card form: no visible
-                        // buttons — the standard card's OPEN
-                        // signal (cards.rs std_card_signals)
-                        // opens the cached deck (the card's
-                        // primary action). The cache card
-                        // carries no selection model, so the
-                        // SELECT signal has no landing here.
-                        // Cache removal lives in the content
-                        // cache list, not on this card.
-                        let signals = std_card_signals(
-                            ui,
-                            cover_rect,
-                            ui.scope_id().with(("library-cache", &key)),
-                            egui::Sense::click(),
-                        );
-                        if signals.open {
-                            if let Some(item_id) = key.strip_prefix("sr_") {
-                                app.open_deck_for_ref(
-                                    "showroom",
-                                    item_id,
-                                    &s(&e, "title"),
-                                );
-                            } else {
-                                app.open_cache(&key);
-                            }
-                        }
-                    },
-                );
-                if cache_nonempty && local_nonempty {
+                if fav_nonempty && local_nonempty {
                     ui.add_space(18.0);
                 }
                 if local_nonempty {
@@ -329,23 +256,12 @@ impl App {
     /// entries to the very same card (user ruling
     /// 2026-11-30); behaviour is the closure's, unchanged.
     pub(crate) fn showroom_local_card(&mut self, ui: &mut egui::Ui, e: &Value, width: f32) {
-        // Cover: the item's pinned first
-        // resolved version; the plaza helper
-        // reads showroom_live only, so local
-        // rows fall back to the source index's
-        // cover here. The fallback flag (wall
-        // language-follow) rides along: the
-        // payload row's own presentation first
-        // (`local_row_cover`), the source
-        // cover's resolution when the cover
-        // came from there.
-        let (cover, cover_fb) = match local_row_cover(e, &self.pref_lang()) {
-            Some(pair) => pair,
-            None => {
-                let src = s(e, "source_index_id");
-                (self.cover_vid(&src), self.cover_fell_back(&src))
-            }
-        };
+        // Cover: the row's first canonical entry's
+        // resolved version (`local_row_cover`), with the
+        // wall language-follow fallback flag riding along.
+        // A legacy row resolves no cover.
+        let (cover, cover_fb) =
+            local_row_cover(e, &self.pref_lang()).unwrap_or_default();
         let lid = s(e, "id");
         let selected = if self.showroom.multi.is_empty() {
             self.showroom.selected_card.as_deref() == Some(lid.as_str())
@@ -357,6 +273,7 @@ impl App {
             width,
             &self.obj_name(e, "title", None),
             &cover,
+            None,
             selected,
             self.card_mine(&s(e, "submitted_by")),
             |app, ui| {

@@ -24,7 +24,7 @@ use qimu_core::manifest::{Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    LangSwitchItem, MergeRebinds, PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot,
+    MergeRebinds, PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot,
     UserRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{Value, json};
@@ -496,17 +496,6 @@ impl LocalStore {
     pub fn has_local_version(&self, id: &str) -> bool {
         let store = self.store.lock().unwrap();
         store.get_version(id).is_ok()
-    }
-
-    /// The unit a held version belongs to (version →
-    /// rendition → unit, the store's own chain), for the
-    /// org-copy id remap: a materialized copy's version
-    /// names its local unit through here.
-    pub fn local_unit_of_version(&self, version_id: &str) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        let version = store.get_version(version_id).ok()?;
-        let rendition = store.get_rendition(&version.rendition_id).ok()?;
-        Some(rendition.unit_id)
     }
 
     /// Page-level duplicate lookup for the paste channels
@@ -1045,17 +1034,6 @@ impl LocalStore {
         Some((folders, groups))
     }
 
-    /// Whether a legacy version id still exists in this
-    /// library — the cover map's liveness lookup (refresh
-    /// `drop_dead_covers`), one primary-key read.
-    pub fn version_exists(&self, version_id: &str) -> bool {
-        if version_id.is_empty() {
-            return false;
-        }
-        let store = self.store.lock().unwrap();
-        store.get_version(version_id).is_ok()
-    }
-
     /// One version's review mark source ("machine" /
     /// "manual") straight from core's mark table — the
     /// read the card faces fall back to for canonical
@@ -1110,35 +1088,31 @@ impl LocalStore {
         store.file_get(&rec.hash).ok()
     }
 
-    /// Assemble one showroom item's deck from this library,
-    /// mirroring the server's export funnel step for step (handler
-    /// `export_showroom_pdf` + `build_export`): the item's commit
-    /// (pinned `commit_id`, else the source index's main head)
-    /// supplies the entries, with the item's publish pins applied;
-    /// each entry resolves to a version whose
-    /// pages are taken from its page-reference sequence and
-    /// excerpted; speaker scripts are written
-    /// back into the notes pages when `include_notes`; personal
-    /// placeholders resolve against the company profile + the
-    /// library owner's profile (kind "personal", the only kind the
-    /// client requests) and a missing value blocks the export with
-    /// the server's message; the manifest is embedded exactly as
-    /// the server embeds it. Returns the deck bytes and the deck's
-    /// page count.
-    ///
-    /// A canon-anchored item (line SR1-a) assembles from its
-    /// canonical anchor instead: the pin board's resolved
-    /// entries, each entry's resolved version's page sequence
-    /// in reference order, bytes from the canonical content
+    /// Assemble one showroom item's deck from this library:
+    /// a canon-anchored item assembles from its canonical
+    /// anchor — the pin board's resolved entries, each
+    /// entry's resolved version's page sequence in
+    /// reference order, bytes from the canonical content
     /// channel — the same snapshot the server's canonical
-    /// export funnel takes (line SR1-c), so a local assembly
-    /// and a server assembly of the same item cannot disagree.
+    /// export funnel takes, so a local assembly and a
+    /// server assembly of the same item cannot disagree.
+    /// Speaker scripts are written back into the notes
+    /// pages when `include_notes`; personal placeholders
+    /// resolve against the company profile + the library
+    /// owner's profile (kind "personal", the only kind the
+    /// client requests) and a missing value blocks the
+    /// export with the server's message; the manifest is
+    /// embedded exactly as the server embeds it. Returns
+    /// the deck bytes and the deck's page count.
     ///
-    /// `None` when the item (or its source index) is not in this
-    /// library at all — the deck is not local and the caller keeps
-    /// the server path. `Some(Err)` is a local verdict on local
-    /// data; the caller still falls back to the server path, whose
-    /// answer on the same data is the same.
+    /// `None` when the item is not in this library at all
+    /// (or carries no anchor of either kind) — the deck is
+    /// not local and the caller keeps the server path.
+    /// `Some(Err)` is a local verdict on local data: a
+    /// legacy-anchored item still resident in this library
+    /// is refused outright (the legacy format is retired,
+    /// the server's own verdict on the same item), never
+    /// assembled through the old commit chain.
     pub fn assemble_showroom_deck(
         &self,
         item_id: &str,
@@ -1150,9 +1124,11 @@ impl LocalStore {
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
-        let idx_id = match (&item.source_index_id, &item.canon_index_id) {
+        let idx_id = match (&item.canon_index_id, &item.source_index_id) {
             (Some(id), _) => id.clone(),
-            (None, Some(id)) => id.clone(),
+            (None, Some(_)) => {
+                return Some(Err("旧格式演示已下线，无法导出".to_string()));
+            }
             (None, None) => return None,
         };
         let t0 = std::time::Instant::now();
@@ -1161,7 +1137,11 @@ impl LocalStore {
             let mut bindings: Vec<qimu_core::manifest::Binding> = Vec::new();
             let mut binding_scripts: Vec<Vec<String>> = Vec::new();
             let mut source_commit_id = String::new();
-            if let Some(canon_index_id) = &item.canon_index_id {
+            {
+                let canon_index_id = item
+                    .canon_index_id
+                    .as_deref()
+                    .expect("canon anchor checked above");
                 let entries = store.read_showroom_canon_entries(
                     canon_index_id,
                     item.canon_commit_id.as_deref(),
@@ -1173,48 +1153,6 @@ impl LocalStore {
                 bindings = canon_bindings;
                 binding_scripts = canon_scripts;
                 source_commit_id = item.canon_commit_id.clone().unwrap_or_default();
-            } else {
-                let commit = match &item.commit_id {
-                    Some(cid) => store.get_commit(cid)?,
-                    None => {
-                        let head = store
-                            .branch_head(&idx_id, "main")?
-                            .ok_or_else(|| "来源索引尚无提交".to_string())?;
-                        store.get_commit(&head)?
-                    }
-                };
-                source_commit_id = commit.id.clone();
-                // The item's entries resolve by their own
-                // policy (the publish-pin layer was retired
-                // with the legacy showroom anchor, line R6).
-                let entries = commit.entries.clone();
-                for e in &entries {
-                    let version = store
-                        .resolve_entry_version(e)?
-                        .ok_or_else(|| "有条目无法解析到版本（模块尚无已发布版本）".to_string())?;
-                    let singles = store.version_page_packages(&version)?;
-                    let chosen: Vec<usize> = match &e.excerpt_slots {
-                        Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
-                        None => (0..singles.len()).collect(),
-                    };
-                    let mut scripts = Vec::new();
-                    let mut fps = Vec::new();
-                    for i in &chosen {
-                        scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
-                        if let Some(p) = version.pages.get(*i) {
-                            fps.push(p.fp.clone());
-                        }
-                        pkgs.push(singles[*i].clone());
-                    }
-                    binding_scripts.push(scripts);
-                    bindings.push(qimu_core::manifest::Binding {
-                        unit_id: e.unit_id.0.clone(),
-                        rendition_id: e.rendition_id.0.clone(),
-                        version_id: version.id.clone(),
-                        version_semver: version.semver.clone(),
-                        page_fps: fps,
-                    });
-                }
             }
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
@@ -2155,75 +2093,6 @@ impl LocalStore {
         }))
     }
 
-    /// Resolve one entry anchor's wall-cover presentation
-    /// at a target language, through the core counterpart
-    /// machinery — the same `lang_switch_resolve` the
-    /// index detail's language switch applies, so a wall
-    /// cover and the detail face can never disagree about
-    /// what a language shows (wall language-follow line,
-    /// user ruling 2026-12-04). Returns the version to
-    /// present and whether the presentation fell back:
-    /// the counterpart version when the entry switches
-    /// ("bound"), the anchor itself when the target IS
-    /// its own language ("kept", no fallback), and the
-    /// anchor itself marked fallen-back when it cannot
-    /// switch ("missing" — the preference has no
-    /// counterpart, the entry's own language stands in).
-    /// None when the anchor version does not stand in
-    /// this library at all (a server-held index whose
-    /// pages are not local) or the machinery declines:
-    /// the caller then falls back to the payload's
-    /// own-line answer.
-    pub fn index_cover_at_lang(
-        &self,
-        version_id: &str,
-        pages: Option<Vec<String>>,
-        target: &str,
-        follow_latest: bool,
-    ) -> Option<(String, bool)> {
-        let store = self.lock_timed("index_cover_at_lang");
-        if store.get_version(version_id).is_err() {
-            return None;
-        }
-        // The caller names the entry's caliber
-        // (pin-by-number model, user ruling 2026-12-05
-        // 13:51): a follow-latest entry's cover presents
-        // the target language's own line head, as the
-        // detail face's switch does; a bare version
-        // anchor (a product's cover ref, no entry behind
-        // it) speaks as pinned.
-        let item = LangSwitchItem {
-            version_id: version_id.to_string(),
-            pages,
-            follow_latest,
-        };
-        let outcome = store.lang_switch_resolve(&[item], target);
-        let result = outcome.entries.into_iter().next()?;
-        match result.state.as_str() {
-            "bound" => {
-                let entry = result.entry.as_ref()?;
-                match &entry.policy {
-                    qimu_core::model::EntryPolicy::Locked { version_id: vid } => {
-                        Some((vid.0.clone(), false))
-                    }
-                    _ => None,
-                }
-            }
-            "kept" => Some((version_id.to_string(), false)),
-            "missing" => match &result.home {
-                // Base-version fallback (user ruling
-                // 2026-12-05 01:37): the set holds no
-                // member in the target language, so the
-                // cover presents the set's base version,
-                // still marked fallen-back.
-                Some(home) if home.version_id != version_id => {
-                    Some((home.version_id.clone(), true))
-                }
-                _ => Some((version_id.to_string(), true)),
-            },
-            _ => None,
-        }
-    }
 }
 
 impl Drop for LocalStore {
@@ -2347,16 +2216,10 @@ mod tests {
         out
     }
 
-    /// The wall-cover data half (#20 cover fix, 2026-12-04):
-    /// an import-shaped index — a Locked entry pinned to the
-    /// version the import created — must surface that very
-    /// version as its detail payload's first resolved entry,
-    /// and the cover refinement must keep the anchor for the
-    /// anchor's own language. The refresh pass and
-    /// `App::cover_from_detail` build the wall's cover on
-    /// exactly these two reads; if either ever answers
-    /// empty, every card on the wall renders the plain
-    /// placeholder even though the fill machinery is sound.
+    /// An import-shaped index — a Locked entry pinned to
+    /// the version the import created — surfaces that very
+    /// version as its detail payload's first resolved
+    /// entry.
     #[test]
     fn imported_index_detail_yields_its_pinned_cover_anchor() {
         let dir = TestDir::new();
@@ -2419,11 +2282,6 @@ mod tests {
             detail["resolved_entries"][0]["resolved"]["id"],
             version_id.as_str()
         );
-        let (cover_vid, fell_back) = local
-            .index_cover_at_lang(&version_id, None, "zh", false)
-            .unwrap();
-        assert_eq!(cover_vid, version_id);
-        assert!(!fell_back);
     }
 
     /// Line SR1-e acceptance: the canonical language

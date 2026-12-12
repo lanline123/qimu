@@ -93,7 +93,7 @@ impl App {
         };
         let deck_cur_lang = deck_view_lang.clone().unwrap_or_else(|| deck_own.clone());
         let deck_src_ok = deck_detail
-            && matches!(self.showroom.stack.top(), SrFrame::Deck(d) if d.lang_src.is_some() || d.lang_canon);
+            && matches!(self.showroom.stack.top(), SrFrame::Deck(d) if d.lang_canon);
         let deck_avail = if deck_detail {
             match self.showroom.stack.top() {
                 SrFrame::Deck(d) => d.lang_avail.clone(),

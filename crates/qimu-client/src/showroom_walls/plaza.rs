@@ -222,11 +222,17 @@ impl App {
         } else {
             self.showroom.multi.contains(&id)
         };
+        // An unlanded canonical demo paints its cover
+        // through the presentation channel; a landed one
+        // paints the local cover version.
+        let presentation =
+            (showroom_is_canon(item) && !self.showroom_is_local(&id)).then(|| id.clone());
         let cover_rect = self.showroom_card(
             ui,
             width,
             &title,
             &cover,
+            presentation.as_deref(),
             selected,
             self.card_mine(&s(item, "submitted_by")),
             |app, ui| {
@@ -246,7 +252,7 @@ impl App {
                     missing: cover_fb && !cover.is_empty(),
                     ..Default::default()
                 };
-                if !app.org_online() && !app.sr_bundle_cached(&id) {
+                if !app.org_online() && !app.showroom_is_local(&id) {
                     // Offline with no complete local bundle (T3
                     // ruling): the tag row carries the status
                     // instead of the action row — every action
@@ -340,13 +346,11 @@ impl App {
         {
             nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
         }
-        if self.org_online() && !s(item, "source_index_id").is_empty() {
-            let key = format!("sr_{id}");
-            let cached = self.cache_entries.iter().any(|entry| entry["key"] == key);
-            let label = if cached {
-                tr("已缓存（点击更新缓存）")
+        if self.org_online() {
+            let label = if self.showroom_is_local(&id) {
+                tr("已在本地库")
             } else {
-                tr("缓存到本地")
+                tr("落地到本地库")
             };
             nodes.push(CardMenuNode::item(3, label));
         }
@@ -388,7 +392,7 @@ impl App {
             Some(0) => menu_action = Some("open"),
             Some(1) => menu_action = Some("present"),
             Some(2) => menu_action = Some("pull"),
-            Some(3) => menu_action = Some("cache"),
+            Some(3) => menu_action = Some("land"),
             Some(4) => menu_action = Some("trash"),
             Some(n) if n >= 100 => {
                 move_pick = Some(folder_targets[n - 100].clone());
@@ -412,7 +416,13 @@ impl App {
                 }
             }
             Some("pull") => self.open_pull_dialog(item, None),
-            Some("cache") => self.cache_showroom_deck(item),
+            Some("land") => {
+                if self.showroom_is_local(&id) {
+                    self.say("该演示已在本地库");
+                } else {
+                    self.land_presentation(item);
+                }
+            }
             Some("trash") => {
                 self.trash_add("showroom", &id);
             }
@@ -525,7 +535,7 @@ impl App {
             // select (the folder tree or the housekeeping
             // resolves the release).
         } else if signals.open
-            && (self.org_online() || self.sr_bundle_cached(&id))
+            && (self.org_online() || self.showroom_is_local(&id))
         {
             self.open_showroom_deck(item);
         } else if signals.select {
