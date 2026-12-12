@@ -77,24 +77,34 @@ impl Store {
     }
 
     /// The content languages this library actually holds
-    /// content in (language priority, user ruling 2026-12-02):
-    /// the distinct languages of every version, plus every
-    /// language a version's language-mount row names.
-    /// Page-language marks live ON versions (per-version
-    /// language model, user ruling 2026-12-03) and #105 page
-    /// bindings point at versions, so both are covered by
-    /// the version leg; the mount leg catches a language a
-    /// version line tracks before any version carries it.
+    /// content in (language priority, user ruling
+    /// 2026-12-02): the distinct languages of every
+    /// canonical module language group (retire batch 5 —
+    /// the legacy versions / version_lang_mounts legs
+    /// retired; a language exists in this library exactly
+    /// when some module version carries a group in it).
     /// Raw stored strings — callers normalize with their
     /// language-code table. The settings language manager
-    /// refuses to delete any language listed here.
+    /// refuses to delete any language listed here. A store
+    /// whose canonical schema is not installed yet reads
+    /// as no languages, the `list_content_languages`
+    /// guard's caliber.
     pub fn languages_in_use(&self) -> SResult<Vec<String>> {
+        let installed: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='module_language_contents')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db_err)?
+            != 0;
+        if !installed {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT lang FROM versions \
-                 UNION SELECT lang FROM version_lang_mounts",
-            )
+            .prepare("SELECT DISTINCT language FROM module_language_contents")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))

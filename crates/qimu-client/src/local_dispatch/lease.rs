@@ -61,7 +61,18 @@ pub(super) fn edit_lock_row_live(h: &EditLockRec, now_ms: i64) -> bool {
 /// dispatcher — its arms decide object ownership against the
 /// live store, which a store-less predicate cannot do — so
 /// when a write route is added to dispatch_impl, add its
-/// shape here too, and vice versa. Family-level shortcuts
+/// shape here too, and vice versa.
+///
+/// Retire batch 5 pruned the legacy shapes (units / renditions
+/// / versions / indexes / trash-restore-purge) from this
+/// list: no client producer sends them, no dispatch arm owns
+/// them, and the server routes behind them retired in batch
+/// 4 — a stray write of those shapes now 404s at the server
+/// and can write nothing there, so the gate loses nothing.
+/// Two shapes WITHOUT a dispatch arm stay claimed on purpose,
+/// because their server routes still stand and a no-local
+/// write must never land on them: folders/:id/note and
+/// product-folders/:id/delete. Family-level shortcuts
 /// are NOT safe: several families mix claimed and
 /// organization shapes (/v1/showroom/{id}/rename is
 /// claimed, /v1/showroom/{id}/review is not;
@@ -99,19 +110,9 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PUT", ["v1", "module-indexes", _])
             | ("POST", ["v1", "module-indexes", _, "branches"])
             | ("POST", ["v1", "module-indexes", _, "branches", _, "commits"])
-            | ("POST", ["v1", "units", "export-pages"])
-            | ("POST", ["v1", "units", "export-entries"])
-            | ("PATCH", ["v1", "units", _])
-            | ("POST", ["v1", "units", _, "split-out-line"])
             | ("POST", ["v1", "module-pages", "merge-preview"])
             | ("POST", ["v1", "pages", "unmerge"])
-            | ("POST", ["v1", "units", _, "publish"])
             | ("POST", ["v1", "versions", "review-mark-toggle"])
-            | ("POST", ["v1", "renditions", _, "seed-working"])
-            | ("PUT", ["v1", "versions", _, "scripts"])
-            | ("POST", ["v1", "versions", _, "replace-content"])
-            | ("POST", ["v1", "versions", _, "edit-lock"])
-            | ("POST", ["v1", "versions", _, "edit-unlock"])
             | ("POST", ["v1", "folders"])
             | ("POST", ["v1", "folders", _, "rename"])
             | ("POST", ["v1", "folders", _, "note"])
@@ -121,13 +122,8 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "folders", _, "color"])
             | ("PUT", ["v1", "settings", "languages"])
             | ("POST", ["v1", "trash"])
-            | ("POST", ["v1", "trash", "purge-all"])
-            | ("POST", ["v1", "trash", _, "restore"])
-            | ("POST", ["v1", "trash", _, "purge"])
-            | ("POST", ["v1", "indexes", _, "rename"])
             | ("POST", ["v1", "showroom", _, "rename"])
             | ("POST", ["v1", "attachments"])
-            | ("POST", ["v1", "indexes", _, "export"])
             | ("POST", ["v1", "local-messages", "system"])
             | ("POST", ["v1", "local-messages", "merge"])
             | ("POST", ["v1", "local-messages", "read"])

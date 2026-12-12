@@ -46,19 +46,15 @@ impl Store {
 
     /// Set (or refresh) a version's review mark. The source
     /// is validated against the two wordings the model
-    /// knows; the version must exist — in EITHER version
-    /// model: the mark table is keyed by version id alone
-    /// and the two models' id namespaces never collide
-    /// (line SR2-b: a canonical module version carries its
-    /// mark in this same table, so the faces presenting it
-    /// — the product face first — borrow the display from
-    /// the one store).
+    /// knows; the version must exist as a canonical module
+    /// version (retire batch 5: the legacy version existence
+    /// leg retired — the mark table is keyed by version id
+    /// alone, and canonical versions are its only writers).
     pub fn set_review_mark(&self, version_id: &str, source: &str) -> SResult<ReviewMarkRec> {
         if source != "machine" && source != "manual" {
             return Err(format!("复核标记来源无效：{source}").into());
         }
-        let exists = self.get_version(version_id).is_ok()
-            || matches!(self.get_module_version(version_id), Ok(Some(_)));
+        let exists = matches!(self.get_module_version(version_id), Ok(Some(_)));
         if !exists {
             return Err(format!("版本不存在：{version_id}").into());
         }
@@ -163,15 +159,13 @@ impl Store {
 
     /// Whether a container mark may land: the kind is one
     /// of the ladder's container rungs and the object is
-    /// held in this library (an index in either index
-    /// model, a showroom row, a product row) — the same
+    /// held in this library (a canonical module index, a
+    /// showroom row, a product row — retire batch 5 dropped
+    /// the legacy index acceptance) — the same
     /// materialize-first discipline the version mark keeps.
     fn object_review_target_held(&self, kind: &str, object_id: &str) -> bool {
         match kind {
-            "index" => {
-                matches!(self.get_module_index(object_id), Ok(Some(_)))
-                    || self.get_index(object_id).is_ok()
-            }
+            "index" => matches!(self.get_module_index(object_id), Ok(Some(_))),
             "deck" => matches!(self.get_showroom(object_id), Ok(Some(_))),
             "product" => self.get_product(object_id).is_ok(),
             _ => false,

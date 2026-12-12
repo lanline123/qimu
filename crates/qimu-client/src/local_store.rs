@@ -38,9 +38,7 @@ pub use crate::library_discovery::{
     library_dir, library_resolution, probe_library, read_bootstrap, relocate_library,
     standard_library_dir, take_relocate_notice, write_bootstrap,
 };
-use crate::local_dispatch::{
-    entries_deck_spec, payload_with_names, resolved_entries, spec_pages_for,
-};
+use crate::local_dispatch::{missing_placeholders, payload_with_names, personal_values};
 use crate::tr;
 
 /// Whether a canonical entry policy is follow-latest: the
@@ -1336,16 +1334,22 @@ impl LocalStore {
     // either road.
     // -------------------------------------------------------------
 
-    /// The showroom item's deck as a direct spec: excerpt
-    /// positions and the personal binding,
-    /// exactly as `assemble_showroom_deck` resolves them,
-    /// minus the assembly, the notes writes and the manifest
-    /// (a show is not an export). Per-page scripts ride only
-    /// when `include_notes`, as there. `None` when the item
-    /// or its source index is not local — and also when any
-    /// chosen page cannot be resolved to its page entity:
-    /// the byte road's legacy fragment fallback may still
-    /// serve those, and the direct road never mixes.
+    /// The showroom item's deck as a direct spec
+    /// (canonical, retire batch 5): the item's canonical
+    /// anchor resolved through core's unified presentation
+    /// read (`read_canon_presentation` — pin board first,
+    /// anchored commit behind it, the same chain
+    /// `assemble_showroom_deck` assembles from), stopped at
+    /// page entities instead of assembled bytes. Per-page
+    /// scripts ride only when `include_notes`. The personal
+    /// binding's refusal verdict runs over the page
+    /// packages exactly as the byte road's export does.
+    /// `None` when the item is not local or carries no
+    /// canonical anchor (a legacy-anchored row presents
+    /// nothing — the byte road refuses it in its own words),
+    /// and when any presented page's package bytes cannot be
+    /// read: the direct road steps aside whole-deck rather
+    /// than mix roads.
     pub fn showroom_deck_spec(
         &self,
         item_id: &str,
@@ -1357,25 +1361,54 @@ impl LocalStore {
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
-        let idx_id = item.source_index_id.clone()?;
+        let index_id = item.canon_index_id.clone()?;
         let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
-            let commit = match &item.commit_id {
-                Some(cid) => store.get_commit(cid)?,
-                None => {
-                    let head = store
-                        .branch_head(&idx_id, "main")?
-                        .ok_or_else(|| "来源索引尚无提交".to_string())?;
-                    store.get_commit(&head)?
+            let presentation = store.read_canon_presentation(
+                &index_id,
+                item.canon_commit_id.as_deref(),
+                None,
+            )?;
+            let mut pages: Vec<crate::direct_show::SpecPage> = Vec::new();
+            let mut scripts: Vec<String> = Vec::new();
+            let mut pkgs: Vec<Package> = Vec::new();
+            for (_pos, page) in presentation.page_sequence() {
+                if page.page_id.is_empty() || page.content_hash.is_empty() {
+                    return Ok(None);
                 }
-            };
-            let entries = commit.entries.clone();
-            let mut spec = entries_deck_spec(&store, &self.owner, &entries)?;
-            if !include_notes {
-                if let Some(spec) = &mut spec {
-                    spec.scripts.iter_mut().for_each(|s| s.clear());
-                }
+                let Ok(bytes) = store.file_get(&page.content_hash) else {
+                    return Ok(None);
+                };
+                let Ok(pkg) = Package::load(&bytes) else {
+                    return Ok(None);
+                };
+                pages.push(crate::direct_show::SpecPage {
+                    page_id: page.page_id.clone(),
+                    fp: page.fingerprint.clone(),
+                    package: bytes,
+                });
+                scripts.push(if include_notes {
+                    page.notes_text.clone()
+                } else {
+                    String::new()
+                });
+                pkgs.push(pkg);
             }
-            Ok(spec)
+            if pages.is_empty() {
+                return Err(tr("没有可导出的页面").into());
+            }
+            let values = personal_values(&store, &self.owner)?;
+            let missing = missing_placeholders(&pkgs, &values);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "导出已拦截：以下占位字段没有值（请先在设置里补全资料）：{}",
+                    missing.join("、")
+                ));
+            }
+            Ok(Some(crate::direct_show::ShowDeckSpec {
+                pages,
+                scripts,
+                personalize: Some(values),
+            }))
         };
         match run() {
             Ok(spec) => spec.map(Ok),
@@ -1383,90 +1416,52 @@ impl LocalStore {
         }
     }
 
-    /// One content-block version's deck as a direct spec:
-    /// the version's page sequence with its DB scripts, no
-    /// personalization — `assemble_version_deck`'s
-    /// resolution, minus the assembly. `None` when the
-    /// version is not in this library, has no page
-    /// references at all, or any page cannot be resolved
-    /// to its entity (the byte road's fragment fallback
-    /// may still serve those).
-    pub fn version_deck_spec(
-        &self,
-        version_id: &str,
-    ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
-        let store = self.store.lock().unwrap();
-        let version = match store.get_version(version_id) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
-        if version.pages.is_empty() {
-            return None;
-        }
-        let chosen: Vec<usize> = (0..version.pages.len()).collect();
-        let resolved = spec_pages_for(&store, &version, &chosen)?;
-        let mut pages = Vec::with_capacity(resolved.len());
-        for (page, _pkg) in resolved {
-            pages.push(page);
-        }
-        let scripts: Vec<String> = (0..pages.len())
-            .map(|i| version.scripts.get(i).cloned().unwrap_or_default())
-            .collect();
-        Some(Ok(crate::direct_show::ShowDeckSpec {
-            pages,
-            scripts,
-            personalize: None,
-        }))
-    }
-
-    /// One local index's deck as a direct spec: the branch
-    /// head commit's entries resolved exactly as
-    /// `assemble_index_deck` resolves them through
-    /// `build_deck_local` (kind "personal", notes
-    /// included), minus the assembly and the manifest.
-    /// `None` when the index is not in this library or any
-    /// page cannot be resolved to its entity.
-    pub fn index_deck_spec(
-        &self,
-        index_id: &str,
-        branch: &str,
-    ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
-        let store = self.store.lock().unwrap();
-        if store.get_index(index_id).is_err() {
-            return None;
-        }
-        let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
-            let head = store
-                .branch_head(index_id, branch)?
-                .ok_or_else(|| "分支尚无提交".to_string())?;
-            let commit = store.get_commit(&head)?;
-            entries_deck_spec(&store, &self.owner, &commit.entries)
-        };
-        match run() {
-            Ok(spec) => spec.map(Ok),
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    /// One page of one version as a direct spec page (the
-    /// multi-select temporary-index door composes these):
-    /// the page entity at `slot`. The script is NOT taken
-    /// from the version — the caller supplies the note it
-    /// resolved for that page, exactly as
-    /// `share_pages_bytes` writes the caller's note.
-    /// `None` when the page cannot be resolved to its
-    /// entity.
+    /// One page of one canonical module version as a direct
+    /// spec page (the multi-select temporary-index door
+    /// composes these): the page entity at `slot` of the
+    /// version's presented language group — the same
+    /// sequence `share_pages_bytes` splits its byte road
+    /// from (`product_material_pages` over a module_version
+    /// material at the standing language resolution), so the
+    /// two roads name the same page at the same slot. The
+    /// script is NOT taken from the version — the caller
+    /// supplies the note it resolved for that page, exactly
+    /// as `share_pages_bytes` writes the caller's note.
+    /// `None` when the version is not local, the slot is out
+    /// of the presented sequence, or the page's package
+    /// bytes cannot be read.
     pub fn page_spec_at(
         &self,
         version_id: &str,
         slot: usize,
     ) -> Option<crate::direct_show::SpecPage> {
         let store = self.store.lock().unwrap();
-        let version = store.get_version(version_id).ok()?;
-        let (page, _pkg) = spec_pages_for(&store, &version, &[slot])?
-            .into_iter()
-            .next()?;
-        Some(page)
+        let material = qimu_core::store::ProductMaterialRec {
+            id: String::new(),
+            product_id: String::new(),
+            kind: "ppt".to_string(),
+            title: String::new(),
+            ref_kind: "module_version".to_string(),
+            ref_id: version_id.to_string(),
+            path: String::new(),
+            url: String::new(),
+            sort: 0,
+            created_ms: 0,
+        };
+        let pages = store.product_material_pages(&material, None).ok()??;
+        let page = pages.get(slot)?;
+        let snap = store
+            .snapshot_module_page_reference(&page.reference_id)
+            .ok()??;
+        if snap.page_id.is_empty() || snap.content_hash.is_empty() {
+            return None;
+        }
+        let bytes = store.file_get(&snap.content_hash).ok()?;
+        Some(crate::direct_show::SpecPage {
+            page_id: snap.page_id,
+            fp: snap.fingerprint,
+            package: bytes,
+        })
     }
 
     /// Thumbnail cache directory for one cache key, in the
@@ -1772,13 +1767,17 @@ impl LocalStore {
         store.file_put(bytes)
     }
 
-    /// (units, folders, indexes) counts for the settings diagnostic.
+    /// (modules, folders, module indexes) counts for the
+    /// settings diagnostic (canonical tables, retire batch
+    /// 5 — the legacy units/indexes counts retired with
+    /// their walls; the diagnostic line already labels the
+    /// three 模块 / 目录 / 索引）.
     pub fn counts(&self) -> (usize, usize, usize) {
         let store = self.store.lock().unwrap();
         (
-            store.list_units(None).map(|v| v.len()).unwrap_or(0),
+            store.list_module_records().map(|v| v.len()).unwrap_or(0),
             store.list_folders().map(|v| v.len()).unwrap_or(0),
-            store.list_indexes(None).map(|v| v.len()).unwrap_or(0),
+            store.list_module_indexes().map(|v| v.len()).unwrap_or(0),
         )
     }
 
@@ -1787,38 +1786,6 @@ impl LocalStore {
     pub fn backup_to(&self, dest: &std::path::Path) -> Result<usize, String> {
         let store = self.lock_timed("backup_to");
         store.backup_to(dest)
-    }
-
-    /// The legacy index detail payload
-    /// a named session — `{index, branches, tags, head,
-    /// resolved_entries}` — assembled from the local store (the
-    /// guest entry funnel does not exist locally: the library is
-    /// the owner's own). None when the index is not in this
-    /// library. Used by the refresh per-index pass and by the
-    /// working-data dispatcher below.
-    pub fn index_detail(&self, id: &str, branch: &str) -> Option<Value> {
-        let store = self.lock_timed("index_detail");
-        let index = store.get_index(id).ok()?;
-        let branches = store.list_branches(id).unwrap_or_default();
-        let tags = store.list_tags(id).unwrap_or_default();
-        let head = store
-            .branch_head(id, branch)
-            .ok()
-            .flatten()
-            .and_then(|cid| store.get_commit(&cid).ok());
-        let entries = head.as_ref().map(|c| resolved_entries(&store, c));
-        Some(json!({
-            "index": payload_with_names(
-                &store,
-                "index",
-                &index.id,
-                serde_json::to_value(&index).unwrap_or(Value::Null),
-            ),
-            "branches": branches,
-            "tags": serde_json::to_value(&tags).unwrap_or(Value::Null),
-            "head": serde_json::to_value(&head).unwrap_or(Value::Null),
-            "resolved_entries": entries,
-        }))
     }
 
 }
@@ -1834,8 +1801,6 @@ impl Drop for LocalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qimu_core::model::{EntryPolicy, Id, IndexEntry};
-    use qimu_core::semver::SemVer;
 
     struct TestDir(std::path::PathBuf);
 
@@ -1868,148 +1833,6 @@ mod tests {
             }
         }
         !crc
-    }
-
-    fn fragment_bytes() -> Vec<u8> {
-        let parts = [
-            (
-                "[Content_Types].xml",
-                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>"#,
-            ),
-            (
-                "_rels/.rels",
-                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
-            ),
-            (
-                "ppt/presentation.xml",
-                r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="5143500"/></p:presentation>"#,
-            ),
-            (
-                "ppt/_rels/presentation.xml.rels",
-                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
-            ),
-            (
-                "ppt/slides/slide1.xml",
-                r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Preview pin</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
-            ),
-        ];
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-        for (name, text) in parts {
-            let data = text.as_bytes();
-            let crc = crc32(data);
-            let offset = out.len() as u32;
-            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(data);
-            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&crc.to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u32.to_le_bytes());
-            central.extend_from_slice(&offset.to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
-        }
-        let central_start = out.len() as u32;
-        out.extend_from_slice(&central);
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
-        out.extend_from_slice(&central_start.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
-
-    /// An import-shaped index — a Locked entry pinned to
-    /// the version the import created — surfaces that very
-    /// version as its detail payload's first resolved
-    /// entry.
-    #[test]
-    fn imported_index_detail_yields_its_pinned_cover_anchor() {
-        let dir = TestDir::new();
-        let local = LocalStore::open(&dir.0).unwrap();
-        let fragment = fragment_bytes();
-        let (index_id, version_id) = {
-            let store = local.store.lock().unwrap();
-            let unit = store
-                .create_unit(
-                    "模块",
-                    None,
-                    &local.default_group_id,
-                    &local.owner.display_name,
-                    "zh",
-                    "",
-                )
-                .unwrap();
-            let rendition = store
-                .get_or_create_rendition(&unit.id, "deck", "zh")
-                .unwrap();
-            let version = store
-                .insert_version(
-                    &rendition.id,
-                    SemVer::parse("1.0.0").unwrap(),
-                    1,
-                    "tester",
-                    "",
-                    &fragment,
-                    "normal",
-                )
-                .unwrap();
-            // The import's entry shape (core import.rs):
-            // Locked to the created version, semver captured,
-            // language stamped from the pinned version.
-            let entry = IndexEntry {
-                unit_id: Id(unit.id.clone()),
-                rendition_id: Id(rendition.id.clone()),
-                lang: "zh".to_string(),
-                policy: EntryPolicy::Locked {
-                    version_id: Id(version.id.clone()),
-                },
-                locked_semver: Some("1.0.0".to_string()),
-                excerpt_slots: None,
-                provisional: None,
-            };
-            let index = store
-                .create_index(
-                    "索引",
-                    None,
-                    &local.default_group_id,
-                    "tester",
-                    "private",
-                    vec![entry],
-                )
-                .unwrap();
-            (index.id.clone(), version.id.clone())
-        };
-        let detail = local.index_detail(&index_id, "main").unwrap();
-        assert_eq!(
-            detail["resolved_entries"][0]["resolved"]["id"],
-            version_id.as_str()
-        );
     }
 
     /// Line SR1-e acceptance: the canonical language

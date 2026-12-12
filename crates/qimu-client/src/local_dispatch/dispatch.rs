@@ -1,6 +1,6 @@
 use super::*;
 use super::module_model;
-use super::deck::{payload_with_names, query_param, trash_cover, trash_origin};
+use super::deck::{payload_with_names, query_param};
 use super::payload::{b64_field, bool_field, opt_str_field, str_field, NOT_FOUND};
 
 /// The nine heavy dispatch arms of the phase-1 measurement plan
@@ -20,10 +20,7 @@ fn local_language_names(store: &qimu_core::store::Store) -> Vec<String> {
 
 fn heavy_arm(method: &str, path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
-    matches!(
-        (method, p),
-            ("POST", "/v1/attachments") | ("GET", "/v1/trash")
-    ) || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
+    matches!((method, p), ("POST", "/v1/attachments")) || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
 }
 
 /// Whether an error string is a SQLite contention failure
@@ -652,101 +649,47 @@ impl LocalStore {
                     Ok(json!({ "ok": true }))
                 }
                 // ---- trash ----
-                ("GET", ["v1", "trash"]) => {
-                    let store = self.lock_timed("GET /v1/trash");
-                    let rows = store.trash_list()?;
-                    let mut items = Vec::new();
-                    for row in rows {
-                        let (cover, pages) = trash_cover(&store, &row);
-                        let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
-                        v["cover_version_id"] = json!(cover);
-                        v["page_count"] = json!(pages);
-                        items.push(v);
-                    }
-                    Ok(json!({ "items": items }))
-                }
                 ("POST", ["v1", "trash"]) => {
+                    // Showroom only (retire batch 5): the
+                    // legacy index / unit / version kinds
+                    // retired with their faces — canonical
+                    // modules and versions bin through the
+                    // module routes, canonical indexes delete
+                    // outright. A showroom row THIS library
+                    // holds trashes locally, with the server
+                    // handler's title and origin （演示厅）.
+                    // A row this library does not hold is an
+                    // organization item — and since the
+                    // deletion exception (user ruling
+                    // 2026-12-02 15:36) its delete is a local
+                    // removal in the funnel, which never sends
+                    // this route an organization id. A miss
+                    // here has no lawful landing: falling
+                    // through would write a trash row on the
+                    // server for a deck the copy rule forbids
+                    // touching, so the arm answers with the
+                    // honest local error instead of the
+                    // UNHANDLED sentinel.
                     let kind = str_field(&body, "kind").unwrap_or_default();
+                    if kind != "showroom" {
+                        return Err("unknown trash kind".to_string());
+                    }
                     let object_id = str_field(&body, "object_id").unwrap_or_default();
                     let store = self.store.lock().unwrap();
-                    let (title, origin) = match kind.as_str() {
-                        "index" => {
-                            let idx = store
-                                .get_index(&object_id)
-                                .map_err(|_| NOT_FOUND.to_string())?;
-                            (
-                                idx.name.clone(),
-                                trash_origin(&store, idx.folder_id.as_deref(), "索引页"),
+                    let item = match store.get_showroom(&object_id) {
+                        Ok(Some(it)) => it,
+                        Ok(None) => {
+                            return Err(
+                                "本地库中没有这份演示，无法移入回收站".to_string(),
                             )
                         }
-                        "unit" => {
-                            let unit = store
-                                .get_unit(&object_id)
-                                .map_err(|_| NOT_FOUND.to_string())?;
-                            (
-                                unit.name.clone(),
-                                trash_origin(&store, unit.folder_id.as_deref(), "页面"),
-                            )
-                        }
-                        "version" => {
-                            // A history version files under its
-                            // owning block: the row's title names
-                            // the block and the version, its origin
-                            // is the block's home — the trash page
-                            // groups it with the 页面 category.
-                            // The pin guard rides along inside
-                            // Store::trash_add.
-                            let ver = store
-                                .get_version(&object_id)
-                                .map_err(|_| NOT_FOUND.to_string())?;
-                            let rend = store
-                                .get_rendition(&ver.rendition_id)
-                                .map_err(|_| NOT_FOUND.to_string())?;
-                            let unit = store
-                                .get_unit(&rend.unit_id)
-                                .map_err(|_| NOT_FOUND.to_string())?;
-                            (
-                                format!("{} · v{}", unit.name, ver.semver),
-                                trash_origin(&store, unit.folder_id.as_deref(), "页面"),
-                            )
-                        }
-                        "showroom" => {
-                            // A showroom row THIS library holds
-                            // (bundled-server era rows, local
-                            // landings) trashes locally, with the
-                            // server handler's title and origin
-                            // (演示厅). A row this library does not
-                            // hold is an organization item — and
-                            // since the deletion exception (user
-                            // ruling 2026-12-02 15:36) its delete
-                            // is a local removal in the funnel,
-                            // which never sends this route an
-                            // organization id. A miss here has no
-                            // lawful landing: falling through
-                            // would write a trash row on the
-                            // server for a deck the copy rule
-                            // forbids touching, so the arm
-                            // answers with the honest local error
-                            // instead of the UNHANDLED sentinel.
-                            let item = match store.get_showroom(&object_id) {
-                                Ok(Some(it)) => it,
-                                Ok(None) => {
-                                    return Err(
-                                        "本地库中没有这份演示，无法移入回收站"
-                                            .to_string(),
-                                    )
-                                }
-                                Err(e) => return Err(e),
-                            };
-                            (item.title.clone(), "演示厅".to_string())
-                        }
-                        _ => return Err("unknown trash kind".to_string()),
+                        Err(e) => return Err(e),
                     };
                     let rec = store.trash_add(
                         &kind,
                         &object_id,
-                        &title,
-                        &origin,
+                        &item.title,
+                        "演示厅",
                         &self.owner.display_name,
                     )?;
                     Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
@@ -857,14 +800,31 @@ impl LocalStore {
                 }
                 // ---- attachments (P4) ----
                 ("POST", ["v1", "attachments"]) => {
-                    // Attachments hang off units and indexes — this
-                    // library's working data. A parent this library
+                    // Attachments hang off canonical parents
+                    // (module / module_index / showroom, retire
+                    // batch 5 — the server face's value domain)
+                    // in this library. A parent this library
                     // does not hold falls through to REST.
                     let parent_id = str_field(&body, "parent_id").unwrap_or_default();
+                    let parent_type =
+                        str_field(&body, "parent_type").unwrap_or_default();
                     let store = self.lock_timed("POST /v1/attachments");
-                    if store.get_unit(&parent_id).is_err()
-                        && store.get_index(&parent_id).is_err()
-                    {
+                    let held = match parent_type.as_str() {
+                        "module" => matches!(
+                            store.get_module_record(&parent_id),
+                            Ok(Some(_))
+                        ),
+                        "module_index" => matches!(
+                            store.get_module_index(&parent_id),
+                            Ok(Some(_))
+                        ),
+                        "showroom" => matches!(
+                            store.get_showroom(&parent_id),
+                            Ok(Some(_))
+                        ),
+                        _ => false,
+                    };
+                    if !held {
                         return Err(UNHANDLED.to_string());
                     }
                     let bytes = b64_field(&body, "data_base64")?;
@@ -878,11 +838,15 @@ impl LocalStore {
                     Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
                 }
                 ("GET", ["v1", "attachments"]) => {
+                    // The list door names only a parent id;
+                    // any canonical parent this library holds
+                    // answers, anything else falls through.
                     let parent = query_param(q, "parent_id").unwrap_or_default();
                     let store = self.store.lock().unwrap();
-                    if store.get_unit(&parent).is_err()
-                        && store.get_index(&parent).is_err()
-                    {
+                    let held = matches!(store.get_module_record(&parent), Ok(Some(_)))
+                        || matches!(store.get_module_index(&parent), Ok(Some(_)))
+                        || matches!(store.get_showroom(&parent), Ok(Some(_)));
+                    if !held {
                         return Err(UNHANDLED.to_string());
                     }
                     let rows = store.list_attachments(&parent)?;
@@ -1270,7 +1234,10 @@ fn review_mark_toggle(
     let mut refused: usize = 0;
     let mut units: Vec<String> = Vec::new();
 
-    // Version rung.
+    // Version rung: canonical module versions only
+    // (retire batch 5 — the legacy version/rendition
+    // existence leg retired with the old model; marks are
+    // keyed by version id in the one table).
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(arr) = body.get("direct").and_then(Value::as_array) {
         for v in arr {
@@ -1280,39 +1247,24 @@ fn review_mark_toggle(
             if !seen.insert(vid.to_string()) {
                 continue;
             }
-            // Existence accepts EITHER version model — the
-            // same check core's own mark API runs: a
-            // candidate may name a canonical module version,
-            // whose marks live in the same
-            // version_review_marks table (marks are keyed by
-            // version id alone). The `units` refresh list
-            // carries the owning module/unit id for BOTH
-            // models: the open #31 frame holds its version
+            // The `units` refresh list carries the owning
+            // module id: the open #31 frame holds its version
             // chips in a snapshot, so without its module id
             // here the toggle never reloaded it and the chip
             // only appeared after a manual refresh (user
             // report 2026-12-12).
-            let version = store.get_version(vid).ok();
-            let module_version = store.get_module_version(vid).ok().flatten();
-            if version.is_none() && module_version.is_none() {
+            let Some(module_version) =
+                store.get_module_version(vid).ok().flatten()
+            else {
                 refused += 1;
                 continue;
-            }
+            };
             match store.toggle_review_mark(vid)? {
                 Some(_) => marked += 1,
                 None => cleared += 1,
             }
-            if let Some(version) = version {
-                if let Ok(rend) = store.get_rendition(&version.rendition_id) {
-                    if !units.contains(&rend.unit_id) {
-                        units.push(rend.unit_id);
-                    }
-                }
-            }
-            if let Some(mv) = module_version {
-                if !units.contains(&mv.module_id) {
-                    units.push(mv.module_id);
-                }
+            if !units.contains(&module_version.module_id) {
+                units.push(module_version.module_id);
             }
         }
     }
@@ -1332,14 +1284,10 @@ fn review_mark_toggle(
         let mut seen_objects: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for v in arr {
-            // Index entries historically rode as
-            // {id, branch}; the mark is the index's own, so
-            // the branch no longer matters — accept both
-            // shapes.
-            let id = match v.as_str() {
-                Some(id) => id,
-                None => v["id"].as_str().unwrap_or(""),
-            };
+            // Container ids ride as plain strings (the
+            // legacy {id, branch} index shape retired with
+            // the old index model, batch 5).
+            let id = v.as_str().unwrap_or("");
             if id.is_empty() || !seen_objects.insert(id.to_string()) {
                 continue;
             }
