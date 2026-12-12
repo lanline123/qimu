@@ -1,0 +1,1391 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    pub(super) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        // The wall's list reads, cached on the library's
+        // change stamp (perf batch 2026-12-12): this face
+        // used to re-run both full-list dispatches — SQL,
+        // Value serialization, deep clones — on every
+        // frame, drill page included. While the stamp
+        // stands nothing committed anywhere, so the cached
+        // lists are the lists; a moved stamp re-reads once
+        // and re-caches. A contended stamp (background
+        // writer holding the store) serves the standing
+        // cache for that frame rather than queueing the
+        // frame thread; with no library open there is no
+        // cache to serve and the reads answer empty exactly
+        // as before.
+        let stamp = self.local_change_stamp();
+        let cached = match (&self.index.canonical_wall_cache, stamp) {
+            (Some((cached_stamp, indexes, modules, names)), Some(now))
+                if *cached_stamp == now =>
+            {
+                Some((indexes.clone(), modules.clone(), names.clone()))
+            }
+            (Some((_, indexes, modules, names)), None) if self.local.is_some() => {
+                Some((indexes.clone(), modules.clone(), names.clone()))
+            }
+            _ => None,
+        };
+        let mut reads_ok = true;
+        let (indexes, modules, module_names) = match cached {
+            Some(hit) => hit,
+            None => {
+                // A failed read never enters the cache: the
+                // empty fallback paints this frame exactly as
+                // before, and the next frame retries instead
+                // of serving a cached empty wall until some
+                // unrelated write moves the stamp.
+                let indexes_read = self.call_work("GET", "/v1/module-indexes", None);
+                let modules_read = self.call_work("GET", "/v1/modules", None);
+                reads_ok = indexes_read.is_ok() && modules_read.is_ok();
+                let indexes = indexes_read
+                    .ok()
+                    .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let modules = modules_read
+                    .ok()
+                    .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let module_names: std::collections::HashMap<String, String> = modules
+                    .iter()
+                    .map(|m| (s(m, "id"), s(m, "name")))
+                    .collect();
+                // The nav tree's selection derivation reads the open
+                // canonical index's home folder from this map (line
+                // DF3): refreshed with every list read, the way the
+                // legacy derivation read the Detail frame's index.
+                self.index.canonical_index_folders = indexes
+                    .iter()
+                    .map(|ix| (s(ix, "id"), s(ix, "folder_id")))
+                    .collect();
+                // The drill page's identity name rides the same
+                // read (line YB): the shell's page chip names the
+                // open index from this memo.
+                self.index.canonical_index_names = indexes
+                    .iter()
+                    .map(|ix| (s(ix, "id"), s(ix, "name")))
+                    .collect();
+                let indexes = std::rc::Rc::new(indexes);
+                let modules = std::rc::Rc::new(modules);
+                let module_names = std::rc::Rc::new(module_names);
+                if let (Some(stamp), true) = (stamp, reads_ok) {
+                    self.index.canonical_wall_cache = Some((
+                        stamp,
+                        indexes.clone(),
+                        modules.clone(),
+                        module_names.clone(),
+                    ));
+                }
+                (indexes, modules, module_names)
+            }
+        };
+
+        let mut actions: Vec<CanonicalAction> = Vec::new();
+
+        // Esc cancels the pending clipboard (spec SS4.2/SS4.5:
+        // a cut state — including one that would downgrade at
+        // #20 — is cancelled by Esc and by nothing else).
+        // Overlays own Esc while any is open, so this face only
+        // answers when the overlay stack is empty. The delete
+        // confirmation owns it too since line US made it a
+        // modal: while it stands, Esc dismisses the dialog
+        // (in the panel draw below) and nothing else answers.
+        if self.overlays.is_empty()
+            && !self.page_ref.clipboard.is_empty()
+            && !matches!(
+                self.index.canonical_index_manage.as_ref().map(|m| m.kind),
+                Some(CanonicalIndexManageKind::Delete)
+            )
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.page_ref.clipboard.escape();
+            self.msg = "已取消剪贴板中的待粘贴内容".to_string();
+        }
+
+        // Line DF1: no "back to the legacy wall" exit — this
+        // face IS the index page's wall now; leaving the page
+        // runs through the sidebar like every other page.
+        // No title bar or create form stands at the wall's
+        // head (line UM, the #30 slimming's counterpart —
+        // user ruling 2026-12-06 18:29): the wall starts
+        // straight at its folder sections, and creating an
+        // index runs through the one-step dialog alone (line
+        // G3), whose own head carries the name field every
+        // entry point shares.
+
+        // The list's folder sections (line DF3, gap G1):
+        // the sidebar seats land here — the one-shot scroll
+        // intent is taken now and spent inside the scroll
+        // area, the filter anchor admits its subtree, and
+        // the partition is this frame's pure function of
+        // the list read and the folder table.
+        let canonical_scroll = self.index.canonical_scroll.take();
+        let canonical_filter = self.index.canonical_filter.clone();
+        let folder_set = canonical_filter
+            .as_ref()
+            .map(|anchor| index_controls::folder_subtree(&self.folders, "index", anchor));
+        // The toolbar search's landing on this wall (line
+        // XW, user ruling 2026-12-07 09:21): the term the
+        // toolbar run left in `canonical_search` narrows
+        // the partition by index name / note — in wall
+        // mode only; an open index's workspace reads the
+        // full list exactly as before. An empty term is
+        // the full wall (clearing the term is the exit).
+        // The sections partition, memoized on its full
+        // input key (perf batch 2026-12-12): list stamp,
+        // folders generation, search, filter, language
+        // priority and wall-vs-drill mode. Without a stamp
+        // (no library / contended) the partition computes
+        // directly, as before.
+        let priority = self.lang_priority_codes();
+        let sections_key = stamp.filter(|_| reads_ok).map(|stamp| {
+            (
+                stamp,
+                self.folders_gen,
+                self.index.canonical_search.clone(),
+                canonical_filter.clone(),
+                priority.clone(),
+                self.index.canonical_selected_id.is_none(),
+            )
+        });
+        let sections = match (&self.index.canonical_sections_cache, &sections_key) {
+            (Some((cached_key, sections)), Some(key)) if cached_key == key => {
+                sections.clone()
+            }
+            _ => {
+                let shown_owned: Vec<Value>;
+                let shown_indexes: &[Value] = if self.index.canonical_selected_id.is_none()
+                    && !self.index.canonical_search.trim().is_empty()
+                {
+                    shown_owned = indexes
+                        .iter()
+                        .filter(|ix| {
+                            crate::workspace_controls::wall_search_hit(
+                                &self.index.canonical_search,
+                                &[&s(ix, "name"), &s(ix, "note")],
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    &shown_owned
+                } else {
+                    &indexes
+                };
+                let sections = std::rc::Rc::new(canonical_index_sections(
+                    shown_indexes,
+                    &self.folders,
+                    &priority,
+                    folder_set.as_ref(),
+                ));
+                if let Some(key) = sections_key {
+                    self.index.canonical_sections_cache =
+                        Some((key, sections.clone()));
+                }
+                sections
+            }
+        };
+        // The wall cards' derived facts (line UC): cover
+        // version + entry count per listed index, from the
+        // branch-head read, memoized on IndexState. The
+        // memo's key is (branch, presentation language) —
+        // resolution is a function of both, so a change of
+        // either drops the whole map before any fact is
+        // derived under the new context. Facts are computed
+        // here, ahead of the render, like every other read
+        // this face makes — never inside an egui closure.
+        let wall_key = (self.index.canonical_branch.clone(), self.pref_lang());
+        if self.index.canonical_wall_facts_key != wall_key {
+            self.index.canonical_wall_facts.clear();
+            self.index.canonical_wall_facts_key = wall_key;
+            self.index.canonical_wall_facts_stamp = None;
+        }
+        // While the change stamp stands no branch head can
+        // have moved (perf batch 2026-12-12), so the memo
+        // serves without the per-index branches probe read
+        // canonical_wall_fact otherwise pays every frame.
+        // A listed index missing from the memo (first frame
+        // under a new search/filter) still derives through
+        // the probe, exactly as before.
+        let facts_fresh = stamp.is_some()
+            && self.index.canonical_wall_facts_stamp == stamp;
+        let mut wall_facts: std::collections::HashMap<String, CanonicalWallFact> =
+            std::collections::HashMap::new();
+        for sec in sections.iter() {
+            for index in &sec.rows {
+                let id = s(index, "id");
+                let fact = if facts_fresh {
+                    match self.index.canonical_wall_facts.get(&id) {
+                        Some(fact) => fact.clone(),
+                        None => self.canonical_wall_fact(&id),
+                    }
+                } else {
+                    self.canonical_wall_fact(&id)
+                };
+                wall_facts.insert(id, fact);
+            }
+        }
+        if stamp.is_some() && reads_ok {
+            self.index.canonical_wall_facts_stamp = stamp;
+        }
+        // The empty-folder placeholder's button intents,
+        // collected during the section render and spent
+        // after it (the legacy wall's discipline: the
+        // actions navigate or open the file picker, neither
+        // belongs inside the scroll render).
+        let mut empty_new: Option<(String, String)> = None;
+        let mut empty_import: Option<String> = None;
+        // The index-level management dialog (line DF4, gap
+        // G4) stands above the layout fork: it is face-level
+        // state, reachable from both the wall and the detail
+        // header whichever sub-face is showing.
+        if self.index.canonical_index_manage.is_some() {
+            self.canonical_index_manage_panel(ui, &mut actions);
+        }
+        // The submission dialog (line XM1) stands beside it
+        // on the same ground: face-level state, reachable
+        // from the pin face and the history face alike,
+        // holding the folder + audience choices the package
+        // will carry.
+        if self.index.canonical_submission.is_some() {
+            self.canonical_submission_panel(ui, &mut actions);
+        }
+        // The new-branch dialog (line YT) stands with them:
+        // face-level state opened from the drill header's
+        // branch menu, holding a name draft alone.
+        if self.index.canonical_branch_create.is_some() {
+            self.canonical_branch_create_panel(ui, &mut actions);
+        }
+        // The create-from-template picker (line YW) stands
+        // on the same face-level ground: the library's
+        // indexes offered as templates for a new build
+        // session (index/template.rs).
+        if self.index.canonical_template_pick_open {
+            self.canonical_template_pick_panel(ui, &indexes);
+        }
+
+        let selected_id = self.index.canonical_selected_id.clone();
+        let wall_selected_id = self.index.canonical_wall_selected_id.clone();
+        // The drill form (user ruling 2026-12-06, line UG):
+        // the original's whole-page drill in place of the
+        // split columns this face opened with — no OPEN
+        // index shows the wall at full width, an open index
+        // shows only the workspace. The layout fork keys on
+        // the open field alone: since the card-gesture
+        // ruling (user ruling 2026-12-06 21:42) the wall
+        // carries its own selection (canonical_wall_
+        // selected_id) that a single click sets and the
+        // bottom bar's back leaves standing; only a double
+        // click (SelectIndex), a create, or a deep jump
+        // sets the open field, and a delete clears both.
+        // The way back is the bottom bar's back button
+        // alone (back convergence, user ruling
+        // 2026-12-06 17:50).
+        if selected_id.is_none() {
+            // The wall drag's housekeeping (line WJ, the
+            // legacy overview's shape on the shared
+            // LongPressGate): the wall's ONE press serves
+            // both drags this wall owns — the in-wall
+            // reseat and the move-to-folder filing the
+            // sidebar's index tree consumes (user ruling
+            // 2026-12-02: one press, the drop resolved by
+            // target). The gate runs here; once armed it
+            // sets / keeps warm the ONE payload,
+            // IndexFolderDrag: the tree consumes it for the
+            // filing, and the cards read it for their click
+            // suppression — the reseat resolve itself works
+            // off the press state, never the payload. The
+            // press is created after the scroll render,
+            // from this frame's card geometry; each consumer
+            // retires the press it consumes (the folder
+            // tree during its render, the resolve after the
+            // wall's), and the post-render watch retires
+            // whatever is left when the gesture ends, so a
+            // release nobody consumed is a cancel.
+            enum WallPressStep {
+                Keep,
+                Cancel,
+                Arm,
+            }
+            let wall_step = match &mut self.index.canonical_wall_press {
+                None => WallPressStep::Keep,
+                Some(press) => match press.gate.update(ui.ctx()) {
+                    LongPressStep::Keep => WallPressStep::Keep,
+                    LongPressStep::Cancel => WallPressStep::Cancel,
+                    LongPressStep::Arm => WallPressStep::Arm,
+                },
+            };
+            match wall_step {
+                WallPressStep::Cancel => self.index.canonical_wall_press = None,
+                WallPressStep::Arm => {
+                    if let Some(press) = &self.index.canonical_wall_press {
+                        egui::DragAndDrop::set_payload(
+                            ui.ctx(),
+                            IndexFolderDrag {
+                                ids: press.ids.clone(),
+                            },
+                        );
+                    }
+                }
+                WallPressStep::Keep => {}
+            }
+            if let Some(press) = &self.index.canonical_wall_press {
+                if press.gate.armed {
+                    // Keep the payload warm every frame, the
+                    // way dnd_drag_source does for its own
+                    // drags.
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        IndexFolderDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                }
+            }
+            // Escape aborts a drag at the plugin level (the
+            // payload is cleared at pass start): mirror that
+            // in the press state so the ghost disappears too.
+            if matches!(&self.index.canonical_wall_press, Some(p) if p.gate.armed)
+                && egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).is_none()
+                && ui.input(|i| i.pointer.primary_down())
+            {
+                self.index.canonical_wall_press = None;
+            }
+            // The wall's content rects, collected for the
+            // blank-click clear below (the shared wall
+            // model in select.rs): section headers,
+            // placeholder frames and cards are content;
+            // a click landing on none of them clears the
+            // wall selection.
+            let mut wall_content_rects: Vec<egui::Rect> = Vec::new();
+            // The drag machine's geometry, collected with
+            // the render below: every card's id, its home
+            // folder group (folder_id verbatim, None for
+            // the folder-less root group) and its rect, in
+            // display order; and each section's block
+            // region (header top to the section's content
+            // bottom) in the same folder keying.
+            let mut wall_drag_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
+            let mut wall_block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
+            // The wall's content margin (line UM, the UK
+            // #30 posture): the folder sections scroll
+            // inside a uniform 20px frame, so the group
+            // headers, the card grid and the empty-folder
+            // placeholders never touch the page edges.
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    // Wall width measured outside the scroll area
+                    // (the #30 wrap discipline, 2026-12-11): inside,
+                    // available_width can ratchet wider than the
+                    // screen and the grid stops wrapping; the count
+                    // reads this width and the content is pinned to it.
+                    let wall_w = ui.available_width().max(1.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("canonical-index-list")
+                        .show(ui, |ui| {
+                            ui.set_max_width(wall_w);
+                            // The scroll landing (see the take at
+                            // the top): Some(None) rides to the top;
+                            // a named folder's section header
+                            // scrolls up below.
+                            if matches!(canonical_scroll, Some(None)) {
+                                ui.scroll_to_cursor(Some(egui::Align::TOP));
+                            }
+                            if sections.is_empty() && canonical_filter.is_some() {
+                                ui.label(
+                                    egui::RichText::new(tr("当前筛选下没有索引"))
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            for (at, sec) in sections.iter().enumerate() {
+                                if at > 0 {
+                                    // 8 here plus the 4 after each
+                                    // section totals the walls' 12px
+                                    // block gap.
+                                    ui.add_space(8.0);
+                                }
+                                // The shared group header (user
+                                // ruling 2026-12-05: every wall's
+                                // group headers take the #30 form —
+                                // the folder's ancestor-chain label,
+                                // its note beside it, the full-width
+                                // rule; no count rides along).
+                                let sec_hdr = group_header(
+                                    ui,
+                                    &sec.label,
+                                    sec.note.as_deref(),
+                                    sec.depth,
+                                    |_| {},
+                                );
+                                wall_content_rects.push(sec_hdr);
+                                // The section's drag block
+                                // region starts at its header;
+                                // its bottom tracks the
+                                // section's content as it
+                                // renders below.
+                                let mut sec_bottom = sec_hdr.bottom();
+                                // The click's scroll landing: the
+                                // section whose folder the sidebar
+                                // click named — the folder-less
+                                // bucket's section answers to the
+                                // 未分类 sentinel. Section headers
+                                // always build (this list never
+                                // virtualizes), so the rect is real.
+                                if let Some(Some(want)) = &canonical_scroll {
+                                    let hit = if want.is_empty() {
+                                        sec.key == "__root__"
+                                    } else {
+                                        sec.key == *want
+                                    };
+                                    if hit {
+                                        ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
+                                    }
+                                }
+                                // An empty real folder's placeholder
+                                // (user ruling 2026-12-05, the #30
+                                // form, painted as the legacy wall
+                                // paints it): a bordered frame under
+                                // the group header carrying the two
+                                // create entries for THIS folder —
+                                // 新建索引 seats the face here and
+                                // focuses the name field, 导入 PPT
+                                // runs the picker import whose built
+                                // index files here. Only the standing
+                                // grouped list shows it: never under
+                                // a filter anchor, never for the
+                                // pseudo sections (note None marks
+                                // them — no folder behind them to
+                                // file into), and only when the
+                                // folder holds no index at all.
+                                if canonical_filter.is_none()
+                                    && sec.note.is_some()
+                                    && sec.rows.is_empty()
+                                {
+                                    // The shared empty-placeholder card
+                                    // (widgets::empty_placeholder_card,
+                                    // line WR): the standard-card
+                                    // geometry and the measured
+                                    // create-entry pair are the
+                                    // helper's; this face keeps only
+                                    // its rect bookkeeping and its
+                                    // outcomes.
+                                    let (rect, want_new, want_import) = empty_placeholder_card(
+                                        ui,
+                                        wall_w,
+                                        tr("新建索引"),
+                                        Some(tr("导入 PPT")),
+                                    );
+                                    wall_content_rects.push(rect);
+                                    sec_bottom = sec_bottom.max(rect.bottom());
+                                    if want_new {
+                                        empty_new = Some((sec.key.clone(), sec.label.clone()));
+                                    }
+                                    if want_import {
+                                        empty_import = Some(sec.key.clone());
+                                    }
+                                }
+                                // The section's cards (line UC): the
+                                // card grid every other wall draws —
+                                // showroom_columns' streaming count at
+                                // the 280 minimum, std_card bodies —
+                                // in place of the text rows this list
+                                // opened with. The 12px grid spacing
+                                // is scoped to the grid: the group
+                                // header above and the section gap
+                                // below keep the list's standing
+                                // spacing. The cards' facts (cover,
+                                // count) were derived ahead of the
+                                // render, with the sections.
+                                let prev_spacing = ui.spacing().item_spacing;
+                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
+                                for row in sec.rows.chunks(columns) {
+                                    ui.horizontal_top(|ui| {
+                                        for index in row {
+                                            let id = s(index, "id");
+                                            let selected =
+                                                wall_selected_id.as_deref() == Some(id.as_str());
+                                            let name = s(index, "name");
+                                            let note = s(index, "note");
+                                            let fact = wall_facts.get(&id);
+                                            let cover = fact
+                                                .map(|f| f.cover_version_id.as_str())
+                                                .unwrap_or_default();
+                                            let entry_vids: Vec<String> = fact
+                                                .map(|f| f.entry_version_ids.clone())
+                                                .unwrap_or_default();
+                                            let card_index_id = id.clone();
+                                            let entry_count =
+                                                fact.map(|f| f.entry_count).unwrap_or(0);
+                                            let fell_back =
+                                                fact.map(|f| f.cover_fell_back).unwrap_or(false);
+                                            let created = fmt_time(i(index, "created_ms"));
+                                            // The merged tags (user ruling
+                                            // 2026-12-06 23:08): the index
+                                            // card's only one of the four is
+                                            // 缺译, on a fell-back cover.
+                                            let tags = CardTags {
+                                                missing: fell_back && !cover.is_empty(),
+                                                ..Default::default()
+                                            };
+                                            let resp = self.std_card(
+                                                ui,
+                                                StdCard {
+                                                    width: card_w,
+                                                    min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                                    title: &name,
+                                                    cover,
+                                                    cover_page: 0,
+                                                    cover_lang: None,
+                                                    cover_presentation: None,
+                                                    selected,
+                                                    scope: None,
+                                                    variant: CardVariant::Normal,
+                                                },
+                                                |app, ui| {
+                                                    // The note rides the
+                                                    // body as the info
+                                                    // line (the text row
+                                                    // set it beside the
+                                                    // name; the card puts
+                                                    // it under the title,
+                                                    // the product card's
+                                                    // posture).
+                                                    if !note.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(note)
+                                                                .size(11.5)
+                                                                .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    }
+                                                    card_tag_row(ui, &tags, |ui| {
+                                                        // Bottom-to-top
+                                                        // (ruling
+                                                        // 2026-12-12): any
+                                                        // referenced
+                                                        // entry version's
+                                                        // mark shows on
+                                                        // this index card,
+                                                        // and so does the
+                                                        // index's own
+                                                        // mark. The
+                                                        // fell-back cover's
+                                                        // 缺译 mark rides
+                                                        // the merged tags
+                                                        // (the tags'
+                                                        // `missing` field).
+                                                        app.paint_propagated_review_chip(
+                                                            ui,
+                                                            &entry_vids,
+                                                            &card_index_id,
+                                                            "",
+                                                            "",
+                                                        );
+                                                    });
+                                                    std_list_card_meta(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} · {}",
+                                                                craft_i18n::fmt(
+                                                                    tr("{n} 个条目"),
+                                                                    &[(
+                                                                        "n",
+                                                                        &entry_count.to_string()
+                                                                    )],
+                                                                ),
+                                                                created,
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                            wall_content_rects.push(resp.response.rect);
+                                            // The drag machine's
+                                            // geometry: the card's
+                                            // id and its home
+                                            // folder group (the
+                                            // section partition's
+                                            // own grouping —
+                                            // folder_id verbatim,
+                                            // None for the
+                                            // folder-less root
+                                            // group). The wall's
+                                            // ONE press is built
+                                            // after the render
+                                            // from this geometry
+                                            // (see the workspace
+                                            // tail): it serves
+                                            // both drags the wall
+                                            // owns — the in-wall
+                                            // reseat and the
+                                            // move-to-folder
+                                            // filing the sidebar
+                                            // consumes (user
+                                            // ruling 2026-12-02:
+                                            // one press, drop
+                                            // resolved by target).
+                                            wall_drag_rects.push((
+                                                id.clone(),
+                                                {
+                                                    let f = s(index, "folder_id");
+                                                    if f.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(f)
+                                                    }
+                                                },
+                                                resp.response.rect,
+                                            ));
+                                            sec_bottom =
+                                                sec_bottom.max(resp.response.rect.bottom());
+                                            // While a wall drag is
+                                            // armed, the cards it
+                                            // carries wear the
+                                            // armed wash (the
+                                            // legacy overview's
+                                            // ink).
+                                            let press_armed = self
+                                                .index
+                                                .canonical_wall_press
+                                                .as_ref()
+                                                .is_some_and(|p| {
+                                                    p.gate.armed && p.ids.iter().any(|d| d == &id)
+                                                });
+                                            if press_armed {
+                                                ui.painter().rect_filled(
+                                                    resp.response.rect,
+                                                    6.0,
+                                                    palette_color(APP_BG).gamma_multiply(0.55),
+                                                );
+                                            }
+                                            // The card's gestures are
+                                            // the standard card's
+                                            // (user ruling
+                                            // 2026-12-06 21:42, read
+                                            // in the component —
+                                            // cards.rs std_card_
+                                            // signals): a single
+                                            // click selects the
+                                            // index on the wall and
+                                            // nothing more; a double
+                                            // click raises
+                                            // SelectIndex, which
+                                            // opens the index as the
+                                            // whole-page drill (line
+                                            // UG). The right-click
+                                            // menu carries the same
+                                            // four management entries
+                                            // the row's menu offered
+                                            // (line DF4, gap G4).
+                                            let card_signals = std_card_signals(
+                                                ui,
+                                                resp.response.rect,
+                                                ui.scope_id()
+                                                    .with(("canonical-index-card", id.as_str())),
+                                                egui::Sense::click(),
+                                            );
+                                            // An armed drag owns
+                                            // this card's gesture:
+                                            // no select, no open,
+                                            // no menu — the drop
+                                            // resolves by target
+                                            // after the render
+                                            // (the reseat) or in
+                                            // the sidebar (the
+                                            // filing). Read off
+                                            // the press, or off a
+                                            // live payload: on the
+                                            // release frame the
+                                            // sidebar may already
+                                            // have retired the
+                                            // press, and the
+                                            // payload (read as
+                                            // this pass's
+                                            // snapshot) is what
+                                            // keeps the gesture's
+                                            // last frame from also
+                                            // landing as a click
+                                            // (the legacy
+                                            // overview's
+                                            // discipline).
+                                            let card_drag_armed = press_armed
+                                                || egui::DragAndDrop::payload::<IndexFolderDrag>(
+                                                    ui.ctx(),
+                                                )
+                                                .is_some_and(|p| p.ids.iter().any(|t| t == &id));
+                                            if card_drag_armed {
+                                            } else if card_signals.open {
+                                                actions
+                                                    .push(CanonicalAction::SelectIndex(id.clone()));
+                                            } else if card_signals.select {
+                                                actions.push(CanonicalAction::WallSelectIndex(
+                                                    id.clone(),
+                                                ));
+                                            }
+                                            if !card_drag_armed {
+                                                let pick = card_context_menu(
+                                                    &card_signals.response,
+                                                    140.0,
+                                                    &[
+                                                        CardMenuNode::item(0, "重命名"),
+                                                        CardMenuNode::item(1, "编辑备注"),
+                                                        CardMenuNode::item(2, "移动到文件夹"),
+                                                        CardMenuNode::item(3, "删除索引"),
+                                                    ],
+                                                );
+                                                let kind = match pick {
+                                                    Some(0) => {
+                                                        Some(CanonicalIndexManageKind::Rename)
+                                                    }
+                                                    Some(1) => {
+                                                        Some(CanonicalIndexManageKind::Note)
+                                                    }
+                                                    Some(2) => Some(
+                                                        CanonicalIndexManageKind::MoveFolder,
+                                                    ),
+                                                    Some(3) => {
+                                                        Some(CanonicalIndexManageKind::Delete)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                if let Some(kind) = kind {
+                                                    actions.push(
+                                                        CanonicalAction::OpenIndexManage {
+                                                            index_id: id.clone(),
+                                                            kind,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.spacing_mut().item_spacing = prev_spacing;
+                                ui.add_space(4.0);
+                                // The section's drag block
+                                // region: header top to the
+                                // section's content bottom,
+                                // keyed by the section's own
+                                // folder (the "__root__"
+                                // bucket is the folder-less
+                                // group, None).
+                                wall_block_rects.push((
+                                    if sec.key == "__root__" {
+                                        None
+                                    } else {
+                                        Some(sec.key.clone())
+                                    },
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(sec_hdr.left(), sec_hdr.top()),
+                                        egui::pos2(sec_hdr.right(), sec_bottom),
+                                    ),
+                                ));
+                            }
+                        });
+                });
+            // The shared wall model (select.rs): a blank
+            // click clears the wall selection. It stands
+            // down while any face dialog is up — those
+            // clicks belong to the dialog, not the wall.
+            if self.index.canonical_index_manage.is_none()
+                && self.index.canonical_submission.is_none()
+                && !self.index.canonical_pick_open
+                && blank_click_clear(ui, &wall_content_rects)
+            {
+                self.index.canonical_wall_selected_id = None;
+            }
+            // A fresh primary press on a card starts the
+            // wall drag's long-press watch (the gate
+            // housekeeping at this branch's top arms it).
+            // Created here, after the render, because this
+            // wall collects its card geometry centrally
+            // into wall_drag_rects — the press must name a
+            // real-built card (the legacy overview's
+            // discipline). A press while another is live,
+            // or while a face dialog stands, never starts.
+            // The dragged set is the pressed card alone:
+            // this wall's selection is a single card (line
+            // UR), so there is no multi-card batch to carry.
+            if self.index.canonical_wall_press.is_none()
+                && self.index.canonical_index_manage.is_none()
+                && self.index.canonical_submission.is_none()
+                && !self.index.canonical_pick_open
+                && ui.input(|i| i.pointer.primary_pressed())
+            {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if let Some((pid, pfolder, prect)) = wall_drag_rects
+                        .iter()
+                        .find(|(_, _, r)| r.contains(pos))
+                        .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+                    {
+                        let title = indexes
+                            .iter()
+                            .find(|x| s(x, "id") == pid)
+                            .map(|x| s(x, "name"))
+                            .unwrap_or_default();
+                        let now = ui.input(|i| i.time);
+                        self.index.canonical_wall_press = Some(IndexPress {
+                            ids: vec![pid],
+                            title,
+                            folder: pfolder,
+                            gate: LongPressGate::start(now, pos),
+                            grab: pos - prect.min,
+                            size: prect.size(),
+                        });
+                    }
+                }
+            }
+            self.canonical_wall_drag_resolve(ui, &wall_drag_rects, &wall_block_rects, &mut actions);
+            // While the toolbar search narrows the wall
+            // (line XW), the resolve's group is the
+            // presented subset of its folder group, but
+            // the reseat route takes the group's FULL
+            // order: splice the subset's new order back
+            // into the group's full display order (off
+            // the unfiltered partition) before the action
+            // is spent. Off-search the resolve already
+            // speaks for the whole group and nothing is
+            // spliced.
+            if !self.index.canonical_search.trim().is_empty() {
+                if let Some(press) = self.index.canonical_wall_press.clone() {
+                    let key = press
+                        .folder
+                        .clone()
+                        .unwrap_or_else(|| "__root__".to_string());
+                    let full_sections = canonical_index_sections(
+                        &indexes,
+                        &self.folders,
+                        &self.lang_priority_codes(),
+                        folder_set.as_ref(),
+                    );
+                    if let Some(sec) = full_sections.iter().find(|sec| sec.key == key) {
+                        let full: Vec<String> = sec.rows.iter().map(|r| s(r, "id")).collect();
+                        for action in actions.iter_mut() {
+                            if let CanonicalAction::ReseatIndexes(order) = action {
+                                *order = canonical_wall_splice_order(&full, order);
+                            }
+                        }
+                    }
+                }
+            }
+            // The press watch ends with the gesture (the
+            // consumers above have already read the press
+            // for this release frame).
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.index.canonical_wall_press = None;
+            }
+        }
+        if let Some(index_id) = selected_id.clone() {
+            // ── The drill page's shell (line YD, user ruling
+            // 2026-12-07 12:38: the page is rebuilt wholesale
+            // on the retired original detail page's form —
+            // route 甲, the original UI as shell with the
+            // canonical capabilities seated in it). The UV
+            // modernization's 20px margin frame around the
+            // workspace is gone: the page mount gives the
+            // title row its 12px top, the backbar adds 8 of
+            // its own so the title sits at the standard 20,
+            // and the faces below lay out against the same
+            // right line the original's reserve discipline
+            // held (12 mount + 10 reserve = 22).
+            // No way back at the workspace's head: the drill's
+            // return is the bottom bar's back button, whose
+            // Index arm clears this selection with the same
+            // session clearing (back convergence, user ruling
+            // 2026-12-06 17:50).
+            // The mount (line YQ): the drill face rides the
+            // shared body_frame at the original detail page's
+            // own margins — left on the 22 line (PAGE_PAD_L),
+            // right 12 with the faces' scroll areas carrying
+            // the other 10 as their right reserve so every
+            // painted right edge lands on the same 22 line
+            // (user ruling 2026-12-07 13:49: content frame
+            // margins 22 on both sides), top 12 with the
+            // backbar's own 8 below it making the standard
+            // title baseline of 20.
+            // The header branch menu's feed (line YT): the
+            // open index's branch names, read with the frame
+            // like every read on this face. The working face
+            // below already keys its reads on the standing
+            // branch; this list is what the header's switch
+            // menu renders and what the new-branch dialog
+            // snapshots for its duplicate check.
+            let branch_names: Vec<String> = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-indexes/{index_id}/branches"),
+                    None,
+                )
+                .ok()
+                .and_then(|v| v.get("branches").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|b| b.get(0).and_then(Value::as_str).map(str::to_string))
+                .filter(|n| !n.is_empty())
+                .collect();
+            body_frame()
+                .inner_margin(egui::Margin {
+                    left: 22,
+                    right: 12,
+                    top: 12,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+            ui.add_space(8.0);
+            // ── Backbar: 索引名称 | flex | 面签 + 管理 + 重选页面 ──
+            // One row, the original's (line YQ): the index
+            // name rides the standard title component
+            // (std_title_chan) on its canonical rename
+            // channel — the double-click editor is the
+            // component's in-place editor, committing through
+            // PUT /v1/module-indexes/{id} (the DF4 dialog
+            // stays reachable under 管理 → 重命名; the note
+            // does not ride the title bar, the original's own
+            // 2026-12-01 ruling). The component's right
+            // closure carries the header's right cluster in
+            // the original's composition: 重选页面 at the far
+            // right in its plain button form, then the 管理
+            // menu pill (the four DF4 dialogs one click from
+            // the header), then the face tabs in pill form —
+            // reading order 条目图墙 / 提交图 / 历史版本 /
+            // 钉板 / 导出记录 / 派生关系. The row rides the
+            // reserve hand-back frame (right margin 10), so
+            // the cluster's right edge lands on the mount's
+            // 22 line like every face below it.
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
+                        let mut title_item = json!({
+                            "id": index_id,
+                            "title": s(current, "name"),
+                        });
+                        // The index's OWN review mark
+                        // (bottom-to-top ruling
+                        // 2026-12-12) rides the title
+                        // row beside the name (ruling
+                        // 2026-12-12: in the original
+                        // tag position, never a row of
+                        // its own), read live so the
+                        // toolbar toggle lands in the
+                        // same frame.
+                        let title_chip =
+                            self.object_review_mark_source("index", &index_id);
+                        self.std_title_chan_chip(
+                            ui,
+                            &mut title_item,
+                            StdTitleRename::CanonicalIndex,
+                            None,
+                            title_chip,
+                            |app, ui| {
+                            // Right-to-left: 重选页面 renders
+                            // first, so it lands far right;
+                            // the 管理 menu follows it, then
+                            // the tabs in reverse so their
+                            // reading order stands as named
+                            // in the backbar note above.
+                            // 重选页面 (the original backbar's
+                            // far-right button, restored by
+                            // line YQ): a plain button — NOT
+                            // the pill form — and always
+                            // enabled (the original's
+                            // 2026-12-04 ruling voided its
+                            // selection gating); its anchor
+                            // rule lives in the RePickEntry
+                            // apply.
+                            let repick = egui::Button::new(
+                                egui::RichText::new(tr("重选页面")).size(12.5),
+                            )
+                            .corner_radius(5)
+                            .min_size(egui::vec2(0.0, 26.0));
+                            if ui.add(repick).clicked() {
+                                actions.push(CanonicalAction::RePickEntry);
+                            }
+                            // The 管理 pill (line YF): menu_button
+                            // takes text, not a Button widget —
+                            // the E0277 YE fixed by passing the
+                            // RichText bare — so the pill form the
+                            // three neighbour tabs get from
+                            // canonical_pill_button (transparent
+                            // fill, radius 5, 26px tall) is
+                            // restored here by scoping the style
+                            // around the call: inactive fill
+                            // transparent, widget radius 5, the
+                            // 26px interact floor. Hover/active
+                            // fills stay the global ones, exactly
+                            // as the pill helper's Button reads
+                            // them. The four items below take the
+                            // C07 form (btn_default): under the
+                            // global style the bare ui.button
+                            // already renders the same fill,
+                            // radius, text and 28px floor, so the
+                            // switch is a pin to the shared
+                            // helper, not a visual change — and
+                            // the items stay immune to this
+                            // scope's overrides by their own
+                            // explicit fill/radius/min-size.
+                            ui.scope(|ui| {
+                                let style = ui.style_mut();
+                                style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                                style.visuals.widgets.inactive.weak_bg_fill =
+                                    egui::Color32::TRANSPARENT;
+                                for w in [
+                                    &mut style.visuals.widgets.inactive,
+                                    &mut style.visuals.widgets.hovered,
+                                    &mut style.visuals.widgets.active,
+                                    &mut style.visuals.widgets.open,
+                                ] {
+                                    w.corner_radius = egui::CornerRadius::same(5);
+                                }
+                                style.spacing.interact_size.y = 26.0;
+                                ui.menu_button(
+                                    egui::RichText::new("管理")
+                                        .size(12.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                    |ui| {
+                                        if btn_default(ui, "重命名").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::Rename,
+                                            });
+                                            ui.close();
+                                        }
+                                        if btn_default(ui, "编辑备注").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::Note,
+                                            });
+                                            ui.close();
+                                        }
+                                        if btn_default(ui, "移动到文件夹").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::MoveFolder,
+                                            });
+                                            ui.close();
+                                        }
+                                        if btn_default(ui, "删除索引").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::Delete,
+                                            });
+                                            ui.close();
+                                        }
+
+                                    },
+                                );
+                            });
+                            // The branch menu (line YT): the
+                            // working branch's name stands on
+                            // the header, one glance away —
+                            // weak text on main like the 管理
+                            // pill beside it, accent off main,
+                            // so a non-default branch can never
+                            // pass unnoticed. The menu lists
+                            // the index's branches (the standing
+                            // one ticked) and the new-branch
+                            // door under them. The pill form is
+                            // the 管理 menu's scoped recipe
+                            // repeated: menu_button takes text,
+                            // not a Button widget, so the form
+                            // is scoped style here too, and the
+                            // items take the same C07 form.
+                            ui.scope(|ui| {
+                                let style = ui.style_mut();
+                                style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                                style.visuals.widgets.inactive.weak_bg_fill =
+                                    egui::Color32::TRANSPARENT;
+                                for w in [
+                                    &mut style.visuals.widgets.inactive,
+                                    &mut style.visuals.widgets.hovered,
+                                    &mut style.visuals.widgets.active,
+                                    &mut style.visuals.widgets.open,
+                                ] {
+                                    w.corner_radius = egui::CornerRadius::same(5);
+                                }
+                                style.spacing.interact_size.y = 26.0;
+                                let current_branch = app.index.canonical_branch.clone();
+                                let branch_color = if current_branch == "main" {
+                                    palette_color(TEXT_WEAK)
+                                } else {
+                                    ACCENT
+                                };
+                                ui.menu_button(
+                                    egui::RichText::new(format!("分支：{current_branch}"))
+                                        .size(12.5)
+                                        .color(branch_color),
+                                    |ui| {
+                                        for name in &branch_names {
+                                            let label = if *name == current_branch {
+                                                format!("✓ {name}")
+                                            } else {
+                                                name.clone()
+                                            };
+                                            if btn_default(ui, &label).clicked() {
+                                                if *name != current_branch {
+                                                    actions.push(CanonicalAction::SwitchBranch(
+                                                        name.clone(),
+                                                    ));
+                                                }
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if btn_default(ui, "新建分支").clicked() {
+                                            actions.push(CanonicalAction::OpenBranchCreate {
+                                                existing: branch_names.clone(),
+                                            });
+                                            ui.close();
+                                        }
+                                        // The branch merge seat
+                                        // (line YU): merging
+                                        // another branch into the
+                                        // standing one is branch
+                                        // management, so its entry
+                                        // stands in this menu
+                                        // beside 新建分支 — the
+                                        // branch menu line YT
+                                        // landed is the merge
+                                        // face's home.
+                                        if btn_default(ui, "合并分支").clicked() {
+                                            actions.push(CanonicalAction::OpenMergeFace);
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                            });
+                            if canonical_pill_button(ui, "派生关系", app.index.canonical_lineage_open) {
+                                actions.push(CanonicalAction::OpenLineageFace);
+                            }
+                            if canonical_pill_button(ui, "导出记录", app.index.canonical_exports_open) {
+                                actions.push(CanonicalAction::OpenExportsFace);
+                            }
+                            if canonical_pill_button(ui, "钉板", app.index.canonical_pins_open) {
+                                actions.push(CanonicalAction::OpenPinsFace);
+                            }
+                            if canonical_pill_button(
+                                ui,
+                                "历史版本",
+                                app.index.canonical_history.is_some(),
+                            ) {
+                                actions.push(CanonicalAction::OpenHistoryList);
+                            }
+                            if canonical_pill_button(ui, "提交图", app.index.canonical_submissions_open) {
+                                actions.push(CanonicalAction::OpenSubmissionsFace);
+                            }
+                            let on_work = canonical_detail_face(
+                                app.index.canonical_pins_open,
+                                app.index.canonical_compare.is_some(),
+                                app.index.canonical_history.is_some(),
+                                app.index.canonical_submissions_open,
+                                app.index.canonical_exports_open,
+                                app.index.canonical_lineage_open,
+                                app.index.canonical_merge.is_some(),
+                            ) == CanonicalDetailFace::Work;
+                            if canonical_pill_button(ui, "条目图墙", on_work) {
+                                actions.push(CanonicalAction::OpenWorkFace);
+                            }
+                            // The local-fix seat does NOT
+                            // stand in this cluster any more
+                            // (line YN, user ruling 2026-12-07
+                            // 13:40): 固定到演示 is a toolbar
+                            // icon beside 投稿 now — see the
+                            // seat in index_controls.rs and
+                            // `fix_index_local_presentation`
+                            // below.
+                            },
+                        );
+                    }
+                });
+            ui.add_space(15.0);
+            match canonical_detail_face(
+                self.index.canonical_pins_open,
+                self.index.canonical_compare.is_some(),
+                self.index.canonical_history.is_some(),
+                self.index.canonical_submissions_open,
+                self.index.canonical_exports_open,
+                self.index.canonical_lineage_open,
+                self.index.canonical_merge.is_some(),
+            ) {
+                CanonicalDetailFace::Pins => {
+                    self.canonical_pins_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::Compare => {
+                    self.canonical_compare_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::History => {
+                    self.canonical_history_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::Submissions => {
+                    self.canonical_submissions_face(ui, &index_id, &mut actions)
+                }
+                CanonicalDetailFace::Exports => {
+                    self.canonical_exports_face(ui, &index_id, &mut actions)
+                }
+                CanonicalDetailFace::Lineage => {
+                    self.canonical_lineage_face(ui, &index_id, &mut actions)
+                }
+                CanonicalDetailFace::Merge => {
+                    self.canonical_merge_face(ui, &index_id, &module_names, &mut actions)
+                }
+                CanonicalDetailFace::Work => {
+                    self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions)
+                }
+            }
+            });
+        }
+
+        // The empty-folder placeholder's buttons, spent now
+        // that the render is done. 新建索引 joins every
+        // other create entry on the build-session road
+        // (line XN-1, ruling 2026-12-07 03:32): the face
+        // stands in the clicked folder first — the seat IS
+        // the session's landing, the folder the new index
+        // is born in — and the session opens over on #30;
+        // 导入 PPT runs the index-landing picker import
+        // for it, the very canonical funnel a drop on this
+        // folder in #20 runs (line P5-8).
+        if let Some((fid, _label)) = empty_new {
+            self.index.canonical_folder = Some(fid.clone());
+            self.build_index_open(Some(fid), Vec::new(), true);
+            self.navigate_to(Page::Content);
+        }
+        if let Some(fid) = empty_import {
+            self.act_import_ppt_for_index(fid);
+        }
+
+        self.canonical_apply_actions(actions, &indexes, &modules);
+    }
+
+    /// The wall drag's drop resolution (line WJ), run
+    /// after the wall render with this frame's card
+    /// geometry — the legacy overview's resolve on the
+    /// shared drag machine: the seam target and its
+    /// painting are drag::drag_seam_target /
+    /// drag::paint_drag_seam, the ghost is
+    /// drag::paint_drag_ghost over drag::drag_ghost_rect
+    /// (the very functions the old wall and #30's resolve
+    /// call). The one local discipline is the landing:
+    /// the seat is restricted to the pressed card's home
+    /// folder group (a reseat never rehomes — cross-folder
+    /// travel is the folder tree's drag, off the same
+    /// press), and the drop submits the group's FULL new
+    /// order through the reseat route.
+    fn canonical_wall_drag_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        drag_rects: &[(String, Option<String>, egui::Rect)],
+        block_rects: &[(Option<String>, egui::Rect)],
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(press) = self.index.canonical_wall_press.clone() else {
+            return;
+        };
+        if !press.gate.armed {
+            return;
+        }
+        let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let target = drag_seam_target(drag_rects, block_rects, pos, Some(&press.folder));
+        // Seam feedback, in the folder drag's language: a
+        // 2pt accent line in the gap at the seat.
+        if let Some((folder, before)) = &target {
+            paint_drag_seam(ui.painter(), drag_rects, &[], clip, folder, before);
+        }
+        // The ghost, painted last so it floats over the
+        // wall.
+        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
+        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+        // Perform the drop on release.
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some((_, before)) = target {
+                // The home group's display order, off this
+                // frame's own geometry (the rects stand in
+                // render order).
+                let group: Vec<String> = drag_rects
+                    .iter()
+                    .filter(|(_, f, _)| *f == press.folder)
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                if let Some(order) =
+                    canonical_wall_reseat_order(&group, &press.ids, before.as_deref())
+                {
+                    actions.push(CanonicalAction::ReseatIndexes(order));
+                }
+            }
+        }
+    }
+
+    /// Landing of a wall index drag on a folder row of
+    /// the index tree (move-to-folder, user ruling
+    /// 2026-12-02; restored to the canonical wall by line
+    /// WJ), consumed by the index scope's folder tree:
+    /// file every dragged index into the target folder
+    /// through the very PUT the move dialog applies — the
+    /// full (name, folder_id, note) triple, because the
+    /// route treats an absent field as empty. Indexes
+    /// already filed there stay silent partners; when
+    /// nothing actually moves the drop says nothing,
+    /// exactly like a same-folder deck drop. A target
+    /// that is no longer a folder of the index scope
+    /// fails honestly and files nothing; a backend
+    /// failure mid-batch stops the batch and reports its
+    /// error, so the wall shows the true post-state of
+    /// the indexes that did move.
+    pub(crate) fn canonical_index_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
+        let valid = self
+            .folders
+            .iter()
+            .any(|f| s(f, "id") == folder_id && s(f, "scope") == "index");
+        if !valid {
+            self.msg = "目标文件夹不存在".to_string();
+            return;
+        }
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut moved = 0usize;
+        for id in &ids {
+            let Some(record) = indexes.iter().find(|ix| s(ix, "id") == *id) else {
+                continue;
+            };
+            if s(record, "folder_id") == folder_id {
+                continue;
+            }
+            let body =
+                canonical_index_update_body(&s(record, "name"), &folder_id, &s(record, "note"));
+            match self.call_work("PUT", &format!("/v1/module-indexes/{id}"), Some(body)) {
+                Ok(_) => moved += 1,
+                Err(e) => {
+                    self.msg = format!("移动失败：{e}");
+                    return;
+                }
+            }
+        }
+        if moved > 0 {
+            self.msg = if moved == 1 {
+                "索引已移动".to_string()
+            } else {
+                format!("已移动 {moved} 个索引")
+            };
+        }
+    }
+}

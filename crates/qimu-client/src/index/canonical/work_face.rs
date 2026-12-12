@@ -1,0 +1,1039 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    /// The working face (#20.1.1): entry cards read through the
+    /// canonical resolved read for the presentation language;
+    /// every write goes back through the commit door built from
+    /// the stored entries.
+    pub(super) fn canonical_work_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        modules: &[Value],
+        module_names: &std::collections::HashMap<String, String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let branch = self.index.canonical_branch.clone();
+        // Presentation language is the global content-language
+        // preference (line L2 / spec SS2.2): this face holds no
+        // language of its own, so a toolbar switch lands here on
+        // the very next frame (before line L2 the face's private
+        // canonical_lang made the toolbar a no-op on this face).
+        let lang = self.pref_lang();
+        let mut head_path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        if !lang.is_empty() {
+            head_path.push_str(&format!("?language={lang}"));
+        }
+        let head = self.call_work("GET", &head_path, None).ok();
+        let stored_entries = head
+            .as_ref()
+            .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let resolved_entries = head
+            .as_ref()
+            .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+
+        // The entry drag's housekeeping (line WJ): the
+        // shared EntryPress over the LongPressGate — the
+        // press must rest for LONG_PRESS_SECS within the
+        // move tolerance before the drag arms, so plain
+        // clicks (the title's activation click included)
+        // and scroll starts never become drags. Escape
+        // aborts an armed drag (this drag carries no
+        // payload, so the key is read here directly). While
+        // the drag is armed it owns the cards' gestures:
+        // the render below reads `entry_drag_armed` and
+        // lets no card action fire.
+        enum EntryPressStep {
+            Keep,
+            Cancel,
+        }
+        let entry_step = match &mut self.index.canonical_entry_press {
+            None => EntryPressStep::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Cancel => EntryPressStep::Cancel,
+                LongPressStep::Keep | LongPressStep::Arm => EntryPressStep::Keep,
+            },
+        };
+        if matches!(entry_step, EntryPressStep::Cancel) {
+            self.index.canonical_entry_press = None;
+        }
+        if matches!(&self.index.canonical_entry_press, Some(p) if p.gate.armed)
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.index.canonical_entry_press = None;
+        }
+        let entry_drag_armed = self
+            .index
+            .canonical_entry_press
+            .as_ref()
+            .is_some_and(|p| p.gate.armed);
+
+        // Precompute card data (reads happen here, not in closures).
+        let pairs = canonical_pair_entries(&stored_entries, &resolved_entries);
+        let mut cards: Vec<CanonicalCardData> = Vec::with_capacity(pairs.len());
+        for (stored, resolved) in pairs {
+            let resolved_id = s(&resolved, "version_id");
+            let version_number = self
+                .call_work("GET", &format!("/v1/module-versions/{resolved_id}"), None)
+                .ok()
+                .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                .unwrap_or_default();
+            let presentation = if lang.is_empty() {
+                s(&resolved, "language")
+            } else {
+                lang.clone()
+            };
+            let pages = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{resolved_id}/pages?language={presentation}"),
+                    None,
+                )
+                .ok();
+            let (page_count, landed_language) = match &pages {
+                Some(p) => (
+                    p.get("pages")
+                        .and_then(Value::as_array)
+                        .map_or(0, |list| list.len()),
+                    s(p, "language"),
+                ),
+                None => (0, String::new()),
+            };
+            // One shared mark (ruling 2026-12-06 00:19): the
+            // pages actually presented landed in another language
+            // than requested, whichever fallback produced them.
+            let missing_translation = if lang.is_empty() {
+                false
+            } else if !landed_language.is_empty() {
+                landed_language.to_ascii_lowercase() != lang.to_ascii_lowercase()
+            } else {
+                canonical_missing_translation(&resolved, &lang)
+            };
+            let module_id = canonical_entry_module_id(&stored);
+            // The quick strip's feed: the module's formal
+            // versions, newest first (the quick strip's
+            // own read, taken here with the card's other
+            // reads — never inside a closure).
+            let strip_versions: Vec<(String, String)> = self
+                .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                .ok()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .map(|versions| {
+                    let mut formals: Vec<(String, String)> = versions
+                        .iter()
+                        .filter(|v| s(v, "kind") == "formal")
+                        .map(|v| (s(v, "id"), s(v, "number")))
+                        .collect();
+                    formals.sort_by(|a, b| {
+                        qimu_core::semver::SemVer::parse_lenient(&b.1)
+                            .cmp(&qimu_core::semver::SemVer::parse_lenient(&a.1))
+                    });
+                    formals
+                })
+                .unwrap_or_default();
+            cards.push(CanonicalCardData {
+                module_name: module_names
+                    .get(&module_id)
+                    .cloned()
+                    .unwrap_or_else(|| module_id.clone()),
+                module_id,
+                version_number,
+                resolved_version_id: resolved_id,
+                page_count,
+                missing_translation,
+                is_latest: entry_policy_is_latest(&s(&stored, "policy_json")),
+                stored,
+                resolved,
+                strip_versions,
+            });
+        }
+
+        // (The activation-target seat rides the face strip
+        // above since line YD — see its note there.)
+
+        // No replace panel renders here: the entry card's
+        // 「模块更换」 lands straight on the #30 wall in a
+        // multi-select replacement session (user ruling
+        // 2026-12-11 — index/insert_session.rs), and no
+        // version panel either: 「更换版本」 lands
+        // straight on the module's #31 in a change-version
+        // session (user rulings 2026-12-04 23:20 /
+        // 2026-12-11 — index/change_version_session.rs).
+
+        // No face head above the working wall (user
+        // ruling 2026-12-12): the 「条目图墙 · 分支 …」
+        // title and its editable note, added 2026-12-11
+        // to tell the tabs apart, are not wanted here.
+        // The history / pin / submission faces keep
+        // their heads.
+        let list_id = self.canonical_list_id();
+        // The entry drag's geometry, collected with the
+        // render: every card's position and frame rect, and
+        // every seam's line rect (seam k sits in front of
+        // card k; the trailing seam ends the list). The
+        // press is built from this geometry after the
+        // render, and the resolve reads it for the target
+        // seam and its painting.
+        let mut entry_card_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut entry_seam_rects: Vec<egui::Rect> = Vec::new();
+        // The wall's width arithmetic is the original
+        // detail page's (line YD): the cards are laid out
+        // against the width outside the scroll area minus
+        // the 10pt right reserve the scroll area below
+        // carries, and the card's inner width subtracts
+        // the frame's whole horizontal footprint (24 of
+        // inner margins + the 2×1.5 stroke ring), so the
+        // PAINTED card lands exactly on the content box's
+        // right edge — the title row's own line.
+        let body_w = ui.available_width() - 10.0;
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-entry-list")
+            // Right reserve (the original detail faces'
+            // form): parks the floating scroll bar in the
+            // gap the mount's right line leaves.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                // Pin the content to the width measured
+                // outside (the #30 wrap discipline).
+                ui.set_max_width(body_w);
+                let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
+                // Seam 0 stands before the first card; each
+                // card is followed by its trailing seam (the
+                // original wall's rhythm: card, 4px, seam,
+                // 4px). A seam's anchor is the neighbouring
+                // entry IDs, never the index i.
+                let seam_rect = self.canonical_seam_ui(
+                    ui,
+                    &list_id,
+                    None,
+                    cards.first().map(|c| canonical_entry_id(&c.stored)),
+                    actions,
+                );
+                entry_seam_rects.push(seam_rect);
+                for i in 0..cards.len() {
+                    let card = &cards[i];
+                    let entry_id = canonical_entry_id(&card.stored);
+                    let is_active_card = matches!(
+                        self.page_ref.target.current(),
+                        crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
+                    );
+                    let (card_rect, blocked_rects) = self.canonical_entry_card_ui(
+                        ui,
+                        i,
+                        card,
+                        &stored_entries,
+                        card_inner_width,
+                        entry_drag_armed,
+                        actions,
+                    );
+                    entry_card_rects.push((i, card_rect));
+                    // While the drag is armed its card is
+                    // dimmed out of the wall (the original
+                    // wall's painting).
+                    if self
+                        .index
+                        .canonical_entry_press
+                        .as_ref()
+                        .is_some_and(|p| p.gate.armed && p.pos == i)
+                    {
+                        ui.painter().rect_filled(
+                            card_rect,
+                            6.0,
+                            palette_color(APP_BG).gamma_multiply(0.55),
+                        );
+                    }
+                    // The missing-translation frame (the
+                    // original's missing-counterpart orange,
+                    // canonical's one shared mark): colour
+                    // only, 1.5px inside — and the active
+                    // card's accent frame paints over it
+                    // exactly, so an active card reads active.
+                    if card.missing_translation {
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            6.0,
+                            egui::Stroke::new(1.5, palette_color(CHIP_ORANGE_FG)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if is_active_card {
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            6.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    // Card click activation (spec SS3.2):
+                    // the whole card is the click surface,
+                    // as on the original wall — a click that
+                    // lands on a child seat (a button, a
+                    // tile, a strip thumb) belongs to that
+                    // seat and never also activates.
+                    let interact_pos = ui.input(|i| i.pointer.interact_pos());
+                    let over_child = interact_pos.is_some_and(|p| {
+                        blocked_rects.iter().any(|rect| rect.contains(p))
+                    });
+                    if !over_child && !entry_drag_armed {
+                        let resp = ui.interact(
+                            card_rect,
+                            ui.id().with(("canon_entry_card", i)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() {
+                            actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let seam_rect = self.canonical_seam_ui(
+                        ui,
+                        &list_id,
+                        Some(entry_id),
+                        cards
+                            .get(i + 1)
+                            .map(|c| canonical_entry_id(&c.stored)),
+                        actions,
+                    );
+                    entry_seam_rects.push(seam_rect);
+                    ui.add_space(4.0);
+                }
+                if cards.is_empty() {
+                    empty_note(ui, "暂无条目：点击任意插入缝上的 ＋ 选择模块加入。");
+                }
+            });
+        // A fresh primary press on a card starts the entry
+        // drag's long-press watch (created after the
+        // render, from real-built card geometry — the
+        // walls' shared discipline). A press while another
+        // is live, or while a picker stands over the list,
+        // never starts.
+        if self.index.canonical_entry_press.is_none()
+            && !self.index.canonical_pick_open
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if let Some((at, rect)) = entry_card_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(i, r)| (*i, *r))
+                {
+                    let card = &cards[at];
+                    let title = format!("{} · {}", card.module_name, {
+                        if card.version_number.is_empty() {
+                            "草稿".to_string()
+                        } else {
+                            format!("v{}", card.version_number)
+                        }
+                    });
+                    let now = ui.input(|i| i.time);
+                    self.index.canonical_entry_press = Some(EntryPress {
+                        pos: at,
+                        title,
+                        gate: LongPressGate::start(now, pos),
+                        grab: pos - rect.min,
+                        size: rect.size(),
+                    });
+                }
+            }
+        }
+        // The resolve: the target seam lights in the seam
+        // language, the ghost rides the pointer (the shared
+        // paint_drag_ghost over drag_ghost_rect), and the
+        // drop on release lands as a MoveEntryTo — the
+        // full-order commit the ↑/↓ buttons use. The drag
+        // never activates a seam or a card on the way: the
+        // activation target belongs to clicks alone (spec
+        // SS3), and the render above has already refused
+        // every card action while the drag is armed.
+        if let Some(press) = self.index.canonical_entry_press.clone() {
+            if press.gate.armed {
+                if let Some(pos) =
+                    ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                {
+                    let target = canonical_entry_drag_target(&entry_card_rects, pos);
+                    if let Some(seam) = entry_seam_rects.get(target) {
+                        // The active seam is the insert
+                        // affordance itself, lit — dragging
+                        // and clicking share one exact
+                        // insertion line (the original wall's
+                        // painting).
+                        paint_insert_affordance(ui, *seam, true);
+                    }
+                    let clip = ui.clip_rect();
+                    let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
+                    paint_drag_ghost(ui, ghost, &press.title, 1);
+                    if ui.input(|i| i.pointer.any_released())
+                        && target != press.pos
+                        && target != press.pos + 1
+                    {
+                        actions.push(CanonicalAction::MoveEntryTo(press.pos, target));
+                    }
+                }
+            }
+        }
+        // The press watch ends with the gesture.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.index.canonical_entry_press = None;
+        }
+    }
+
+    /// One insertion seam (spec SS3.1): the circular + and the
+    /// seam body are two different interaction zones — the +
+    /// opens the module picker for this position, the body only
+    /// activates the position as the paste/insert target.
+    /// Returns the seam line's rect — the entry drag's target
+    /// painting (line WJ) keys on it.
+    fn canonical_seam_ui(
+        &self,
+        ui: &mut egui::Ui,
+        list_id: &crate::page_ref_state::ListId,
+        before: Option<String>,
+        after: Option<String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) -> egui::Rect {
+        let anchor = crate::page_ref_state::SeamAnchor {
+            list: list_id.clone(),
+            before: before.clone(),
+            after: after.clone(),
+        };
+        let active = matches!(
+            self.page_ref.target.current(),
+            crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
+        );
+        let width = ui.available_width();
+        // Clicking a seam only locates it (user ruling
+        // 2026-12-11): the seam becomes the activation
+        // target and stays lit in the accent form — the
+        // one seam behaviour site-wide — and whatever
+        // comes next (paste by Ctrl+V / the bottom bar,
+        // the picker by the circular +) lands at this
+        // position. The strip never expands into a choice
+        // row; the seats that row carried （从页面库选 /
+        // 插入 PPT 文件 / 粘贴到此位 / 取消定位） live on
+        // the seam's right-click menu below, each first
+        // locating this seam so its landing is this
+        // position.
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+        paint_insert_affordance(ui, rect, resp.hovered() || active);
+        // The circular + is a distinct hit target. It alone
+        // claims the seam and opens the module picker; the
+        // surrounding strip only activates this seam as the
+        // paste / insert target (spec SS3.1 — the original
+        // kept the same two zones apart for the same reason).
+        let plus_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
+        let plus = ui.interact(
+            plus_rect,
+            ui.id()
+                .with(("canonical-insert-plus", before.clone(), after.clone())),
+            egui::Sense::click(),
+        );
+        if plus.clicked() {
+            // The + claims its own seam as the insertion
+            // position and opens the picker; the position is
+            // kept through the whole pick flow (spec SS3.5).
+            actions.push(CanonicalAction::ActivateSeam {
+                before: before.clone(),
+                after: after.clone(),
+            });
+            actions.push(CanonicalAction::OpenPick);
+        } else if resp.clicked() {
+            // The seam body only locates this seam as the
+            // activation target (spec SS3.1) — no picker,
+            // no expansion; a later paste lands here.
+            actions.push(CanonicalAction::ActivateSeam {
+                before: before.clone(),
+                after: after.clone(),
+            });
+        }
+        // The seam's right-click menu: the seats the old
+        // activated choice row carried, each locating
+        // this seam first so the action lands at this
+        // position (the action drain runs in push order).
+        resp.context_menu(|ui| {
+            if ui.button("定位到此插入缝").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                ui.close();
+            }
+            if ui.button("从页面库选").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::OpenPick);
+                ui.close();
+            }
+            if ui.button("插入 PPT 文件").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::ImportPptAtSeam);
+                ui.close();
+            }
+            if ui.button("粘贴到此位").clicked() {
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::Paste);
+                ui.close();
+            }
+            if active && ui.button("取消定位").clicked() {
+                actions.push(CanonicalAction::ClearTarget);
+                ui.close();
+            }
+        });
+        plus.on_hover_text("从页面库选择并插入");
+        resp.on_hover_text("点击定位到此插入缝；之后粘贴将落到此处");
+        rect
+    }
+
+    /// One entry card on the working face, in the original
+    /// detail page's entry-card form (line YD): the square
+    /// card frame at (12, 12, 9, 9) inner margins, a 220px
+    /// minimum height, the presented group's page tiles
+    /// wrapping inside the left cover column, and the right
+    /// column carrying the chip row (position, the
+    /// missing-translation mark, the module title, the
+    /// policy chip, the page count), the right-aligned
+    /// small action buttons, the marks row and the version
+    /// quick strip. Every canonical seat the UV-era card
+    /// carried lands here: the policy toggle (with its
+    /// slot-block greying), the ↑/↓ reorder pair, module
+    /// replacement, version change and entry delete ride
+    /// the button cluster; copy / cut stay on the bottom
+    /// bar's seats for this face (line XT-3), which read
+    /// the same active entry. Returns the card's frame
+    /// rect and the child seats' rects — a click landing
+    /// on any of them belongs to that seat, never to the
+    /// card's own activation click (the original wall's
+    /// blocked-rects discipline).
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_entry_card_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        pos: usize,
+        card: &CanonicalCardData,
+        stored_entries: &[Value],
+        card_inner_width: f32,
+        entry_drag_armed: bool,
+        actions: &mut Vec<CanonicalAction>,
+    ) -> (egui::Rect, Vec<egui::Rect>) {
+        let toggle_block =
+            canonical_toggle_block_reason(stored_entries, &card.stored, &card.resolved);
+        self.canonical_entry_card_body(
+            ui,
+            pos,
+            &card.module_name,
+            &card.resolved_version_id,
+            &card.version_number,
+            card.is_latest,
+            card.page_count,
+            card.missing_translation,
+            None,
+            card_inner_width,
+            Some(EntryCardEdit {
+                entry_id: canonical_entry_id(&card.stored),
+                module_id: &card.module_id,
+                toggle_block,
+                strip_versions: &card.strip_versions,
+                entry_drag_armed,
+                actions,
+            }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_entry_card_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        pos: usize,
+        name: &str,
+        version_id: &str,
+        version_number: &str,
+        is_latest: bool,
+        page_count: usize,
+        missing_translation: bool,
+        note: Option<&str>,
+        card_inner_width: f32,
+        mut edit: Option<EntryCardEdit>,
+    ) -> (egui::Rect, Vec<egui::Rect>) {
+        let editable = edit.is_some();
+        let entry_drag_armed = edit.as_ref().is_some_and(|e| e.entry_drag_armed);
+        let entry_id = edit
+            .as_ref()
+            .map(|e| e.entry_id.clone())
+            .unwrap_or_default();
+        let module_id = edit
+            .as_ref()
+            .map(|e| e.module_id.to_string())
+            .unwrap_or_default();
+        let toggle_block = edit.as_ref().and_then(|e| e.toggle_block);
+        let strip_versions: &[(String, String)] = edit
+            .as_ref()
+            .map(|e| e.strip_versions)
+            .unwrap_or(&[]);
+        let mut actions: Option<&mut Vec<CanonicalAction>> =
+            edit.as_mut().map(|e| &mut *e.actions);
+        let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+        let column_gap = 16.0;
+        let thumb_gap = ui.spacing().item_spacing.x;
+        // The presented group's whole page list is the tile
+        // span (the original's rule): an empty version
+        // still paints its one placeholder tile.
+        let tile_pages: Vec<usize> = if version_id.is_empty() {
+            Vec::new()
+        } else if page_count == 0 {
+            vec![0]
+        } else {
+            (0..page_count).collect()
+        };
+        // The cover column's width adapts to the list's
+        // length, the original's arithmetic verbatim: a
+        // version with exactly ONE page keeps the
+        // pre-adaptive cover width (half the inner width,
+        // clamped); longer lists spread to at most three
+        // tile columns while the right column keeps its
+        // 240 floor.
+        let cover_width = if tile_pages.len() == 1 && page_count == 1 {
+            ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0)
+        } else {
+            let n = tile_pages.len().max(1);
+            let cols = n.min(3) as f32;
+            let want = cols * 188.0 + (cols - 1.0) * thumb_gap;
+            let max_w = (card_inner_width - column_gap - 240.0).max(240.0);
+            want.clamp(240.0, max_w)
+        };
+        let frame_resp = card_frame()
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 9,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(card_inner_width);
+                ui.set_min_height(220.0);
+                ui.vertical(|ui| {
+                    ui.set_width(card_inner_width);
+                    ui.horizontal(|ui| {
+                        // LEFT — the presented group's page
+                        // tiles wrap inside the cover column.
+                        ui.vertical(|ui| {
+                            ui.set_width(cover_width);
+                            if version_id.is_empty() {
+                                ui.label(tr("无可用版本"));
+                            } else {
+                                let vid = version_id.to_string();
+                                let n = tile_pages.len();
+                                let columns = if n <= 1 {
+                                    1
+                                } else {
+                                    ((cover_width + thumb_gap) / 190.0).floor().max(1.0) as usize
+                                };
+                                let tile_w = if columns == 1 {
+                                    cover_width
+                                } else {
+                                    (cover_width - thumb_gap * (columns - 1) as f32)
+                                        / columns as f32
+                                };
+                                for (row_start, chunk) in
+                                    tile_pages.chunks(columns.max(1)).enumerate()
+                                {
+                                    if row_start > 0 {
+                                        ui.add_space(thumb_gap);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for &page in chunk {
+                                            // A tile's double
+                                            // click opens the
+                                            // page in the
+                                            // lightbox — the
+                                            // canonical
+                                            // counterpart of
+                                            // the original's
+                                            // open_entry_light
+                                            // (open_canonical_
+                                            // light over the
+                                            // resolved version).
+                                            let tile_resp =
+                                                self.thumb_response(ui, &vid, page, tile_w, false);
+                                            blocked_rects.push(tile_resp.rect);
+                                            if tile_resp.double_clicked() && editable && !entry_drag_armed {
+                                                self.open_canonical_light(&vid, page);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(column_gap);
+                        // RIGHT — chips, buttons, marks, strip.
+                        ui.vertical(|ui| {
+                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                chip(
+                                    ui,
+                                    &format!("{}", pos + 1),
+                                    palette_color(ACCENT_DEEP),
+                                    CHIP_BLUE_BG,
+                                );
+                                // The missing-translation mark
+                                // rides directly behind the
+                                // page number (ruling
+                                // 2026-12-03): solid bright
+                                // red, white text.
+                                if missing_translation && editable {
+                                    chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                                }
+                                let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                // The title in a fixed-width
+                                // left-aligned box (the
+                                // original's construction —
+                                // a sized container would
+                                // centre the text against
+                                // the label's own alignment).
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(name)
+                                                    .strong()
+                                                    .size(13.5)
+                                                    .color(palette_color(TEXT_MAIN)),
+                                            )
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                        );
+                                    },
+                                );
+                                if is_latest {
+                                    chip(
+                                        ui,
+                                        tr("保持最新"),
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                } else {
+                                    let lock_label = if version_number.is_empty() {
+                                        tr("版本锁定").to_string()
+                                    } else {
+                                        format!("{} v{}", tr("版本锁定"), version_number)
+                                    };
+                                    chip(
+                                        ui,
+                                        &lock_label,
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                if page_count > 0 {
+                                    chip(
+                                        ui,
+                                        &format!("{} 页", page_count),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
+                                // The marks ride this same
+                                // chip row (user ruling
+                                // 2026-12-12: the review
+                                // tag in the original tag
+                                // position, never a row of
+                                // its own): the draft mark
+                                // (a resolved draft — read
+                                // off the presented
+                                // version's number, never
+                                // stored on the entry) and
+                                // the presented version's
+                                // review mark borrowed onto
+                                // the card (ruling
+                                // 2026-12-04 22:38), read
+                                // live so the toolbar
+                                // toggle lands in the same
+                                // frame.
+                                if editable
+                                    && version_number.is_empty()
+                                    && !version_id.is_empty()
+                                {
+                                    chip(
+                                        ui,
+                                        tr("草稿"),
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                self.paint_review_chip_for(ui, version_id);
+                                // The card's action cluster,
+                                // right-aligned on the same
+                                // row (the original's seats):
+                                // delete, module replacement,
+                                // the policy toggle, version
+                                // change — plus the canonical
+                                // ↑/↓ reorder pair, which has
+                                // no original counterpart on
+                                // the card and rides at the
+                                // cluster's inner end.
+                                if editable {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let delete_resp = ui
+                                                .add_enabled(
+                                                    !entry_drag_armed,
+                                                    egui::Button::new(
+                                                        egui::RichText::new("删除")
+                                                            .size(11.5)
+                                                            .color(palette_color(ROSE)),
+                                                    ),
+                                                )
+                                                .on_hover_text("从这个索引移除这个条目（模块保留）");
+                                            blocked_rects.push(delete_resp.rect);
+                                            if delete_resp.clicked() {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::DeleteEntry(pos)); }
+                                            }
+                                            let maint_resp = ui
+                                                .add_enabled(
+                                                    !entry_drag_armed && !module_id.is_empty(),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr("模块更换")).size(11.5),
+                                                    ),
+                                                )
+                                                .on_hover_text("到选页页为这个条目更换引用的模块");
+                                            blocked_rects.push(maint_resp.rect);
+                                            if maint_resp.clicked() {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::OpenReplace(
+                                                    entry_id.clone(),
+                                                )); }
+                                            }
+                                            // The policy toggle: the
+                                            // button speaks the
+                                            // ACTION in both states
+                                            // (the original's form —
+                                            // the chip above carries
+                                            // the state). Following:
+                                            // the accent pill, a
+                                            // click locks the
+                                            // presented version.
+                                            // Locked: the plain
+                                            // button, a click
+                                            // releases to follow-
+                                            // latest. A sibling
+                                            // holding the target
+                                            // slot greys it with
+                                            // the reason on hover
+                                            // (the standing pre-
+                                            // check; the core slot
+                                            // check stays final).
+                                            let toggle_resp = if is_latest {
+                                                ui.add_enabled(
+                                                    !entry_drag_armed && toggle_block.is_none(),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr("保持最新"))
+                                                            .size(11.5)
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT)
+                                                    .corner_radius(5),
+                                                )
+                                                .on_hover_text("锁定当前版本")
+                                            } else {
+                                                ui.add_enabled(
+                                                    !entry_drag_armed && toggle_block.is_none(),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr("保持最新")).size(11.5),
+                                                    ),
+                                                )
+                                            };
+                                            let toggle_resp = match toggle_block {
+                                                Some(reason) => {
+                                                    toggle_resp.on_disabled_hover_text(reason)
+                                                }
+                                                None => toggle_resp,
+                                            };
+                                            blocked_rects.push(toggle_resp.rect);
+                                            if toggle_resp.clicked() {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::TogglePolicy(pos)); }
+                                            }
+                                            let version_resp = ui
+                                                .add_enabled(
+                                                    !entry_drag_armed,
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr("更换版本"))
+                                                            .size(11.5)
+                                                            .color(palette_color(ACCENT_DEEP)),
+                                                    ),
+                                                )
+                                                .on_hover_text(tr(
+                                                    "到该模块的版本管理选择版本，确认后切换这个条目引用的版本",
+                                                ));
+                                            blocked_rects.push(version_resp.rect);
+                                            if version_resp.clicked() {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::OpenVersion(
+                                                    entry_id.clone(),
+                                                )); }
+                                            }
+                                            let down_resp = ui.add_enabled(
+                                                !entry_drag_armed,
+                                                egui::Button::new(egui::RichText::new("↓").size(11.5)),
+                                            );
+                                            blocked_rects.push(down_resp.rect);
+                                            if down_resp.clicked() {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::MoveEntry(pos, false)); }
+                                            }
+                                            let up_resp = ui.add_enabled(
+                                                !entry_drag_armed,
+                                                egui::Button::new(egui::RichText::new("↑").size(11.5)),
+                                            );
+                                            blocked_rects.push(up_resp.rect);
+                                            if up_resp.clicked() {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::MoveEntry(pos, true)); }
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+                            if let Some(note) = note {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            // Version quick strip (the
+                            // original's .entry-quick): one
+                            // small card per formal version
+                            // of the entry's module, new to
+                            // old — thumbnail + version
+                            // number; the presented one
+                            // carries the accent frame. A
+                            // single click switches the
+                            // entry through ChangeVersion
+                            // (its landing rule decides
+                            // latest vs locked); a double
+                            // click previews the version in
+                            // the lightbox and does NOT
+                            // switch (the original's
+                            // arbitration — the branch order
+                            // is the arbitration). Overflow
+                            // goes to the module's #31
+                            // change-version session, the
+                            // same seat the 更换版本 button
+                            // opens.
+                            if !strip_versions.is_empty() {
+                                let cur_id = version_id.to_string();
+                                let max_quick = ((ui.available_width() + 8.0) / 168.0)
+                                    .floor()
+                                    .clamp(1.0, 6.0)
+                                    as usize;
+                                let shown = max_quick.min(strip_versions.len());
+                                ui.horizontal_wrapped(|ui| {
+                                    for (vid, number) in strip_versions.iter().take(shown) {
+                                        let is_cur = *vid == cur_id;
+                                        ui.vertical(|ui| {
+                                            let thumb_resp =
+                                                self.thumb_response(ui, vid, 0, 160.0, is_cur);
+                                            blocked_rects.push(thumb_resp.rect);
+                                            if thumb_resp.double_clicked() && !entry_drag_armed {
+                                                self.open_canonical_light(vid, 0);
+                                            } else if thumb_resp.clicked()
+                                                && !entry_drag_armed
+                                                && !is_cur
+                                            {
+                                                if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::ChangeVersion {
+                                                    entry_id: entry_id.clone(),
+                                                    version_id: vid.clone(),
+                                                }); }
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!("v{number}"))
+                                                    .size(10.5)
+                                                    .color(palette_color(if is_cur {
+                                                        ACCENT_DEEP
+                                                    } else {
+                                                        TEXT_WEAK
+                                                    })),
+                                            );
+                                        });
+                                    }
+                                    if shown < strip_versions.len() {
+                                        let more_resp = ui.button(craft_i18n::fmt(
+                                            tr("更多 · +{n}"),
+                                            &[(
+                                                "n",
+                                                (strip_versions.len() - shown)
+                                                    .to_string()
+                                                    .as_str(),
+                                            )],
+                                        ));
+                                        blocked_rects.push(more_resp.rect);
+                                        if more_resp.clicked() && !entry_drag_armed {
+                                            if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::OpenVersion(
+                                                entry_id.clone(),
+                                            )); }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+        (frame_resp.response.rect, blocked_rects)
+    }
+
+    /// One read-only entry card (line YD): the working
+    /// card's body with no live seats — the original
+    /// snapshot wall rendered its entries through the very
+    /// same entry card with its seats removed, and the
+    /// canonical history and pin faces are that wall's
+    /// counterparts. No button cluster and no quick strip
+    /// (a read-only face has nothing to switch — the
+    /// policy and page chips carry the entry's facts, and
+    /// the caller's note line rides under them, the
+    /// snapshot card's own seat).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn canonical_entry_card_readonly(
+        &mut self,
+        ui: &mut egui::Ui,
+        pos: usize,
+        name: &str,
+        version_id: &str,
+        version_number: &str,
+        is_latest: bool,
+        page_count: usize,
+        note: Option<&str>,
+        card_inner_width: f32,
+    ) {
+        let _ = self.canonical_entry_card_body(
+            ui,
+            pos,
+            name,
+            version_id,
+            version_number,
+            is_latest,
+            page_count,
+            false,
+            note,
+            card_inner_width,
+            None,
+        );
+    }
+}

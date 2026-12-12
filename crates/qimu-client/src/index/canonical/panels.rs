@@ -1,0 +1,315 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    /// The index-level management dialog (line DF4, gap G4),
+    /// drawn as one of this face's inline group panels, in the
+    /// pick panels' idiom — except Delete, which since line
+    /// US is the standard modal confirmation (modal_kit::
+    /// confirm) and never reaches the group frame. The dialog
+    /// state is taken out for the draw (its text drafts are
+    /// edited in place) and put back unless the draw dismissed
+    /// it; the confirm actions run afterwards in
+    /// `canonical_apply_actions` and read the restored state.
+    pub(super) fn canonical_index_manage_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut manage) = self.index.canonical_index_manage.take() else {
+            return;
+        };
+        let mut keep = true;
+        if manage.kind == CanonicalIndexManageKind::Delete {
+            // The delete confirmation is the standard
+            // confirmation dialog (line US, user ruling
+            // 2026-12-06 21:43): a modern modal through
+            // modal_kit::confirm, not a panel standing in
+            // the wall. Title and body are DF4's verbatim
+            // copy and the hard-delete semantics are the
+            // same — the confirm runs the standing
+            // ConfirmDeleteIndex action, and every
+            // dismissal (cancel, ×, backdrop, Esc) lands
+            // on the CancelIndexManage outcome the inline
+            // form's 取消 produced.
+            let title = format!("删除索引「{}」？", manage.name);
+            match crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("canonical-index-delete"),
+                crate::modal_kit::ConfirmSpec::danger(
+                    &title,
+                    "该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。",
+                    "删除",
+                ),
+            ) {
+                crate::modal_kit::ConfirmOutcome::Confirmed => {
+                    actions.push(CanonicalAction::ConfirmDeleteIndex);
+                }
+                crate::modal_kit::ConfirmOutcome::Cancelled => {
+                    actions.push(CanonicalAction::CancelIndexManage);
+                    keep = false;
+                }
+                _ => {}
+            }
+            if keep {
+                self.index.canonical_index_manage = Some(manage);
+            }
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            match manage.kind {
+                CanonicalIndexManageKind::Rename => {
+                    ui.label(panel_title_text("重命名索引"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut manage.name)
+                            .hint_text("输入索引名称")
+                            .desired_width(260.0),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            actions.push(CanonicalAction::ConfirmIndexManage);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+                CanonicalIndexManageKind::Note => {
+                    ui.label(panel_title_text(format!("编辑备注 · {}", manage.name)));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut manage.note)
+                            .hint_text("备注显示在索引名之后")
+                            .desired_width(320.0)
+                            .desired_rows(2),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            actions.push(CanonicalAction::ConfirmIndexManage);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+                CanonicalIndexManageKind::MoveFolder => {
+                    ui.label(panel_title_text(format!("移动到文件夹 · {}", manage.name)));
+                    let priority = self.lang_priority_codes();
+                    if ui
+                        .selectable_label(manage.folder_id.is_empty(), "未分类（根目录）")
+                        .clicked()
+                    {
+                        actions.push(CanonicalAction::MoveIndexToFolder(String::new()));
+                    }
+                    for folder in &self.folders {
+                        let fid = s(folder, "id");
+                        if fid.is_empty() {
+                            continue;
+                        }
+                        let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
+                        let label = if path.is_empty() { fid.clone() } else { path };
+                        if ui.selectable_label(manage.folder_id == fid, label).clicked() {
+                            actions.push(CanonicalAction::MoveIndexToFolder(fid));
+                        }
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelIndexManage);
+                        keep = false;
+                    }
+                }
+                CanonicalIndexManageKind::Delete => {
+                    // Handled above as the standard modal
+                    // confirmation (line US); this arm only
+                    // keeps the match exhaustive.
+                }
+            }
+        });
+        if keep {
+            self.index.canonical_index_manage = Some(manage);
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The new-branch dialog (line YT), in the management
+    /// dialog's inline panel idiom: a name draft over a
+    /// snapshot (the open index, the branch it forks from,
+    /// the branch names at open time). The state is taken
+    /// out for the draw (the draft is edited in place) and
+    /// put back unless the draw dismissed it; the confirm
+    /// runs afterwards in `canonical_apply_actions` and
+    /// reads the restored state, like the management
+    /// dialog's confirms.
+    pub(super) fn canonical_branch_create_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut dialog) = self.index.canonical_branch_create.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(panel_title_text("新建分支"));
+            ui.label(format!(
+                "从分支「{}」的当前提交创建，新分支从同一起点开始。",
+                dialog.from_branch
+            ));
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.name)
+                    .hint_text("输入分支名称")
+                    .desired_width(260.0),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("创建").clicked() {
+                    actions.push(CanonicalAction::ConfirmBranchCreate);
+                }
+                if ui.button("取消").clicked() {
+                    actions.push(CanonicalAction::CancelBranchCreate);
+                    keep = false;
+                }
+            });
+        });
+        if keep {
+            self.index.canonical_branch_create = Some(dialog);
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The submission dialog (line XM1; the publish panel's
+    /// in-place successor — publish retired wholesale, user
+    /// ruling 2026-12-07 03:29): the two decisions the legacy
+    /// push dialog froze into a submission — which showroom
+    /// folder the landed item files under, and how wide its
+    /// audience is — made HERE, at submission time (the
+    /// scope is chosen when the package is submitted,
+    /// approved by the corresponding admin, and only after
+    /// landing visible inside the chosen range). The tier
+    /// wording mirrors the retired panel's verbatim, so the
+    /// tier reads the same way it always did; there is no
+    /// 「同时公开」 switch and no private tier — an index
+    /// that is not submitted is not public at all. The
+    /// confirm builds the format-2 package from the local
+    /// library and POSTs it to the server's submission
+    /// door, and the package enters the standing two-gate
+    /// review chain at the gate its scope names. The dialog
+    /// is a draft like the management dialog: a failed
+    /// submission restores it with the choices intact, and
+    /// a language rebuild retires it with the face's other
+    /// interaction state.
+    pub(super) fn canonical_submission_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut submission) = self.index.canonical_submission.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(panel_title_text(format!(
+                "投稿 · {}",
+                submission.title
+            )));
+            ui.add_space(4.0);
+            // ── Where it lands ──
+            ui.label("落地到文件夹");
+            let priority = self.lang_priority_codes();
+            if ui
+                .selectable_label(submission.folder_id.is_empty(), "未分类（演示厅根）")
+                .clicked()
+            {
+                submission.folder_id = String::new();
+            }
+            for folder in &self.folders {
+                if s(folder, "scope") != "showroom" {
+                    continue;
+                }
+                let fid = s(folder, "id");
+                if fid.is_empty() {
+                    continue;
+                }
+                let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
+                let label = if path.is_empty() { fid.clone() } else { path };
+                if ui.selectable_label(submission.folder_id == fid, label).clicked() {
+                    submission.folder_id = fid;
+                }
+            }
+            ui.add_space(6.0);
+            // ── How wide ──
+            ui.label("公开范围");
+            ui.label("审批通过并落地后，条目按此范围公开。");
+            for (value, title, hint) in [
+                ("org_public", "全公司", "公司全体成员可见，游客亦可浏览"),
+                ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
+                ("dept_sub", "本部门及子部门", "本人所在部门与下级部门"),
+                ("dept", "仅本部门", "只给本人所在部门的直属成员"),
+            ] {
+                if ui
+                    .selectable_label(
+                        submission.scope == value,
+                        format!("{title} · {hint}"),
+                    )
+                    .clicked()
+                {
+                    submission.scope = value.to_string();
+                }
+            }
+            let groups: Vec<(String, String)> = self
+                .my_teams
+                .iter()
+                .map(|g| (s(g, "id"), s(g, "name")))
+                .filter(|(id, _)| !id.is_empty())
+                .collect();
+            if !groups.is_empty() {
+                ui.add_space(4.0);
+                ui.label("或指定群组");
+                for (gid, name) in &groups {
+                    let value = format!(
+                        "{}{}",
+                        qimu_core::store::SCOPE_GROUP_PREFIX,
+                        gid
+                    );
+                    if ui
+                        .selectable_label(submission.scope == value, name.as_str())
+                        .clicked()
+                    {
+                        submission.scope = value;
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            // ── The words ──
+            ui.label("投稿说明");
+            ui.add(
+                egui::TextEdit::multiline(&mut submission.intro)
+                    .hint_text("落地条目的简介")
+                    .desired_width(320.0)
+                    .desired_rows(2),
+            );
+            ui.add_space(4.0);
+            ui.label("审核备注");
+            ui.add(
+                egui::TextEdit::multiline(&mut submission.note)
+                    .hint_text("给审核人的话（可选）")
+                    .desired_width(320.0)
+                    .desired_rows(2),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("确认投稿").clicked() {
+                    actions.push(CanonicalAction::ConfirmSubmission);
+                }
+                if ui.button("取消").clicked() {
+                    actions.push(CanonicalAction::CancelSubmission);
+                    keep = false;
+                }
+            });
+        });
+        if keep {
+            self.index.canonical_submission = Some(submission);
+        }
+        ui.add_space(6.0);
+    }
+}

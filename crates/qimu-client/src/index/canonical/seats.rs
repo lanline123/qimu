@@ -1,0 +1,552 @@
+//! Split from the parent file (converge batch 5, pure move).
+
+use super::*;
+
+impl App {
+    pub(super) fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
+        let branch = self.index.canonical_branch.clone();
+        // The resolved half answers in the presentation language
+        // (the global preference, line L2), so acts that read it
+        // — the policy toggle above all — act on what
+        // the user actually sees (ruling 2026-12-06 00:18).
+        let lang = self.pref_lang();
+        let mut path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        if !lang.is_empty() {
+            path.push_str(&format!("?language={lang}"));
+        }
+        let head = self.call_work("GET", &path, None).ok();
+        (
+            head.as_ref()
+                .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+            head.as_ref()
+                .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The bottom bar's view target over one index (line
+    /// WC): the index's whole presented page sequence —
+    /// every head entry's resolved version contributing
+    /// its presented-language group in entry order, the
+    /// views-unification construction (rulings 2026-11-30:
+    /// an index views as the deck its entries resolve to).
+    /// Mirrors the work face's own per-entry read: the
+    /// presentation language is the global preference, the
+    /// landed group is whatever the chain resolves. Also
+    /// returns the notes construction's parts (page titles
+    /// and the note references keyed by (version, slot),
+    /// collision-free across entries). `None` when the
+    /// index presents no page at all.
+    pub(crate) fn canonical_index_view_parts(
+        &self,
+        index_id: &str,
+    ) -> Option<(
+        String,
+        Vec<crate::ShowroomPage>,
+        Vec<String>,
+        std::collections::HashMap<(String, usize), crate::CanonNoteRef>,
+    )> {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let name = indexes
+            .iter()
+            .find(|ix| s(ix, "id") == index_id)
+            .map(|ix| s(ix, "name"))
+            .unwrap_or_default();
+        if name.is_empty() {
+            return None;
+        }
+        let pref = self.pref_lang();
+        let (stored, resolved) = self.canonical_head_entries(index_id);
+        let mut pages: Vec<crate::ShowroomPage> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        let mut canon_notes: std::collections::HashMap<
+            (String, usize),
+            crate::CanonNoteRef,
+        > = std::collections::HashMap::new();
+        for (_, resolved_entry) in canonical_pair_entries(&stored, &resolved) {
+            let version_id = s(&resolved_entry, "version_id");
+            if version_id.is_empty() {
+                continue;
+            }
+            let presentation = if pref.is_empty() {
+                s(&resolved_entry, "language")
+            } else {
+                pref.clone()
+            };
+            let Ok(resp) = self.call_work(
+                "GET",
+                &format!(
+                    "/v1/module-versions/{version_id}/pages?language={presentation}"
+                ),
+                None,
+            ) else {
+                continue;
+            };
+            let (_, _, entry_pages) =
+                crate::content_detail::canonical_pages_from(&resp);
+            for (slot, p) in entry_pages.into_iter().enumerate() {
+                pages.push(crate::ShowroomPage {
+                    version_id: version_id.clone(),
+                    slot,
+                    note: p.notes_text.clone(),
+                });
+                titles.push(p.title.clone());
+                canon_notes.insert(
+                    (version_id.clone(), slot),
+                    crate::CanonNoteRef {
+                        page_id: p.id.clone(),
+                        reference_id: p.reference_id.clone(),
+                        content_hash: p.content_hash.clone(),
+                        title: p.title.clone(),
+                        description: p.description.clone(),
+                    },
+                );
+            }
+        }
+        if pages.is_empty() {
+            return None;
+        }
+        Some((name, pages, titles, canon_notes))
+    }
+
+    /// Whether the index presents at least one page (line
+    /// WC): the bottom bar's view and export seats light
+    /// on this — the head read's resolved half naming a
+    /// version is the cheap form; the click constructions
+    /// re-verify against the real page reads.
+    pub(crate) fn canonical_index_has_pages(&self, index_id: &str) -> bool {
+        let (_, resolved) = self.canonical_head_entries(index_id);
+        resolved.iter().any(|e| !s(e, "version_id").is_empty())
+    }
+
+    /// The bottom bar's 播放 / 演示者 over one index
+    /// (line WC): the index's pages assembled into deck
+    /// bytes through the local material channel (the
+    /// module_index assembly the share seat's byte source
+    /// also spends) and fed to the hosted show — the
+    /// views-unification construction, an index plays as
+    /// the deck its entries resolve to.
+    pub(crate) fn open_canonical_index_show(&mut self, index_id: &str, mode: DcMode) {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let name = indexes
+            .iter()
+            .find(|ix| s(ix, "id") == index_id)
+            .map(|ix| s(ix, "name"))
+            .unwrap_or_default();
+        match self.local.as_ref().and_then(|l| {
+            l.assemble_product_material_deck("module_index", index_id)
+        }) {
+            Some(Ok((bytes, count))) => {
+                self.open_deck_views(&name, &bytes, count, mode, 0);
+            }
+            Some(Err(e)) => {
+                self.say(format!("{}：{e}", tr("演示失败")));
+            }
+            None => {
+                self.say(tr("本地库未打开，无法演示"));
+            }
+        }
+    }
+
+    /// Open the submission dialog for one index (line XM1):
+    /// the toolbar 投稿 seat's landing — the dialog is
+    /// face-level state on this face, so arming it here
+    /// opens it over the wall or the workspace alike. The
+    /// record read is the same list read the face's own
+    /// arming spends; the commit choice is the caller's
+    /// (the toolbar rides core's standing freeze choice:
+    /// pin board first, else the head).
+    pub(crate) fn canonical_open_submission(
+        &mut self,
+        index_id: &str,
+        commit_id: Option<String>,
+    ) {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let title = indexes
+            .iter()
+            .find(|ix| s(ix, "id") == index_id)
+            .map(|x| s(x, "name"))
+            .unwrap_or_default();
+        self.index.canonical_submission = Some(CanonicalSubmission {
+            target: CanonicalSubmissionTarget::Index {
+                index_id: index_id.to_string(),
+                commit_id,
+            },
+            title,
+            folder_id: String::new(),
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            intro: String::new(),
+            note: String::new(),
+        });
+    }
+
+    /// Arm the submission dialog on a MODULE target (line
+    /// YH — the #30 wall's 投稿 seat): the package will
+    /// carry the module's standing resolution, frozen. The
+    /// dialog title is the module's own name, read through
+    /// the same modules list read the faces spend.
+    pub(crate) fn canonical_open_submission_module(&mut self, module_id: &str) {
+        let modules = self
+            .call_work("GET", "/v1/modules", None)
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let title = modules
+            .iter()
+            .find(|m| s(m, "id") == module_id)
+            .map(|m| s(m, "name"))
+            .unwrap_or_default();
+        self.index.canonical_submission = Some(CanonicalSubmission {
+            target: CanonicalSubmissionTarget::Module {
+                module_id: module_id.to_string(),
+            },
+            title,
+            folder_id: String::new(),
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            intro: String::new(),
+            note: String::new(),
+        });
+    }
+
+    /// Arm the submission dialog on a VERSION target (line
+    /// YH — the #31 face's 投稿 seat): the package will
+    /// carry exactly the named version, frozen. The caller
+    /// (the toolbar seat) builds the dialog title from the
+    /// face's own snapshot — module name and version number
+    /// are both already on that face, so no extra read
+    /// stands behind this seat.
+    pub(crate) fn canonical_open_submission_version(
+        &mut self,
+        module_id: &str,
+        version_id: &str,
+        title: String,
+    ) {
+        self.index.canonical_submission = Some(CanonicalSubmission {
+            target: CanonicalSubmissionTarget::Version {
+                module_id: module_id.to_string(),
+                version_id: version_id.to_string(),
+            },
+            title,
+            folder_id: String::new(),
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            intro: String::new(),
+            note: String::new(),
+        });
+    }
+
+    /// Render the armed submission dialog on a face OTHER
+    /// than the index face (line YH): the dialog state lives
+    /// on the index face's state, but the toolbar's 投稿
+    /// seat now arms it from the showroom, #30 and #31 as
+    /// well — the shell calls this after the page body on
+    /// every non-index page, and the same panel (its own
+    /// title rides inside) renders in a window so the dialog
+    /// stands over whatever face armed it. The actions drain
+    /// through the same apply path the index face spends;
+    /// the confirm/cancel arms never read the index/module
+    /// lists, so empty lists are honest here. On the index
+    /// page the face itself renders the panel — this seat
+    /// stands down there.
+    pub(crate) fn canonical_submission_overlay_ui(&mut self, ctx: &egui::Context) {
+        if self.page == Page::Index || self.index.canonical_submission.is_none() {
+            return;
+        }
+        let mut actions: Vec<CanonicalAction> = Vec::new();
+        // Converge batch 3: the bare popup-frame Window
+        // is the standard modal's no-header form (the
+        // panel carries its own title, as it does on
+        // the index face); backdrop and Esc land on
+        // the panel's own cancel action.
+        let dialog = crate::modal_kit::show(
+            ctx,
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("canonical-submission-overlay"),
+                "",
+                ChromeIcon::Bell,
+            )
+            .no_header()
+            .width(420.0),
+            |ui| {
+                self.canonical_submission_panel(ui, &mut actions);
+            },
+        );
+        if dialog.should_close()
+            && !actions
+                .iter()
+                .any(|a| matches!(a, CanonicalAction::ConfirmSubmission))
+        {
+            actions.push(CanonicalAction::CancelSubmission);
+        }
+        if !actions.is_empty() {
+            self.canonical_apply_actions(actions, &[], &[]);
+        }
+    }
+
+    /// Arm the face's own index-management dialog on its
+    /// Delete kind for one index (line WC): the bottom
+    /// bar's delete seat on this face spends the in-face
+    /// 删除索引 landing — the standard confirm the manage
+    /// panel renders, whose confirm runs the delete route
+    /// with its full cleanup. The record read is the same
+    /// list read the face's own arming spends.
+    pub(crate) fn canonical_arm_delete_index(&mut self, index_id: &str) -> bool {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let Some(record) = indexes.iter().find(|ix| s(ix, "id") == index_id) else {
+            return false;
+        };
+        self.index.canonical_index_manage = Some(CanonicalIndexManage {
+            index_id: index_id.to_string(),
+            kind: CanonicalIndexManageKind::Delete,
+            name: s(record, "name"),
+            folder_id: s(record, "folder_id"),
+            note: s(record, "note"),
+        });
+        true
+    }
+
+    /// The entry card currently active on the open index's
+    /// wall, if any — the activation read both toolbar
+    /// seats and the review ladder key on.
+    pub(crate) fn canonical_active_entry_id(&self) -> Option<String> {
+        let list = self.canonical_list_id();
+        match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
+                Some(card.reference_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The 人工复核 seat's object on this face, on the
+    /// bottom-to-top ladder (user ruling 2026-12-12): with
+    /// an entry card active the object is that entry's
+    /// resolved VERSION (the bottom rung — its mark then
+    /// shows wherever the version is referenced); with no
+    /// card active the object is the INDEX itself, open
+    /// detail or wall selection alike, and the mark lands
+    /// on the index row alone, never on the versions
+    /// inside. The history / pins faces are other objects:
+    /// no target while either stands. Returns
+    /// (is_version, id).
+    pub(crate) fn canonical_review_target(&self) -> Option<(bool, String)> {
+        if self.index.canonical_history.is_some() || self.index.canonical_pins_open {
+            return None;
+        }
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            // The #20 wall: a selected index card is the
+            // index object itself.
+            return self
+                .index
+                .canonical_wall_selected_id
+                .clone()
+                .map(|id| (false, id));
+        };
+        if self.canonical_active_entry_id().is_some() {
+            let targets = self.canonical_seat_targets();
+            if let Some((_, vid, _)) = targets.first() {
+                return Some((true, vid.clone()));
+            }
+            return None;
+        }
+        Some((false, index_id))
+    }
+
+    /// The toolbar seats' targets on this face (line UB,
+    /// gap G-U1): the (module id, resolved version id,
+    /// module name) triples the 翻译 / 人工复核 seats act
+    /// on, resolved through this face's own head read — the
+    /// resolved half answers in the presentation language,
+    /// so the seats act on the very versions the user sees
+    /// (rulings 2026-12-04; 2026-12-06 00:18). With an
+    /// active entry card the seat's object is that ONE
+    /// entry; with no card active it is the whole open index
+    /// (an open detail is its own object — the seats'
+    /// standing rule). The history face and the pins face
+    /// are other objects: no targets while either stands.
+    pub(crate) fn canonical_seat_targets(&self) -> Vec<(String, String, String)> {
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return Vec::new();
+        };
+        if self.index.canonical_history.is_some() || self.index.canonical_pins_open {
+            return Vec::new();
+        }
+        let (stored, resolved) = self.canonical_head_entries(&index_id);
+        if stored.is_empty() {
+            return Vec::new();
+        }
+        let active = self.canonical_active_entry_id();
+        let modules = self
+            .call_work("GET", "/v1/modules", None)
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (stored_entry, resolved_entry) in canonical_pair_entries(&stored, &resolved) {
+            if let Some(active_id) = &active {
+                if canonical_entry_id(&stored_entry) != *active_id {
+                    continue;
+                }
+            }
+            let module_id = canonical_entry_module_id(&stored_entry);
+            let version_id = s(&resolved_entry, "version_id");
+            if module_id.is_empty() || version_id.is_empty() {
+                continue;
+            }
+            let name = modules
+                .iter()
+                .find(|m| s(m, "id") == module_id)
+                .map(|m| s(m, "name"))
+                .unwrap_or_default();
+            out.push((module_id, version_id, name));
+            if active.is_some() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Fix the named index down as a local presentation
+    /// (line YH — the local-fix road, a separate button from
+    /// 投稿 by the user's ruling): freeze every entry at
+    /// its current resolution into a fresh local index and
+    /// file it in the local showroom (「我的」). Purely
+    /// local — no gates, no server call. The seat is the
+    /// toolbar icon beside 投稿 (line YN, user ruling
+    /// 2026-12-07 13:40); it calls this helper directly,
+    /// so no CanonicalAction carries the road any more.
+    pub(crate) fn fix_index_local_presentation(&mut self, index_id: &str) {
+        // Purely local, no org gates — the freeze and the
+        // showroom filing both run against the local
+        // library in-process, and the receipt names where
+        // the product stands (the VZ copy seat's wording
+        // discipline).
+        match self
+            .local
+            .as_ref()
+            .map(|l| l.fix_index_as_local_presentation(index_id))
+        {
+            Some(Ok(row)) => {
+                self.refresh_local();
+                self.msg = format!(
+                    "已固定为本机演示「{}」，在演示厅「我的」· 本地演示",
+                    s(&row, "title")
+                );
+            }
+            Some(Err(e)) => {
+                self.msg = format!("固定失败：{e}");
+            }
+            None => {
+                self.msg = "固定失败：本地库未打开".to_string();
+            }
+        }
+    }
+
+    /// The import drain's seam import-insert hand-off
+    /// (line ZA): an import started from an insertion seam
+    /// (the ImportPptAtSeam arm) has landed — run the
+    /// composition's second half. The standing insertion
+    /// (ConfirmPick, through the same apply path the face
+    /// itself spends) runs with the landed modules as
+    /// follow-latest picks at the ticket's captured seam;
+    /// every other outcome composes the honest receipt
+    /// over the import's own wording. Called only from
+    /// the import drain's success beat; the failure beat
+    /// and every prompt exit call the abandon below.
+    pub(crate) fn canonical_import_insert_finish(
+        &mut self,
+        import_msg: &str,
+        landed_modules: &[String],
+    ) {
+        let Some(ticket) = self.index.canonical_import_insert.take() else {
+            return;
+        };
+        let plan = canonical_import_insert_plan(
+            &ticket,
+            self.index.canonical_selected_id.as_deref(),
+            landed_modules,
+            self.index.canonical_pick_open,
+        );
+        let outcome = match plan {
+            CanonicalImportInsertPlan::Nothing => return,
+            CanonicalImportInsertPlan::NotInserted => {
+                let reason = if self.index.canonical_pick_open {
+                    "插入面板正在使用中"
+                } else {
+                    "你已离开原索引"
+                };
+                CanonicalImportInsertOutcome::NotInserted(reason.to_string())
+            }
+            CanonicalImportInsertPlan::InsertHere(picks) => {
+                // The captured seam is the insertion
+                // position (spec SS3.5's lifecycle, spent
+                // by the standing insertion itself): claim
+                // it back, seed the picks, and let
+                // ConfirmPick judge slots, landing language
+                // and the commit exactly as a panel confirm
+                // does. It clears the pick selection only on
+                // success — that clearing is the success
+                // signal here.
+                self.page_ref.target.activate_seam(ticket.anchor.clone());
+                self.index.canonical_pick_selection = picks;
+                self.canonical_apply_actions(vec![CanonicalAction::ConfirmPick], &[], &[]);
+                if self.index.canonical_pick_selection.is_empty() {
+                    let note = (self.msg != "已提交").then(|| self.msg.clone());
+                    CanonicalImportInsertOutcome::Inserted(note)
+                } else {
+                    let reason = self.msg.clone();
+                    self.index.canonical_pick_selection.clear();
+                    CanonicalImportInsertOutcome::NotInserted(reason)
+                }
+            }
+        };
+        self.msg = canonical_import_insert_receipt(import_msg, &outcome);
+    }
+
+    /// Drop a seam import-insert ticket without inserting
+    /// (line ZA): the import ended without a success beat
+    /// (its failure beat, a plan / duplicate prompt exit,
+    /// a connection switch), so its landed modules — if
+    /// any — simply stand in the library and the import's
+    /// own receipt is the whole report.
+    pub(crate) fn canonical_import_insert_abandon(&mut self) {
+        self.index.canonical_import_insert = None;
+    }
+
+    /// Open the branch-merge face on the open index
+    /// (line YU), clearing the sibling sub-faces so the
+    /// merge face is the one standing. Shared by the
+    /// branch menu's 合并分支 and the toolbar's 发起合并
+    /// seat (toolbar fix 2026-12-12) — one clearing list,
+    /// no drift.
+    pub(crate) fn open_canonical_merge_face(&mut self) {
+        self.index.canonical_merge = Some(CanonicalIndexMerge {
+            source_branch: String::new(),
+            plan: None,
+            resolutions: std::collections::HashMap::new(),
+        });
+        self.index.canonical_history = None;
+        self.index.canonical_pins_open = false;
+        self.index.canonical_submissions_open = false;
+        self.index.canonical_exports_open = false;
+        self.index.canonical_lineage_open = false;
+        self.index.canonical_compare = None;
+        self.index.canonical_compare_picks.clear();
+    }
+}
