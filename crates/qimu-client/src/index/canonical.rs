@@ -889,8 +889,10 @@ fn canonical_folder_rank(folders: &[Value]) -> std::collections::HashMap<String,
 /// section: the folder's main index first, then seat order
 /// (canonical rows carry no seat, so the incoming list
 /// order stands) — exactly the legacy sort key. Sections
-/// follow the folder tree; a dangling-folder bucket sits
-/// after every known folder, the folder-less bucket last.
+/// open with the folder-less bucket (the sidebar tree's
+/// 未分类 seat — user ruling 2026-12-12), then follow the
+/// folder tree; a dangling-folder bucket sits after every
+/// known folder.
 pub(super) fn canonical_index_sections(
     indexes: &[Value],
     folders: &[Value],
@@ -975,10 +977,14 @@ pub(super) fn canonical_index_sections(
         });
     }
     let rank = canonical_folder_rank(folders);
+    // The folder-less bucket heads the wall, mirroring the
+    // sidebar tree （全部 / 未分类 above the user's own
+    // folders — user ruling 2026-12-12); real folders
+    // follow in tree order, a dangling-folder bucket last.
     sections.sort_by_key(|sec| match rank.get(&sec.key) {
-        Some(&at) => (0usize, at),
-        None if sec.key == "__root__" => (2, 0),
-        None => (1, 0),
+        Some(&at) => (1usize, at),
+        None if sec.key == "__root__" => (0, 0),
+        None => (2, 0),
     });
     sections
 }
@@ -8749,8 +8755,9 @@ mod tests {
         // slot), the pseudo sections carry no note slot,
         // and the sections follow the folder tree — 丙
         // (sort 1) before 甲 (sort 2), 甲's child directly
-        // after it — with the dangling bucket after every
-        // known folder and the folder-less bucket last.
+        // after it — the folder-less bucket first (the
+        // sidebar's 未分类 seat, user ruling 2026-12-12),
+        // the dangling bucket after every known folder.
         let sections = canonical_index_sections(
             &section_indexes(),
             &section_folders(),
@@ -8759,7 +8766,7 @@ mod tests {
         );
         assert_eq!(
             section_keys(&sections),
-            ["fc", "fa", "fb", "f-gone", "__root__"]
+            ["__root__", "fc", "fa", "fb", "f-gone"]
         );
         let by_key = |key: &str| sections.iter().find(|sec| sec.key == key).unwrap();
         assert_eq!(by_key("fa").label, "甲");

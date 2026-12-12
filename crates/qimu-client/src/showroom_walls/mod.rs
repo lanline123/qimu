@@ -1773,9 +1773,10 @@ impl App {
             .collect()
     }
 
-    /// The plaza wall's items bucketed by their folder, in sidebar tree
-    /// order, with unassigned items collected last in a
-    /// header-less tail group (empty folder id). Every
+    /// The plaza wall's items bucketed by their folder: the
+    /// unassigned group first (the sidebar tree's 未分类
+    /// seat — user ruling 2026-12-12), then the folders in
+    /// sidebar tree order. Every
     /// folder this client knows heads a group — empty ones
     /// included (user ruling 2026-12-05, the #30 caliber:
     /// empty folders show their group header; the old
@@ -1858,7 +1859,10 @@ impl App {
             .cloned()
             .collect();
         if !rest.is_empty() {
-            out.push((String::new(), tr("未分类").to_string(), String::new(), 0, rest));
+            out.insert(
+                0,
+                (String::new(), tr("未分类").to_string(), String::new(), 0, rest),
+            );
         }
         out
     }

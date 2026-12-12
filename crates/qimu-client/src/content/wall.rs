@@ -3085,9 +3085,10 @@ fn module_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, us
 }
 
 /// Group canonical modules into folder sections for the
-/// wall: sections follow the folder tree; a dangling-folder
-/// bucket sits after every known folder, the folder-less
-/// bucket last. An admitted real folder with no module under
+/// wall: the folder-less bucket first (the sidebar tree's
+/// 未分类 seat — user ruling 2026-12-12), then the folder
+/// tree; a dangling-folder bucket sits after every known
+/// folder. An admitted real folder with no module under
 /// it still heads a section — empty folders show their
 /// group header (user ruling 2026-12-05, the #30 caliber) —
 /// when `admit_empty` stands (the wall passes it standing).
@@ -3172,10 +3173,14 @@ fn module_wall_sections(
         }
     }
     let rank = module_folder_rank(folders);
+    // The folder-less bucket heads the wall, mirroring the
+    // sidebar tree （全部 / 未分类 above the user's own
+    // folders — user ruling 2026-12-12); real folders
+    // follow in tree order, a dangling-folder bucket last.
     sections.sort_by_key(|sec| match rank.get(&sec.key) {
-        Some(&at) => (0usize, at),
-        None if sec.key == "__root__" => (2, 0),
-        None => (1, 0),
+        Some(&at) => (1usize, at),
+        None if sec.key == "__root__" => (0, 0),
+        None => (2, 0),
     });
     sections
 }
