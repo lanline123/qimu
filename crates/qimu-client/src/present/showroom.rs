@@ -190,9 +190,23 @@ impl App {
                             // height; the note column absorbs
                             // the difference (its own 160
                             // floor below still applies).
+                            // Row height ceiling (user ruling
+                            // 2026-12-13): #101 rows cap at
+                            // the same height as a 20.1.1
+                            // entry card (288). The share
+                            // above had no ceiling, so on
+                            // wide windows the row outgrew
+                            // every other card face; capping
+                            // the width at 512 caps the row
+                            // at 512 * 9 / 16 = 288, and the
+                            // note column absorbs the
+                            // difference. The 150 floor is
+                            // below the cap, so narrow
+                            // windows are unchanged.
                             ((avail - gap) * (0.55 / 1.55))
                                 .max(200.0)
                                 .max(150.0 * 16.0 / 9.0)
+                                .min(512.0)
                         } else {
                             avail
                         };
