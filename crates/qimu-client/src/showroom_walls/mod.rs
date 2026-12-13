@@ -664,7 +664,7 @@ impl App {
                     if tree_row(
                         ui,
                         folder_free && sel.is_none(),
-                        16.0,
+                        0.0,
                         Some(ChromeIcon::Settings),
                         &label,
                         12.5,
@@ -677,75 +677,70 @@ impl App {
                 Row::Branch(count) => {
                     let label = format!("{} · {}", tr("群组"), count);
                     let is_closed = closed.contains("#groups");
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        Self::org_tree_chevron(ui, "#groups", is_closed, &mut toggle);
-                        if tree_row(
-                            ui,
-                            false,
-                            0.0,
-                            Some(ChromeIcon::Folder),
-                            &label,
-                            12.5,
-                        )
-                        .clicked()
-                        {
-                            toggle = Some("#groups".to_string());
-                        }
-                    });
+                    let resp = tree_row(
+                        ui,
+                        false,
+                        0.0,
+                        Some(ChromeIcon::Folder),
+                        &label,
+                        12.5,
+                    );
+                    let ptr_in_arrow = Self::org_tree_arrow(
+                        ui,
+                        &resp,
+                        0.0,
+                        "#groups",
+                        is_closed,
+                        false,
+                        &mut toggle,
+                    );
+                    if resp.clicked() && !ptr_in_arrow {
+                        toggle = Some("#groups".to_string());
+                    }
                 }
                 Row::Dept(id, name, depth, has_children, count) => {
                     let label = format!("{} · {}", name, count);
                     let selected = folder_free
                         && matches!(&sel, Some(OrgTreeSel::Dept(d)) if *d == id);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if has_children {
-                            let is_closed = closed.contains(&id);
-                            Self::org_tree_chevron(ui, &id, is_closed, &mut toggle);
-                        } else {
-                            ui.allocate_exact_size(
-                                egui::vec2(14.0, 24.0),
-                                egui::Sense::hover(),
-                            );
-                        }
-                        if tree_row(
+                    let indent = depth as f32 * 15.0;
+                    let resp = tree_row(
+                        ui,
+                        selected,
+                        indent,
+                        Some(ChromeIcon::Directory),
+                        &label,
+                        12.5,
+                    );
+                    let ptr_in_arrow = has_children
+                        && Self::org_tree_arrow(
                             ui,
+                            &resp,
+                            indent,
+                            &id,
+                            closed.contains(&id),
                             selected,
-                            depth as f32 * 15.0,
-                            Some(ChromeIcon::Directory),
-                            &label,
-                            12.5,
-                        )
-                        .clicked()
-                        {
-                            pick = Some(Some(OrgTreeSel::Dept(id.clone())));
-                        }
-                    });
+                            &mut toggle,
+                        );
+                    if resp.clicked() && !ptr_in_arrow {
+                        pick = Some(Some(OrgTreeSel::Dept(id.clone())));
+                    }
                 }
                 Row::Group(id, name, count) => {
                     let label = format!("{} · {}", name, count);
                     let selected = folder_free
                         && matches!(&sel, Some(OrgTreeSel::Group(g)) if *g == id);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.allocate_exact_size(
-                            egui::vec2(14.0, 24.0),
-                            egui::Sense::hover(),
-                        );
-                        if tree_row(
-                            ui,
-                            selected,
-                            15.0,
-                            Some(ChromeIcon::Folder),
-                            &label,
-                            12.5,
-                        )
-                        .clicked()
-                        {
-                            pick = Some(Some(OrgTreeSel::Group(id.clone())));
-                        }
-                    });
+                    if tree_row(
+                        ui,
+                        selected,
+                        15.0,
+                        Some(ChromeIcon::Folder),
+                        &label,
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        pick = Some(Some(OrgTreeSel::Group(id.clone())));
+                    }
                 }
             }
         }
@@ -769,31 +764,62 @@ impl App {
         }
     }
 
-    /// One collapse chevron seat of the org structure
-    /// tree: a 14px click zone painting the right / down
-    /// chevron by the node's collapse state (the folder
-    /// tree's glyph discipline), reporting the toggle
-    /// through `toggle`.
-    fn org_tree_chevron(
+    /// One collapse arrow of the org structure tree,
+    /// painted as an overlay in the indent band just
+    /// left of the row's icon — the folder tree's
+    /// discipline (folders.rs arrow_zone, user ruling
+    /// 2026-12-13: the whole structure tree converges
+    /// on the folder-tree drawing). The arrow takes no
+    /// layout seat, so the root row, the dept rows and
+    /// the group rows line up row for row with the
+    /// folder tree below them in the same rail and the
+    /// selected fill spans the full row width; the
+    /// ~12px band is the arrow's own hot zone, fenced
+    /// out of the row click by the returned flag.
+    fn org_tree_arrow(
         ui: &mut egui::Ui,
+        resp: &egui::Response,
+        indent: f32,
         key: &str,
         closed: bool,
+        selected: bool,
         toggle: &mut Option<String>,
-    ) {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(14.0, 24.0), egui::Sense::click());
+    ) -> bool {
+        let icon_x = resp.rect.min.x + 10.0 + indent;
+        let zone = egui::Rect::from_min_max(
+            egui::pos2((icon_x - 14.0).max(resp.rect.min.x), resp.rect.min.y),
+            egui::pos2(icon_x - 2.0, resp.rect.max.y),
+        );
         let glyph = if closed {
             ChromeIcon::ChevronRight
         } else {
             ChromeIcon::ChevronDown
         };
-        glyph.image(10.0, palette_color(ICON_TINT)).paint_at(
-            ui,
-            egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0)),
+        let tint = if selected {
+            palette_color(ACCENT)
+        } else {
+            palette_color(ICON_TINT)
+        };
+        let arrow_resp = ui.interact(
+            zone,
+            egui::Id::new(("org_tree_collapse_arrow", key)),
+            egui::Sense::click(),
         );
-        if resp.clicked() {
+        if arrow_resp.hovered() {
+            ui.painter().rect_filled(zone, 4.0, palette_color(HOVER_BG));
+        }
+        let gs = zone.width().min(10.0);
+        glyph.image(gs, tint).paint_at(
+            ui,
+            egui::Rect::from_center_size(zone.center(), egui::vec2(gs, gs)),
+        );
+        if arrow_resp.clicked() {
             *toggle = Some(key.to_string());
         }
+        zone.contains(
+            ui.input(|i| i.pointer.interact_pos())
+                .unwrap_or(egui::Pos2::new(-1.0, -1.0)),
+        )
     }
 
     pub(super) fn active_showroom_group(&self) -> Option<&Value> {
