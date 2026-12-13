@@ -366,6 +366,12 @@ impl App {
                 intro_body_draft: String::new(),
                 file_path: String::new(),
                 file_title: String::new(),
+                mat_folder_filter: None,
+                mat_folder_scroll: None,
+                mat_folder_collapsed: std::collections::HashSet::new(),
+                folder_name_open: None,
+                folder_name_draft: String::new(),
+                dragging_mat: None,
                 canonical_indexes: None,
                 canonical_modules: None,
                 canon_present: None,
@@ -1534,7 +1540,16 @@ impl App {
             // program (video / Word / 3D model included —
             // no built-in viewer for those, user ruling
             // 2026-12-13).
-            "pdf" | "video" | "word" | "model3d" => {
+            "pdf" => {
+                let path = s(m, "path");
+                if path.is_empty() {
+                    self.msg = "该材料没有文件路径".into();
+                } else {
+                    let title = s(m, "title");
+                    self.pdf_open_local(&path, if title.is_empty() { &path } else { &title });
+                }
+            }
+            "video" | "word" | "model3d" => {
                 let path = s(m, "path");
                 if path.is_empty() {
                     self.msg = "该材料没有文件路径".into();
@@ -2078,6 +2093,15 @@ impl App {
         });
         ui.add_space(15.0);
 
+        ui.horizontal_top(|ui| {
+        // ---- left material file tree (2026-12-13) ----
+        ui.vertical(|ui| {
+            ui.set_width(220.0);
+            ui.set_min_width(220.0);
+            self.pd_mat_tree(ui, st, &materials, editable);
+        });
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -2296,7 +2320,76 @@ impl App {
             });
             ui.add_space(8.0);
             let wall_w = ui.available_width().max(1.0);
-            if materials.is_empty() {
+            // Folder sections (file tree, 2026-12-13):
+            // unfiled first, then folders in tree order;
+            // the display face hides empty folders, the
+            // edit face shows them for organizing; a
+            // filter anchor narrows to its subtree.
+            let folders = st.detail["material_folders"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut ordered: Vec<(String, String, usize)> = Vec::new();
+            fn walk_folders(
+                folders: &[Value],
+                parent: &str,
+                depth: usize,
+                out: &mut Vec<(String, String, usize)>,
+            ) {
+                for f in folders.iter().filter(|f| s(f, "parent_id") == parent) {
+                    out.push((s(f, "id"), s(f, "name"), depth));
+                    walk_folders(folders, &s(f, "id"), depth + 1, out);
+                }
+            }
+            walk_folders(&folders, "", 0, &mut ordered);
+            let subtree: Option<std::collections::HashSet<String>> =
+                match &st.mat_folder_filter {
+                    Some(fid) if !fid.is_empty() => {
+                        let mut set = std::collections::HashSet::new();
+                        let mut stack = vec![fid.clone()];
+                        while let Some(cur) = stack.pop() {
+                            if set.insert(cur.clone()) {
+                                for f in folders.iter().filter(|f| s(f, "parent_id") == cur) {
+                                    stack.push(s(f, "id"));
+                                }
+                            }
+                        }
+                        Some(set)
+                    }
+                    _ => None,
+                };
+            let mut sections: Vec<(String, String, usize, Vec<Value>)> = Vec::new();
+            let unfiled: Vec<Value> = materials
+                .iter()
+                .filter(|m| s(m, "folder_id").is_empty())
+                .cloned()
+                .collect();
+            let show_unfiled = match &st.mat_folder_filter {
+                None => true,
+                Some(fid) => fid.is_empty(),
+            };
+            if show_unfiled && (editable || !unfiled.is_empty()) {
+                sections.push((String::new(), tr("未分组").to_string(), 0, unfiled));
+            }
+            for (fid, name, depth) in &ordered {
+                if let Some(set) = &subtree {
+                    if !set.contains(fid) {
+                        continue;
+                    }
+                }
+                if matches!(&st.mat_folder_filter, Some(f) if f.is_empty()) {
+                    continue;
+                }
+                let rows: Vec<Value> = materials
+                    .iter()
+                    .filter(|m| &s(m, "folder_id") == fid)
+                    .cloned()
+                    .collect();
+                if editable || !rows.is_empty() {
+                    sections.push((fid.clone(), name.clone(), *depth, rows));
+                }
+            }
+            if materials.is_empty() && sections.iter().all(|(_, _, _, r)| r.is_empty()) {
                 if editable {
                     let (_rect, want_new, _want_import) =
                         empty_placeholder_card(ui, wall_w, tr("添加材料"), None);
@@ -2310,19 +2403,41 @@ impl App {
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
-            } else {
+            }
+            let scroll_target = st.mat_folder_scroll.take();
+            if matches!(scroll_target, Some(None)) {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
+            for (fid, name, depth, rows) in &sections {
+                let hdr = group_header(ui, name, None, *depth, |_| {});
+                if matches!(&scroll_target, Some(Some(want)) if want == fid) {
+                    ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
+                }
+                if rows.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("空文件夹"))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    ui.add_space(8.0);
+                    continue;
+                }
                 let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
                 let prev_spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                for (row_i, row) in materials.chunks(columns.max(1)).enumerate() {
+                for row in rows.chunks(columns.max(1)) {
                     ui.horizontal_top(|ui| {
-                        for (col_i, m) in row.iter().enumerate() {
-                            let pos = row_i * columns.max(1) + col_i;
+                        for m in row {
+                            let pos = materials
+                                .iter()
+                                .position(|x| s(x, "id") == s(m, "id"))
+                                .unwrap_or(0);
                             self.pd_material_card(ui, st, m, editable, pos, width);
                         }
                     });
                 }
                 ui.spacing_mut().item_spacing = prev_spacing;
+                ui.add_space(8.0);
             }
 
             // ---- danger zone, weakened at the foot ----
@@ -2367,6 +2482,73 @@ impl App {
                 }
             }
         });
+        });
+        });
+
+        // ---- folder name modal (new / rename) ----
+        if editable {
+            if let Some((mode, target)) = st.folder_name_open.clone() {
+                let title = if mode == "rename" {
+                    tr("重命名文件夹")
+                } else {
+                    tr("新建文件夹")
+                };
+                let dialog = crate::modal_kit::show(
+                    ui.ctx(),
+                    crate::modal_kit::ModalSpec::new(
+                        egui::Id::new("product-material-folder-name"),
+                        title,
+                        ChromeIcon::Folder,
+                    )
+                    .width(360.0),
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.folder_name_draft)
+                                .hint_text(tr("文件夹名称"))
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(10.0);
+                        if q_primary_button(ui, tr("确定")).clicked() {
+                            let name = st.folder_name_draft.trim().to_string();
+                            if name.is_empty() {
+                                self.msg = "文件夹名称不能为空".into();
+                            } else {
+                                let result = if mode == "rename" {
+                                    self.call_work(
+                                        "PATCH",
+                                        &format!(
+                                            "/v1/products/{pid}/material-folders/{target}"
+                                        ),
+                                        Some(json!({ "name": name })),
+                                    )
+                                } else {
+                                    self.call_work(
+                                        "POST",
+                                        &format!("/v1/products/{pid}/material-folders"),
+                                        Some(json!({
+                                            "parent_id": target,
+                                            "name": name,
+                                        })),
+                                    )
+                                };
+                                match result {
+                                    Ok(_) => {
+                                        st.folder_name_open = None;
+                                        self.pd_reload_detail(st);
+                                    }
+                                    Err(e) => {
+                                        self.msg = format!("文件夹操作失败：{e}")
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+                if dialog.should_close() {
+                    st.folder_name_open = None;
+                }
+            }
+        }
 
         // ---- add-material standard modal ----
         if editable && st.add_mat_open {
@@ -2411,6 +2593,86 @@ impl App {
             );
             if dialog.should_close() {
                 st.add_mat_open = false;
+            }
+        }
+
+        // ---- in-app PDF preview modal (existing
+        // PdfCraft renderer seat) ----
+        if self
+            .pdf_view
+            .as_ref()
+            .map(|v| v.att_id.starts_with("pd:"))
+            .unwrap_or(false)
+        {
+            let (filename, note, page, pages, tex) = {
+                let v = self.pdf_view.as_ref().unwrap();
+                (
+                    v.filename.clone(),
+                    v.note.clone(),
+                    v.page,
+                    v.pages,
+                    v.tex.clone(),
+                )
+            };
+            let mut flip: Option<usize> = None;
+            let dialog = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("product-pdf-preview"),
+                    &filename,
+                    ChromeIcon::Pdf,
+                )
+                .width(880.0),
+                |ui| {
+                    if let Some(tex) = &tex {
+                        let avail = ui.available_width();
+                        let [tw, th] = tex.size();
+                        let h = avail * th as f32 / tw.max(1) as f32;
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(avail, h.min(560.0)),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(if note.is_empty() {
+                                tr("正在加载…")
+                            } else {
+                                &note
+                            })
+                            .size(13.0)
+                            .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if btn_default(ui, tr("上一页")).clicked() && page > 0 {
+                            flip = Some(page - 1);
+                        }
+                        ui.label(format!(
+                            "{} / {}",
+                            if pages == 0 { 0 } else { page + 1 },
+                            pages
+                        ));
+                        if btn_default(ui, tr("下一页")).clicked() && page + 1 < pages {
+                            flip = Some(page + 1);
+                        }
+                    });
+                },
+            );
+            if let Some(page) = flip {
+                self.pdf_flip(page);
+            }
+            if dialog.should_close() {
+                self.pdf_view = None;
             }
         }
 
@@ -2490,6 +2752,297 @@ impl App {
             }
         }
         close
+    }
+
+    /// The product's material file tree (user ruling
+    /// 2026-12-13): the everyday file-manager left rail —
+    /// 全部材料 / 未分组 / nestable folders with counts,
+    /// single click scrolls the card wall to the folder's
+    /// section, double click filters to its subtree (the
+    /// site-wide left-tree caliber). The edit face adds
+    /// 新建文件夹 and the folder right-click menu
+    /// （新建子文件夹 / 重命名 / 删除文件夹 — delete lifts
+    /// children and materials to the parent); a material
+    /// card dragged onto a row files it there. The display
+    /// face hides empty folders here too.
+    fn pd_mat_tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut ProductDetailState,
+        materials: &[Value],
+        editable: bool,
+    ) {
+        let pid = st.product_id.clone();
+        let folders = st.detail["material_folders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(mini_title_text(tr("材料文件")));
+            if editable {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.small_icon_button(ui, ChromeIcon::FolderPlus, tr("新建文件夹")) {
+                        st.folder_name_draft.clear();
+                        st.folder_name_open = Some(("new".to_string(), String::new()));
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        let count_of = |fid: &str| {
+            materials
+                .iter()
+                .filter(|m| s(m, "folder_id") == fid)
+                .count()
+        };
+        // One tree row; returns nothing, acts on st/self.
+        // (A closure cannot borrow both, so rows are a
+        // small inline block per call site below through
+        // this macro-shaped helper fn on App.)
+        self.pd_mat_tree_row(
+            ui, st, &pid, "", tr("全部材料"), materials.len(), 0, false, editable, true,
+        );
+        let unfiled = count_of("");
+        if editable || unfiled > 0 {
+            self.pd_mat_tree_row(
+                ui, st, &pid, "", tr("未分组"), unfiled, 0, false, editable, false,
+            );
+        }
+        fn walk(
+            app: &mut App,
+            ui: &mut egui::Ui,
+            st: &mut ProductDetailState,
+            pid: &str,
+            folders: &[Value],
+            materials: &[Value],
+            parent: &str,
+            depth: usize,
+            editable: bool,
+        ) {
+            for f in folders.iter().filter(|f| s(f, "parent_id") == parent) {
+                let fid = s(f, "id");
+                let direct = materials
+                    .iter()
+                    .filter(|m| s(m, "folder_id") == fid)
+                    .count();
+                let has_children = folders.iter().any(|c| s(c, "parent_id") == fid);
+                // Display face: empty folders (no materials
+                // in the whole subtree) stay hidden.
+                if !editable {
+                    let mut stack = vec![fid.clone()];
+                    let mut any = false;
+                    while let Some(cur) = stack.pop() {
+                        if materials.iter().any(|m| s(m, "folder_id") == cur) {
+                            any = true;
+                            break;
+                        }
+                        for c in folders.iter().filter(|c| s(c, "parent_id") == cur) {
+                            stack.push(s(c, "id"));
+                        }
+                    }
+                    if !any {
+                        continue;
+                    }
+                }
+                app.pd_mat_tree_row(
+                    ui,
+                    st,
+                    pid,
+                    &fid,
+                    &s(f, "name"),
+                    direct,
+                    depth,
+                    has_children,
+                    editable,
+                    false,
+                );
+                if !st.mat_folder_collapsed.contains(&fid) {
+                    walk(app, ui, st, pid, folders, materials, &fid, depth + 1, editable);
+                }
+            }
+        }
+        walk(self, ui, st, &pid, &folders, materials, "", 0, editable);
+        if st.dragging_mat.is_some() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(tr("拖到文件夹上松开即可归档"))
+                    .size(11.0)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                // Released outside a row: the row handler
+                // clears on a hit; clear here otherwise on
+                // the next frame's release read.
+                st.dragging_mat = None;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pd_mat_tree_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut ProductDetailState,
+        pid: &str,
+        fid: &str,
+        name: &str,
+        count: usize,
+        depth: usize,
+        has_children: bool,
+        editable: bool,
+        is_all: bool,
+    ) {
+        let selected = if is_all {
+            st.mat_folder_filter.is_none()
+        } else {
+            st.mat_folder_filter.as_deref() == Some(fid)
+        };
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 26.0),
+            egui::Sense::click(),
+        );
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, 6.0, palette_color(PRESSED_BG));
+        } else if resp.hovered() {
+            painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
+        }
+        if st.dragging_mat.is_some() && !is_all && resp.hovered() {
+            painter.rect_stroke(
+                rect,
+                6.0,
+                egui::Stroke::new(1.5, ACCENT_DEEP),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let mut x = rect.min.x + 6.0 + depth as f32 * 15.0;
+        if has_children {
+            let chev = egui::Rect::from_min_size(
+                egui::pos2(x, rect.center().y - 7.0),
+                egui::vec2(14.0, 14.0),
+            );
+            let collapsed = st.mat_folder_collapsed.contains(fid);
+            ChromeIcons.paint(
+                ui,
+                if collapsed {
+                    ChromeIcon::ChevronRight
+                } else {
+                    ChromeIcon::ChevronDown
+                },
+                chev.center(),
+                12.0,
+                palette_color(ICON_TINT),
+            );
+            x += 16.0;
+            if ui
+                .interact(chev, ui.id().with(("pd-mat-chev", fid)), egui::Sense::click())
+                .clicked()
+            {
+                if collapsed {
+                    st.mat_folder_collapsed.remove(fid);
+                } else {
+                    st.mat_folder_collapsed.insert(fid.to_string());
+                }
+            }
+        } else if !is_all {
+            x += 16.0;
+        }
+        ChromeIcons.paint(
+            ui,
+            if is_all {
+                ChromeIcon::All
+            } else {
+                ChromeIcon::Folder
+            },
+            egui::pos2(x + 7.0, rect.center().y),
+            14.0,
+            palette_color(ICON_TINT),
+        );
+        painter.text(
+            egui::pos2(x + 20.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(12.5),
+            palette_color(TEXT_MAIN),
+        );
+        painter.text(
+            egui::pos2(rect.max.x - 6.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            count.to_string(),
+            egui::FontId::proportional(11.0),
+            palette_color(TEXT_WEAK),
+        );
+        // Drop target: a dragged material released over
+        // this row files under it (unfiled row = '').
+        if editable && !is_all && st.dragging_mat.is_some() {
+            let released = ui.input(|i| i.pointer.any_released());
+            let over = ui
+                .input(|i| i.pointer.hover_pos())
+                .map(|pos| rect.contains(pos))
+                .unwrap_or(false);
+            if released && over {
+                if let Some(mid) = st.dragging_mat.take() {
+                    match self.call_work(
+                        "PATCH",
+                        &format!("/v1/products/{pid}/materials/{mid}"),
+                        Some(json!({ "folder_id": fid })),
+                    ) {
+                        Ok(_) => {
+                            self.pd_reload_detail(st);
+                            self.msg = "材料已归档到文件夹".into();
+                        }
+                        Err(e) => self.msg = format!("移动材料失败：{e}"),
+                    }
+                }
+            }
+        }
+        if resp.double_clicked() {
+            if is_all {
+                st.mat_folder_filter = None;
+                st.mat_folder_scroll = Some(None);
+            } else {
+                st.mat_folder_filter = Some(fid.to_string());
+                st.mat_folder_scroll = Some(Some(fid.to_string()));
+            }
+        } else if resp.clicked() {
+            if is_all {
+                st.mat_folder_filter = None;
+                st.mat_folder_scroll = Some(None);
+            } else {
+                st.mat_folder_scroll = Some(Some(fid.to_string()));
+            }
+        }
+        if editable && !is_all && !fid.is_empty() {
+            resp.context_menu(|ui| {
+                if ui.button(tr("新建子文件夹")).clicked() {
+                    st.folder_name_draft.clear();
+                    st.folder_name_open = Some(("new".to_string(), fid.to_string()));
+                    ui.close();
+                }
+                if ui.button(tr("重命名")).clicked() {
+                    st.folder_name_draft = name.to_string();
+                    st.folder_name_open = Some(("rename".to_string(), fid.to_string()));
+                    ui.close();
+                }
+                if ui.button(tr("删除文件夹")).clicked() {
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/products/{pid}/material-folders/{fid}/delete"),
+                        Some(json!({})),
+                    ) {
+                        Ok(_) => {
+                            if st.mat_folder_filter.as_deref() == Some(fid) {
+                                st.mat_folder_filter = None;
+                            }
+                            self.pd_reload_detail(st);
+                            self.msg = "文件夹已删除，内容已上移".into();
+                        }
+                        Err(e) => self.msg = format!("删除文件夹失败：{e}"),
+                    }
+                    ui.close();
+                }
+            });
+        }
     }
 
     /// One material as a standard card (detail redesign
@@ -2610,7 +3163,7 @@ impl App {
                 ui,
                 *rect,
                 ui.id().with(("product_material_card", mid.as_str())),
-                egui::Sense::click(),
+                egui::Sense::click_and_drag(),
             )
         });
         let mut want_open = false;
@@ -2698,10 +3251,58 @@ impl App {
             );
         }
         if let Some(signals) = &signals {
+            if editable && signals.response.drag_started() {
+                st.dragging_mat = Some(mid.clone());
+            }
             if signals.open {
                 want_open = true;
             } else if signals.select {
                 st.mat_selected = Some(mid.clone());
+            }
+            if editable {
+                let folders = st.detail["material_folders"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let folder_names: Vec<String> =
+                    folders.iter().map(|f| s(f, "name")).collect();
+                let mut move_items: Vec<CardMenuNode> =
+                    vec![CardMenuNode::item(99, tr("未分组"))];
+                for (i, name) in folder_names.iter().enumerate() {
+                    move_items.push(CardMenuNode::item(100 + i, name));
+                }
+                let nodes = vec![
+                    CardMenuNode::item(0, tr("打开")),
+                    CardMenuNode::submenu(tr("移动到文件夹"), move_items),
+                ];
+                match card_context_menu(&signals.response, 200.0, &nodes) {
+                    Some(0) => want_open = true,
+                    Some(99) => {
+                        let _ = self.call_work(
+                            "PATCH",
+                            &format!("/v1/products/{pid}/materials/{mid}"),
+                            Some(json!({ "folder_id": "" })),
+                        );
+                        self.pd_reload_detail(st);
+                    }
+                    Some(n) if n >= 100 => {
+                        if let Some(f) = folders.get(n - 100) {
+                            let fid = s(f, "id");
+                            match self.call_work(
+                                "PATCH",
+                                &format!("/v1/products/{pid}/materials/{mid}"),
+                                Some(json!({ "folder_id": fid })),
+                            ) {
+                                Ok(_) => {
+                                    self.pd_reload_detail(st);
+                                    self.msg = "材料已归档到文件夹".into();
+                                }
+                                Err(e) => self.msg = format!("移动材料失败：{e}"),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if want_open {
@@ -3205,6 +3806,18 @@ pub(super) struct ProductDetailState {
     /// share the pdf form's shape).
     pub(super) file_path: String,
     pub(super) file_title: String,
+    /// Material file tree (2026-12-13): filter anchor
+    /// (None = all, Some("") = unfiled, Some(id) = that
+    /// folder's subtree), one-shot scroll intent,
+    /// collapsed folder ids, the folder-name modal
+    /// (mode, target id), and the material being dragged
+    /// onto a folder row.
+    pub(super) mat_folder_filter: Option<String>,
+    pub(super) mat_folder_scroll: Option<Option<String>>,
+    pub(super) mat_folder_collapsed: std::collections::HashSet<String>,
+    pub(super) folder_name_open: Option<(String, String)>,
+    pub(super) folder_name_draft: String,
+    pub(super) dragging_mat: Option<String>,
     /// Canonical material sources (line SR2-a): the
     /// canonical index / module lists the add-material
     /// panel offers beside the legacy deck / index lists,

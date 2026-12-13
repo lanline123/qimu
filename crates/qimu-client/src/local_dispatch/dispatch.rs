@@ -993,6 +993,10 @@ impl LocalStore {
                             store.list_product_materials(id)?,
                         )
                         .unwrap_or(Value::Null),
+                        "material_folders": serde_json::to_value(
+                            store.list_product_material_folders(id)?,
+                        )
+                        .unwrap_or(Value::Null),
                         "local": true,
                     }))
                 }
@@ -1061,6 +1065,10 @@ impl LocalStore {
                             store.list_product_materials(id)?,
                         )
                         .unwrap_or(Value::Null),
+                        "material_folders": serde_json::to_value(
+                            store.list_product_material_folders(id)?,
+                        )
+                        .unwrap_or(Value::Null),
                         "local": true,
                     }))
                 }
@@ -1097,6 +1105,10 @@ impl LocalStore {
                             store.list_product_materials(id)?,
                         )
                         .unwrap_or(Value::Null),
+                        "material_folders": serde_json::to_value(
+                            store.list_product_material_folders(id)?,
+                        )
+                        .unwrap_or(Value::Null),
                         "local": true,
                     }))
                 }
@@ -1115,6 +1127,49 @@ impl LocalStore {
                         return Err("个人产品没有缓存副本".into());
                     }
                     store.delete_product(id)?;
+                    Ok(json!({ "ok": true }))
+                }
+                ("GET", ["v1", "products", id, "material-folders"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    Ok(json!({
+                        "folders": serde_json::to_value(
+                            store.list_product_material_folders(id)?,
+                        )
+                        .unwrap_or(Value::Null)
+                    }))
+                }
+                ("POST", ["v1", "products", id, "material-folders"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let f = store.create_product_material_folder(
+                        id,
+                        &str_field(&body, "parent_id").unwrap_or_default(),
+                        &str_field(&body, "name").unwrap_or_default(),
+                    )?;
+                    Ok(serde_json::to_value(&f).unwrap_or(Value::Null))
+                }
+                ("PATCH", ["v1", "products", id, "material-folders", fid]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    store.rename_product_material_folder(
+                        fid,
+                        &str_field(&body, "name").unwrap_or_default(),
+                    )?;
+                    Ok(json!({ "ok": true }))
+                }
+                ("POST", ["v1", "products", id, "material-folders", fid, "delete"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    store.delete_product_material_folder(fid)?;
                     Ok(json!({ "ok": true }))
                 }
                 ("POST", ["v1", "products", id, "materials"]) => {
@@ -1145,11 +1200,14 @@ impl LocalStore {
                     if m.product_id != *id {
                         return Err(NOT_FOUND.to_string());
                     }
-                    let m = store.update_product_material(
+                    let mut m = store.update_product_material(
                         mid,
                         str_field(&body, "title").as_deref(),
                         str_field(&body, "body").as_deref(),
                     )?;
+                    if let Some(fid) = str_field(&body, "folder_id") {
+                        m = store.move_product_material(mid, &fid)?;
+                    }
                     Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "products", id, "materials", mid, "delete"]) => {

@@ -1318,6 +1318,7 @@ impl LocalStore {
             path: String::new(),
             url: String::new(),
             body: String::new(),
+            folder_id: String::new(),
             sort: 0,
             created_ms: 0,
         };
@@ -1485,6 +1486,7 @@ impl LocalStore {
             path: String::new(),
             url: String::new(),
             body: String::new(),
+            folder_id: String::new(),
             sort: 0,
             created_ms: 0,
         };

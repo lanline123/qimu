@@ -208,7 +208,7 @@ impl Store {
         for m in materials {
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                     params![
                         m.id,
                         product.id,
@@ -219,6 +219,7 @@ impl Store {
                         m.path,
                         m.url,
                         m.body,
+                        m.folder_id,
                         m.sort,
                         m.created_ms
                     ],
@@ -402,8 +403,8 @@ impl Store {
             .map_err(db_err)?;
         self.conn
             .execute(
-                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, now_ms()],
+                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![id, product_id, kind, title, ref_kind, ref_id, path, url, body, "", sort, now_ms()],
             )
             .map_err(db_err)?;
         self.conn
@@ -677,7 +678,7 @@ impl Store {
     pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {
         self.conn
             .query_row(
-                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms FROM product_materials WHERE id=?1",
+                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms FROM product_materials WHERE id=?1",
                 params![id],
                 Self::row_to_product_material,
             )
@@ -695,15 +696,16 @@ impl Store {
             path: r.get(6)?,
             url: r.get(7)?,
             body: r.get(8)?,
-            sort: r.get(9)?,
-            created_ms: r.get(10)?,
+            folder_id: r.get(9)?,
+            sort: r.get(10)?,
+            created_ms: r.get(11)?,
         })
     }
 
     pub fn list_product_materials(&self, product_id: &str) -> SResult<Vec<ProductMaterialRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
+            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![product_id], Self::row_to_product_material)
@@ -732,6 +734,123 @@ impl Store {
             .execute(
                 "UPDATE products SET updated_ms=?2 WHERE id=?1",
                 params![cur.product_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(id)
+    }
+
+    // ---- product material file tree (2026-12-13) ----
+
+    pub fn list_product_material_folders(
+        &self,
+        product_id: &str,
+    ) -> SResult<Vec<ProductMaterialFolderRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, product_id, parent_id, name, sort, created_ms FROM product_material_folders WHERE product_id=?1 ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![product_id], |r| {
+                Ok(ProductMaterialFolderRec {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    name: r.get(3)?,
+                    sort: r.get(4)?,
+                    created_ms: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn create_product_material_folder(
+        &self,
+        product_id: &str,
+        parent_id: &str,
+        name: &str,
+    ) -> SResult<ProductMaterialFolderRec> {
+        let id = new_id("pmf");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_material_folders WHERE product_id=?1 AND parent_id=?2",
+                params![product_id, parent_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_material_folders(id, product_id, parent_id, name, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, product_id, parent_id, name, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.list_product_material_folders(product_id)?
+            .into_iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| "folder vanished".to_string())
+    }
+
+    pub fn rename_product_material_folder(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE product_material_folders SET name=?2 WHERE id=?1",
+                params![id, name],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete one material folder in the everyday file
+    /// manager posture: child folders and filed materials
+    /// lift to the deleted folder's parent, nothing is
+    /// deleted with it.
+    pub fn delete_product_material_folder(&self, id: &str) -> SResult<()> {
+        let parent: String = self
+            .conn
+            .query_row(
+                "SELECT parent_id FROM product_material_folders WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE product_material_folders SET parent_id=?2 WHERE parent_id=?1",
+                params![id, parent],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE product_materials SET folder_id=?2 WHERE folder_id=?1",
+                params![id, parent],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM product_material_folders WHERE id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// File one material under a folder ('' = unfiled).
+    pub fn move_product_material(
+        &self,
+        id: &str,
+        folder_id: &str,
+    ) -> SResult<ProductMaterialRec> {
+        self.conn
+            .execute(
+                "UPDATE product_materials SET folder_id=?2 WHERE id=?1",
+                params![id, folder_id],
             )
             .map_err(db_err)?;
         self.get_product_material(id)

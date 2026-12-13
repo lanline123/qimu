@@ -174,4 +174,57 @@ impl App {
         });
     }
 
+    /// Open a local PDF file in the in-client preview
+    /// (product material, 2026-12-13): the same PdfCraft
+    /// renderer + PdfView seat the attachment preview
+    /// uses, fed from a local path instead of a download.
+    /// A read/render failure lands in the view's note,
+    /// never silent.
+    pub(crate) fn pdf_open_local(&mut self, path: &str, filename: &str) {
+        let att_id = format!("pd:{path}");
+        self.pdf_seq += 1;
+        let seq = self.pdf_seq;
+        self.pdf_view = Some(PdfView {
+            att_id: att_id.clone(),
+            filename: filename.to_string(),
+            bytes: None,
+            page: 0,
+            pages: 0,
+            tex: None,
+            note: "正在加载…".into(),
+            seq,
+        });
+        let tx = self.pdf_tx.clone();
+        let path = path.to_string();
+        std::thread::spawn(move || {
+            let out = std::fs::read(&path)
+                .map_err(|e| format!("读取文件失败：{e}"))
+                .map(std::sync::Arc::new)
+                .and_then(|bytes| render_pdf_page(&bytes, 0).map(|img| (bytes, img)));
+            match out {
+                Ok((bytes, img)) => {
+                    let _ = tx.send((att_id, seq, 0, Some(bytes), Ok(img)));
+                }
+                Err(e) => {
+                    let _ = tx.send((att_id, seq, 0, None, Err(e)));
+                }
+            }
+        });
+    }
+
+    /// Flip the in-client PDF preview to `page`
+    /// (re-render from the held bytes).
+    pub(crate) fn pdf_flip(&mut self, page: usize) {
+        let Some(v) = &self.pdf_view else { return };
+        let (Some(bytes), att_id, seq) = (v.bytes.clone(), v.att_id.clone(), v.seq)
+        else {
+            return;
+        };
+        let tx = self.pdf_tx.clone();
+        std::thread::spawn(move || {
+            let out = render_pdf_page(&bytes, page);
+            let _ = tx.send((att_id, seq, page, None, out));
+        });
+    }
+
 }

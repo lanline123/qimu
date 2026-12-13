@@ -444,6 +444,7 @@ pub(crate) async fn export_module_index_h(
         path: String::new(),
         url: String::new(),
         body: String::new(),
+        folder_id: String::new(),
         sort: 0,
         created_ms: 0,
     };
