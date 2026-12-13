@@ -553,6 +553,7 @@ impl App {
                                 &page_rects,
                                 target,
                                 ui.clip_rect(),
+                                false,
                             );
                             if released {
                                 if let Some(from) = refs

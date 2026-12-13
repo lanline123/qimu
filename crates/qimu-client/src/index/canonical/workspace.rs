@@ -1306,7 +1306,7 @@ impl App {
         // Seam feedback, in the folder drag's language: a
         // 2pt accent line in the gap at the seat.
         if let Some((folder, before)) = &target {
-            paint_drag_seam(ui.painter(), drag_rects, &[], clip, folder, before);
+            paint_drag_seam(ui.painter(), drag_rects, &[], clip, folder, before, false);
         }
         // The ghost, painted last so it floats over the
         // wall.

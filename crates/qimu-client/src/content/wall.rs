@@ -1018,6 +1018,7 @@ impl App {
                     ui.clip_rect(),
                     &folder,
                     &before,
+                    true,
                 );
             } else if let Some(pos) = gap_hover_pos(ui, &rects_only) {
                 if in_block(pos) {
@@ -1031,6 +1032,7 @@ impl App {
                             ui.clip_rect(),
                             &folder,
                             &before,
+                            false,
                         );
                     }
                 }
@@ -2962,6 +2964,7 @@ impl App {
                             ui.clip_rect(),
                             folder,
                             before,
+                            false,
                         );
                     }
                     // The ghost, painted last so it floats

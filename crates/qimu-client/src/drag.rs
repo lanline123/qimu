@@ -569,11 +569,12 @@ pub(super) fn paint_drag_seam(
     clip: egui::Rect,
     folder: &Option<String>,
     before: &Option<String>,
+    located: bool,
 ) {
     match before {
         Some(bid) => {
             if let Some((_, _, r)) = card_rects.iter().find(|(id, _, _)| id == bid) {
-                paint_seam_line_before(painter, *r, clip);
+                paint_seam_line_before(painter, *r, clip, located);
             }
         }
         None => {
@@ -587,7 +588,7 @@ pub(super) fn paint_drag_seam(
                 .last()
                 .map(|(id, f, r)| (id.clone(), f.clone(), *r));
             if let Some((_, _, r)) = last_in {
-                paint_seam_line_after(painter, r, clip);
+                paint_seam_line_after(painter, r, clip, located);
             } else if let Some((_, r)) = empty_rects.iter().find(|(f, _)| f == folder) {
                 painter.rect_stroke(
                     *r,
@@ -595,6 +596,13 @@ pub(super) fn paint_drag_seam(
                     egui::Stroke::new(1.0, palette_color(ACCENT)),
                     egui::StrokeKind::Inside,
                 );
+                if located {
+                    paint_seam_endpoints(
+                        painter,
+                        egui::pos2(r.left(), r.top()),
+                        egui::pos2(r.right(), r.top()),
+                    );
+                }
             }
         }
     }
@@ -683,16 +691,28 @@ pub(super) fn paint_seam_line_before(
     painter: &egui::Painter,
     rect: egui::Rect,
     clip: egui::Rect,
+    located: bool,
 ) {
     let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
     let x = (rect.left() - 6.0).max(clip.left() + 1.0);
-    painter.line_segment(
-        [
-            egui::pos2(x, rect.top() + 2.0),
-            egui::pos2(x, rect.bottom() - 2.0),
-        ],
-        accent,
-    );
+    let top = egui::pos2(x, rect.top() + 2.0);
+    let bottom = egui::pos2(x, rect.bottom() - 2.0);
+    painter.line_segment([top, bottom], accent);
+    if located {
+        paint_seam_endpoints(painter, top, bottom);
+    }
+}
+
+/// The located seam's endpoint dots: the mark that tells
+/// a located (clicked, paste-landing) seam from the
+/// hover preview and the drag seam, which paint the bare
+/// line. Without it a click that located the seam under
+/// the resting pointer changed nothing on screen (user
+/// report 2026-12-13), and the seat read as dead.
+fn paint_seam_endpoints(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2) {
+    let color = palette_color(ACCENT);
+    painter.circle_filled(a, 3.0, color);
+    painter.circle_filled(b, 3.0, color);
 }
 
 /// The drag seam's "after this card" line, for a seat at
@@ -704,26 +724,25 @@ pub(super) fn paint_seam_line_after(
     painter: &egui::Painter,
     rect: egui::Rect,
     clip: egui::Rect,
+    located: bool,
 ) {
     let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
-    if rect.right() + 12.0 < clip.right() {
+    let (a, b) = if rect.right() + 12.0 < clip.right() {
         let x = rect.right() + 6.0;
-        painter.line_segment(
-            [
-                egui::pos2(x, rect.top() + 2.0),
-                egui::pos2(x, rect.bottom() - 2.0),
-            ],
-            accent,
-        );
+        (
+            egui::pos2(x, rect.top() + 2.0),
+            egui::pos2(x, rect.bottom() - 2.0),
+        )
     } else {
         let y = rect.bottom() + 6.0;
-        painter.line_segment(
-            [
-                egui::pos2(clip.left() + 4.0, y),
-                egui::pos2(clip.right() - 4.0, y),
-            ],
-            accent,
-        );
+        (
+            egui::pos2(clip.left() + 4.0, y),
+            egui::pos2(clip.right() - 4.0, y),
+        )
+    };
+    painter.line_segment([a, b], accent);
+    if located {
+        paint_seam_endpoints(painter, a, b);
     }
 }
 
@@ -741,8 +760,19 @@ pub(super) fn paint_seam_line_after(
 /// and painting the same seam line. This helper is the
 /// click half every grid wall shares: a primary click
 /// (press and release within click travel) inside the
-/// wall's clip that lands on no card. Returns the
-/// release position for the wall's own seam resolution.
+/// wall's clip. The card/seam boundary is the pair, not
+/// either point alone (user report 2026-12-13: aiming
+/// at the hover line in the 12px gap, the press easily
+/// clips a card edge by a pixel or two, and requiring
+/// both points off-card silently refused the click —
+/// the card saw no click either, its release being in
+/// the gap): press and release both on a card is the
+/// card's click (select / drill, untouched); either
+/// point in the gap makes it the seam's, so a press
+/// clipping the edge still locates on a gap release,
+/// and a gap press still locates on an edge release.
+/// Returns the release position for the wall's own seam
+/// resolution.
 pub(super) fn gap_click_pos(
     ui: &egui::Ui,
     content: &[egui::Rect],
@@ -759,7 +789,8 @@ pub(super) fn gap_click_pos(
     if origin.distance(release) > 6.0 {
         return None;
     }
-    if content.iter().any(|r| r.contains(origin) || r.contains(release)) {
+    let on_card = |pos: egui::Pos2| content.iter().any(|r| r.contains(pos));
+    if on_card(origin) && on_card(release) {
         return None;
     }
     Some(release)
@@ -787,17 +818,19 @@ pub(super) fn gap_hover_pos(
 /// in front of the card at `seam`, or after the last
 /// card at the list's end — the one seam line every
 /// grid wall shows for hover, drag and the located
-/// (active) seam alike.
+/// (active) seam, the located form carrying endpoint
+/// dots so the click's effect is visible at once.
 pub(super) fn paint_grid_seam(
     painter: &egui::Painter,
     slots: &[(usize, egui::Rect)],
     seam: usize,
     clip: egui::Rect,
+    located: bool,
 ) {
     if let Some((_, r)) = slots.get(seam) {
-        paint_seam_line_before(painter, *r, clip);
+        paint_seam_line_before(painter, *r, clip, located);
     } else if let Some((_, r)) = slots.last() {
-        paint_seam_line_after(painter, *r, clip);
+        paint_seam_line_after(painter, *r, clip, located);
     }
 }
 
@@ -884,11 +917,11 @@ pub(super) fn grid_seam_seat(
         _ => None,
     };
     if let Some(seam) = located {
-        paint_grid_seam(ui.painter(), slots, seam, clip);
+        paint_grid_seam(ui.painter(), slots, seam, clip, true);
     } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
         if in_band(pos) {
             let seam = deck_drag_target(slots, pos);
-            paint_grid_seam(ui.painter(), slots, seam, clip);
+            paint_grid_seam(ui.painter(), slots, seam, clip, false);
         }
     }
 }
@@ -952,12 +985,12 @@ pub(super) fn paint_flat_seam(
     match before {
         Some(bid) => {
             if let Some((_, r)) = rects.iter().find(|(id, _)| id == bid) {
-                paint_seam_line_before(painter, *r, clip);
+                paint_seam_line_before(painter, *r, clip, false);
             }
         }
         None => {
             if let Some((_, r)) = rects.last() {
-                paint_seam_line_after(painter, *r, clip);
+                paint_seam_line_after(painter, *r, clip, false);
             }
         }
     }
