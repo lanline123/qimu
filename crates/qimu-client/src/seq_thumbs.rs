@@ -48,6 +48,11 @@ pub(super) struct SeqThumbsState {
     /// (the view itself offers no drag: ordering belongs to
     /// the owning surface named here).
     pub(super) hint: &'static str,
+    /// The canonical host behind this opening, when one
+    /// stands (see CanonViewHost): a language preference
+    /// change re-derives the sequence from it whole.
+    /// None for a true temporary sequence.
+    pub(super) canon_host: Option<CanonViewHost>,
 }
 
 impl App {
@@ -150,6 +155,7 @@ impl App {
         &self,
         title: &str,
         pages: &[ShowroomPage],
+        canon_host: Option<CanonViewHost>,
     ) -> SeqThumbsState {
         let pages = pages.to_vec();
         let hint = if self.page == Page::Index {
@@ -163,6 +169,7 @@ impl App {
             pages,
             selected: None,
             hint,
+            canon_host,
         }
     }
 
@@ -170,7 +177,7 @@ impl App {
     /// (build, then replace): the standing opener the
     /// unified bar opener's legacy arms still call.
     pub(super) fn open_pages_thumbs(&mut self, title: &str, pages: &[ShowroomPage]) {
-        let st = self.build_pages_thumbs(title, pages);
+        let st = self.build_pages_thumbs(title, pages, None);
         self.close_group_a_siblings(st.home);
         self.view_slots.thumbnails = Some(st);
     }

@@ -376,11 +376,15 @@ impl App {
         else {
             return;
         };
+        let host = cu.selected().map(|v| {
+            crate::CanonViewHost::Modules(vec![(s(&cu.module, "id"), v.id.clone())])
+        });
         let st = self.build_canonical_pages_notes(
             &view_title,
             &view_pages,
             titles,
             canon_notes,
+            host,
         );
         self.install_notes_slot(st);
     }
@@ -397,11 +401,15 @@ impl App {
         else {
             return;
         };
+        let host = cu.selected().map(|v| {
+            crate::CanonViewHost::Modules(vec![(s(&cu.module, "id"), v.id.clone())])
+        });
         let st = self.build_canonical_pages_notes(
             &view_title,
             &view_pages,
             titles,
             canon_notes,
+            host,
         );
         self.install_notes_slot(st);
     }

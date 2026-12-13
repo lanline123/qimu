@@ -1157,6 +1157,7 @@ impl App {
                         &pages,
                         titles,
                         canon_notes,
+                        Some(CanonViewHost::Index(index_id.clone())),
                     );
                     self.install_notes_slot(st);
                 }
@@ -2107,6 +2108,7 @@ impl App {
             if let Some(BarViewTarget::Pages {
                 title,
                 pages: ps,
+                ..
             }) = crate::content_detail::canonical_pages_bar_target(&cu)
             {
                 if seats.len() == 1 {
@@ -2123,7 +2125,16 @@ impl App {
         } else {
             format!("所选 {} 个模块", seats.len())
         };
-        Some(BarViewTarget::Pages { title, pages })
+        Some(BarViewTarget::Pages {
+            title,
+            pages,
+            host: Some(CanonViewHost::Modules(
+                seats
+                    .iter()
+                    .map(|(m, v, _)| (m.clone(), v.clone()))
+                    .collect(),
+            )),
+        })
     }
 
     /// The #30 wall's multi-module show (line XT-3, gap
@@ -2205,6 +2216,12 @@ impl App {
             &pages,
             titles,
             canon_notes,
+            Some(CanonViewHost::Modules(
+                seats
+                    .iter()
+                    .map(|(m, v, _)| (m.clone(), v.clone()))
+                    .collect(),
+            )),
         );
         self.install_notes_slot(st);
     }
@@ -2217,6 +2234,7 @@ impl App {
         Some(BarViewTarget::Pages {
             title: name,
             pages,
+            host: Some(CanonViewHost::Index(index_id.to_string())),
         })
     }
 
@@ -2257,6 +2275,10 @@ impl App {
             return None;
         }
         Some(BarViewTarget::Pages {
+            host: Some(CanonViewHost::TrashVersion {
+                version_id: version_id.to_string(),
+                title: title.to_string(),
+            }),
             title: title.to_string(),
             pages: pages
                 .iter()
@@ -2298,6 +2320,10 @@ impl App {
             &seq,
             titles,
             std::collections::HashMap::new(),
+            Some(CanonViewHost::TrashVersion {
+                version_id: version_id.to_string(),
+                title: title.to_string(),
+            }),
         );
         self.install_notes_slot(st);
     }

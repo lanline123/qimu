@@ -263,6 +263,10 @@ pub(crate) fn canonical_pages_bar_target(
         return None;
     }
     Some(crate::BarViewTarget::Pages {
+        host: Some(crate::CanonViewHost::Modules(vec![(
+            s(&cu.module, "id"),
+            version.id.clone(),
+        )])),
         title: format!("{} · {}", s(&cu.module, "name"), version.label()),
         pages: cu
             .pages

@@ -200,6 +200,7 @@ impl App {
                     anchor_target
                 } else {
                     Some(BarViewTarget::Pages {
+                        host: None,
                         title: if decks == 1 {
                             only_title
                         } else {
@@ -227,6 +228,7 @@ impl App {
                             .map(|pres| canon_presentation_rows(&pres).0)
                             .unwrap_or_default();
                         (!pages.is_empty()).then(|| BarViewTarget::Pages {
+                            host: None,
                             title: s(&item, "title"),
                             pages,
                         })

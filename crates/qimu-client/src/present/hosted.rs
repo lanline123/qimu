@@ -736,7 +736,7 @@ impl App {
                     }
                 }
             }
-            BarViewTarget::Pages { title, pages } => {
+            BarViewTarget::Pages { title, pages, .. } => {
                 let (title, pages) = (title.clone(), pages.clone());
                 if mode == DcMode::Thumbnails {
                     // A multi-select sequence's thumbnails

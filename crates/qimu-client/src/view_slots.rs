@@ -228,7 +228,7 @@ impl App {
                     self.start_presentation(ui, &item, &pages, matches!(mode, DcMode::Presenter));
                 }
             }
-            BarViewTarget::Pages { title, pages } => {
+            BarViewTarget::Pages { title, pages, .. } => {
                 let (title, pages) = (title.clone(), pages.clone());
                 // The direct road composes the temporary
                 // index from the pages' entities: each
@@ -340,8 +340,8 @@ impl App {
                     self.install_notes_slot(st);
                 }
             }
-            BarViewTarget::Pages { title, pages } => {
-                let st = self.build_pages_notes(title, pages);
+            BarViewTarget::Pages { title, pages, host } => {
+                let st = self.build_pages_notes(title, pages, host.clone());
                 self.install_notes_slot(st);
             }
         }
@@ -438,8 +438,8 @@ impl App {
                 // the module head).
                 self.open_bar_view(ui, target, DcMode::Thumbnails);
             }
-            BarViewTarget::Pages { title, pages } => {
-                let st = self.build_pages_thumbs(title, pages);
+            BarViewTarget::Pages { title, pages, host } => {
+                let st = self.build_pages_thumbs(title, pages, host.clone());
                 self.close_group_a_siblings(st.home);
                 self.view_slots.thumbnails = Some(st);
             }
@@ -544,8 +544,27 @@ impl App {
                     self.install_normal_slot(st);
                 }
             }
-            BarViewTarget::Pages { title, pages } => {
-                if let Some(st) = self.build_pages_normal(title, pages, 0) {
+            BarViewTarget::Pages { title, pages, host } => {
+                if let Some(mut st) =
+                    self.build_pages_normal(title, pages, 0, host.clone())
+                {
+                    // A canonical host's save base rides
+                    // in from the start (the notes
+                    // construction's parts), so the notes
+                    // box edits through the canonical
+                    // channel on first opening too — the
+                    // same parts the language rebuild
+                    // re-derives whole.
+                    if let Some(host) = st.canon_host.clone() {
+                        if let Some((_, pages, _, canon_notes)) =
+                            self.canon_view_parts(&host)
+                        {
+                            st.pages = pages;
+                            st.canon_notes = canon_notes;
+                            let last = st.pages.len().saturating_sub(1);
+                            st.selected_page = st.selected_page.min(last);
+                        }
+                    }
                     self.install_normal_slot(st);
                 }
             }

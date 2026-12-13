@@ -460,6 +460,13 @@ pub(crate) struct SrPresentState {
     /// rides here and re-applies over each fresh per-frame
     /// derivation.
     pub(crate) view_order: Option<Vec<(String, usize)>>,
+    /// The canonical host behind a Plain opening, when
+    /// one stands (see CanonViewHost): a language
+    /// preference change re-derives the rows from it
+    /// whole. None for a deck host (its projection
+    /// re-derives per frame) and for a true temporary
+    /// sequence.
+    pub(crate) canon_host: Option<CanonViewHost>,
 }
 
 /// 演示 deck 帧状态：条目本体 + 已解析的来源索引（可空：个人
@@ -729,6 +736,12 @@ pub(crate) struct SrNormalState {
     /// presentation channel at this language. None = the
     /// preference language.
     pub(crate) view_lang: Option<String>,
+    /// The canonical host behind a Pages opening, when
+    /// one stands (see CanonViewHost): a language
+    /// preference change re-derives the sequence from
+    /// it whole. None for a deck source and for a true
+    /// temporary sequence.
+    pub(crate) canon_host: Option<CanonViewHost>,
 }
 
 /// The deck's view pages (user ruling 2026-11-30: a page
@@ -743,6 +756,28 @@ pub(crate) enum DeckView {
     Thumbnails,
     Normal,
     Notes,
+}
+
+/// The canonical host behind a Pages target / view
+/// payload, when one stands (language-switch re-derive,
+/// user ruling 2026-12-13, 甲方案）: a module seat list
+/// (#31's active version, or the #30 wall's seated
+/// modules — one entry per module, (module id, version
+/// id)), an index, or a trashed version preview. The
+/// payload carries it so a content-language preference
+/// change can re-derive the whole page sequence from
+/// the host at the new preference instead of standing
+/// on the open-time snapshot — page count, titles,
+/// scripts and the canonical save base all re-read as
+/// one group. `None` is the true temporary sequence
+/// (multi-select / share record): no host stands behind
+/// it, its pages ARE the payload, and it keeps the
+/// standing exemption.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum CanonViewHost {
+    Modules(Vec<(String, String)>),
+    Index(String),
+    TrashVersion { version_id: String, title: String },
 }
 
 #[derive(Clone)]
@@ -760,6 +795,10 @@ pub(crate) enum BarViewTarget {
     Pages {
         title: String,
         pages: Vec<ShowroomPage>,
+        /// The canonical host this sequence projects
+        /// from, when it has one (see CanonViewHost);
+        /// None for a true temporary sequence.
+        host: Option<CanonViewHost>,
     },
 }
 

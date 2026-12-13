@@ -81,6 +81,7 @@ impl App {
             order_changed: false,
             order_locked,
             view_lang,
+            canon_host: None,
         })
     }
 
@@ -100,6 +101,7 @@ impl App {
         title: &str,
         pages: &[ShowroomPage],
         from: usize,
+        canon_host: Option<CanonViewHost>,
     ) -> Option<SrNormalState> {
         if pages.is_empty() {
             self.msg = "所选内容暂无可查看的页面".into();
@@ -131,6 +133,7 @@ impl App {
             order_changed: false,
             order_locked: false,
             view_lang: None,
+            canon_host,
         })
     }
 
@@ -397,6 +400,12 @@ impl App {
                 )),
                 _ => None,
             },
+            // A Pages opening with a canonical host
+            // re-derives whole at the language-preference
+            // rebuild (refresh.rs), not per frame: its
+            // derivation is a store read, not a flatten
+            // of a held payload. A true temporary
+            // sequence has no host and stands.
             NormalSrc::Pages => None,
         };
         if let Some((mut pages, locked, view_lang)) = derived {

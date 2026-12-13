@@ -52,6 +52,7 @@ impl App {
             index_id: String::new(),
             branch: String::new(),
             view_order: None,
+            canon_host: None,
         })
     }
 
@@ -130,6 +131,7 @@ impl App {
         &self,
         title: &str,
         pages: &[ShowroomPage],
+        canon_host: Option<CanonViewHost>,
     ) -> SrPresentState {
         let ctx = self.held_ctx(pages);
         let mut scripts: std::collections::HashMap<String, Vec<String>> =
@@ -184,6 +186,7 @@ impl App {
             index_id: String::new(),
             branch: String::new(),
             view_order: None,
+            canon_host,
         }
     }
 
@@ -205,6 +208,7 @@ impl App {
         pages: &[ShowroomPage],
         titles: Vec<String>,
         canon_notes: std::collections::HashMap<(String, usize), CanonNoteRef>,
+        canon_host: Option<CanonViewHost>,
     ) -> SrPresentState {
         let edits = pages.iter().map(|p| p.note.clone()).collect();
         SrPresentState {
@@ -230,6 +234,7 @@ impl App {
             index_id: String::new(),
             branch: String::new(),
             view_order: None,
+            canon_host,
         }
     }
 
@@ -627,6 +632,12 @@ impl App {
                 }
                 _ => None,
             },
+            // A Plain opening with a canonical host
+            // re-derives whole at the language-preference
+            // rebuild (refresh.rs), not per frame: its
+            // derivation is a store read, not a flatten
+            // of a held payload. A true temporary
+            // sequence has no host and stands.
             NotesHost::Plain => None,
         };
         if let Some((mut pages, mut titles, locked)) = derived {

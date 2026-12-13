@@ -396,6 +396,189 @@ impl App {
         for uid in unit_ids {
             self.reload_canonical_frame_by_id(&uid);
         }
+        // The group-A view slots (#100 / #101 / #104)
+        // whose opening projects from a canonical host
+        // re-derive whole at the new preference (user
+        // ruling 2026-12-13, 甲方案）: their page
+        // sequence was an open-time snapshot of the old
+        // language group, so a group with a different
+        // page count never showed. A true temporary
+        // sequence (no host) stands as built.
+        self.rederive_canon_view_slots();
+    }
+
+    /// The construction parts over one canonical view
+    /// host at the CURRENT content-language preference:
+    /// title, the presented group's pages as view pages,
+    /// page titles, and the canonical note references —
+    /// the same parts the opening constructions spend
+    /// (canonical_notes_parts per module seat,
+    /// canonical_index_view_parts for an index, the bin
+    /// preview's version-pages read with an empty save
+    /// base). `None` when the host presents no page.
+    pub(crate) fn canon_view_parts(
+        &mut self,
+        host: &CanonViewHost,
+    ) -> Option<(
+        String,
+        Vec<ShowroomPage>,
+        Vec<String>,
+        std::collections::HashMap<(String, usize), CanonNoteRef>,
+    )> {
+        match host {
+            CanonViewHost::Modules(seats) => {
+                let mut pages: Vec<ShowroomPage> = Vec::new();
+                let mut titles: Vec<String> = Vec::new();
+                let mut canon_notes: std::collections::HashMap<
+                    (String, usize),
+                    CanonNoteRef,
+                > = std::collections::HashMap::new();
+                let mut single_title = String::new();
+                for (module_id, version_id) in seats {
+                    let Some(cu) =
+                        self.canonical_snapshot_for_seat(module_id, version_id)
+                    else {
+                        continue;
+                    };
+                    let Some((title, ps, ts, ns)) =
+                        crate::content_detail::canonical_notes_parts(&cu)
+                    else {
+                        continue;
+                    };
+                    if seats.len() == 1 {
+                        single_title = title;
+                    }
+                    pages.extend(ps);
+                    titles.extend(ts);
+                    canon_notes.extend(ns);
+                }
+                if pages.is_empty() {
+                    return None;
+                }
+                let title = if seats.len() == 1 {
+                    single_title
+                } else {
+                    format!("所选 {} 个模块", seats.len())
+                };
+                Some((title, pages, titles, canon_notes))
+            }
+            CanonViewHost::Index(index_id) => {
+                self.canonical_index_view_parts(index_id)
+            }
+            CanonViewHost::TrashVersion { version_id, title } => {
+                let requested = self.pref_lang();
+                let resp = self
+                    .call_work(
+                        "GET",
+                        &format!(
+                            "/v1/module-versions/{version_id}/pages?language={requested}"
+                        ),
+                        None,
+                    )
+                    .ok()?;
+                let (_resolved, _fallback, rows) =
+                    crate::content_detail::canonical_pages_from(&resp);
+                if rows.is_empty() {
+                    return None;
+                }
+                let titles: Vec<String> =
+                    rows.iter().map(|p| p.title.clone()).collect();
+                let pages: Vec<ShowroomPage> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, p)| ShowroomPage {
+                        version_id: version_id.clone(),
+                        slot,
+                        note: p.notes_text.clone(),
+                    })
+                    .collect();
+                Some((
+                    title.clone(),
+                    pages,
+                    titles,
+                    std::collections::HashMap::new(),
+                ))
+            }
+        }
+    }
+
+    /// Re-derive the group-A view slots that project
+    /// from a canonical host, whole, at the current
+    /// preference (the language rebuild's view half).
+    /// Page count, titles, scripts and the canonical
+    /// save base re-read as one group — never reconciled
+    /// by (version, slot) identity, which names the same
+    /// slot in every language group and would carry the
+    /// old group's buffers into the new one. Unsaved
+    /// note buffers die with the switch (§五: unsaved
+    /// edits are discarded, unconfirmed); the reading
+    /// position clamps by slot. A host that presents no
+    /// page at the new preference closes its slot —
+    /// there is no sequence left to stand on.
+    fn rederive_canon_view_slots(&mut self) {
+        if let Some(mut st) = self.view_slots.thumbnails.take() {
+            match st.canon_host.clone() {
+                Some(host) => match self.canon_view_parts(&host) {
+                    Some((title, pages, _, _)) => {
+                        st.title = title;
+                        st.pages = pages;
+                        st.selected = st.selected.map(|i| {
+                            i.min(st.pages.len().saturating_sub(1))
+                        });
+                        self.view_slots.thumbnails = Some(st);
+                    }
+                    None => {}
+                },
+                None => self.view_slots.thumbnails = Some(st),
+            }
+        }
+        if let Some(mut st) = self.view_slots.notes.take() {
+            match st.canon_host.clone() {
+                Some(host) => match self.canon_view_parts(&host) {
+                    Some((title, pages, titles, canon_notes)) => {
+                        st.title = title;
+                        st.item = json!({ "title": st.title.clone() });
+                        st.edits =
+                            pages.iter().map(|p| p.note.clone()).collect();
+                        st.pages = pages;
+                        st.titles = titles;
+                        st.canon_notes = canon_notes;
+                        st.editing = None;
+                        st.edit_focus = false;
+                        st.edit_failed = None;
+                        st.page_press = None;
+                        st.page_drag = None;
+                        st.view_order = None;
+                        self.view_slots.notes = Some(st);
+                    }
+                    None => {}
+                },
+                None => self.view_slots.notes = Some(st),
+            }
+        }
+        if let Some(mut st) = self.view_slots.normal.take() {
+            match st.canon_host.clone() {
+                Some(host) => match self.canon_view_parts(&host) {
+                    Some((title, pages, _, canon_notes)) => {
+                        st.item = json!({ "id": "", "title": title });
+                        st.pages = pages;
+                        st.canon_notes = canon_notes;
+                        st.selected_page = st
+                            .selected_page
+                            .min(st.pages.len().saturating_sub(1));
+                        st.note_edit = None;
+                        st.note_edit_focus = false;
+                        st.page_press = None;
+                        st.page_drag = None;
+                        st.view_order = None;
+                        st.order_changed = false;
+                        self.view_slots.normal = Some(st);
+                    }
+                    None => {}
+                },
+                None => self.view_slots.normal = Some(st),
+            }
+        }
     }
 
 
