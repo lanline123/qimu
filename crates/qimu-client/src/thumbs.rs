@@ -464,8 +464,17 @@ impl App {
     /// the page inside that group through the canonical
     /// thumbnail channel — never the preference group's
     /// page at the same slot, and never the server's legacy
-    /// thumb route, which cannot name a group. None is the
-    /// standing thumb, unchanged.
+    /// thumb route, which cannot name a group. None follows
+    /// the global content-language preference, and the key
+    /// carries that preference too (thumb-lang fix
+    /// 2026-12-13): the bare `{version_id}:{page}` key let a
+    /// slot cached under the old preference answer after a
+    /// language switch, so #31 painted the old group's
+    /// page 0 beside the new group's page 1 and version
+    /// covers never moved. The preference snapshot taken
+    /// here is also what the render job resolves under, so
+    /// an in-flight render lands under the key its pixels
+    /// were resolved for, never the switched-to language's.
     pub(super) fn thumb_lang(
         &mut self,
         version_id: &str,
@@ -475,10 +484,11 @@ impl App {
         if version_id.is_empty() {
             return None;
         }
-        let key = match lang {
-            Some(lang) => format!("{version_id}:{lang}:{page}"),
-            None => format!("{version_id}:{page}"),
+        let lang = match lang {
+            Some(lang) => lang.to_string(),
+            None => self.pref_lang(),
         };
+        let key = format!("{version_id}:{lang}:{page}");
         match self.thumbs.get(&key) {
             Some(ThumbState::Ready(t)) => {
                 let t = t.clone();
@@ -504,7 +514,6 @@ impl App {
                 // of the legacy version thumb.
                 let local = self.local.clone();
                 let version_id = version_id.to_string();
-                let lang = lang.map(str::to_string);
                 let job_key = key.clone();
                 spawn_render(&job_key, move || {
                     // Audit2 E-M2: the whole fetch runs under
@@ -517,21 +526,26 @@ impl App {
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Option<Vec<u8>> {
                             if let Some(local) = &local {
-                                if let Some(lang) = &lang {
-                                    // A named group resolves
-                                    // only inside itself; a
-                                    // miss is a miss, never
-                                    // another language's page.
-                                    return local_render::module_page_thumb(
-                                        local,
-                                        &version_id,
-                                        page,
-                                        Some(lang),
-                                    );
-                                }
-                                if let Some(bytes) =
-                                    local_render::local_thumb(local, &version_id, page)
-                                {
+                                // Resolve under the language the
+                                // key names (the caller's group,
+                                // or the preference snapshot) —
+                                // module_version_page walks the
+                                // unified fallback chain from it,
+                                // the same resolution the standing
+                                // thumb's None leg ran, but pinned
+                                // to spawn time so a mid-flight
+                                // preference switch cannot land
+                                // new-language pixels under the
+                                // old key. An empty snapshot
+                                // (no preference known yet) keeps
+                                // the store's own preference read.
+                                let lang = (!lang.is_empty()).then_some(lang.as_str());
+                                if let Some(bytes) = local_render::module_page_thumb(
+                                    local,
+                                    &version_id,
+                                    page,
+                                    lang,
+                                ) {
                                     return Some(bytes);
                                 }
                             }
