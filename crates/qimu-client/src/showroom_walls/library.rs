@@ -10,9 +10,10 @@ impl App {
         // user ruling 2026-12-05).
         // The unified landing's one-shot intent (user
         // ruling 2026-12-05): a library tree click lands
-        // on the 本地演示 group — the one group holding
-        // folder-filed decks — spent on its header below.
-        let library_scroll = std::mem::take(&mut self.showroom.library_scroll);
+        // on that folder's section of the local decks,
+        // spent on its header below (the shared slot
+        // shape: Some(None) = the wall's top).
+        let library_scroll = self.showroom.library_scroll.take();
         // Group emptiness, read up front (user feedback
         // 2026-11-30): the 18px separator between two groups
         // is added only when BOTH neighbouring groups render
@@ -64,7 +65,48 @@ impl App {
             .cloned()
             .collect();
         let local_items = self.showroom_wall_search_filter(local_items);
-        let local_nonempty = !local_items.is_empty();
+        // The local decks section by library folder (user
+        // ruling 2026-12-13: the 我的 wall shows its
+        // folders like the index wall — the 2026-12-05
+        // group-header ruling had only reached this wall's
+        // source groups, and the folder sections were never
+        // built). The shared partitioner buckets the rows:
+        // the folder-less 未分类 bucket first, then the
+        // library folders in tree order under their
+        // ancestor-chain headers, an empty folder heading
+        // its section with no placeholder card (this face
+        // has no create entry to hang on one), a dangling
+        // assignment (its folder deleted — the library map
+        // keeps no delete bookkeeping) folding into 未分类
+        // rather than dropping the deck. The filing read is
+        // the client assignment map (library_folder_of),
+        // never the row's showroom-scope folder_id. The
+        // filter anchor narrows the heads to its subtree as
+        // it narrows the rows; while the toolbar search
+        // stands, a section with no match draws nothing,
+        // header alike (the #30 search caliber).
+        let searching = !self.showroom.wall_search.trim().is_empty();
+        let priority = self.lang_priority_codes();
+        let local_sections = crate::index_controls::folder_sections(
+            &local_items,
+            crate::index_controls::scope_section_heads(
+                &self.folders,
+                "library",
+                &priority,
+                lib_anchor_set.as_ref(),
+            ),
+            &crate::index_controls::FolderSectionSpec {
+                root_key: "",
+                root_label: tr("未分类"),
+                admit_empty: !searching,
+                admit_root: true,
+                dangling: crate::index_controls::DanglingFolders::MergeRoot,
+            },
+            |e| self.library_folder_of(&s(e, "id")),
+            |_| (String::new(), None, 0),
+            |_| {},
+        );
+        let local_nonempty = !local_sections.is_empty();
         // Wall width measured outside the scroll area
         // (the #30 wrap discipline, 2026-12-11): inside,
         // available_width can ratchet wider than the
@@ -77,6 +119,9 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
             ui.set_max_width(wall_w);
+                if matches!(library_scroll, Some(None)) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 if fav_nonempty {
                     // Source-group header (user ruling
                     // 2026-12-05: the library wall's
@@ -231,16 +276,31 @@ impl App {
                 if fav_nonempty && local_nonempty {
                     ui.add_space(18.0);
                 }
-                if local_nonempty {
-                    let hdr = group_header(ui, tr("本地演示"), None, 0, |_| {});
-                    if library_scroll {
+                // The local decks in their folder sections
+                // (partitioned above): each section heads
+                // with the shared group header — an empty
+                // folder's header stands alone, no
+                // placeholder card under it — and the
+                // landing intent scrolls its folder's
+                // header to the top (the header always
+                // builds, empty included, so its rect is
+                // real; "" is the 未分类 section).
+                for (at, sec) in local_sections.iter().enumerate() {
+                    if at > 0 {
+                        ui.add_space(8.0);
+                    }
+                    let hdr = group_header(
+                        ui,
+                        &sec.label,
+                        sec.note.as_deref(),
+                        sec.depth,
+                        |_| {},
+                    );
+                    if matches!(&library_scroll, Some(Some(want)) if want == &sec.key) {
                         ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                     }
+                    self.showroom_cards(ui, wall_w, &sec.rows, Self::showroom_local_card);
                 }
-                // 本地演示: this library's own showroom rows
-                // (local_showroom, fed by refresh_local),
-                // folder-filtered above (local_items).
-                self.showroom_cards(ui, wall_w, &local_items, Self::showroom_local_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

@@ -125,12 +125,12 @@ impl App {
     /// "" = the folder-less group) and one consumption
     /// idiom (the wall takes the slot at its top; the
     /// target group always builds for real; its header
-    /// scrolls to the top). Two domains carry no folder
-    /// groups on their walls and so register no intent:
-    /// the inbox wall is one flat flow (the landing is the
-    /// wall itself), and the library wall's folder-filed
-    /// decks live in its 本地演示 source group, so its
-    /// intent is a bare flag spent on that group's header.
+    /// scrolls to the top). One domain carries no folder
+    /// groups on its wall and so registers no intent: the
+    /// inbox wall is one flat flow (the landing is the
+    /// wall itself). The library wall sections its local
+    /// decks by library folder (2026-12-13), so it spends
+    /// the shared slot like the rest.
     ///
     /// `selected` is the selection the tree wrote for the
     /// gesture (its click half, or its drag arm); the
@@ -251,9 +251,7 @@ impl App {
                 }
                 TreeDomain::ShowroomLibrary => {
                     self.showroom.library_anchor = None;
-                    // Land on the 本地演示 group header:
-                    // the folder's decks live in that group.
-                    self.showroom.library_scroll = true;
+                    self.showroom.library_scroll = Some(selected.clone());
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::ShowroomInbox => {

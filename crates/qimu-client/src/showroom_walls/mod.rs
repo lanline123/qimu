@@ -2136,11 +2136,13 @@ impl App {
         match local.save_pasted_local_deck(&name, &landing) {
             Ok(_) => {
                 if !from_all {
-                    // Land on the 本地演示 group (the wall
-                    // always shows every group now; the
-                    // one-shot scroll replaces the retired
-                    // single-section switch).
-                    self.showroom.library_scroll = true;
+                    // Land on the folder-less 未分类
+                    // section, where the unfiled new deck
+                    // stands (the wall always shows every
+                    // section now; the one-shot scroll
+                    // replaces the retired single-section
+                    // switch).
+                    self.showroom.library_scroll = Some(Some(String::new()));
                 }
                 self.refresh_local();
                 self.say(format!(

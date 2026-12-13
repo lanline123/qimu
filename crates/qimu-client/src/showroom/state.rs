@@ -82,11 +82,14 @@ pub(crate) struct ShowroomState {
     pub(crate) folder_scroll: Option<Option<String>>,
     /// One-shot scroll intent for the library wall (the
     /// unified landing, user ruling 2026-12-05): a plain
-    /// click on the library tree lands on the 本地演示
-    /// group — the one group that holds folder-filed
-    /// decks — so a bare flag is the whole slot. Spent by
-    /// library_view on that group's header.
-    pub(crate) library_scroll: bool,
+    /// click on the library tree lands on that folder's
+    /// section of the local decks — the wall sections by
+    /// library folder since 2026-12-13, so the slot takes
+    /// the shared shape (Some(None) = the wall's top,
+    /// Some(Some(id)) = that folder's section, "" = the
+    /// folder-less 未分类 section). Spent by library_view
+    /// on the section's header.
+    pub(crate) library_scroll: Option<Option<String>>,
     /// Selected folder of the library scope's tree (rendered in
     /// the 我的 zone below its fixed view rows; folderfix
     /// 2026-11-30 — the tree is the scope's only listing
@@ -220,7 +223,7 @@ impl Default for ShowroomState {
             folder: None,
             folder_anchor: None,
             folder_scroll: None,
-            library_scroll: false,
+            library_scroll: None,
             library_folder: None,
             library_anchor: None,
             inbox_folder: None,
