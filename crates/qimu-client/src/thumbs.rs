@@ -566,6 +566,77 @@ impl App {
         }
     }
 
+    /// A product cover image's texture (product cover
+    /// image, user ruling 2026-12-13): cover_ref
+    /// `img:<blob_hash>` names a local image file in the
+    /// blob store, decoded off the UI thread through the
+    /// same cache + channel as slide thumbnails — the key
+    /// carries the content hash, so a replaced image is a
+    /// new key and the old texture ages out by LRU. The
+    /// decode downscales to at most 960px on the long
+    /// side (cover slots never paint larger); an image
+    /// whose header claims an absurd pixel count fails
+    /// into the bounded-retry Failed shape instead of
+    /// decoding. No language rides the key: a product
+    /// image does not follow the content-language
+    /// preference.
+    pub(super) fn product_image_thumb(
+        &mut self,
+        hash: &str,
+    ) -> Option<egui::TextureHandle> {
+        if hash.is_empty() {
+            return None;
+        }
+        let key = format!("pdimg:{hash}");
+        match self.thumbs.get(&key) {
+            Some(ThumbState::Ready(t)) => {
+                let t = t.clone();
+                self.thumbs.touch(&key);
+                Some(t)
+            }
+            Some(ThumbState::Loading) => None,
+            Some(ThumbState::Failed(at))
+                if at.elapsed() < std::time::Duration::from_secs(30) =>
+            {
+                None
+            }
+            _ => {
+                self.thumbs.insert(key.clone(), ThumbState::Loading);
+                let tx = self.thumb_tx.clone();
+                let local = self.local.clone();
+                let hash = hash.to_string();
+                let job_key = key.clone();
+                spawn_render(&job_key, move || {
+                    let work = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(
+                            || -> Option<(u32, u32, Vec<u8>)> {
+                                let local = local.as_ref()?;
+                                let bytes = local.file_get(&hash).ok()?;
+                                let reader = image::ImageReader::new(
+                                    std::io::Cursor::new(&bytes),
+                                )
+                                .with_guessed_format()
+                                .ok()?;
+                                let (w, h) = reader.into_dimensions().ok()?;
+                                if (w as u64) * (h as u64) > 100_000_000 {
+                                    return None;
+                                }
+                                let img = image::load_from_memory(&bytes).ok()?;
+                                let img = img.thumbnail(960, 960);
+                                let rgba = img.to_rgba8();
+                                let (w, h) = rgba.dimensions();
+                                Some((w, h, rgba.into_raw()))
+                            },
+                        ),
+                    );
+                    let decoded = work.unwrap_or(None);
+                    let _ = tx.send((key, decoded));
+                });
+                None
+            }
+        }
+    }
+
     /// One page of a canonical presentation as a thumbnail,
     /// resolved on a background thread (line WU): the
     /// presentation channel's server thumb — the item is

@@ -326,6 +326,16 @@ impl App {
     /// editability: local rows and the owner's own rows are
     /// editable, shared / dispatched rows read-only).
     pub(super) fn open_product_detail(&mut self, product_id: &str) {
+        self.open_product_detail_mode(product_id, false);
+    }
+
+    /// The edit face's door (wall card right-click
+    /// 编辑产品）.
+    pub(super) fn open_product_detail_edit(&mut self, product_id: &str) {
+        self.open_product_detail_mode(product_id, true);
+    }
+
+    fn open_product_detail_mode(&mut self, product_id: &str, detail_edit: bool) {
         // Async P1-B: the frame pushes at once with an
         // empty detail (its body renders the empty state)
         // and the read rides the TM; the fill-in lands the
@@ -337,6 +347,7 @@ impl App {
                 product_id: product_id.to_string(),
                 detail: json!({}),
                 open_in_flight: true,
+                detail_edit,
                 name_draft: String::new(),
                 intro_draft: String::new(),
                 mat_tab: 0,
@@ -346,6 +357,15 @@ impl App {
                 link_url: String::new(),
                 confirm_delete_material: None,
                 confirm_delete_product: false,
+                info_editing: false,
+                add_mat_open: false,
+                mat_selected: None,
+                mat_rects: std::collections::HashMap::new(),
+                intro_open: None,
+                intro_title_draft: String::new(),
+                intro_body_draft: String::new(),
+                file_path: String::new(),
+                file_title: String::new(),
                 canonical_indexes: None,
                 canonical_modules: None,
                 canon_present: None,
@@ -980,6 +1000,122 @@ impl App {
         }
     }
 
+    /// Pick a product cover image file and land its
+    /// bytes in the local blob store (user ruling
+    /// 2026-12-13): returns the cover_ref `img:<hash>`
+    /// form. The pick is validated by decoding its
+    /// header before anything is stored, so a non-image
+    /// file never becomes a cover. Local products only
+    /// this phase: a dispatched (admin) product's image
+    /// would need blob distribution with the snapshot,
+    /// which is not built — its seats stay read-only.
+    fn pd_pick_cover_image(&mut self) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .add_filter(tr("图片"), &["png", "jpg", "jpeg", "webp"])
+            .pick_file()?;
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.msg = format!("读取图片失败：{e}");
+                return None;
+            }
+        };
+        let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok());
+        match dims {
+            Some((w, h)) if (w as u64) * (h as u64) <= 100_000_000 => {}
+            _ => {
+                self.msg = "所选文件不是可用的图片".into();
+                return None;
+            }
+        }
+        let Some(local) = self.local.clone() else {
+            self.msg = "本地库未打开，无法保存产品图片".into();
+            return None;
+        };
+        match local.file_put(&bytes) {
+            Ok(hash) => Some(format!("img:{hash}")),
+            Err(e) => {
+                self.msg = format!("保存产品图片失败：{e}");
+                None
+            }
+        }
+    }
+
+    /// Write one product's cover_ref (set or clear with
+    /// the empty string) through the standing PATCH
+    /// channel; the wall re-reads on success.
+    fn pd_set_cover(&mut self, pid: &str, cover_ref: &str) -> bool {
+        match self.call_work(
+            "PATCH",
+            &format!("/v1/products/{pid}"),
+            Some(json!({ "cover_ref": cover_ref })),
+        ) {
+            Ok(_) => {
+                self.products.stale = true;
+                // The wall cover cache keys on (product,
+                // language); drop this product's rows so
+                // the new cover resolves next render.
+                self.pd_covers.retain(|(id, _), _| id != pid);
+                true
+            }
+            Err(e) => {
+                self.msg = format!("设置产品图片失败：{e}");
+                false
+            }
+        }
+    }
+
+    /// Paint a product cover into `rect`: the image form
+    /// cover-cropped, the version form through the
+    /// standard cover slot's thumbnail, empty as the
+    /// product glyph on the cover ground. Returns the
+    /// rect's click response when `sense_click`.
+    fn pd_paint_cover(
+        &mut self,
+        ui: &mut egui::Ui,
+        cover_ref: &str,
+        rect: egui::Rect,
+        sense_click: bool,
+    ) -> egui::Response {
+        let resp = ui.interact(
+            rect,
+            ui.id().with(("pd-cover", rect.min.x as i32, rect.min.y as i32)),
+            if sense_click {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let painter = ui.painter();
+        painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
+        if let Some(hash) = cover_ref.strip_prefix("img:") {
+            if let Some(tex) = self.product_image_thumb(hash) {
+                let [tw, th] = tex.size();
+                let uv = cover_crop_uv(tw as f32, th as f32, rect);
+                paint_tex_rounded_uv(painter, tex.id(), rect, egui::CornerRadius::same(6), uv);
+                return resp;
+            }
+        } else if !cover_ref.is_empty() {
+            if let Some(tex) = self.thumb(cover_ref, 0) {
+                let [tw, th] = tex.size();
+                let uv = cover_crop_uv(tw as f32, th as f32, rect);
+                paint_tex_rounded_uv(painter, tex.id(), rect, egui::CornerRadius::same(6), uv);
+                return resp;
+            }
+        }
+        ChromeIcons.paint(
+            ui,
+            ChromeIcon::Product,
+            rect.center(),
+            36.0,
+            palette_color(ICON_TINT),
+        );
+        resp
+    }
+
     fn pd_create_form(&mut self, ui: &mut egui::Ui) {
         egui::Frame::new()
             .fill(palette_color(PANEL_BG))
@@ -1005,6 +1141,40 @@ impl App {
                         .desired_rows(2),
                 );
                 ui.add_space(8.0);
+                // Cover image seat (user ruling
+                // 2026-12-13): pick at create time, preview
+                // in the 16:9 cover shape, clearable; the
+                // chosen cover_ref rides the create call.
+                ui.horizontal(|ui| {
+                    let cover = self.products.create_cover.clone().unwrap_or_default();
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(160.0, 90.0),
+                        egui::Sense::hover(),
+                    );
+                    self.pd_paint_cover(ui, &cover, rect, false);
+                    ui.vertical(|ui| {
+                        if btn_default(
+                            ui,
+                            tr(if cover.is_empty() {
+                                "选择产品图片…"
+                            } else {
+                                "更换产品图片…"
+                            }),
+                        )
+                        .clicked()
+                        {
+                            if let Some(picked) = self.pd_pick_cover_image() {
+                                self.products.create_cover = Some(picked);
+                            }
+                        }
+                        if !cover.is_empty()
+                            && text_action(ui, tr("清除图片"), palette_color(TEXT_WEAK), 12.0)
+                        {
+                            self.products.create_cover = None;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if q_primary_button(ui, tr("创建产品")).clicked() {
                         let name = self.products.create_name.trim().to_string();
@@ -1022,11 +1192,13 @@ impl App {
                                     "name": name,
                                     "intro": self.products.create_intro.trim(),
                                     "folder_id": folder_id,
+                                    "cover_ref": self.products.create_cover.clone().unwrap_or_default(),
                                 })),
                             ) {
                                 Ok(_) => {
                                     self.products.create_name.clear();
                                     self.products.create_intro.clear();
+                                    self.products.create_cover = None;
                                     self.products.create_open = false;
                                     self.products.stale = true;
                                     self.msg = "产品已创建".into();
@@ -1036,6 +1208,7 @@ impl App {
                         }
                     }
                     if btn_default(ui, tr("取消")).clicked() {
+                        self.products.create_cover = None;
                         self.products.create_open = false;
                     }
                 });
@@ -1069,7 +1242,15 @@ impl App {
         let kinds = p["material_kinds"].clone();
         let info = if mc > 0 {
             let mut parts = vec![craft_i18n::fmt(tr("{n} 个材料"), &[("n", &mc.to_string())])];
-            for (key, template) in [("ppt", "{n} 演示"), ("pdf", "{n} 文档"), ("link", "{n} 链接")] {
+            for (key, template) in [
+                ("ppt", "{n} 演示"),
+                ("intro", "{n} 介绍"),
+                ("video", "{n} 视频"),
+                ("pdf", "{n} 文档"),
+                ("word", "{n} Word"),
+                ("model3d", "{n} 3D"),
+                ("link", "{n} 链接"),
+            ] {
                 let n = i(&kinds, key);
                 if n > 0 {
                     parts.push(craft_i18n::fmt(tr(template), &[("n", &n.to_string())]));
@@ -1153,9 +1334,14 @@ impl App {
                         // own mark. The 缺译 mark rides the
                         // merged tags now (the tags'
                         // `missing` field).
+                        // An image cover names no version,
+                        // so only the product's own mark
+                        // propagates onto the card.
+                        let cover_versions: &[String] =
+                            if cover.starts_with("img:") { &[] } else { std::slice::from_ref(&cover) };
                         app.paint_propagated_review_chip(
                             ui,
-                            std::slice::from_ref(&cover),
+                            cover_versions,
                             "",
                             "",
                             &id,
@@ -1241,6 +1427,20 @@ impl App {
         // and online offers the download, offline and
         // uncached offers nothing).
         let mut nodes: Vec<CardMenuNode> = vec![CardMenuNode::item(0, tr("打开详情"))];
+        // Product image seats (user ruling 2026-12-13),
+        // local products only: a dispatched product's
+        // image needs blob distribution with the
+        // snapshot (not built this phase), and a shared
+        // product this user does not own is read-only.
+        let cover_editable = origin != "admin"
+            && (cached || s(p, "owner_id") == self.my_id);
+        if cover_editable {
+            nodes.push(CardMenuNode::item(5, tr("编辑产品")));
+            nodes.push(CardMenuNode::item(3, tr("设置产品图片")));
+            if cover.starts_with("img:") {
+                nodes.push(CardMenuNode::item(4, tr("移除产品图片")));
+            }
+        }
         if origin == "admin" {
             if cached {
                 nodes.push(CardMenuNode::item(1, tr("已缓存（点击更新缓存）")));
@@ -1254,6 +1454,19 @@ impl App {
                 Some(0) => self.open_product_detail(&id),
                 Some(1) => self.pd_cache_product(&id, &name),
                 Some(2) => self.pd_uncache_product(&id, &name),
+                Some(3) => {
+                    if let Some(picked) = self.pd_pick_cover_image() {
+                        if self.pd_set_cover(&id, &picked) {
+                            self.msg = "产品图片已设置".into();
+                        }
+                    }
+                }
+                Some(4) => {
+                    if self.pd_set_cover(&id, "") {
+                        self.msg = "产品图片已移除".into();
+                    }
+                }
+                Some(5) => self.open_product_detail_edit(&id),
                 _ => {}
             }
         }
@@ -1304,7 +1517,7 @@ impl App {
     /// a link the browser. The legacy deck / index targets
     /// are retired (line R7b, ruling D5): their rows no
     /// longer open anywhere.
-    fn pd_open_material(&mut self, m: &Value) {
+    fn pd_open_material(&mut self, st: &mut ProductDetailState, m: &Value) {
         match s(m, "kind").as_str() {
             "ppt" => match s(m, "ref_kind").as_str() {
                 "module_index" => {
@@ -1317,11 +1530,22 @@ impl App {
                 }
                 _ => {}
             },
-            "pdf" => {
+            // File materials open with the system default
+            // program (video / Word / 3D model included —
+            // no built-in viewer for those, user ruling
+            // 2026-12-13).
+            "pdf" | "video" | "word" | "model3d" => {
                 let path = s(m, "path");
-                if let Err(e) = spawn_open(std::path::Path::new(&path)) {
+                if path.is_empty() {
+                    self.msg = "该材料没有文件路径".into();
+                } else if let Err(e) = spawn_open(std::path::Path::new(&path)) {
                     self.msg = format!("打开文件失败：{e}");
                 }
+            }
+            "intro" => {
+                st.intro_title_draft = s(m, "title");
+                st.intro_body_draft = s(m, "body");
+                st.intro_open = Some(s(m, "id"));
             }
             "link" => {
                 let url = s(m, "url");
@@ -1771,6 +1995,15 @@ impl App {
         if cover_ref.is_empty() {
             return IndexCover::default();
         }
+        // The image form is language-neutral: it stands
+        // as itself in every preference and never wears
+        // the 缺译 mark.
+        if cover_ref.starts_with("img:") {
+            return IndexCover {
+                vid: cover_ref,
+                fell_back: false,
+            };
+        }
         let pref = self.pref_lang();
         if pref.is_empty() {
             return IndexCover {
@@ -1796,6 +2029,19 @@ impl App {
 
     /// Returns true when the frame should close (back action
     /// or the product was deleted).
+    ///
+    /// Detail redesign (user ruling 2026-12-13): the
+    /// std_title row stands, then a cover + info header
+    /// (left 16:9 cover — the product image, click to
+    /// change while editable — right the intro in display
+    /// form with an 编辑 seat opening the form, and the
+    /// tag row), the materials as a standard card wall,
+    /// add-material behind the section head's button in
+    /// the standard modal, and the danger zone weakened
+    /// at the page foot. Material open/delete, the
+    /// language switch, review marks, the cloud tag,
+    /// folder assignment and the bottom-bar back all keep
+    /// their standing seats.
     fn pd_detail(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) -> bool {
         let product = st.detail["product"].clone();
         let materials = st.detail["materials"]
@@ -1804,32 +2050,17 @@ impl App {
             .unwrap_or_default();
         // Switched view = read-only (the index/deck
         // detail discipline): every write on this face
-        // keys off `editable`, so the switch gates it
-        // in this one place — the info form, the
-        // folder chips, the material delete / set-cover
-        // actions, the add-material section and the
-        // danger zone all stand down while a switched
-        // view stands; 打开 stays live.
-        let editable = self.pd_detail_editable(st) && st.view_lang.is_none();
+        // keys off `editable`.
+        let editable =
+            self.pd_detail_editable(st) && st.detail_edit && st.view_lang.is_none();
         let pid = st.product_id.clone();
         let mut close = false;
 
-        // The std_title row (user ruling 2026-12-05: the
-        // four detail pages' titles are the one std_title
-        // form — 18px strong on the page's left line, no
-        // framed bar): the name leads at the left edge in
-        // the component's own text shape, and the right
-        // cluster carries only the updated stamp — no back
-        // button in the row: the fold back to the wall is
-        // the bottom bar's back button, whose Products arm
-        // pops this frame (back convergence, user ruling
-        // 2026-12-06 17:50). The gap below is the B
-        // segment (standing item_spacing 5 + 15).
         ui.horizontal(|ui| {
             ui.label(std_title_text(&s(&product, "name")));
-            // The product's own review mark (bottom-to-top
-            // ruling 2026-12-12) beside its title; material
-            // rows below carry their versions' marks.
+            if st.detail_edit {
+                chip(ui, tr("编辑产品"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+            }
             self.paint_object_review_chip_for(ui, "product", &pid);
             if s(&product, "origin") == "admin" {
                 pd_cloud_tag(ui);
@@ -1848,154 +2079,262 @@ impl App {
         ui.add_space(15.0);
 
         egui::ScrollArea::vertical()
-            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
-            // ---- product info ----
-            if editable {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [ui.available_width() - 76.0, 28.0],
-                        egui::TextEdit::singleline(&mut st.name_draft).hint_text(tr("产品名称")),
-                    );
-                    if q_primary_button(ui, tr("保存")).clicked() {
-                        let name = st.name_draft.trim().to_string();
-                        if name.is_empty() {
-                            self.msg = "产品名称不能为空".into();
-                        } else {
-                            match self.call_work(
-                                "PATCH",
-                                &format!("/v1/products/{pid}"),
-                                Some(json!({
-                                    "name": name,
-                                    "intro": st.intro_draft.trim(),
-                                })),
-                            ) {
-                                Ok(_) => {
-                                    self.pd_reload_detail(st);
-                                    self.msg = "产品信息已保存".into();
-                                }
-                                Err(e) => self.msg = format!("保存失败：{e}"),
+            // ---- cover + info header ----
+            let cover_ref = s(&product, "cover_ref");
+            ui.horizontal_top(|ui| {
+                let cover_w = 320.0f32.min(ui.available_width() * 0.45);
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(cover_w, cover_w * 9.0 / 16.0),
+                    egui::Sense::hover(),
+                );
+                let resp = self.pd_paint_cover(ui, &cover_ref, rect, editable);
+                if editable {
+                    let resp = resp.on_hover_text(tr(if cover_ref.starts_with("img:") {
+                        "点击更换产品图片"
+                    } else {
+                        "点击设置产品图片"
+                    }));
+                    if resp.clicked() {
+                        if let Some(picked) = self.pd_pick_cover_image() {
+                            if self.pd_set_cover(&pid, &picked) {
+                                self.pd_reload_detail(st);
+                                self.msg = "产品图片已设置".into();
                             }
                         }
                     }
-                });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::TextEdit::multiline(&mut st.intro_draft)
-                        .hint_text(tr("产品简介"))
-                        .desired_width(ui.available_width())
-                        .desired_rows(2),
-                );
-                ui.add_space(6.0);
-                // Folder assignment chips.
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr("文件夹："))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                    let cur = s(&product, "folder_id");
-                    if ui.selectable_label(cur.is_empty(), tr("未分组")).clicked() {
-                        let _ = self.call_work(
-                            "PATCH",
-                            &format!("/v1/products/{pid}"),
-                            Some(json!({ "folder_id": Value::Null })),
+                }
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(120.0));
+                    if editable && st.info_editing {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.name_draft)
+                                .hint_text(tr("产品名称"))
+                                .desired_width(ui.available_width()),
                         );
-                        self.pd_reload_detail(st);
-                    }
-                    for f in self.products.folders.clone() {
-                        let fid = s(&f, "id");
-                        if ui.selectable_label(cur == fid, s(&f, "name")).clicked() {
-                            let _ = self.call_work(
-                                "PATCH",
-                                &format!("/v1/products/{pid}"),
-                                Some(json!({ "folder_id": fid })),
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut st.intro_draft)
+                                .hint_text(tr("产品简介"))
+                                .desired_width(ui.available_width())
+                                .desired_rows(3),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr("文件夹："))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
                             );
-                            self.pd_reload_detail(st);
+                            let cur = s(&product, "folder_id");
+                            if ui.selectable_label(cur.is_empty(), tr("未分组")).clicked() {
+                                let _ = self.call_work(
+                                    "PATCH",
+                                    &format!("/v1/products/{pid}"),
+                                    Some(json!({ "folder_id": Value::Null })),
+                                );
+                                self.pd_reload_detail(st);
+                            }
+                            for f in self.products.folders.clone() {
+                                let fid = s(&f, "id");
+                                if ui.selectable_label(cur == fid, s(&f, "name")).clicked() {
+                                    let _ = self.call_work(
+                                        "PATCH",
+                                        &format!("/v1/products/{pid}"),
+                                        Some(json!({ "folder_id": fid })),
+                                    );
+                                    self.pd_reload_detail(st);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if q_primary_button(ui, tr("保存")).clicked() {
+                                let name = st.name_draft.trim().to_string();
+                                if name.is_empty() {
+                                    self.msg = "产品名称不能为空".into();
+                                } else {
+                                    match self.call_work(
+                                        "PATCH",
+                                        &format!("/v1/products/{pid}"),
+                                        Some(json!({
+                                            "name": name,
+                                            "intro": st.intro_draft.trim(),
+                                        })),
+                                    ) {
+                                        Ok(_) => {
+                                            st.info_editing = false;
+                                            self.products.stale = true;
+                                            self.pd_reload_detail(st);
+                                            self.msg = "产品信息已保存".into();
+                                        }
+                                        Err(e) => self.msg = format!("保存失败：{e}"),
+                                    }
+                                }
+                            }
+                            if btn_default(ui, tr("取消")).clicked() {
+                                st.name_draft = s(&product, "name");
+                                st.intro_draft = s(&product, "intro");
+                                st.info_editing = false;
+                            }
+                        });
+                    } else {
+                        let intro = s(&product, "intro");
+                        if intro.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr("暂无简介"))
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(intro).size(12.5)).wrap(),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        // Tag row: material composition,
+                        // folder, origin.
+                        ui.horizontal_wrapped(|ui| {
+                            let mut kinds: Vec<(&str, i64)> = Vec::new();
+                            for (key, label) in [
+                                ("ppt", "演示"),
+                                ("intro", "介绍"),
+                                ("video", "视频"),
+                                ("pdf", "文档"),
+                                ("word", "Word"),
+                                ("model3d", "3D"),
+                                ("link", "链接"),
+                            ] {
+                                let n = materials
+                                    .iter()
+                                    .filter(|m| s(m, "kind") == key)
+                                    .count() as i64;
+                                if n > 0 {
+                                    kinds.push((label, n));
+                                }
+                            }
+                            chip(
+                                ui,
+                                &craft_i18n::fmt(
+                                    tr("{n} 个材料"),
+                                    &[("n", &materials.len().to_string())],
+                                ),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            );
+                            for (label, n) in kinds {
+                                chip(
+                                    ui,
+                                    &format!("{n} {}", tr(label)),
+                                    palette_color(CHIP_GRAY_FG),
+                                    CHIP_GRAY_BG,
+                                );
+                            }
+                            let fid = s(&product, "folder_id");
+                            let folder_chip = if fid.is_empty() {
+                                tr("未分组").to_string()
+                            } else {
+                                self.product_folder_name(&fid)
+                            };
+                            chip(
+                                ui,
+                                &folder_chip,
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            );
+                            if s(&product, "origin") == "admin" {
+                                pd_cloud_tag(ui);
+                            }
+                        });
+                        if editable {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if btn_default(ui, tr("编辑信息")).clicked() {
+                                    st.name_draft = s(&product, "name");
+                                    st.intro_draft = s(&product, "intro");
+                                    st.info_editing = true;
+                                }
+                                if cover_ref.starts_with("img:")
+                                    && text_action(
+                                        ui,
+                                        tr("移除产品图片"),
+                                        palette_color(TEXT_WEAK),
+                                        12.0,
+                                    )
+                                {
+                                    if self.pd_set_cover(&pid, "") {
+                                        self.pd_reload_detail(st);
+                                        self.msg = "产品图片已移除".into();
+                                    }
+                                }
+                            });
                         }
                     }
                 });
-            } else {
-                let intro = s(&product, "intro");
-                if intro.is_empty() {
+            });
+            ui.add_space(18.0);
+
+            // ---- materials card wall ----
+            ui.horizontal(|ui| {
+                ui.label(mini_title_text(format!(
+                    "{}（{}）",
+                    tr("相关材料"),
+                    materials.len()
+                )));
+                if editable {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if btn_default(ui, tr("添加材料")).clicked() {
+                                st.add_mat_open = true;
+                            }
+                        },
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            let wall_w = ui.available_width().max(1.0);
+            if materials.is_empty() {
+                if editable {
+                    let (_rect, want_new, _want_import) =
+                        empty_placeholder_card(ui, wall_w, tr("添加材料"), None);
+                    if want_new {
+                        st.add_mat_open = true;
+                    }
+                } else {
                     ui.label(
-                        egui::RichText::new(tr("暂无简介"))
+                        egui::RichText::new(tr("暂无材料"))
                             .size(12.5)
                             .color(palette_color(TEXT_WEAK)),
                     );
-                } else {
-                    ui.label(egui::RichText::new(intro).size(12.5));
                 }
-                let fid = s(&product, "folder_id");
-                if !fid.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}：{}",
-                            tr("文件夹"),
-                            self.product_folder_name(&fid)
-                        ))
-                        .size(11.5)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
+            } else {
+                let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
+                let prev_spacing = ui.spacing().item_spacing;
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                for (row_i, row) in materials.chunks(columns.max(1)).enumerate() {
+                    ui.horizontal_top(|ui| {
+                        for (col_i, m) in row.iter().enumerate() {
+                            let pos = row_i * columns.max(1) + col_i;
+                            self.pd_material_card(ui, st, m, editable, pos, width);
+                        }
+                    });
                 }
-            }
-            ui.add_space(14.0);
-
-            // ---- materials ----
-            ui.label(
-                mini_title_text(format!("{}（{}）", tr("相关材料"), materials.len())),
-            );
-            ui.add_space(8.0);
-            if materials.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr("暂无材料"))
-                        .size(12.5)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-            }
-            for (mi, m) in materials.iter().enumerate() {
-                self.pd_material_row(ui, st, m, editable, mi);
-                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing = prev_spacing;
             }
 
-            // ---- add material ----
+            // ---- danger zone, weakened at the foot ----
             if editable {
-                ui.add_space(8.0);
-                ui.label(
-                    mini_title_text(tr("添加材料")),
-                );
-                ui.add_space(6.0);
-                if let Some(next) = segmented(
-                    ui,
-                    &["演示 / 索引", "PDF 文档", "链接"],
-                    st.mat_tab,
-                ) {
-                    st.mat_tab = next;
-                }
-                ui.add_space(8.0);
-                match st.mat_tab {
-                    0 => self.pd_add_ppt(ui, st),
-                    1 => self.pd_add_pdf(ui, st),
-                    _ => self.pd_add_link(ui, st),
-                }
-                ui.add_space(18.0);
-                // ---- danger zone ----
-                // Converge batch 3 (user ruling
-                // 2026-12-12): delete confirmation is the
-                // standard confirm modal; the danger
-                // button (and the bottom bar's delete,
-                // which arms the same flag) only arms
-                // it, the modal asks and runs the delete.
-                if btn_danger(ui, tr("删除产品")).clicked() {
-                    st.confirm_delete_product = true;
-                }
+                ui.add_space(28.0);
+                ui.horizontal(|ui| {
+                    if text_action(ui, tr("删除产品"), palette_color(TEXT_WEAK), 12.0) {
+                        st.confirm_delete_product = true;
+                    }
+                });
                 if st.confirm_delete_product {
-                    let title = format!(
-                        "{}「{}」？",
-                        tr("删除产品"),
-                        s(&product, "name")
-                    );
+                    let title = format!("{}「{}」？", tr("删除产品"), s(&product, "name"));
                     match crate::modal_kit::confirm(
                         ui.ctx(),
                         egui::Id::new("product-delete"),
@@ -2028,21 +2367,149 @@ impl App {
                 }
             }
         });
+
+        // ---- add-material standard modal ----
+        if editable && st.add_mat_open {
+            let dialog = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("product-add-material"),
+                    tr("添加材料"),
+                    ChromeIcon::Product,
+                )
+                .width(560.0),
+                |ui| {
+                    if let Some(next) = segmented(
+                        ui,
+                        &[
+                            "演示 / 索引",
+                            "产品介绍",
+                            "视频",
+                            "PDF",
+                            "Word",
+                            "3D 模型",
+                            "网址",
+                        ],
+                        st.mat_tab,
+                    ) {
+                        st.mat_tab = next;
+                    }
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| match st.mat_tab {
+                            0 => self.pd_add_ppt(ui, st),
+                            1 => self.pd_add_intro(ui, st),
+                            2 => self.pd_add_file(ui, st, "video"),
+                            3 => self.pd_add_pdf(ui, st),
+                            4 => self.pd_add_file(ui, st, "word"),
+                            5 => self.pd_add_file(ui, st, "model3d"),
+                            _ => self.pd_add_link(ui, st),
+                        });
+                },
+            );
+            if dialog.should_close() {
+                st.add_mat_open = false;
+            }
+        }
+
+        // ---- intro material reading / editing modal ----
+        if let Some(mid) = st.intro_open.clone() {
+            let title = if st.intro_title_draft.trim().is_empty() {
+                tr("产品介绍").to_string()
+            } else {
+                st.intro_title_draft.clone()
+            };
+            let dialog = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("product-intro-material"),
+                    &title,
+                    ChromeIcon::Notes,
+                )
+                .width(640.0),
+                |ui| {
+                    if editable {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.intro_title_draft)
+                                .hint_text(tr("介绍标题"))
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut st.intro_body_draft)
+                                .hint_text(tr("产品介绍正文"))
+                                .desired_width(ui.available_width())
+                                .desired_rows(14),
+                        );
+                        ui.add_space(10.0);
+                        if q_primary_button(ui, tr("保存介绍")).clicked() {
+                            match self.call_work(
+                                "PATCH",
+                                &format!("/v1/products/{pid}/materials/{mid}"),
+                                Some(json!({
+                                    "title": st.intro_title_draft.trim(),
+                                    "body": st.intro_body_draft,
+                                })),
+                            ) {
+                                Ok(_) => {
+                                    st.intro_open = None;
+                                    self.pd_reload_detail(st);
+                                    self.msg = "产品介绍已保存".into();
+                                }
+                                Err(e) => self.msg = format!("保存介绍失败：{e}"),
+                            }
+                        }
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(520.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if st.intro_body_draft.trim().is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(tr("暂无介绍正文"))
+                                            .size(13.0)
+                                            .color(palette_color(TEXT_WEAK)),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&st.intro_body_draft)
+                                                .size(14.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    }
+                },
+            );
+            if dialog.should_close() {
+                st.intro_open = None;
+            }
+        }
         close
     }
 
-    fn pd_material_row(
+    /// One material as a standard card (detail redesign
+    /// 2026-12-13): a ppt material's cover is its
+    /// presented version's first page, pdf / link wear
+    /// their glyph on the cover ground; the tag row
+    /// carries the kind, the borrowed review mark and the
+    /// switch disposition. Single click selects, double
+    /// click opens (the site-wide card gesture); 打开 /
+    /// 删除 keep their explicit seats in the body.
+    fn pd_material_card(
         &mut self,
         ui: &mut egui::Ui,
         st: &mut ProductDetailState,
         m: &Value,
         editable: bool,
         pos: usize,
+        width: f32,
     ) {
         let kind = s(m, "kind");
-        // This row's switched presentation (the probe /
-        // apply landings' per-material roll-up), when a
-        // switched view stands.
         let view_lang = st.view_lang.clone();
         let present = if view_lang.is_some() {
             st.lang_present
@@ -2051,24 +2518,9 @@ impl App {
         } else {
             None
         };
-        // (icon, standing name, presented name): the
-        // presented name is the referenced object's name
-        // resolved in the view language
-        // (names-by-language — the view language's slot,
-        // the preference's behind it, the standing name
-        // last). PDF / link rows are language-neutral and
-        // present verbatim; legacy deck / index rows
-        // (retired, line R7b) present their ref id.
         let (icon, standing, caption) = match kind.as_str() {
             "ppt" => {
                 let (standing, presented) = match s(m, "ref_kind").as_str() {
-                    // Canonical targets (line SR2-a): the
-                    // referenced index's own name, read from
-                    // the session's canonical index list.
-                    // Canonical presentation does not ride
-                    // the legacy counterpart switch, so the
-                    // presented name stands equal to the
-                    // standing name in every view.
                     "module_index" => {
                         let name = self
                             .pd_canonical_indexes(st)
@@ -2078,10 +2530,6 @@ impl App {
                             .unwrap_or_else(|| s(m, "ref_id"));
                         (name.clone(), name)
                     }
-                    // A module_version material's standing
-                    // name is the title its add seeded
-                    // ("模块名 · 版本号"); the version's
-                    // module is one read away only on open.
                     "module_version" => {
                         let t = s(m, "title");
                         let name = if t.is_empty() { s(m, "ref_id") } else { t };
@@ -2092,6 +2540,10 @@ impl App {
                 (ChromeIcon::Showroom, standing, presented)
             }
             "pdf" => (ChromeIcon::Pdf, s(m, "path"), s(m, "path")),
+            "video" => (ChromeIcon::Play, s(m, "path"), s(m, "path")),
+            "word" => (ChromeIcon::Doc, s(m, "path"), s(m, "path")),
+            "model3d" => (ChromeIcon::Content, s(m, "path"), s(m, "path")),
+            "intro" => (ChromeIcon::Notes, s(m, "title"), s(m, "body")),
             _ => (ChromeIcon::Link, s(m, "url"), s(m, "url")),
         };
         let title = {
@@ -2099,12 +2551,6 @@ impl App {
             if t.is_empty() {
                 caption.clone()
             } else if present.is_some() && t == standing {
-                // The stored title is just the referenced
-                // object's own name (the add-material
-                // rows seed it so): it follows the
-                // switch. A title worded by the user
-                // differs from the standing name and
-                // stays as written.
                 caption.clone()
             } else {
                 t
@@ -2112,150 +2558,158 @@ impl App {
         };
         let pid = st.product_id.clone();
         let mid = s(m, "id");
-        // Review mark (user ruling 2026-12-04 22:38): a
-        // ppt material presents its target's cover version
-        // in this row — a canonical material's resolved
-        // first page's version (line SR2-b) — and the row
-        // wears that version's reminder chip when it
-        // carries one. Under a switched view the
-        // presented version is the switch's counterpart,
-        // and the chip follows it (the mark-display
-        // propagation rule: the chip follows the version
-        // the face presents). PDF / link materials present
-        // no version and never carry the chip.
-        let mat_mark = if kind == "ppt" {
+        // The presented cover version + borrowed review
+        // mark (the standing SR2-b read; under a switched
+        // view the switch's presentation carries both).
+        let (cover_vid, mat_mark) = if kind == "ppt" {
             match s(m, "ref_kind").as_str() {
-                // Canonical materials (line SR2-b): the
-                // row presents the material's resolved
-                // cover version — the sequence's first
-                // page's version — and wears THAT version's
-                // review mark, read with the presentation
-                // itself (under a switched view, the
-                // switch's presentation at the target;
-                // standing, the standing read). The mark
-                // lives on the version alone; the row only
-                // borrows its display.
                 "module_index" | "module_version" => {
                     if let Some(p) = &present {
-                        p.review.clone()
+                        (p.cover_vid.clone(), p.review.clone())
                     } else {
-                        self.pd_canon_present(st, m).and_then(|v| {
-                            v.get("mark")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
+                        match self.pd_canon_present(st, m) {
+                            Some(v) => (
+                                s(&v, "cover_vid"),
+                                v.get("mark")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            ),
+                            None => (String::new(), None),
+                        }
                     }
                 }
                 _ => {
                     let vid = present
                         .as_ref()
                         .map(|p| p.cover_vid.clone())
-                        .filter(|v| !v.is_empty());
-                    vid.and_then(|v| self.review_mark_source(&v))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_default();
+                    let mark = if vid.is_empty() {
+                        None
+                    } else {
+                        self.review_mark_source(&vid)
+                    };
+                    (vid, mark)
                 }
             }
         } else {
-            None
+            (String::new(), None)
         };
-        egui::Frame::new()
-            .fill(palette_color(CARD_BG))
-            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-                    ChromeIcons.paint(ui, icon, rect.center(), 17.0, palette_color(ICON_TINT));
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&title)
-                                .size(12.5)
-                                .strong()
-                                .color(palette_color(TEXT_MAIN)),
-                        );
-                        if title != caption {
-                            ui.label(
-                                egui::RichText::new(&caption)
-                                    .size(11.0)
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
-                    });
+        let kind_label = match kind.as_str() {
+            "ppt" => tr("演示"),
+            "intro" => tr("产品介绍"),
+            "video" => tr("视频"),
+            "pdf" => tr("PDF"),
+            "word" => tr("Word"),
+            "model3d" => tr("3D 模型"),
+            _ => tr("网址"),
+        };
+        let selected = st.mat_selected.as_deref() == Some(mid.as_str());
+        let signals = st.mat_rects.get(&mid).map(|rect| {
+            std_card_signals(
+                ui,
+                *rect,
+                ui.id().with(("product_material_card", mid.as_str())),
+                egui::Sense::click(),
+            )
+        });
+        let mut want_open = false;
+        let mut want_delete = false;
+        let resp = self.std_card(
+            ui,
+            StdCard {
+                width,
+                min_height: width * 9.0 / 16.0 + CARD_BODY_H,
+                title: &title,
+                cover: &cover_vid,
+                cover_page: 0,
+                cover_lang: None,
+                cover_presentation: None,
+                selected,
+                scope: None,
+                variant: CardVariant::Normal,
+            },
+            |app, ui| {
+                card_tag_row(ui, &CardTags::default(), |ui| {
+                    chip(
+                        ui,
+                        kind_label,
+                        palette_color(CHIP_GRAY_FG),
+                        CHIP_GRAY_BG,
+                    );
                     if let Some(src) = &mat_mark {
                         Self::paint_review_chip(ui, src);
-                        ui.add_space(6.0);
                     }
-                    // The switch disposition rides beside
-                    // the review chip, in the entry card's
-                    // own paintings: the 缺译 family in
-                    // solid bright red, the scattered /
-                    // backtracked / unavailable notes in
-                    // grey.
                     if let Some(p) = &present {
                         match p.mark {
                             Some(LangSwitchMark::Missing {
                                 scattered: false,
                                 marked,
-                            }) => {
-                                chip(
-                                    ui,
-                                    tr(if marked { "已标缺译" } else { "缺译" }),
-                                    egui::Color32::WHITE,
-                                    CHIP_RED_BG,
-                                );
-                                ui.add_space(6.0);
-                            }
+                            }) => chip(
+                                ui,
+                                tr(if marked { "已标缺译" } else { "缺译" }),
+                                egui::Color32::WHITE,
+                                CHIP_RED_BG,
+                            ),
                             Some(LangSwitchMark::Missing {
                                 scattered: true,
                                 ..
-                            }) => {
-                                chip(
-                                    ui,
-                                    tr("对偶散居"),
-                                    palette_color(CHIP_GRAY_FG),
-                                    CHIP_GRAY_BG,
-                                );
-                                ui.add_space(6.0);
-                            }
-                            Some(LangSwitchMark::Bound { backtracked: true }) => {
-                                chip(
-                                    ui,
-                                    tr("旧版对偶"),
-                                    palette_color(CHIP_GRAY_FG),
-                                    CHIP_GRAY_BG,
-                                );
-                                ui.add_space(6.0);
-                            }
-                            Some(LangSwitchMark::Unavailable) => {
-                                chip(
-                                    ui,
-                                    tr("不在本地库"),
-                                    palette_color(CHIP_GRAY_FG),
-                                    CHIP_GRAY_BG,
-                                );
-                                ui.add_space(6.0);
-                            }
+                            }) => chip(
+                                ui,
+                                tr("对偶散居"),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            ),
+                            Some(LangSwitchMark::Bound { backtracked: true }) => chip(
+                                ui,
+                                tr("旧版对偶"),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            ),
+                            Some(LangSwitchMark::Unavailable) => chip(
+                                ui,
+                                tr("不在本地库"),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            ),
                             _ => {}
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if editable
-                            && btn_default(ui, tr("删除")).clicked()
-                        {
-                            st.confirm_delete_material = Some(mid.clone());
-                        }
-                        if q_primary_button(ui, tr("打开")).clicked() {
-                            self.pd_open_material(m);
-                        }
-                    });
                 });
-            });
-        // The armed material delete's standard
-        // confirmation (converge batch 3, user ruling
-        // 2026-12-12), replacing the row's inline
-        // two-step buttons.
+                ui.horizontal(|ui| {
+                    if q_primary_button(ui, tr("打开")).clicked() {
+                        want_open = true;
+                    }
+                    if editable && btn_default(ui, tr("删除")).clicked() {
+                        want_delete = true;
+                    }
+                    let _ = app;
+                });
+            },
+        );
+        st.mat_rects.insert(mid.clone(), resp.response.rect);
+        if cover_vid.is_empty() {
+            ChromeIcons.paint(
+                ui,
+                icon,
+                resp.inner.center(),
+                36.0,
+                palette_color(ICON_TINT),
+            );
+        }
+        if let Some(signals) = &signals {
+            if signals.open {
+                want_open = true;
+            } else if signals.select {
+                st.mat_selected = Some(mid.clone());
+            }
+        }
+        if want_open {
+            self.pd_open_material(st, m);
+        }
+        if want_delete {
+            st.confirm_delete_material = Some(mid.clone());
+        }
         if editable && st.confirm_delete_material.as_deref() == Some(mid.as_str()) {
             let title = format!("{}「{}」？", tr("删除材料"), title);
             match crate::modal_kit::confirm(
@@ -2293,6 +2747,7 @@ impl App {
         match self.call_work("POST", &format!("/v1/products/{pid}/materials"), Some(body)) {
             Ok(_) => {
                 self.msg = "材料已添加".into();
+                st.add_mat_open = false;
                 self.pd_reload_detail(st);
             }
             Err(e) => self.msg = format!("添加材料失败：{e}"),
@@ -2386,6 +2841,116 @@ impl App {
                     }
                     Err(e) => self.msg = format!("读取模块失败：{e}"),
                 }
+            }
+        }
+    }
+
+    /// Add an intro material: title + body text the
+    /// display face presents for presenting (user ruling
+    /// 2026-12-13). Drafts ride the intro modal's fields.
+    fn pd_add_intro(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) {
+        ui.add(
+            egui::TextEdit::singleline(&mut st.intro_title_draft)
+                .hint_text(tr("介绍标题（如：产品概述）"))
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut st.intro_body_draft)
+                .hint_text(tr("产品介绍正文"))
+                .desired_width(ui.available_width())
+                .desired_rows(8),
+        );
+        ui.add_space(8.0);
+        if q_primary_button(ui, tr("添加产品介绍")).clicked() {
+            if st.intro_title_draft.trim().is_empty()
+                && st.intro_body_draft.trim().is_empty()
+            {
+                self.msg = "请填写介绍标题或正文".into();
+            } else {
+                let body = json!({
+                    "kind": "intro",
+                    "title": st.intro_title_draft.trim(),
+                    "body": st.intro_body_draft,
+                });
+                st.intro_title_draft.clear();
+                st.intro_body_draft.clear();
+                self.pd_add_material(st, body);
+            }
+        }
+    }
+
+    /// Add a file material (video / Word / 3D model): a
+    /// local file path reference, opened with the system
+    /// default program — no built-in viewer (user ruling
+    /// 2026-12-13).
+    fn pd_add_file(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState, kind: &str) {
+        let (filter_name, exts, pick_label, add_label): (&str, &[&str], &str, &str) =
+            match kind {
+                "video" => (
+                    tr("视频"),
+                    &["mp4", "mov", "mkv", "avi", "webm", "wmv", "m4v"],
+                    tr("选择视频文件…"),
+                    tr("添加视频"),
+                ),
+                "word" => (
+                    tr("Word 文档"),
+                    &["doc", "docx", "rtf", "odt"],
+                    tr("选择 Word 文件…"),
+                    tr("添加 Word"),
+                ),
+                _ => (
+                    tr("3D 模型"),
+                    &[
+                        "glb", "gltf", "obj", "stl", "step", "stp", "fbx", "3mf", "ply",
+                        "iges", "igs",
+                    ],
+                    tr("选择 3D 模型文件…"),
+                    tr("添加 3D 模型"),
+                ),
+            };
+        ui.horizontal(|ui| {
+            if btn_default(ui, pick_label).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(filter_name, exts)
+                    .pick_file()
+                {
+                    st.file_path = path.display().to_string();
+                    if st.file_title.trim().is_empty() {
+                        st.file_title = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                    }
+                }
+            }
+            if !st.file_path.is_empty() {
+                ui.label(
+                    egui::RichText::new(&st.file_path)
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+        });
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut st.file_title)
+                .hint_text(tr("材料标题"))
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(8.0);
+        if q_primary_button(ui, add_label).clicked() {
+            if st.file_path.trim().is_empty() {
+                self.msg = "请先选择文件".into();
+            } else {
+                let body = json!({
+                    "kind": kind,
+                    "path": st.file_path.trim(),
+                    "title": st.file_title.trim(),
+                });
+                st.file_path.clear();
+                st.file_title.clear();
+                self.pd_add_material(st, body);
             }
         }
     }
@@ -2542,6 +3107,10 @@ pub(super) struct ProductsState {
     pub(super) create_open: bool,
     pub(super) create_name: String,
     pub(super) create_intro: String,
+    /// The cover image picked in the create form
+    /// (cover_ref `img:<hash>`, user ruling 2026-12-13),
+    /// written with the product on create.
+    pub(super) create_cover: Option<String>,
     /// A wall delete standing at its standard confirmation
     /// (line XT-6, gap G10): the bottom bar's product_wall
     /// targets arm this — (product id, display name) pairs
@@ -2572,6 +3141,7 @@ impl Default for ProductsState {
             create_open: false,
             create_name: String::new(),
             create_intro: String::new(),
+            create_cover: None,
             wall_delete_confirm: None,
             stack: NavStack::new(ProductsFrame::Wall),
         }
@@ -2608,6 +3178,33 @@ pub(super) struct ProductDetailState {
     /// Material id armed for the two-step inline delete.
     pub(super) confirm_delete_material: Option<String>,
     pub(super) confirm_delete_product: bool,
+    /// Info edit mode (detail redesign 2026-12-13): the
+    /// header info stands as display text until 编辑
+    /// opens the form seats.
+    pub(super) info_editing: bool,
+    /// The add-material standard modal's open state.
+    pub(super) add_mat_open: bool,
+    /// The material card wall's single selection
+    /// (material id; double click opens).
+    pub(super) mat_selected: Option<String>,
+    /// Material card rects from the previous render
+    /// (whole-card gesture read, the product wall's
+    /// card_rects discipline).
+    pub(super) mat_rects: std::collections::HashMap<String, egui::Rect>,
+    /// Display vs edit face (user ruling 2026-12-13):
+    /// double-click opens the clean display face for
+    /// presenting; the wall card's right-click 编辑产品
+    /// opens the edit face with every edit seat.
+    pub(super) detail_edit: bool,
+    /// The intro material open in its reading modal
+    /// (material id), with edit drafts for the edit face.
+    pub(super) intro_open: Option<String>,
+    pub(super) intro_title_draft: String,
+    pub(super) intro_body_draft: String,
+    /// File-material add drafts (video / word / model3d
+    /// share the pdf form's shape).
+    pub(super) file_path: String,
+    pub(super) file_title: String,
     /// Canonical material sources (line SR2-a): the
     /// canonical index / module lists the add-material
     /// panel offers beside the legacy deck / index lists,

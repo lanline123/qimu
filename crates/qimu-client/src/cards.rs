@@ -492,13 +492,49 @@ pub(super) fn paint_tex_rounded(
     rect: egui::Rect,
     corner_radius: egui::CornerRadius,
 ) {
+    paint_tex_rounded_uv(
+        painter,
+        tex,
+        rect,
+        corner_radius,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+    );
+}
+
+/// paint_tex_rounded with a named UV window (the product
+/// cover image's cover-crop: the image fills the 16:9
+/// slot centred, cropped, never stretched).
+pub(super) fn paint_tex_rounded_uv(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: egui::Rect,
+    corner_radius: egui::CornerRadius,
+    uv: egui::Rect,
+) {
     painter.add(
         egui::epaint::RectShape::filled(rect, corner_radius, egui::Color32::WHITE)
-            .with_texture(
-                tex,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            ),
+            .with_texture(tex, uv),
     );
+}
+
+/// The centred cover-crop UV window for painting a
+/// `tex_w`×`tex_h` image into `rect` without stretching:
+/// the axis that would overflow is cropped symmetrically.
+pub(super) fn cover_crop_uv(tex_w: f32, tex_h: f32, rect: egui::Rect) -> egui::Rect {
+    if tex_w <= 0.0 || tex_h <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let tex_aspect = tex_w / tex_h;
+    let rect_aspect = rect.width() / rect.height();
+    if tex_aspect > rect_aspect {
+        let keep = rect_aspect / tex_aspect;
+        let x0 = (1.0 - keep) / 2.0;
+        egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x0 + keep, 1.0))
+    } else {
+        let keep = tex_aspect / rect_aspect;
+        let y0 = (1.0 - keep) / 2.0;
+        egui::Rect::from_min_max(egui::pos2(0.0, y0), egui::pos2(1.0, y0 + keep))
+    }
 }
 
 /// Corner radii of an image laid flush against the top of a
@@ -641,6 +677,20 @@ impl App {
                 paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
                 return;
             }
+        } else if let Some(hash) = cover.strip_prefix("img:") {
+            // A product cover image (cover_ref `img:<hash>`,
+            // user ruling 2026-12-13): a local image file,
+            // cover-cropped into the slot, language-neutral
+            // — never the version thumbnail channel, never
+            // a page label while it decodes.
+            if let Some(tex) = self.product_image_thumb(hash) {
+                let [tw, th] = tex.size();
+                let uv = cover_crop_uv(tw as f32, th as f32, inner);
+                paint_tex_rounded_uv(painter, tex.id(), inner, COVER_TOP_RADIUS, uv);
+                return;
+            }
+            painter.rect_filled(inner, COVER_TOP_RADIUS, palette_color(HOVER_BG));
+            return;
         } else if !cover.is_empty() {
             if let Some(tex) = self.thumb_lang(cover, page, lang) {
                 paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);

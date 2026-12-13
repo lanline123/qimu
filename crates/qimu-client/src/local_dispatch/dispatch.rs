@@ -963,6 +963,20 @@ impl LocalStore {
                         &self.owner.id,
                         opt_str_field(&body, "folder_id"),
                     )?;
+                    // A cover chosen at create time (the
+                    // product image, cover_ref `img:<hash>`,
+                    // user ruling 2026-12-13) lands with the
+                    // product in the same call.
+                    let p = match str_field(&body, "cover_ref") {
+                        Some(cover) if !cover.is_empty() => store.update_product(
+                            &p.id,
+                            None,
+                            None,
+                            Some(&cover),
+                            None,
+                        )?,
+                        _ => p,
+                    };
                     let mut v = serde_json::to_value(&p).unwrap_or(Value::Null);
                     v["materials"] = json!([]);
                     Ok(v)
@@ -1108,7 +1122,7 @@ impl LocalStore {
                     if store.get_product(id).is_err() {
                         return Err(UNHANDLED.to_string());
                     }
-                    let m = store.add_product_material(
+                    let m = store.add_product_material_body(
                         id,
                         &str_field(&body, "kind").unwrap_or_default(),
                         &str_field(&body, "title").unwrap_or_default(),
@@ -1116,6 +1130,25 @@ impl LocalStore {
                         &str_field(&body, "ref_id").unwrap_or_default(),
                         &str_field(&body, "path").unwrap_or_default(),
                         &str_field(&body, "url").unwrap_or_default(),
+                        &str_field(&body, "body").unwrap_or_default(),
+                    )?;
+                    Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
+                }
+                ("PATCH", ["v1", "products", id, "materials", mid]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let m = store
+                        .get_product_material(mid)
+                        .map_err(|_| NOT_FOUND.to_string())?;
+                    if m.product_id != *id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    let m = store.update_product_material(
+                        mid,
+                        str_field(&body, "title").as_deref(),
+                        str_field(&body, "body").as_deref(),
                     )?;
                     Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
                 }

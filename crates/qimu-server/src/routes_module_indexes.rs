@@ -443,6 +443,7 @@ pub(crate) async fn export_module_index_h(
         ref_id: index_id.clone(),
         path: String::new(),
         url: String::new(),
+        body: String::new(),
         sort: 0,
         created_ms: 0,
     };

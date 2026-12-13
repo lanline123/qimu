@@ -1317,6 +1317,7 @@ impl LocalStore {
             ref_id: ref_id.to_string(),
             path: String::new(),
             url: String::new(),
+            body: String::new(),
             sort: 0,
             created_ms: 0,
         };
@@ -1483,6 +1484,7 @@ impl LocalStore {
             ref_id: version_id.to_string(),
             path: String::new(),
             url: String::new(),
+            body: String::new(),
             sort: 0,
             created_ms: 0,
         };
@@ -1789,6 +1791,13 @@ impl LocalStore {
     pub fn file_put(&self, bytes: &[u8]) -> Result<String, String> {
         let store = self.store.lock().unwrap();
         store.file_put(bytes)
+    }
+
+    /// Read one blob's bytes by content hash (the product
+    /// cover image channel: cover_ref `img:<hash>`).
+    pub fn file_get(&self, hash: &str) -> Result<Vec<u8>, String> {
+        let store = self.store.lock().unwrap();
+        store.file_get(hash)
     }
 
     /// (modules, folders, module indexes) counts for the

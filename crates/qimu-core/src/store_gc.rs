@@ -177,6 +177,27 @@ impl Store {
                 }
             }
         }
+        // Product cover images (user ruling 2026-12-13):
+        // cover_ref `img:<hash>` points at a standalone
+        // image blob; the version-id form names no file
+        // and contributes nothing.
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT cover_ref FROM products")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            for v in rows {
+                let v = v.map_err(db_err)?;
+                if let Some(hash) = v.strip_prefix("img:") {
+                    if is_file_hash(hash) {
+                        set.insert(hash.to_string());
+                    }
+                }
+            }
+        }
         Ok(set)
     }
 

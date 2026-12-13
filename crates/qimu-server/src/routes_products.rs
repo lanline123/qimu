@@ -291,7 +291,7 @@ pub(crate) async fn delete_product_h(
 
 #[derive(Deserialize)]
 pub(crate) struct ProductMaterialReq {
-    kind: String, // ppt | pdf | link
+    kind: String, // ppt | pdf | link | video | word | model3d | intro
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -302,6 +302,8 @@ pub(crate) struct ProductMaterialReq {
     path: String,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    body: String,
 }
 
 /// One NEW material's shape rules, shared by the personal
@@ -328,9 +330,9 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
                 return Err(bad("PPT 材料必须指向一个索引或模块版本"));
             }
         }
-        "pdf" => {
+        "pdf" | "video" | "word" | "model3d" => {
             if req.path.trim().is_empty() {
-                return Err(bad("PDF 材料必须带文件路径"));
+                return Err(bad("文件材料必须带文件路径"));
             }
         }
         "link" => {
@@ -338,7 +340,16 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
                 return Err(bad("链接材料必须带 URL"));
             }
         }
-        _ => return Err(bad("材料类型只能是 ppt、pdf 或 link")),
+        "intro" => {
+            if req.body.trim().is_empty() && req.title.trim().is_empty() {
+                return Err(bad("产品介绍材料必须带标题或正文"));
+            }
+        }
+        _ => {
+            return Err(bad(
+                "材料类型只能是 ppt、pdf、link、video、word、model3d 或 intro",
+            ))
+        }
     }
     Ok(())
 }
@@ -354,7 +365,7 @@ pub(crate) async fn add_product_material_h(
     let store = st.store.lock().unwrap();
     own_product(&store, &user, &id)?;
     let m = store
-        .add_product_material(
+        .add_product_material_body(
             &id,
             &req.kind,
             req.title.trim(),
@@ -362,6 +373,7 @@ pub(crate) async fn add_product_material_h(
             &req.ref_id,
             &req.path,
             &req.url,
+            &req.body,
         )
         .map_err(bad)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
@@ -609,7 +621,7 @@ pub(crate) async fn add_admin_product_material_h(
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
     let m = store
-        .add_product_material(
+        .add_product_material_body(
             &id,
             &req.kind,
             req.title.trim(),
@@ -617,6 +629,7 @@ pub(crate) async fn add_admin_product_material_h(
             &req.ref_id,
             &req.path,
             &req.url,
+            &req.body,
         )
         .map_err(bad)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))

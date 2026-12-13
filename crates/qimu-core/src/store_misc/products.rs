@@ -208,7 +208,7 @@ impl Store {
         for m in materials {
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![
                         m.id,
                         product.id,
@@ -218,6 +218,7 @@ impl Store {
                         m.ref_id,
                         m.path,
                         m.url,
+                        m.body,
                         m.sort,
                         m.created_ms
                     ],
@@ -373,6 +374,23 @@ impl Store {
         path: &str,
         url: &str,
     ) -> SResult<ProductMaterialRec> {
+        self.add_product_material_body(product_id, kind, title, ref_kind, ref_id, path, url, "")
+    }
+
+    /// add_product_material with the intro body text
+    /// (kind=intro, user ruling 2026-12-13).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_product_material_body(
+        &self,
+        product_id: &str,
+        kind: &str,
+        title: &str,
+        ref_kind: &str,
+        ref_id: &str,
+        path: &str,
+        url: &str,
+        body: &str,
+    ) -> SResult<ProductMaterialRec> {
         let id = new_id("prm");
         let sort: i64 = self
             .conn
@@ -384,8 +402,8 @@ impl Store {
             .map_err(db_err)?;
         self.conn
             .execute(
-                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![id, product_id, kind, title, ref_kind, ref_id, path, url, sort, now_ms()],
+                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, now_ms()],
             )
             .map_err(db_err)?;
         self.conn
@@ -659,7 +677,7 @@ impl Store {
     pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {
         self.conn
             .query_row(
-                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE id=?1",
+                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms FROM product_materials WHERE id=?1",
                 params![id],
                 Self::row_to_product_material,
             )
@@ -676,15 +694,16 @@ impl Store {
             ref_id: r.get(5)?,
             path: r.get(6)?,
             url: r.get(7)?,
-            sort: r.get(8)?,
-            created_ms: r.get(9)?,
+            body: r.get(8)?,
+            sort: r.get(9)?,
+            created_ms: r.get(10)?,
         })
     }
 
     pub fn list_product_materials(&self, product_id: &str) -> SResult<Vec<ProductMaterialRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
+            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, body, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![product_id], Self::row_to_product_material)
@@ -692,6 +711,30 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
         Ok(rows)
+    }
+
+    /// Edit one material's title / intro body (the intro
+    /// material's in-detail editing, 2026-12-13).
+    pub fn update_product_material(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> SResult<ProductMaterialRec> {
+        let cur = self.get_product_material(id)?;
+        self.conn
+            .execute(
+                "UPDATE product_materials SET title=?2, body=?3 WHERE id=?1",
+                params![id, title.unwrap_or(&cur.title), body.unwrap_or(&cur.body)],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE products SET updated_ms=?2 WHERE id=?1",
+                params![cur.product_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(id)
     }
 
     pub fn delete_product_material(&self, id: &str) -> SResult<()> {
