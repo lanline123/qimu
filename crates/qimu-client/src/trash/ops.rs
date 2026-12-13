@@ -91,6 +91,12 @@ impl App {
                 // (The per-kind set is delete-freeze round 2's
                 // narrowing, in event form.)
                 if kind == "showroom" {
+                    // The local walls (#12 / #10) render from
+                    // the cached local list, which the
+                    // ShowroomLive slice does not re-read:
+                    // without this the trashed local deck's
+                    // card stays on the wall (2026-12-13).
+                    self.reread_local_showroom();
                     self.changed(Change::ShowroomLive);
                 }
                 self.changed(Change::Trash);
@@ -228,6 +234,11 @@ impl App {
             self.prune_wall_selection();
         }
         if kinds.iter().any(|k| *k == "showroom") {
+            // The local list re-reads first and always: a
+            // pure local read, and the #12 / #10 walls
+            // render from it — the live fetch below only
+            // covers the organization feed (2026-12-13).
+            self.reread_local_showroom();
             // Offline, the refresh is the cache backfill below:
             // deleting a local deck must not touch the network
             // at all (user ruling 2026-11-30).

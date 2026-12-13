@@ -304,14 +304,10 @@ impl App {
         // preference in place.
         self.pd_covers.clear();
         self.products.stale = true;
-        if let Some(local) = self.local.clone() {
-            // Assembled through the assembly line's
-            // presentation layer at the NEW preference,
-            // the same call refresh_local makes.
-            let head = self.pref_lang();
-            self.local_showroom =
-                local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
-        }
+        // Assembled through the assembly line's
+        // presentation layer at the NEW preference,
+        // the same call refresh_local makes.
+        self.reread_local_showroom();
         self.refresh_showroom_live();
     }
 
@@ -446,19 +442,33 @@ impl App {
         // starved on a standalone install; see
         // load_content_languages_local).
         self.load_content_languages_local();
-        // The local wall's rows present in the global
-        // content-language preference head (wall
-        // language-follow fix point 3): the same list head
-        // the detail faces read their priority from. An
-        // installation with no language list configured
-        // keeps the raw pinned rows.
-        let head = self.pref_lang();
-        self.local_showroom =
-            local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
+        self.reread_local_showroom();
         // Message center: the local mirror list + real unread
         // badge ride the local refresh, so they are current
         // offline and at first paint.
         self.refresh_messages();
+    }
+
+    /// The local showroom rows alone, re-read in place:
+    /// the #12 「我的」 wall and the #10 merged wall render
+    /// from this cached list, so a local deck trashed
+    /// through trash_add / the bottom-bar batch must
+    /// re-read it or the card stays on the wall until the
+    /// next refresh_local (user report 2026-12-13; the
+    /// delete itself already landed in the trash). The
+    /// rows present in the global content-language
+    /// preference head (wall language-follow fix point
+    /// 3): the same list head the detail faces read their
+    /// priority from. An installation with no language
+    /// list configured keeps the raw pinned rows. A pure
+    /// local read — safe offline, like reread_library's
+    /// seat on the favorites delete.
+    pub(super) fn reread_local_showroom(&mut self) {
+        if let Some(local) = self.local.clone() {
+            let head = self.pref_lang();
+            self.local_showroom =
+                local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
+        }
     }
 
 
