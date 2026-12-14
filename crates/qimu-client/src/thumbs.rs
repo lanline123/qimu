@@ -736,7 +736,16 @@ impl App {
     /// group's page. The local render is the only leg —
     /// the retired bundle/server fragment fallbacks are
     /// gone, so a version the library does not hold stages
-    /// nothing. None is the standing stage_slide.
+    /// nothing. None follows the global content-language
+    /// preference, snapshotted here exactly as thumb_lang
+    /// does (lang-residual line 2026-12-14): the bare
+    /// None leg used to resolve through the LOCAL store's
+    /// language, which lags the preference while logged
+    /// in (the preference lives on the org store), so the
+    /// normal view's stage painted the old group's page —
+    /// or blank past its end — beside a rail already on
+    /// the new group. An empty preference snapshot keeps
+    /// the store's own read.
     pub(super) fn stage_slide_lang(
         &mut self,
         version_id: &str,
@@ -747,6 +756,14 @@ impl App {
         if version_id.is_empty() {
             return ThumbState::Failed(std::time::Instant::now());
         }
+        let pref_snapshot;
+        let lang = match lang {
+            Some(lang) => Some(lang),
+            None => {
+                pref_snapshot = self.pref_lang();
+                (!pref_snapshot.is_empty()).then_some(pref_snapshot.as_str())
+            }
+        };
         let bucket_px = (target_px_w.div_ceil(256) * 256).clamp(1280, 2560);
         // Content-version segment (render-fix 2026-12-03):
         // for a version in the local library the key carries
@@ -828,8 +845,23 @@ impl App {
     }
 
     pub(super) fn thumb_ui(&mut self, ui: &mut egui::Ui, version_id: &str, page: usize, width: f32) {
+        self.thumb_ui_lang(ui, version_id, page, width, None)
+    }
+
+    /// thumb_ui in a named language group (the page
+    /// table's own group, ShowroomPage.lang): the notes
+    /// rows paint the group their slot addresses, never
+    /// the preference's same-numbered slot.
+    pub(super) fn thumb_ui_lang(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        lang: Option<&str>,
+    ) {
         let h = width * 9.0 / 16.0;
-        if let Some(tex) = self.thumb(version_id, page) {
+        if let Some(tex) = self.thumb_lang(version_id, page, lang) {
             ui.image((tex.id(), egui::vec2(width, h)));
         } else {
             ui.allocate_ui(egui::vec2(width, h), |ui| {
@@ -870,9 +902,23 @@ impl App {
         page: usize,
         size: egui::Vec2,
     ) {
+        self.stage_ui_lang(ui, version_id, page, size, None)
+    }
+
+    /// stage_ui in a named language group (the page
+    /// table's own group): stage and its thumbnail
+    /// stand-in both resolve there.
+    pub(super) fn stage_ui_lang(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        size: egui::Vec2,
+        lang: Option<&str>,
+    ) {
         let target_px =
             (size.x * ui.ctx().pixels_per_point()).round().max(1280.0) as u32;
-        match self.stage_slide(version_id, page, target_px) {
+        match self.stage_slide_lang(version_id, page, target_px, lang) {
             ThumbState::Ready(tex) => {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let ts = tex.size_vec2();
@@ -896,7 +942,7 @@ impl App {
                 // different rect whenever the fit's aspect
                 // is not 16:9, and its stretch-to-fill
                 // would deform a non-16:9 page.
-                if let Some(tex) = self.thumb(version_id, page) {
+                if let Some(tex) = self.thumb_lang(version_id, page, lang) {
                     let (rect, _) =
                         ui.allocate_exact_size(size, egui::Sense::hover());
                     let ts = tex.size_vec2();
@@ -1050,6 +1096,7 @@ impl App {
             true,
             false,
             None,
+            None,
         )
     }
 
@@ -1075,6 +1122,7 @@ impl App {
         current: bool,
         alert: bool,
         presentation: Option<(&str, usize, &str)>,
+        lang: Option<&str>,
     ) -> egui::Response {
         self.thumb_response_impl(
             ui,
@@ -1087,6 +1135,7 @@ impl App {
             true,
             alert,
             presentation,
+            lang,
         )
     }
 
@@ -1125,6 +1174,7 @@ impl App {
             true,
             false,
             None,
+            None,
         )
     }
 
@@ -1161,6 +1211,7 @@ impl App {
             false,
             false,
             None,
+            None,
         )
     }
 
@@ -1177,6 +1228,7 @@ impl App {
         outline: bool,
         alert: bool,
         presentation: Option<(&str, usize, &str)>,
+        lang: Option<&str>,
     ) -> egui::Response {
         // Every tile allocates the full 16:9 height. (The
         // shorter fit-box variant the native 100 wall used
@@ -1214,7 +1266,10 @@ impl App {
         // local version's thumbnail.
         let tex = match presentation {
             Some((item_id, flat, lang)) => self.presentation_thumb(item_id, flat, lang),
-            None => self.thumb(version_id, page),
+            // The page table's own group when the caller
+            // names one (ShowroomPage.lang); None follows
+            // the preference, the standing rule.
+            None => self.thumb_lang(version_id, page, lang),
         };
         if let Some(tex) = tex {
             if flush_top {

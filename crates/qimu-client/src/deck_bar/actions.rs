@@ -2247,18 +2247,18 @@ impl App {
     fn trash_version_pages(
         &mut self,
         version_id: &str,
-    ) -> Vec<crate::content_detail::CanonicalPage> {
+    ) -> (String, Vec<crate::content_detail::CanonicalPage>) {
         let requested = self.pref_lang();
         let Ok(resp) = self.call_work(
             "GET",
             &format!("/v1/module-versions/{version_id}/pages?language={requested}"),
             None,
         ) else {
-            return Vec::new();
+            return (String::new(), Vec::new());
         };
-        let (_resolved, _fallback, pages) =
+        let (resolved, _fallback, pages) =
             crate::content_detail::canonical_pages_from(&resp);
-        pages
+        (resolved, pages)
     }
 
     /// The bin preview's page target (line XT-7, gap G12):
@@ -2270,7 +2270,7 @@ impl App {
         version_id: &str,
         title: &str,
     ) -> Option<BarViewTarget> {
-        let pages = self.trash_version_pages(version_id);
+        let (lang, pages) = self.trash_version_pages(version_id);
         if pages.is_empty() {
             return None;
         }
@@ -2287,6 +2287,7 @@ impl App {
                     version_id: version_id.to_string(),
                     slot,
                     note: p.notes_text.clone(),
+                    lang: lang.clone(),
                 })
                 .collect(),
         })
@@ -2300,7 +2301,7 @@ impl App {
     /// write back through; the version's data stays
     /// complete and untouched in the bin.
     fn open_trash_notes(&mut self, version_id: &str, title: &str) {
-        let pages = self.trash_version_pages(version_id);
+        let (lang, pages) = self.trash_version_pages(version_id);
         if pages.is_empty() {
             self.msg = tr("该版本没有页面").to_string();
             return;
@@ -2313,6 +2314,7 @@ impl App {
                 version_id: version_id.to_string(),
                 slot,
                 note: p.notes_text.clone(),
+                lang: lang.clone(),
             })
             .collect();
         let st = self.build_canonical_pages_notes(

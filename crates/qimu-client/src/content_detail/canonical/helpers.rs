@@ -236,6 +236,7 @@ pub(crate) fn canonical_notes_parts(
             version_id: version.id.clone(),
             slot,
             note: p.notes_text.clone(),
+            lang: cu.pages_language.clone(),
         })
         .collect();
     let titles: Vec<String> = cu.pages.iter().map(|p| p.title.clone()).collect();
@@ -276,6 +277,7 @@ pub(crate) fn canonical_pages_bar_target(
                 version_id: version.id.clone(),
                 slot,
                 note: p.notes_text.clone(),
+                lang: cu.pages_language.clone(),
             })
             .collect(),
     })

@@ -2054,6 +2054,7 @@ impl App {
                                 version_id: landing.version_id.clone(),
                                 slot: page.position as usize,
                                 note: String::new(),
+                                lang: String::new(),
                             },
                         );
                     }

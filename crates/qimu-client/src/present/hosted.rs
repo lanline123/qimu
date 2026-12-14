@@ -736,14 +736,15 @@ impl App {
                     }
                 }
             }
-            BarViewTarget::Pages { title, pages, .. } => {
-                let (title, pages) = (title.clone(), pages.clone());
+            BarViewTarget::Pages { title, pages, host } => {
+                let (title, pages, host) =
+                    (title.clone(), pages.clone(), host.clone());
                 if mode == DcMode::Thumbnails {
                     // A multi-select sequence's thumbnails
                     // are the native #211 wall of the
                     // selection itself (user ruling
                     // 2026-11-30).
-                    self.open_pages_thumbs(&title, &pages);
+                    self.open_pages_thumbs_host(&title, &pages, host);
                     return;
                 }
                 // The direct road composes the same

@@ -183,6 +183,7 @@ impl App {
                 let mut pages: Vec<ShowroomPage> = Vec::new();
                 let mut decks = 0usize;
                 let mut only_title = String::new();
+                let mut deck_ids: Vec<String> = Vec::new();
                 for id in &self.showroom.multi {
                     if let Some(item) = self.sr_resolve_item(id) {
                         let deck_pages = self
@@ -191,6 +192,7 @@ impl App {
                             .unwrap_or_default();
                         if !deck_pages.is_empty() {
                             decks += 1;
+                            deck_ids.push(id.clone());
                             only_title = s(&item, "title");
                             pages.extend(deck_pages);
                         }
@@ -200,7 +202,11 @@ impl App {
                     anchor_target
                 } else {
                     Some(BarViewTarget::Pages {
-                        host: None,
+                        // The deck list stands behind the
+                        // sequence (lang-residual line):
+                        // a language switch re-derives it
+                        // whole at the new preference.
+                        host: Some(CanonViewHost::Decks(deck_ids)),
                         title: if decks == 1 {
                             only_title
                         } else {
@@ -221,14 +227,16 @@ impl App {
                 self.showroom
                     .selected_card
                     .as_deref()
-                    .and_then(|id| self.sr_resolve_item(id))
-                    .and_then(|item| {
+                    .and_then(|id| {
+                        self.sr_resolve_item(id).map(|item| (id.to_string(), item))
+                    })
+                    .and_then(|(id, item)| {
                         let pages = self
                             .canon_item_presentation(&item)
                             .map(|pres| canon_presentation_rows(&pres).0)
                             .unwrap_or_default();
                         (!pages.is_empty()).then(|| BarViewTarget::Pages {
-                            host: None,
+                            host: Some(CanonViewHost::Decks(vec![id])),
                             title: s(&item, "title"),
                             pages,
                         })

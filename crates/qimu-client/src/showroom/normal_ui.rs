@@ -260,7 +260,12 @@ impl App {
                                             egui::vec2(tile_w, tile_w * 9.0 / 16.0),
                                         );
                                         if let Some(tex) =
-                                            self.thumb(&page.version_id, page.slot)
+                                            self.thumb_lang(
+                                                &page.version_id,
+                                                page.slot,
+                                                (!page.lang.is_empty())
+                                                    .then_some(page.lang.as_str()),
+                                            )
                                         {
                                             painter.image(
                                                 tex.id(),
@@ -325,9 +330,14 @@ impl App {
             // label that used to sit under the image is
             // removed — user ruling 2026-11-30).
             ui.vertical(|ui| {
-                let (vid, slot, note) = {
+                let (vid, slot, note, lang) = {
                     let page = &st.pages[sel];
-                    (page.version_id.clone(), page.slot, page.note.clone())
+                    (
+                        page.version_id.clone(),
+                        page.slot,
+                        page.note.clone(),
+                        page.lang.clone(),
+                    )
                 };
                 let stage_w = ui.available_width();
                 let notes_max = (body_h - 200.0).max(72.0);
@@ -361,7 +371,13 @@ impl App {
                                 if size.y < img_h {
                                     ui.add_space((img_h - size.y) / 2.0);
                                 }
-                                self.stage_ui(ui, &vid, slot, size);
+                                self.stage_ui_lang(
+                                    ui,
+                                    &vid,
+                                    slot,
+                                    size,
+                                    (!lang.is_empty()).then_some(lang.as_str()),
+                                );
                             });
                     },
                 );

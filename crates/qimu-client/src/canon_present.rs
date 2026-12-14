@@ -104,8 +104,28 @@ impl App {
             }
             _ => self.pref_lang(),
         };
+        self.canon_item_presentation_at(item, &lang)
+    }
+
+    /// canon_item_presentation at a named language,
+    /// ignoring any open deck frame's switch target:
+    /// the language rebuild's deck-list re-derive reads
+    /// at the new preference explicitly (a deck frame's
+    /// view state is not the sequence's language).
+    pub(crate) fn canon_item_presentation_at(
+        &self,
+        item: &Value,
+        lang: &str,
+    ) -> Option<CanonPresentation> {
+        if !showroom_is_canon(item) {
+            return None;
+        }
+        let item_id = s(item, "id");
+        if item_id.is_empty() {
+            return None;
+        }
         let payload = self
-            .call_work("GET", &presentation_path(&item_id, &lang), None)
+            .call_work("GET", &presentation_path(&item_id, lang), None)
             .ok()?;
         presentation_from_detail(&payload)
             .ok()

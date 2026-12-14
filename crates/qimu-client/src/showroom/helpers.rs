@@ -98,6 +98,10 @@ pub(crate) fn canon_presentation_rows(
                 version_id: entry.version_id.clone(),
                 slot,
                 note: page.notes_text.clone(),
+                // The entry's ACTUAL resolved group: the
+                // slot addresses a page inside it, and
+                // pixel reads resolve there directly.
+                lang: entry.language.clone(),
             });
             titles.push(page.title.clone());
             canon.insert(
@@ -147,6 +151,7 @@ pub(crate) fn showroom_pages_of_rows(entries: &[Value]) -> Vec<ShowroomPage> {
             ShowroomPage {
                 version_id: version_id.clone(),
                 slot,
+                lang: String::new(),
                 note: version["scripts"]
                     .get(slot)
                     .and_then(Value::as_str)
@@ -206,6 +211,7 @@ pub(crate) fn version_pages(version: &Value) -> Vec<ShowroomPage> {
         .map(|slot| ShowroomPage {
             version_id: version_id.clone(),
             slot,
+            lang: String::new(),
             note: version["scripts"]
                 .get(slot)
                 .and_then(Value::as_str)

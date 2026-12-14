@@ -1793,6 +1793,7 @@ impl App {
                                             version_id: cover.clone(),
                                             slot: 0,
                                             note: String::new(),
+                                            lang: String::new(),
                                         };
                                         let response = self.showroom_page_thumbnail(
                                             ui,

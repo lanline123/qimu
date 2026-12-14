@@ -341,7 +341,29 @@ impl App {
                 }
             }
             BarViewTarget::Pages { title, pages, host } => {
-                let st = self.build_pages_notes(title, pages, host.clone());
+                // A canonical host's parts ride in from
+                // the start (titles + save base, the
+                // normal slot's discipline): the generic
+                // Pages build reads titles off held
+                // legacy payloads and leaves canon_notes
+                // empty, so a deck-list / module / index
+                // sequence opened with blank captions
+                // and read-only rows until a language
+                // switch re-derived it.
+                let st = match host.clone() {
+                    Some(host) => match self.canon_view_parts(&host) {
+                        Some((_, ps, ts, ns)) => self
+                            .build_canonical_pages_notes(
+                                title,
+                                &ps,
+                                ts,
+                                ns,
+                                Some(host),
+                            ),
+                        None => self.build_pages_notes(title, pages, Some(host)),
+                    },
+                    None => self.build_pages_notes(title, pages, None),
+                };
                 self.install_notes_slot(st);
             }
         }

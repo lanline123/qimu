@@ -87,13 +87,14 @@ impl App {
             ) else {
                 continue;
             };
-            let (_, _, entry_pages) =
+            let (resolved_lang, _, entry_pages) =
                 crate::content_detail::canonical_pages_from(&resp);
             for (slot, p) in entry_pages.into_iter().enumerate() {
                 pages.push(crate::ShowroomPage {
                     version_id: version_id.clone(),
                     slot,
                     note: p.notes_text.clone(),
+                    lang: resolved_lang.clone(),
                 });
                 titles.push(p.title.clone());
                 canon_notes.insert(

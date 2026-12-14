@@ -176,8 +176,13 @@ impl App {
     /// Open the sequence thumbnails straight into the slot
     /// (build, then replace): the standing opener the
     /// unified bar opener's legacy arms still call.
-    pub(super) fn open_pages_thumbs(&mut self, title: &str, pages: &[ShowroomPage]) {
-        let st = self.build_pages_thumbs(title, pages, None);
+    pub(super) fn open_pages_thumbs_host(
+        &mut self,
+        title: &str,
+        pages: &[ShowroomPage],
+        canon_host: Option<CanonViewHost>,
+    ) {
+        let st = self.build_pages_thumbs(title, pages, canon_host);
         self.close_group_a_siblings(st.home);
         self.view_slots.thumbnails = Some(st);
     }

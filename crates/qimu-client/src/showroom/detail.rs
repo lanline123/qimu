@@ -494,7 +494,12 @@ impl App {
                                 pos - egui::vec2(width / 2.0, 10.0),
                                 egui::vec2(width, width * 9.0 / 16.0),
                             );
-                            if let Some(tex) = self.thumb(&page.version_id, page.slot) {
+                            if let Some(tex) = self.thumb_lang(
+                                &page.version_id,
+                                page.slot,
+                                (!page.lang.is_empty())
+                                    .then_some(page.lang.as_str()),
+                            ) {
                                 painter.image(
                                     tex.id(),
                                     ghost,

@@ -1446,6 +1446,7 @@ impl App {
                                 version_id: s(&page.version, "id"),
                                 slot: page.slot,
                                 note,
+                                lang: String::new(),
                             }
                         })
                         .collect();

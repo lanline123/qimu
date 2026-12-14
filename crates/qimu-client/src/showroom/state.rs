@@ -781,6 +781,18 @@ pub(crate) enum CanonViewHost {
     Modules(Vec<(String, String)>),
     Index(String),
     TrashVersion { version_id: String, title: String },
+    /// Showroom deck items by selection id (the hall's
+    /// multi-select and a share record, lang-residual
+    /// line 2026-12-14): each deck's canonical
+    /// presentation re-reads at the new preference, the
+    /// decks concatenated in selection order — the
+    /// multi-module seat list's deck twin. These two
+    /// entrances used to ride host=None, so a language
+    /// switch left their page table on the old group
+    /// while pixels resolved at the new preference:
+    /// out-of-range slots blank, the new group's extra
+    /// pages never shown.
+    Decks(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -810,4 +822,18 @@ pub(crate) struct ShowroomPage {
     pub(crate) version_id: String,
     pub(crate) slot: usize,
     pub(crate) note: String,
+    /// The language group this slot was resolved in
+    /// (lang-residual line 2026-12-14): a slot is only
+    /// an address inside one group, so the page table
+    /// carries its group and every pixel read for the
+    /// page (thumb / stage) resolves in THAT group —
+    /// never the global preference or the local store's
+    /// language at paint time, which could name a
+    /// different group than the table (a deck switched
+    /// off-preference, a logged-in preference the local
+    /// store had not caught up with) and paint blank or
+    /// wrong-language pages. Empty = the construction
+    /// named no group (legacy rows, covers); pixel reads
+    /// then follow the preference, the standing rule.
+    pub(crate) lang: String,
 }

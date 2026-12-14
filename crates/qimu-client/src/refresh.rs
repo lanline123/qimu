@@ -476,7 +476,7 @@ impl App {
                         None,
                     )
                     .ok()?;
-                let (_resolved, _fallback, rows) =
+                let (resolved, _fallback, rows) =
                     crate::content_detail::canonical_pages_from(&resp);
                 if rows.is_empty() {
                     return None;
@@ -490,6 +490,7 @@ impl App {
                         version_id: version_id.clone(),
                         slot,
                         note: p.notes_text.clone(),
+                        lang: resolved.clone(),
                     })
                     .collect();
                 Some((
@@ -498,6 +499,54 @@ impl App {
                     titles,
                     std::collections::HashMap::new(),
                 ))
+            }
+            CanonViewHost::Decks(ids) => {
+                // The hall multi-select / share record
+                // (lang-residual line 2026-12-14): each
+                // deck's presentation re-read at the
+                // CURRENT preference explicitly — never
+                // an open deck frame's switch target,
+                // which is that frame's view state, not
+                // this sequence's. A deck that no longer
+                // resolves drops out, the opening
+                // construction's own rule.
+                let pref = self.pref_lang();
+                let mut pages: Vec<ShowroomPage> = Vec::new();
+                let mut titles: Vec<String> = Vec::new();
+                let mut canon_notes: std::collections::HashMap<
+                    (String, usize),
+                    CanonNoteRef,
+                > = std::collections::HashMap::new();
+                let mut decks = 0usize;
+                let mut only_title = String::new();
+                for id in ids {
+                    let Some(item) = self.sr_resolve_item(id) else {
+                        continue;
+                    };
+                    let Some(pres) =
+                        self.canon_item_presentation_at(&item, &pref)
+                    else {
+                        continue;
+                    };
+                    let (ps, ts, ns) = canon_presentation_rows(&pres);
+                    if ps.is_empty() {
+                        continue;
+                    }
+                    decks += 1;
+                    only_title = s(&item, "title");
+                    pages.extend(ps);
+                    titles.extend(ts);
+                    canon_notes.extend(ns);
+                }
+                if pages.is_empty() {
+                    return None;
+                }
+                let title = if decks == 1 {
+                    only_title
+                } else {
+                    format!("所选 {decks} 份演示")
+                };
+                Some((title, pages, titles, canon_notes))
             }
         }
     }
@@ -543,6 +592,17 @@ impl App {
                         st.pages = pages;
                         st.titles = titles;
                         st.canon_notes = canon_notes;
+                        // Attached state keyed by the old
+                        // group's (version, slot) identities
+                        // dies with the group (lang-residual
+                        // line): dual-track personal-note
+                        // marks would otherwise land on the
+                        // new group's same-slot pages, and
+                        // a legacy scripts array is the old
+                        // group's save base — the canonical
+                        // base above replaces it whole.
+                        st.note_tracks.clear();
+                        st.scripts.clear();
                         st.editing = None;
                         st.edit_focus = false;
                         st.edit_failed = None;
@@ -567,7 +627,11 @@ impl App {
                             .selected_page
                             .min(st.pages.len().saturating_sub(1));
                         st.note_edit = None;
+                        st.note_edit_page = st.selected_page;
                         st.note_edit_focus = false;
+                        st.scripts.clear();
+                        st.view_lang = None;
+                        st.order_locked = false;
                         st.page_press = None;
                         st.page_drag = None;
                         st.view_order = None;

@@ -25,6 +25,10 @@ impl App {
             selected,
             alert,
             presentation,
+            // The tile paints the group its slot
+            // addresses (ShowroomPage.lang); an unnamed
+            // group follows the preference.
+            (!page.lang.is_empty()).then_some(page.lang.as_str()),
         )
         .on_hover_text("单击选定，双击预览")
     }

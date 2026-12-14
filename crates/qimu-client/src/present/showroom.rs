@@ -119,9 +119,10 @@ impl App {
             .show(ui, |ui| {
                 let total = st.pages.len();
                 for idx in 0..total {
-                    let (vid, slot) = (
+                    let (vid, slot, lang) = (
                         st.pages[idx].version_id.clone(),
                         st.pages[idx].slot,
+                        st.pages[idx].lang.clone(),
                     );
                     let title = st.titles.get(idx).cloned().unwrap_or_default();
                     // A canonical row's save base is its
@@ -222,7 +223,13 @@ impl App {
                         let col = ui.allocate_ui(
                             egui::vec2(slide_w, img_h),
                             |ui| {
-                                self.thumb_ui(ui, &vid, slot, slide_w);
+                                self.thumb_ui_lang(
+                                    ui,
+                                    &vid,
+                                    slot,
+                                    slide_w,
+                                    (!lang.is_empty()).then_some(lang.as_str()),
+                                );
                             },
                         );
                         // The drag's press surface on this
@@ -766,7 +773,11 @@ impl App {
                             );
                         }
                         if let Some(page) = st.pages.get(from) {
-                            let (gvid, gslot) = (page.version_id.clone(), page.slot);
+                            let (gvid, gslot, glang) = (
+                                page.version_id.clone(),
+                                page.slot,
+                                page.lang.clone(),
+                            );
                             let gw = img_rects
                                 .iter()
                                 .find(|(i, _)| *i == from)
@@ -776,7 +787,11 @@ impl App {
                                 pos - egui::vec2(gw / 2.0, 10.0),
                                 egui::vec2(gw, gw * 9.0 / 16.0),
                             );
-                            if let Some(tex) = self.thumb(&gvid, gslot) {
+                            if let Some(tex) = self.thumb_lang(
+                                &gvid,
+                                gslot,
+                                (!glang.is_empty()).then_some(glang.as_str()),
+                            ) {
                                 painter.image(
                                     tex.id(),
                                     ghost,
