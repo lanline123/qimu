@@ -483,6 +483,34 @@ impl App {
     /// the target batch. The bar's delete button spends
     /// this verbatim — key and button, one semantics.
     pub(crate) fn deckbar_delete_canonical_refs(&mut self) -> bool {
+        // The #105 rail selection tops the stack (#105
+        // above #31): its references delete through the
+        // same service, and the light re-reads its groups
+        // instead of the frame beneath reloading.
+        if let Some((pages, ids)) = self.light_rail_delete_ctx() {
+            match self.page_ref_delete(&pages, &ids) {
+                Ok(count) => {
+                    self.say(format!("已删除 {count} 条页面引用"));
+                    if let Some(pos) = self.overlays.iter().rposition(|o| {
+                        matches!(o, Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon))
+                    }) {
+                        if let Overlay::Light(mut light) =
+                            self.overlays.remove(pos)
+                        {
+                            self.refresh_canonical_light(&mut light);
+                            self.overlays.insert(pos, Overlay::Light(light));
+                        }
+                    }
+                }
+                Err(e) => self.say(format!("操作失败：{e}")),
+            }
+            return true;
+        }
+        // A Canon light on top with no rail selection:
+        // the face beneath is not the delete target.
+        if self.canon_light_topmost().is_some() {
+            return false;
+        }
         let Some((unit_id, pages, ids)) = self.canonical_delete_ctx() else {
             return false;
         };
@@ -494,6 +522,21 @@ impl App {
             Err(e) => self.say(format!("操作失败：{e}")),
         }
         true
+    }
+
+    /// The page-reference delete count the bottom bar
+    /// reads: the #105 rail selection when the light
+    /// tops the stack, else the #31 face's — the same
+    /// resolution the Delete key and the bar's click
+    /// spend (deckbar_delete_canonical_refs).
+    pub(crate) fn deckbar_page_ref_delete_count(&self) -> Option<usize> {
+        if let Some((_, ids)) = self.light_rail_delete_ctx() {
+            return Some(ids.len());
+        }
+        if self.canon_light_topmost().is_some() {
+            return None;
+        }
+        self.canonical_delete_ctx().map(|(_, _, ids)| ids.len())
     }
 
     /// Keyboard Delete (user report 2026-11-25: with cards
@@ -552,7 +595,7 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if self.delete_key_dialog_open() {
+        if self.modal_dialog_open() {
             return;
         }
         // Canonical #31 face (line W): Delete removes the
@@ -561,11 +604,17 @@ impl App {
         // for undo (§9). Checked before the old #31 page
         // arm below, which a canonical frame must never
         // reach (its selection belongs to the old model).
-        if self.canonical_delete_ctx().is_some() {
+        if self.deckbar_page_ref_delete_count().is_some() {
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
             });
             self.deckbar_delete_canonical_refs();
+            return;
+        }
+        // A light on top owns the key: with no rail
+        // selection (Canon) or no rail at all (Deck), the
+        // face beneath must not receive the delete.
+        if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
             return;
         }
         // (The legacy #31 page arm below the canonical one —
@@ -634,7 +683,7 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if self.delete_key_dialog_open() {
+        if self.modal_dialog_open() {
             return;
         }
         // Canonical page-reference faces (line W): the chord
@@ -713,7 +762,7 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if self.delete_key_dialog_open() {
+        if self.modal_dialog_open() {
             return;
         }
         // Canonical page-reference faces (line W): see
@@ -791,8 +840,8 @@ impl App {
             paste_log("paste_key", "pressed; guard focused=true -> swallowed");
             return;
         }
-        if self.delete_key_dialog_open() {
-            paste_log("paste_key", "pressed; guard delete-dialog open -> swallowed");
+        if self.modal_dialog_open() {
+            paste_log("paste_key", "pressed; guard modal-dialog open -> swallowed");
             return;
         }
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
@@ -809,6 +858,19 @@ impl App {
         if self.light_rail_paste_key() {
             paste_log("paste_key", "pressed; #105 rail target -> page-ref paste");
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            return;
+        }
+        if self.canon_light_topmost().is_some() {
+            // The light is the topmost face: paste lands
+            // only at a located rail seam/card, never on
+            // the face beneath through it.
+            paste_log("paste_key", "pressed; #105 on top, no rail target -> hint");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            self.say("请先在右侧选中卡片或点插入缝，再粘贴");
+            return;
+        }
+        if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
+            paste_log("paste_key", "pressed; deck light on top -> swallowed");
             return;
         }
         if self.canonical_unit_face_active() {
@@ -930,19 +992,26 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if self.delete_key_dialog_open() {
+        if self.modal_dialog_open() {
             return;
         }
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
-        // The #105 rail selection copies/cuts first while
-        // a Canon light stands (its cards are the ones in
-        // front); the #31 face's selection is the fallback.
-        if let Some((items, source)) = self
-            .light_rail_clip_source()
-            .or_else(|| self.canonical_clip_source())
-        {
+        // The #105 rail selection copies/cuts while the
+        // Canon light tops the stack (its cards are the
+        // ones in front — with no rail selection the
+        // chord stands down rather than reaching the #31
+        // selection beneath); otherwise the #31 face's
+        // selection.
+        let clip_source = if self.canon_light_topmost().is_some() {
+            self.light_rail_clip_source()
+        } else if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
+            None
+        } else {
+            self.canonical_clip_source()
+        };
+        if let Some((items, source)) = clip_source {
             if items.is_empty() {
                 return;
             }
@@ -1112,7 +1181,28 @@ impl App {
     /// registers here since line US made it a true modal:
     /// its Esc must dismiss the dialog, never navigate.)
     pub(crate) fn delete_key_dialog_open(&self) -> bool {
-        if !self.overlays.is_empty()
+        // Esc-as-back's gate: any overlay owns Escape
+        // (the overlay stack closes it), so the back key
+        // stands down under every overlay, Light included.
+        if !self.overlays.is_empty() {
+            return true;
+        }
+        self.modal_dialog_open()
+    }
+
+    /// A TRUE modal shields the face beneath from the
+    /// keyboard chords (Delete / Ctrl+C/X/V/Z/Y): a
+    /// non-Light overlay (Confirm / PageEdit / Present /
+    /// info panels / assemblies) or a standalone dialog.
+    /// A Light is a FACE, not a modal — while it tops
+    /// the stack the chords resolve against it (#105
+    /// rail first), which the old any-overlay gate made
+    /// unreachable: every chord died under #105.
+    pub(crate) fn modal_dialog_open(&self) -> bool {
+        if self
+            .overlays
+            .iter()
+            .any(|o| !matches!(o, Overlay::Light(_)))
             || self.login_open
             || self.about_open
             || self.folder_sync_open

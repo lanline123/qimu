@@ -1480,7 +1480,7 @@ impl App {
 
     // ---------------- detail ----------------
 
-    fn pd_detail_editable(&self, st: &ProductDetailState) -> bool {
+    pub(crate) fn pd_detail_editable(&self, st: &ProductDetailState) -> bool {
         // A dispatched product stays read-only even when a
         // cached copy sits in this library (phase-1 posture:
         // shared / dispatched rows read-only) — the copy is

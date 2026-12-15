@@ -45,6 +45,13 @@ impl App {
     /// Everywhere else (home, trash, settings, messages):
     /// nothing — the button greys.
     pub(crate) fn deckbar_delete_targets(&self) -> Vec<DelTarget> {
+        // A Light tops the stack: the delete resolution
+        // is the light's own (the #105 rail references,
+        // read by deckbar_page_ref_delete_count) — never
+        // the face beneath through it.
+        if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
+            return Vec::new();
+        }
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
@@ -162,6 +169,20 @@ impl App {
                     // these same targets).
                     if st.view_lang.is_some() {
                         return Vec::new();
+                    }
+                    // A picked page deletes the PAGE (it
+                    // leaves the working order; 另存为我的
+                    // 演示 materializes it), never the
+                    // whole deck under it — the #31 page
+                    // selection's precedence, one face over.
+                    if let Some(at) = st.selected_page {
+                        if at < deck_display_pages(st).len() {
+                            return vec![DelTarget {
+                                kind: "deck_page",
+                                id: at.to_string(),
+                                label: format!("第 {} 页", at + 1),
+                            }];
+                        }
                     }
                     let id = s(&st.item, "id");
                     if id.is_empty() {
@@ -286,8 +307,54 @@ impl App {
                                             label,
                                         });
                                     }
+                                    // A group-published deck
+                                    // deletes like any server
+                                    // deck (local removal; the
+                                    // group original stays) —
+                                    // it used to resolve to no
+                                    // target at all on the
+                                    // merged walls.
+                                    "groups" => {
+                                        let label = all_entries
+                                            .iter()
+                                            .find(|e| {
+                                                Self::sr_entry_sel_id(e) == id
+                                            })
+                                            .map(|e| s(e, "title"))
+                                            .unwrap_or_default();
+                                        out.push(DelTarget {
+                                            kind: "showroom",
+                                            id: id.clone(),
+                                            label,
+                                        });
+                                    }
                                     _ => {}
                                 }
+                            }
+                            "groups" => {
+                                // The group zone's cards are
+                                // group-published decks: the
+                                // server-deck delete (local
+                                // removal), titled from the
+                                // group spaces that feed the
+                                // wall — the live list never
+                                // held them, so the label (and
+                                // the shadow filter) missed.
+                                let label = self
+                                    .group_spaces
+                                    .iter()
+                                    .filter_map(|space| {
+                                        space["items"].as_array()
+                                    })
+                                    .flatten()
+                                    .find(|it| s(it, "item_id") == id)
+                                    .map(|it| s(it, "title"))
+                                    .unwrap_or_default();
+                                out.push(DelTarget {
+                                    kind: "showroom",
+                                    id: id.clone(),
+                                    label,
+                                });
                             }
                             _ => {
                                 let label = self
@@ -332,6 +399,41 @@ impl App {
                 // the wall's own standard confirm the same
                 // way; the bar deletes nothing itself.
                 ProductsFrame::Detail(st) => {
+                    // A picked material card deletes the
+                    // MATERIAL (the face's own two-step
+                    // confirm, armed at execution), never
+                    // the whole product under it.
+                    if st.detail_edit && st.view_lang.is_none() {
+                        if let Some(mid) = &st.mat_selected {
+                            let material = st.detail["materials"]
+                                .as_array()
+                                .and_then(|arr| {
+                                    arr.iter().find(|m| s(m, "id") == *mid)
+                                });
+                            if let Some(m) = material {
+                                if self.pd_detail_editable(st) {
+                                    let label = {
+                                        let t = s(m, "title");
+                                        if !t.is_empty() {
+                                            t
+                                        } else {
+                                            let p = s(m, "path");
+                                            if !p.is_empty() {
+                                                p
+                                            } else {
+                                                s(m, "url")
+                                            }
+                                        }
+                                    };
+                                    return vec![DelTarget {
+                                        kind: "product_material",
+                                        id: mid.clone(),
+                                        label,
+                                    }];
+                                }
+                            }
+                        }
+                    }
                     if st.product_id.is_empty() {
                         Vec::new()
                     } else {
@@ -567,6 +669,39 @@ impl App {
             self.products.wall_delete_confirm = Some(
                 product_wall_targets.into_iter().map(|t| (t.id, t.label)).collect(),
             );
+        }
+        // Deck-page targets: the page leaves the open
+        // deck's working order (deck_remove_page) — no
+        // trash row, the pinned deck untouched; 另存为我
+        // 的演示 materializes the shortened sequence.
+        let (deck_page_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "deck_page");
+        for t in &deck_page_targets {
+            let at: usize = t.id.parse().unwrap_or(usize::MAX);
+            let removed = match self.showroom.stack.top_mut() {
+                SrFrame::Deck(st) => deck_remove_page(st, at),
+                _ => false,
+            };
+            if removed {
+                self.say(format!(
+                    "已从演示中移除{}，另存为我的演示后保存（恢复排序可还原）",
+                    t.label
+                ));
+            }
+        }
+        // Product-material targets: arm the material
+        // card's own two-step delete confirm — the bar
+        // deletes nothing itself, as with the product.
+        let (material_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets
+                .into_iter()
+                .partition(|t| t.kind == "product_material");
+        for t in &material_targets {
+            if let ProductsFrame::Detail(st) = self.products.stack.top_mut() {
+                if st.mat_selected.as_deref() == Some(t.id.as_str()) {
+                    st.confirm_delete_material = Some(t.id.clone());
+                }
+            }
         }
         let (failures, removed_org, published_down) =
             self.trash_add_many(&targets);

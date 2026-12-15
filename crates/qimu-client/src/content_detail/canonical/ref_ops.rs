@@ -481,6 +481,18 @@ impl App {
         if let Some(unit_id) = unit_id {
             self.reload_canonical_frame(&unit_id);
         }
+        // A Canon light on top re-reads its groups: the
+        // replay may have moved references under it.
+        if self.canon_light_topmost().is_some() {
+            if let Some(pos) = self.overlays.iter().rposition(|o| {
+                matches!(o, Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon))
+            }) {
+                if let Overlay::Light(mut light) = self.overlays.remove(pos) {
+                    self.refresh_canonical_light(&mut light);
+                    self.overlays.insert(pos, Overlay::Light(light));
+                }
+            }
+        }
         // Line YS: the widened record domain touches state
         // beyond the canonical faces — the sidebar folder tree
         // (folder records) and the bin (trash / version /

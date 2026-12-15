@@ -1372,8 +1372,7 @@ impl App {
                                                 // only).
                                                 let card_title =
                                                     page_title(&target.version, slot);
-                                                let card_selected = light
-                                                    .rail_selected
+                                                let card_selected = Self::light_rail_effective_selection(light)
                                                     .contains(&page.reference_id);
                                                 let cand_desc =
                                                     page_desc(&target.version, slot);

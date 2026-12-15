@@ -39,7 +39,10 @@ impl App {
             let items = self
                 .canon_group_rows
                 .iter()
-                .filter(|row| s(row, "scope") == want)
+                .filter(|row| {
+                    s(row, "scope") == want
+                        && !self.org_shadowed.contains(&s(row, "id"))
+                })
                 .map(|row| {
                     let mut item = row.clone();
                     item["item_id"] = json!(s(row, "id"));

@@ -628,6 +628,60 @@ impl App {
         }
     }
 
+    /// The Canon light when it is the TOPMOST overlay —
+    /// the face keyboard and bottom-bar seats resolve
+    /// against (#105 above #31 above #30): a modal above
+    /// the light takes the keys, and the face beneath
+    /// never receives them through it.
+    pub(crate) fn canon_light_topmost(&self) -> Option<&LightState> {
+        match self.overlays.last() {
+            Some(Overlay::Light(l)) if matches!(l.ctx, LightCtx::Canon) => {
+                Some(l)
+            }
+            _ => None,
+        }
+    }
+
+    /// The rail selection's effective set (the shared
+    /// selection model: a plain click stands in the
+    /// anchor alone) — the one read every rail consumer
+    /// (card stroke, copy/cut, delete, translate) spends.
+    pub(crate) fn light_rail_effective_selection(
+        light: &LightState,
+    ) -> Vec<String> {
+        effective_selection(&light.rail_anchor, &light.rail_selected)
+    }
+
+    /// The rail selection as a Delete context: (all rail
+    /// pages for the history enrichment, selected
+    /// reference ids in rail display order), or None
+    /// when no Canon light tops the stack or nothing is
+    /// selected. The Delete key and the bottom bar spend
+    /// this one resolution.
+    pub(crate) fn light_rail_delete_ctx(
+        &self,
+    ) -> Option<(Vec<crate::content_detail::CanonicalPage>, Vec<String>)> {
+        let light = self.canon_light_topmost()?;
+        let selected = Self::light_rail_effective_selection(light);
+        if selected.is_empty() {
+            return None;
+        }
+        let mut pages = Vec::new();
+        let mut ids = Vec::new();
+        for group in &light.canon_groups {
+            for page in &group.pages {
+                if selected.contains(&page.reference_id) {
+                    ids.push(page.reference_id.clone());
+                }
+                pages.push(page.clone());
+            }
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        Some((pages, ids))
+    }
+
     /// The #105 rail list identity of one language
     /// group: Other + light:{version}:{code} — the seam
     /// and card targets the rail activates name the
@@ -652,11 +706,9 @@ impl App {
         &self,
     ) -> Option<(Vec<crate::page_ref_state::ClipItem>, crate::page_ref_state::ListId)>
     {
-        let light = self.overlays.iter().rev().find_map(|o| match o {
-            Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon) => Some(l),
-            _ => None,
-        })?;
-        if light.rail_selected.is_empty() {
+        let light = self.canon_light_topmost()?;
+        let selected = Self::light_rail_effective_selection(light);
+        if selected.is_empty() {
             return None;
         }
         let version_id = s(&light.version, "id");
@@ -664,7 +716,7 @@ impl App {
         let mut source = None;
         for group in &light.canon_groups {
             for page in &group.pages {
-                if light.rail_selected.contains(&page.reference_id) {
+                if selected.contains(&page.reference_id) {
                     if source.is_none() {
                         source = Some(Self::light_rail_list_id(
                             &version_id,

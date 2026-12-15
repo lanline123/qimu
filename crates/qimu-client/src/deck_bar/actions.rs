@@ -92,6 +92,13 @@ enum BarClipSeat {
         Vec<crate::page_ref_state::ClipVersion>,
         crate::page_ref_state::ListId,
     ),
+    /// The #105 rail selection's page references — the
+    /// keyboard copy/cut payload verbatim, so bar and
+    /// chord never disagree while the light tops.
+    Pages(
+        Vec<crate::page_ref_state::ClipItem>,
+        crate::page_ref_state::ListId,
+    ),
     Entry,
 }
 
@@ -492,6 +499,14 @@ impl App {
                 Some(Overlay::Light(l))
                     if matches!(l.ctx, LightCtx::Canon) =>
                 {
+                    // A rail selection seats its pages
+                    // (the chord's payload); with none,
+                    // the light's version whole, as before.
+                    if let Some((items, source)) =
+                        self.light_rail_clip_source()
+                    {
+                        Some(BarClipSeat::Pages(items, source))
+                    } else {
                     let version_id = s(&l.version, "id");
                     let module_id = l.unit_id.clone();
                     if version_id.is_empty() || module_id.is_empty() {
@@ -507,6 +522,7 @@ impl App {
                                 format!("module:{module_id}"),
                             ),
                         ))
+                    }
                     }
                 }
                 _ => None,
@@ -1801,9 +1817,7 @@ impl App {
         // precedence, mirrored here so key and button never
         // disagree (before this line the button fell
         // through to the frame target and the refs stayed).
-        let canon_refs_count = self
-            .canonical_delete_ctx()
-            .map(|(_, _, ids)| ids.len());
+        let canon_refs_count = self.deckbar_page_ref_delete_count();
         let (del_tip, del_enabled) = if let Some(n) = canon_refs_count {
             (format!("删除选中的 {n} 条页面引用"), true)
         } else if !entry_targets.is_empty() {
@@ -2495,6 +2509,22 @@ impl App {
                     self.msg = format!(
                         "已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目"
                     );
+                }
+            }
+            BarClipSeat::Pages(items, source) => {
+                let count = items.len();
+                if cut {
+                    self.page_ref
+                        .clipboard
+                        .set_cut(items.clone(), source.clone());
+                    self.msg = format!(
+                        "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+                    );
+                } else {
+                    self.page_ref
+                        .clipboard
+                        .set_copy(items.clone(), source.clone());
+                    self.msg = format!("已复制 {count} 页");
                 }
             }
             BarClipSeat::Entry => {

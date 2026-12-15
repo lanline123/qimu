@@ -255,13 +255,7 @@ impl ShowroomState {
     /// multi set when non-empty, else the anchor as a
     /// one-element set.
     pub(crate) fn targets(&self) -> Vec<String> {
-        if !self.multi.is_empty() {
-            self.multi.clone()
-        } else if let Some(id) = &self.selected_card {
-            vec![id.clone()]
-        } else {
-            Vec::new()
-        }
+        effective_selection(&self.selected_card, &self.multi)
     }
 
     /// One card click under the shared selection model.

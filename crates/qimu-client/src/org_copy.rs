@@ -45,6 +45,10 @@ impl App {
         }
         self.showroom_live.retain(|it| s(it, "id") != item_id);
         self.showroom_pending.retain(|it| s(it, "id") != item_id);
+        // The group walls derive from the group bucket
+        // rows, not the live list: re-derive them under
+        // the shadow, or a deleted group card stands.
+        self.rebuild_group_spaces();
     }
 
     /// Lift a server item's local shadow (the local
@@ -55,6 +59,9 @@ impl App {
         if self.org_shadowed.remove(item_id) {
             self.persist_org_shadowed();
         }
+        // The group derivation reads the shadow set:
+        // lifting it re-seats the group card at once.
+        self.rebuild_group_spaces();
     }
 
     fn persist_org_shadowed(&self) {

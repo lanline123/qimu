@@ -393,18 +393,16 @@ impl App {
     fn light_rail_translate_targets(
         &self,
     ) -> Option<Vec<(String, String, String, String)>> {
-        let light = self.overlays.iter().rev().find_map(|o| match o {
-            Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon) => Some(l),
-            _ => None,
-        })?;
+        let light = self.canon_light_topmost()?;
         let version_id = s(&light.version, "id");
         let name = s(&light.version, "module_name");
         let mut out = Vec::new();
+        let selected = Self::light_rail_effective_selection(light);
         for group in &light.canon_groups {
             if group
                 .pages
                 .iter()
-                .any(|page| light.rail_selected.contains(&page.reference_id))
+                .any(|page| selected.contains(&page.reference_id))
             {
                 out.push((
                     light.unit_id.clone(),

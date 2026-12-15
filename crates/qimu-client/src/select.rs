@@ -94,6 +94,25 @@ pub(super) fn apply_wall_select(
     *anchor = Some(id.to_string());
 }
 
+/// The shared selection model's effective set: the multi
+/// set when it stands, else the anchor as a one-card set
+/// (a plain click clears the multi set and moves only the
+/// anchor, so consumers reading the bare multi set would
+/// miss every plain-clicked card). Every consumer of an
+/// (anchor, multi) pair resolves through here.
+pub(super) fn effective_selection(
+    anchor: &Option<String>,
+    multi: &[String],
+) -> Vec<String> {
+    if !multi.is_empty() {
+        multi.to_vec()
+    } else if let Some(id) = anchor {
+        vec![id.clone()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Blank-background click test for the id-keyed walls
 /// (the #7c entry wall's shape): on a primary release,
 /// the press origin and the release point both inside

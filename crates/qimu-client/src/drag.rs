@@ -56,6 +56,30 @@ pub(super) fn deck_move_page(st: &mut DeckState, from: usize, target_insert: usi
     st.reorder = if same { None } else { Some(order) };
 }
 
+/// Remove one page from the deck's working order (the
+/// page-level delete on the deck detail): starts the
+/// working order from the pinned pages on the first
+/// removal, exactly as deck_move_page starts it on the
+/// first move — the pinned order and the item itself
+/// are never written; saving materializes the working
+/// sequence as a new local deck （另存为我的演示）, and
+/// 恢复排序 brings the page back until then.
+pub(super) fn deck_remove_page(st: &mut DeckState, at: usize) -> bool {
+    let mut order = deck_display_pages(st);
+    if at >= order.len() {
+        return false;
+    }
+    order.remove(at);
+    st.selected_page = if order.is_empty() {
+        None
+    } else {
+        Some(at.min(order.len() - 1))
+    };
+    st.saved_copy = None;
+    st.reorder = Some(order);
+    true
+}
+
 /// The insertion seam a drag pointer indicates on the
 /// thumbnails wall: the first card whose center the pointer
 /// has not passed in reading order (row by row, left to
