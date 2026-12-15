@@ -225,16 +225,10 @@ impl App {
                     if self.build_index.is_some() {
                         MergeSeat::None("选择会话中暂不可合并")
                     } else {
-                        let picked: Vec<String> =
-                            if !self.content.module_multi.is_empty() {
-                                self.content.module_multi.clone()
-                            } else {
-                                self.content
-                                    .module_selected_id
-                                    .clone()
-                                    .into_iter()
-                                    .collect()
-                            };
+                        let picked: Vec<String> = effective_selection(
+                            &self.content.module_selected_id,
+                            &self.content.module_multi,
+                        );
                         match picked.len() {
                             1 => MergeSeat::Module(picked[0].clone()),
                             0 => MergeSeat::None("先选中一个模块"),
@@ -311,15 +305,21 @@ impl App {
                 ContentFrame::Wall(_) => {
                     if self.build_index.is_some() {
                         MoreSeat::None("选择会话中暂不可用")
-                    } else if self.content.module_multi.len() > 1 {
+                    } else if effective_selection(
+                        &self.content.module_selected_id,
+                        &self.content.module_multi,
+                    )
+                    .len()
+                        > 1
+                    {
                         MoreSeat::None("先只选中一个模块")
                     } else {
-                        match self
-                            .content
-                            .module_multi
-                            .first()
-                            .cloned()
-                            .or_else(|| self.content.module_selected_id.clone())
+                        match effective_selection(
+                            &self.content.module_selected_id,
+                            &self.content.module_multi,
+                        )
+                        .into_iter()
+                        .next()
                         {
                             Some(id) => MoreSeat::Module { id, wall: true },
                             None => MoreSeat::None("先选中一个模块"),
@@ -620,6 +620,7 @@ impl App {
                                         name: s(&record, "name"),
                                         folder_id: s(&record, "folder_id"),
                                         note: s(&record, "note"),
+                                        delete_ids: Vec::new(),
                                     });
                             }
                             None => {

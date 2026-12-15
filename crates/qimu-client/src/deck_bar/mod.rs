@@ -400,21 +400,14 @@ impl App {
                             // which the canonical wall never
                             // writes — a canonical selection
                             // showed no count at all.
-                            ContentFrame::Wall(_)
-                                if !self.content.module_multi.is_empty() =>
-                            {
-                                Some(format!(
-                                    "已选 {} 个模块",
-                                    self.content.module_multi.len()
-                                ))
-                            }
-                            ContentFrame::Wall(_)
-                                if self
-                                    .content
-                                    .module_selected_id
-                                    .is_some() =>
-                            {
-                                Some("已选 1 个模块".to_string())
+                            ContentFrame::Wall(_) => {
+                                let n = effective_selection(
+                                    &self.content.module_selected_id,
+                                    &self.content.module_multi,
+                                )
+                                .len();
+                                (n > 0)
+                                    .then(|| format!("已选 {n} 个模块"))
                             }
                             ContentFrame::Wall(w) if !w.multi.is_empty() => {
                                 Some(format!("已选 {} 个模块", w.multi.len()))
@@ -448,12 +441,20 @@ impl App {
                             && self.canonical_entry_clip_ready()
                         {
                             Some("已选 1 个条目".to_string())
-                        } else if self
-                            .index
-                            .canonical_wall_selected_id
-                            .is_some()
+                        } else if !effective_selection(
+                            &self.index.canonical_wall_selected_id,
+                            &self.index.canonical_wall_multi,
+                        )
+                        .is_empty()
                         {
-                            Some("已选 1 个索引".to_string())
+                            Some(format!(
+                                "已选 {} 个索引",
+                                effective_selection(
+                                    &self.index.canonical_wall_selected_id,
+                                    &self.index.canonical_wall_multi,
+                                )
+                                .len()
+                            ))
                         } else {
                             None
                         }
@@ -461,9 +462,12 @@ impl App {
                         // Showroom wall multi set (same
                         // 2026-11-30 model extension).
                         if matches!(self.showroom.stack.top(), SrFrame::Wall)
-                            && !self.showroom.multi.is_empty()
+                            && !self.showroom.targets().is_empty()
                         {
-                            Some(format!("已选 {} 份演示", self.showroom.multi.len()))
+                            Some(format!(
+                                "已选 {} 份演示",
+                                self.showroom.targets().len()
+                            ))
                         } else {
                             None
                         }

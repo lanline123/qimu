@@ -303,29 +303,47 @@ impl App {
     /// panel renders, whose confirm runs the delete route
     /// with its full cleanup. The record read is the same
     /// list read the face's own arming spends.
-    pub(crate) fn canonical_arm_delete_index(&mut self, index_id: &str) -> bool {
+    pub(crate) fn canonical_arm_delete_indexes(
+        &mut self,
+        index_ids: &[String],
+    ) -> Vec<String> {
         let indexes = self
             .call_work("GET", "/v1/module-indexes", None)
             .ok()
             .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        let Some(record) = indexes.iter().find(|ix| s(ix, "id") == index_id) else {
-            return false;
-        };
-        self.index.canonical_index_manage = Some(CanonicalIndexManage {
-            index_id: index_id.to_string(),
-            kind: CanonicalIndexManageKind::Delete,
-            name: s(record, "name"),
-            folder_id: s(record, "folder_id"),
-            note: s(record, "note"),
-        });
-        true
+        let found: Vec<&Value> = index_ids
+            .iter()
+            .filter_map(|id| indexes.iter().find(|ix| &s(ix, "id") == id))
+            .collect();
+        let missing: Vec<String> = index_ids
+            .iter()
+            .filter(|id| !found.iter().any(|ix| &s(ix, "id") == *id))
+            .cloned()
+            .collect();
+        if let Some(record) = found.first() {
+            self.index.canonical_index_manage = Some(CanonicalIndexManage {
+                index_id: s(record, "id"),
+                kind: CanonicalIndexManageKind::Delete,
+                name: s(record, "name"),
+                folder_id: s(record, "folder_id"),
+                note: s(record, "note"),
+                delete_ids: found.iter().map(|ix| s(ix, "id")).collect(),
+            });
+        }
+        missing
     }
 
     /// The entry card currently active on the open index's
     /// wall, if any — the activation read both toolbar
     /// seats and the review ladder key on.
     pub(crate) fn canonical_active_entry_id(&self) -> Option<String> {
+        // The delete resolver's "index_entry" read spends
+        // the same gate as the clipboard seat: the active
+        // card must name a stored entry of the open index.
+        if !self.canonical_entry_clip_ready() {
+            return None;
+        }
         let list = self.canonical_list_id();
         match self.page_ref.target.current() {
             crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {

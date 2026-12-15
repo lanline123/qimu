@@ -111,18 +111,35 @@ fn trash_cover_lang<'a>(
 /// one module per prompt, restore or purge.
 pub(super) struct CanonTrashModuleConfirm {
     pub(super) purge: bool,
-    pub(super) row: CanonTrashModuleRow,
+    pub(super) rows: Vec<CanonTrashModuleRow>,
 }
 
 pub(super) struct TrashState {
     pub(super) rows: Vec<CanonTrashRow>,
-    /// The batch selection (version ids): a card click
-    /// toggles the row's membership — the bin's standing
-    /// selection form, which the canonical rebuild first
-    /// shipped without (line VT restored it). The batch
-    /// bar above the wall acts on the set, and the set is
-    /// pruned against the rows on every load.
-    pub(super) selected: std::collections::HashSet<String>,
+    /// The version cards' selection: the shared wall
+    /// model's (anchor, multi) pair (select.rs) — plain
+    /// click single, Ctrl toggle, Shift range, like every
+    /// card wall (S2 convergence; the bin's old
+    /// toggle-only HashSet is retired). The batch bar
+    /// and the delete resolver read the effective set;
+    /// the pair is pruned against the rows on every load.
+    pub(super) selected_anchor: Option<String>,
+    pub(super) selected_multi: Vec<String>,
+    /// The module cards' own (anchor, multi) pair: whole
+    /// trashed modules select and delete as units (kind
+    /// "trash_module" in the delete resolver), beside —
+    /// never mixed into — the version selection.
+    pub(super) module_anchor: Option<String>,
+    pub(super) module_multi: Vec<String>,
+    /// Deleted decks / products (the trash overlay rows,
+    /// GET /v1/trash): a local/cached copy deleted from
+    /// 我的库 lands here and restores from here. Their
+    /// own (anchor, multi) pair, kind "trash_item".
+    pub(super) item_rows: Vec<Value>,
+    pub(super) item_anchor: Option<String>,
+    pub(super) item_multi: Vec<String>,
+    pub(super) item_confirm: Option<(bool, Vec<Value>)>,
+    pub(super) item_card_rects: std::collections::HashMap<String, egui::Rect>,
     pub(super) loaded: bool,
     /// A failed load (the module list itself did not
     /// answer): the page shows the error with a retry and
@@ -179,7 +196,15 @@ impl TrashState {
     pub(super) fn new() -> Self {
         Self {
             rows: vec![],
-            selected: std::collections::HashSet::new(),
+            selected_anchor: None,
+            selected_multi: Vec::new(),
+            module_anchor: None,
+            module_multi: Vec::new(),
+            item_rows: Vec::new(),
+            item_anchor: None,
+            item_multi: Vec::new(),
+            item_confirm: None,
+            item_card_rects: std::collections::HashMap::new(),
             loaded: false,
             load_error: String::new(),
             load_note: String::new(),
@@ -190,6 +215,34 @@ impl TrashState {
             module_card_rects: std::collections::HashMap::new(),
             card_rects: std::collections::HashMap::new(),
         }
+    }
+}
+
+impl TrashState {
+    /// The version cards' effective selection.
+    pub(super) fn selected_ids(&self) -> Vec<String> {
+        effective_selection(&self.selected_anchor, &self.selected_multi)
+    }
+    /// The module cards' effective selection.
+    pub(super) fn module_selected_ids(&self) -> Vec<String> {
+        effective_selection(&self.module_anchor, &self.module_multi)
+    }
+    pub(super) fn clear_version_selection(&mut self) {
+        self.selected_anchor = None;
+        self.selected_multi.clear();
+    }
+    pub(super) fn clear_module_selection(&mut self) {
+        self.module_anchor = None;
+        self.module_multi.clear();
+    }
+    pub(super) fn clear_selection(&mut self) {
+        self.clear_version_selection();
+        self.clear_module_selection();
+        self.item_anchor = None;
+        self.item_multi.clear();
+    }
+    pub(super) fn item_selected_ids(&self) -> Vec<String> {
+        effective_selection(&self.item_anchor, &self.item_multi)
     }
 }
 
@@ -215,6 +268,8 @@ impl App {
         // the #30 wall stand in their own section below.
         let mtext = format!("{} {}", tr("已删模块"), self.trash.module_rows.len());
         let _ = tree_row(ui, true, 0.0, Some(ChromeIcon::Folder), &mtext, 12.5);
+        let itext = format!("{} {}", tr("已删演示/产品"), self.trash.item_rows.len());
+        let _ = tree_row(ui, true, 0.0, Some(ChromeIcon::Folder), &itext, 12.5);
     }
 
     /// Trash (prototype #trashView), rebuilt on the
@@ -235,6 +290,7 @@ impl App {
             self.trash_list_ui(ui);
             self.trash_confirm_ui(ui);
             self.trash_module_confirm_ui(ui);
+            self.trash_item_confirm_ui(ui);
             self.trash_empty_confirm_ui(ui);
         });
     }
@@ -302,8 +358,16 @@ impl App {
                 // row that left the bin (restored or purged
                 // from another face) leaves the set with it.
                 self.trash
-                    .selected
+                    .selected_multi
                     .retain(|id| rows.iter().any(|r| &r.version_id == id));
+                if self
+                    .trash
+                    .selected_anchor
+                    .as_ref()
+                    .is_some_and(|id| !rows.iter().any(|r| &r.version_id == id))
+                {
+                    self.trash.selected_anchor = None;
+                }
                 self.trash
                     .card_rects
                     .retain(|id, _| rows.iter().any(|r| &r.version_id == id));
@@ -346,9 +410,37 @@ impl App {
                         self.trash.module_card_rects.retain(|id, _| {
                             mrows.iter().any(|r| &r.module_id == id)
                         });
+                        self.trash
+                            .module_multi
+                            .retain(|id| mrows.iter().any(|r| &r.module_id == id));
+                        if self.trash.module_anchor.as_ref().is_some_and(|id| {
+                            !mrows.iter().any(|r| &r.module_id == id)
+                        }) {
+                            self.trash.module_anchor = None;
+                        }
                         self.trash.module_rows = mrows;
                     }
                     Err(_) => module_failed = true,
+                }
+                // Deleted decks/products overlay rows.
+                if let Ok(r) = self.call_work("GET", "/v1/trash", None) {
+                    let items = r
+                        .get("items")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.trash.item_multi.retain(|id| {
+                        items.iter().any(|r| &s(r, "id") == id)
+                    });
+                    if self.trash.item_anchor.as_ref().is_some_and(|id| {
+                        !items.iter().any(|r| &s(r, "id") == id)
+                    }) {
+                        self.trash.item_anchor = None;
+                    }
+                    self.trash
+                        .item_card_rects
+                        .retain(|id, _| items.iter().any(|r| &s(r, "id") == id));
+                    self.trash.item_rows = items;
                 }
                 self.trash.loaded = true;
                 self.trash.load_error.clear();
@@ -381,10 +473,25 @@ impl App {
         let pref = self.pref_lang();
         let rows = self.trash.rows.clone();
         let module_rows = self.trash.module_rows.clone();
-        let selected = self.trash.selected.clone();
+        let selected = self.trash.selected_ids();
+        let module_selected = self.trash.module_selected_ids();
+        let item_rows = self.trash.item_rows.clone();
+        let item_selected = self.trash.item_selected_ids();
         let mut ask: Option<CanonTrashConfirm> = None;
         let mut mask: Option<CanonTrashModuleConfirm> = None;
-        let mut toggle: Option<String> = None;
+        // Card clicks under the shared selection model:
+        // (id, modifiers) per section, applied after the
+        // render against the section's display order.
+        let mut click: Option<(String, egui::Modifiers)> = None;
+        let mut module_click: Option<(String, egui::Modifiers)> = None;
+        let mut item_click: Option<(String, egui::Modifiers)> = None;
+        // A context-menu restore/purge: (is_module, purge,
+        // card id) — resolved after the render against the
+        // effective selection, the same set the bottom bar
+        // and the Delete key resolve (menu/bar/key, one
+        // source): a card outside the selection is first
+        // selected alone, a card inside acts on the set.
+        let mut menu_act: Option<(u8, bool, String)> = None;
         let mut batch: Option<&'static str> = None;
         let mut retry = false;
         let mut ask_empty = false;
@@ -416,7 +523,7 @@ impl App {
                     // (trash_empty_confirm_ui). It stands
                     // only while the bin holds anything —
                     // an empty bin has nothing to empty.
-                    if !rows.is_empty() || !module_rows.is_empty() {
+                    if !rows.is_empty() || !module_rows.is_empty() || !item_rows.is_empty() {
                         if btn_danger(ui, tr("清空回收站")).clicked() {
                             ask_empty = true;
                         }
@@ -451,6 +558,54 @@ impl App {
                 });
                 ui.add_space(10.0);
             }
+            if !module_selected.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} {}",
+                            tr("已选"),
+                            module_selected.len(),
+                            tr("个已删模块")
+                        ))
+                        .size(12.0)
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    if btn_default(ui, tr("批量恢复")).clicked() {
+                        batch = Some("mrestore");
+                    }
+                    if btn_danger(ui, tr("批量彻底删除")).clicked() {
+                        batch = Some("mpurge");
+                    }
+                    if btn_default(ui, tr("取消选择")).clicked() {
+                        batch = Some("mclear");
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            if !item_selected.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} {}",
+                            tr("已选"),
+                            item_selected.len(),
+                            tr("项已删演示/产品")
+                        ))
+                        .size(12.0)
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    if btn_default(ui, tr("批量恢复")).clicked() {
+                        batch = Some("irestore");
+                    }
+                    if btn_danger(ui, tr("批量彻底删除")).clicked() {
+                        batch = Some("ipurge");
+                    }
+                    if btn_default(ui, tr("取消选择")).clicked() {
+                        batch = Some("iclear");
+                    }
+                });
+                ui.add_space(10.0);
+            }
             if !self.trash.load_error.is_empty() {
                 card_frame().show(ui, |ui| {
                     ui.label(
@@ -478,11 +633,12 @@ impl App {
             }
             if rows.is_empty()
                 && module_rows.is_empty()
+                && item_rows.is_empty()
                 && self.trash.load_error.is_empty()
             {
                 card_frame().show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(tr("回收站里没有已删版本或模块。"))
+                        egui::RichText::new(tr("回收站里没有已删内容。"))
                             .size(12.5)
                             .color(palette_color(TEXT_WEAK)),
                     );
@@ -620,7 +776,10 @@ impl App {
                                 // Consumed, no landing (the
                                 // wall note above).
                             } else if signals.select {
-                                toggle = Some(row.version_id.clone());
+                                click = Some((
+                                    row.version_id.clone(),
+                                    ui.input(|i| i.modifiers),
+                                ));
                             }
                             // Right-click mirror (line WS): the
                             // card's two standing actions under
@@ -638,16 +797,18 @@ impl App {
                                 ],
                             ) {
                                 Some(0) => {
-                                    ask = Some(CanonTrashConfirm {
-                                        purge: false,
-                                        rows: vec![row.clone()],
-                                    });
+                                    menu_act = Some((
+                                        0,
+                                        false,
+                                        row.version_id.clone(),
+                                    ));
                                 }
                                 Some(1) => {
-                                    ask = Some(CanonTrashConfirm {
-                                        purge: true,
-                                        rows: vec![row.clone()],
-                                    });
+                                    menu_act = Some((
+                                        0,
+                                        true,
+                                        row.version_id.clone(),
+                                    ));
                                 }
                                 _ => {}
                             }
@@ -664,10 +825,10 @@ impl App {
             // behind the standard confirmation,
             // trash_module_confirm_ui); the right-click
             // menu mirrors them onto the same confirmations.
-            // Module rows take no part in the version batch
-            // selection: their card clicks are consumed with
-            // no landing (a module is restored or purged as
-            // a unit, never batched).
+            // Module rows select on their own (anchor,
+            // multi) pair under the shared model and batch
+            // as units (S2/S7: the bin补选择+删除） — never
+            // mixed into the version selection.
             if !module_rows.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -719,7 +880,7 @@ impl App {
                                         &pref,
                                     ),
                                     cover_presentation: None,
-                                    selected: false,
+                                    selected: module_selected.contains(&row.module_id),
                                     scope: None,
                                     variant: CardVariant::Normal,
                                 },
@@ -745,7 +906,7 @@ impl App {
                                                 mask = Some(
                                                     CanonTrashModuleConfirm {
                                                         purge: false,
-                                                        row: row_c.clone(),
+                                                        rows: vec![row_c.clone()],
                                                     },
                                                 );
                                             }
@@ -753,7 +914,7 @@ impl App {
                                                 mask = Some(
                                                     CanonTrashModuleConfirm {
                                                         purge: true,
-                                                        row: row_c.clone(),
+                                                        rows: vec![row_c.clone()],
                                                     },
                                                 );
                                             }
@@ -765,6 +926,14 @@ impl App {
                                 .module_card_rects
                                 .insert(row.module_id.clone(), resp.response.rect);
                             if let Some(signals) = &signals {
+                                if signals.open {
+                                    // Consumed, no landing.
+                                } else if signals.select {
+                                    module_click = Some((
+                                        row.module_id.clone(),
+                                        ui.input(|i| i.modifiers),
+                                    ));
+                                }
                                 match card_context_menu(
                                     &signals.response,
                                     160.0,
@@ -774,16 +943,169 @@ impl App {
                                     ],
                                 ) {
                                     Some(0) => {
-                                        mask = Some(CanonTrashModuleConfirm {
-                                            purge: false,
-                                            row: row.clone(),
-                                        });
+                                        menu_act = Some((
+                                            1,
+                                            false,
+                                            row.module_id.clone(),
+                                        ));
                                     }
                                     Some(1) => {
-                                        mask = Some(CanonTrashModuleConfirm {
-                                            purge: true,
-                                            row: row.clone(),
+                                        menu_act = Some((
+                                            1,
+                                            true,
+                                            row.module_id.clone(),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            if !item_rows.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(section_title_text(tr("已删演示/产品")));
+                    ui.label(title_note_text(format!(
+                        "{} {} {}",
+                        tr("共"),
+                        item_rows.len(),
+                        tr("项")
+                    )));
+                });
+                ui.add_space(10.0);
+                for chunk in item_rows.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        for row in chunk {
+                            let row_c = row.clone();
+                            let rid = s(row, "id");
+                            let signals = self
+                                .trash
+                                .item_card_rects
+                                .get(&rid)
+                                .map(|rect| {
+                                    std_card_signals(
+                                        ui,
+                                        *rect,
+                                        ui.id().with((
+                                            "trash_item_card",
+                                            rid.as_str(),
+                                        )),
+                                        egui::Sense::click(),
+                                    )
+                                });
+                            let cover = if s(row, "kind") == "showroom" {
+                                s(row, "object_id")
+                            } else {
+                                String::new()
+                            };
+                            let resp = self.std_card(
+                                ui,
+                                StdCard {
+                                    width: card_w,
+                                    min_height: card_w * 9.0 / 16.0
+                                        + CARD_BODY_H
+                                        + 56.0,
+                                    title: &s(row, "title"),
+                                    cover: &cover,
+                                    cover_page: 0,
+                                    cover_lang: None,
+                                    cover_presentation: None,
+                                    selected: item_selected.contains(&rid),
+                                    scope: None,
+                                    variant: CardVariant::Normal,
+                                },
+                                |_app, ui| {
+                                    card_tag_row(
+                                        ui,
+                                        &CardTags::default(),
+                                        |ui| {
+                                            chip(
+                                                ui,
+                                                if s(&row_c, "kind")
+                                                    == "product"
+                                                {
+                                                    tr("产品")
+                                                } else {
+                                                    tr("演示")
+                                                },
+                                                palette_color(TEXT_WEAK),
+                                                palette_color(CHIP_GRAY_BG),
+                                            );
+                                        },
+                                    );
+                                    std_list_card_meta(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                tr("删除"),
+                                                fmt_time(i(
+                                                    &row_c,
+                                                    "deleted_ms"
+                                                ))
+                                            ))
+                                            .size(10.5)
+                                            .color(palette_color(
+                                                TEXT_FAINT,
+                                            )),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if q_primary_button(
+                                                ui,
+                                                tr("恢复"),
+                                            )
+                                            .clicked()
+                                            {
+                                                menu_act = Some((
+                                                    2,
+                                                    false,
+                                                    s(&row_c, "id"),
+                                                ));
+                                            }
+                                            if btn_danger(
+                                                ui,
+                                                tr("彻底删除"),
+                                            )
+                                            .clicked()
+                                            {
+                                                menu_act = Some((
+                                                    2,
+                                                    true,
+                                                    s(&row_c, "id"),
+                                                ));
+                                            }
                                         });
+                                    });
+                                },
+                            );
+                            self.trash
+                                .item_card_rects
+                                .insert(rid.clone(), resp.response.rect);
+                            if let Some(signals) = &signals {
+                                if signals.open {
+                                } else if signals.select {
+                                    item_click = Some((
+                                        rid.clone(),
+                                        ui.input(|i| i.modifiers),
+                                    ));
+                                }
+                                match card_context_menu(
+                                    &signals.response,
+                                    160.0,
+                                    &[
+                                        CardMenuNode::item(0, tr("恢复")),
+                                        CardMenuNode::item(1, tr("彻底删除")),
+                                    ],
+                                ) {
+                                    Some(0) => {
+                                        menu_act =
+                                            Some((2, false, rid.clone()));
+                                    }
+                                    Some(1) => {
+                                        menu_act =
+                                            Some((2, true, rid.clone()));
                                     }
                                     _ => {}
                                 }
@@ -808,14 +1130,137 @@ impl App {
         if let Some(c) = mask {
             self.trash.module_confirm = Some(c);
         }
-        if let Some(vid) = toggle {
-            if !self.trash.selected.remove(&vid) {
-                self.trash.selected.insert(vid);
+        if let Some((vid, mods)) = click {
+            let order: Vec<String> =
+                rows.iter().map(|r| r.version_id.clone()).collect();
+            apply_wall_select(
+                &mut self.trash.selected_anchor,
+                &mut self.trash.selected_multi,
+                &order,
+                &vid,
+                mods,
+            );
+        }
+        if let Some((mid, mods)) = module_click {
+            let order: Vec<String> =
+                module_rows.iter().map(|r| r.module_id.clone()).collect();
+            apply_wall_select(
+                &mut self.trash.module_anchor,
+                &mut self.trash.module_multi,
+                &order,
+                &mid,
+                mods,
+            );
+        }
+        if let Some((iid, mods)) = item_click {
+            let order: Vec<String> =
+                item_rows.iter().map(|r| s(r, "id")).collect();
+            apply_wall_select(
+                &mut self.trash.item_anchor,
+                &mut self.trash.item_multi,
+                &order,
+                &iid,
+                mods,
+            );
+        }
+        if let Some((section, purge, id)) = menu_act {
+            // Menu = bar = Delete key: resolve the
+            // effective selection (selecting the card alone
+            // first when it stands outside it) and arm the
+            // same confirmation the resolver's execution
+            // arms.
+            if section == 2 {
+                if !selection_contains(
+                    &self.trash.item_anchor,
+                    &self.trash.item_multi,
+                    &id,
+                ) {
+                    self.trash.item_anchor = Some(id);
+                    self.trash.item_multi.clear();
+                }
+                let ids = self.trash.item_selected_ids();
+                let targets: Vec<Value> = item_rows
+                    .iter()
+                    .filter(|r| ids.contains(&s(r, "id")))
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.trash.item_confirm = Some((purge, targets));
+                }
+            } else if section == 1 {
+                if !selection_contains(
+                    &self.trash.module_anchor,
+                    &self.trash.module_multi,
+                    &id,
+                ) {
+                    self.trash.module_anchor = Some(id);
+                    self.trash.module_multi.clear();
+                }
+                let ids = self.trash.module_selected_ids();
+                let targets: Vec<CanonTrashModuleRow> = module_rows
+                    .iter()
+                    .filter(|r| ids.contains(&r.module_id))
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.trash.module_confirm =
+                        Some(CanonTrashModuleConfirm { purge, rows: targets });
+                }
+            } else {
+                if !selection_contains(
+                    &self.trash.selected_anchor,
+                    &self.trash.selected_multi,
+                    &id,
+                ) {
+                    self.trash.selected_anchor = Some(id);
+                    self.trash.selected_multi.clear();
+                }
+                let ids = self.trash.selected_ids();
+                let targets: Vec<CanonTrashRow> = rows
+                    .iter()
+                    .filter(|r| ids.contains(&r.version_id))
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.trash.confirm =
+                        Some(CanonTrashConfirm { purge, rows: targets });
+                }
             }
         }
         match batch {
             Some("clear") => {
-                self.trash.selected.clear();
+                self.trash.clear_version_selection();
+            }
+            Some("mclear") => {
+                self.trash.clear_module_selection();
+            }
+            Some("iclear") => {
+                self.trash.item_anchor = None;
+                self.trash.item_multi.clear();
+            }
+            Some("irestore") | Some("ipurge") => {
+                let targets: Vec<Value> = item_rows
+                    .iter()
+                    .filter(|r| item_selected.contains(&s(r, "id")))
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.trash.item_confirm =
+                        Some((batch == Some("ipurge"), targets));
+                }
+            }
+            Some("mrestore") | Some("mpurge") => {
+                let targets: Vec<CanonTrashModuleRow> = module_rows
+                    .iter()
+                    .filter(|r| module_selected.contains(&r.module_id))
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.trash.module_confirm = Some(CanonTrashModuleConfirm {
+                        purge: batch == Some("mpurge"),
+                        rows: targets,
+                    });
+                }
             }
             Some("restore") => {
                 // The batch restore rides the same
@@ -835,7 +1280,7 @@ impl App {
                 if n > 1 {
                     self.msg = format!("{} {} {}", tr("已恢复"), n, tr("项"));
                 }
-                self.trash.selected.clear();
+                self.trash.clear_version_selection();
             }
             Some("purge") => {
                 let targets: Vec<CanonTrashRow> = rows
@@ -931,13 +1376,20 @@ impl App {
                     }
                     if n > 1 {
                         self.msg = format!("{} {} {}", tr("已彻底删除"), n, tr("项"));
-                        self.trash.selected.clear();
+                        self.trash.clear_version_selection();
                     }
                 } else {
-                    // A restore prompt only ever names one
-                    // row (a card's own button; the batch
-                    // restore asks nothing).
-                    self.trash_canon_restore(&row);
+                    // One row (a card's own button) or the
+                    // menu's effective set, row by row.
+                    let n = confirm.rows.len();
+                    for row in &confirm.rows {
+                        self.trash_canon_restore(row);
+                    }
+                    if n > 1 {
+                        self.msg =
+                            format!("{} {} {}", tr("已恢复"), n, tr("项"));
+                        self.trash.clear_version_selection();
+                    }
                 }
             }
             _ => {}
@@ -957,15 +1409,25 @@ impl App {
         let Some(confirm) = self.trash.module_confirm.take() else {
             return;
         };
-        let row = confirm.row.clone();
+        let row = confirm.rows[0].clone();
+        let many = confirm.rows.len() > 1;
         let outcome = if confirm.purge {
             let title = tr("彻底删除模块").to_string();
-            let body = format!(
-                "{}「{}」{}",
-                tr("模块"),
-                row.name,
-                tr("及其回收站中的全部版本将被永久删除，不可恢复。")
-            );
+            let body = if many {
+                format!(
+                    "{} {} {}",
+                    tr("选中的"),
+                    confirm.rows.len(),
+                    tr("个已删模块及其回收站中的全部版本将被永久删除，不可恢复。")
+                )
+            } else {
+                format!(
+                    "{}「{}」{}",
+                    tr("模块"),
+                    row.name,
+                    tr("及其回收站中的全部版本将被永久删除，不可恢复。")
+                )
+            };
             crate::modal_kit::confirm(
                 ui.ctx(),
                 egui::Id::new("canon_trash_module_confirm"),
@@ -973,12 +1435,21 @@ impl App {
             )
         } else {
             let title = tr("恢复模块").to_string();
-            let body = format!(
-                "{}「{}」？{}",
-                tr("恢复模块"),
-                row.name,
-                tr("随模块一同移入回收站的版本将一并恢复；先前单独删除的版本仍留在回收站。")
-            );
+            let body = if many {
+                format!(
+                    "{} {} {}",
+                    tr("恢复选中的"),
+                    confirm.rows.len(),
+                    tr("个已删模块？随模块一同移入回收站的版本将一并恢复；先前单独删除的版本仍留在回收站。")
+                )
+            } else {
+                format!(
+                    "{}「{}」？{}",
+                    tr("恢复模块"),
+                    row.name,
+                    tr("随模块一同移入回收站的版本将一并恢复；先前单独删除的版本仍留在回收站。")
+                )
+            };
             crate::modal_kit::confirm(
                 ui.ctx(),
                 egui::Id::new("canon_trash_module_confirm"),
@@ -990,10 +1461,119 @@ impl App {
                 self.trash.module_confirm = Some(confirm);
             }
             crate::modal_kit::ConfirmOutcome::Confirmed => {
-                if confirm.purge {
-                    self.trash_canon_module_purge(&row);
+                let n = confirm.rows.len();
+                for row in &confirm.rows {
+                    if confirm.purge {
+                        self.trash_canon_module_purge(row);
+                    } else {
+                        self.trash_canon_module_restore(row);
+                    }
+                }
+                if n > 1 {
+                    self.msg = format!(
+                        "{} {} {}",
+                        if confirm.purge {
+                            tr("已彻底删除")
+                        } else {
+                            tr("已恢复")
+                        },
+                        n,
+                        tr("个模块")
+                    );
+                    self.trash.clear_module_selection();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Deleted deck/product restore/purge confirmation:
+    /// the standard modal over the overlay rows; the
+    /// confirmed answer runs the local trash routes.
+    pub(super) fn trash_item_confirm_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((purge, rows)) = self.trash.item_confirm.take() else {
+            return;
+        };
+        let many = rows.len() > 1;
+        let (title, body) = if purge {
+            (
+                tr("彻底删除").to_string(),
+                if many {
+                    format!(
+                        "{} {} {}",
+                        tr("选中的"),
+                        rows.len(),
+                        tr("项将被永久删除，不可恢复。")
+                    )
                 } else {
-                    self.trash_canon_module_restore(&row);
+                    format!(
+                        "「{}」{}",
+                        s(&rows[0], "title"),
+                        tr("将被永久删除，不可恢复。")
+                    )
+                },
+            )
+        } else {
+            (
+                tr("恢复").to_string(),
+                if many {
+                    format!(
+                        "{} {} {}？",
+                        tr("恢复选中的"),
+                        rows.len(),
+                        tr("项")
+                    )
+                } else {
+                    format!("{}「{}」？", tr("恢复"), s(&rows[0], "title"))
+                },
+            )
+        };
+        let outcome = if purge {
+            crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("trash_item_confirm"),
+                crate::modal_kit::ConfirmSpec::danger(
+                    &title,
+                    &body,
+                    tr("彻底删除"),
+                ),
+            )
+        } else {
+            crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("trash_item_confirm"),
+                crate::modal_kit::ConfirmSpec::new(&title, &body, tr("恢复")),
+            )
+        };
+        match outcome {
+            crate::modal_kit::ConfirmOutcome::Pending => {
+                self.trash.item_confirm = Some((purge, rows));
+            }
+            crate::modal_kit::ConfirmOutcome::Confirmed => {
+                let n = rows.len();
+                let mut failures: Vec<String> = Vec::new();
+                for row in &rows {
+                    let route = if purge { "purge" } else { "restore" };
+                    if let Err(e) = self.call_work(
+                        "POST",
+                        &format!("/v1/trash/{}/{route}", s(row, "id")),
+                        Some(json!({})),
+                    ) {
+                        failures.push(e);
+                    }
+                }
+                self.trash.loaded = false;
+                self.trash.item_anchor = None;
+                self.trash.item_multi.clear();
+                self.changed(Change::Trash);
+                if failures.is_empty() {
+                    self.msg = if purge {
+                        format!("{} {} {}", tr("已彻底删除"), n, tr("项"))
+                    } else {
+                        format!("{} {} {}", tr("已恢复"), n, tr("项"))
+                    };
+                } else {
+                    self.msg = format!("操作失败：{}", failures.join("；"));
                 }
             }
             _ => {}
@@ -1019,12 +1599,16 @@ impl App {
         }
         let nv = self.trash.rows.len();
         let nm = self.trash.module_rows.len();
+        let ni = self.trash.item_rows.len();
         let mut parts: Vec<String> = Vec::new();
         if nv > 0 {
             parts.push(format!("{} {} {}", tr("已删版本"), nv, tr("项")));
         }
         if nm > 0 {
             parts.push(format!("{} {} {}", tr("已删模块"), nm, tr("项")));
+        }
+        if ni > 0 {
+            parts.push(format!("{} {} {}", tr("已删演示/产品"), ni, tr("项")));
         }
         let title = tr("清空回收站").to_string();
         let body = format!("{}{}", parts.join("、"), tr("将被永久删除，不可恢复。"));
@@ -1047,14 +1631,23 @@ impl App {
                 // backstop).
                 let rows = self.trash.rows.clone();
                 let module_rows = self.trash.module_rows.clone();
-                let total = rows.len() + module_rows.len();
+                let item_rows = self.trash.item_rows.clone();
+                let total = rows.len() + module_rows.len() + item_rows.len();
                 for row in &rows {
                     self.trash_canon_purge(row);
                 }
                 for row in &module_rows {
                     self.trash_canon_module_purge(row);
                 }
-                self.trash.selected.clear();
+                for row in &item_rows {
+                    let _ = self.call_work(
+                        "POST",
+                        &format!("/v1/trash/{}/purge", s(row, "id")),
+                        Some(json!({})),
+                    );
+                }
+                self.trash.loaded = false;
+                self.trash.clear_selection();
                 if total > 1 {
                     self.msg = format!("{} {} {}", tr("已彻底删除"), total, tr("项"));
                 }

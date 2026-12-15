@@ -161,7 +161,16 @@ pub(super) struct WorkspaceControls {
     /// origin.
     pub(super) search_from: Option<Page>,
     search_hits: Vec<SearchHit>,
-    search_selected: Option<usize>,
+    /// The search wall's selection: the shared model's
+    /// (anchor, multi) pair over hit positions (as ids),
+    /// display order = the grouped sections' order.
+    search_anchor: Option<String>,
+    search_multi: Vec<String>,
+    /// The message wall's selection, same pair over
+    /// message ids (S2: search/message single-select
+    /// hand-rolling retired).
+    pub(super) msg_anchor: Option<String>,
+    pub(super) msg_multi: Vec<String>,
     search_error: Option<String>,
     messages: VecDeque<WorkspaceMessage>,
     pub(super) unread: usize,
@@ -837,7 +846,8 @@ impl App {
             }
         }
         self.workspace_controls.search_hits = hits;
-        self.workspace_controls.search_selected = None;
+        self.workspace_controls.search_anchor = None;
+        self.workspace_controls.search_multi.clear();
         // The results land on a content page of their own
         // (user ruling 2026-12-07, line WF): the central
         // panel switches to the results page, at the same
@@ -991,7 +1001,26 @@ impl App {
         // afterwards — the retired window's pattern, kept.
         let hits = self.workspace_controls.search_hits.clone();
         let error = self.workspace_controls.search_error.clone();
-        let mut selected = self.workspace_controls.search_selected;
+        let mut anchor = self.workspace_controls.search_anchor.clone();
+        let mut multi = self.workspace_controls.search_multi.clone();
+        // Display order: the grouped sections' positions.
+        let order: Vec<String> = {
+            let kinds: [fn(&SearchTarget) -> bool; 3] = [
+                |t| matches!(t, SearchTarget::Module(_)),
+                |t| matches!(t, SearchTarget::Index(_)),
+                |t| matches!(t, SearchTarget::Page { .. }),
+            ];
+            kinds
+                .iter()
+                .flat_map(|is_kind| {
+                    hits.iter()
+                        .enumerate()
+                        .filter(|(_, hit)| is_kind(&hit.target))
+                        .map(|(position, _)| position.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
         let mut drill: Option<SearchTarget> = None;
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
@@ -1057,7 +1086,7 @@ impl App {
                                                 cover_page: 0,
                                                 cover_lang: None,
                                                 cover_presentation: None,
-                                                selected: selected == Some(position),
+                                                selected: selection_contains(&anchor, &multi, &position.to_string()),
                                                 scope: None,
                                                 variant: CardVariant::Normal,
                                             },
@@ -1092,7 +1121,15 @@ impl App {
                                         if signals.open {
                                             drill = Some(hit.target.clone());
                                         } else if signals.select {
-                                            selected = Some(position);
+                                            let mods =
+                                                ui.input(|i| i.modifiers);
+                                            apply_wall_select(
+                                                &mut anchor,
+                                                &mut multi,
+                                                &order,
+                                                &position.to_string(),
+                                                mods,
+                                            );
                                         }
                                     }
                                 });
@@ -1101,9 +1138,11 @@ impl App {
                         }
                     });
             });
-        self.workspace_controls.search_selected = selected;
+        self.workspace_controls.search_anchor = anchor;
+        self.workspace_controls.search_multi = multi;
         if let Some(target) = drill {
-            self.workspace_controls.search_selected = None;
+            self.workspace_controls.search_anchor = None;
+            self.workspace_controls.search_multi.clear();
             self.search_drill(target);
         }
     }
@@ -1187,6 +1226,14 @@ impl App {
             .collect();
         let mut read_id: Option<String> = None;
         let mut delete_id: Option<String> = None;
+        // A card click under the shared selection model,
+        // and a menu delete resolved after the render
+        // through the one delete resolver.
+        let mut click: Option<(String, egui::Modifiers)> = None;
+        let mut menu_delete: Option<String> = None;
+        let order: Vec<String> = list.iter().map(|m| s(m, "id")).collect();
+        let msg_anchor = self.workspace_controls.msg_anchor.clone();
+        let msg_multi = self.workspace_controls.msg_multi.clone();
         // A clicked duplicate card: (message id, was unread,
         // the page entity id its ref carries).
         let mut jump_msg: Option<(String, bool, String)> = None;
@@ -1220,7 +1267,11 @@ impl App {
                             let unread = i(message, "read") == 0;
                             let resp = standard_card(
                                 ui,
-                                false,
+                                selection_contains(
+                                    &msg_anchor,
+                                    &msg_multi,
+                                    &id,
+                                ),
                                 if unread {
                                     Some(palette_color(msg_kind_color(&kind)))
                                 } else {
@@ -1292,16 +1343,40 @@ impl App {
                                     }
                                 },
                             );
-                            if unread || kind == "duplicate" {
-                                let signals = CardSignals::classify(resp.response);
+                            {
+                                let signals =
+                                    CardSignals::classify(resp.response.clone());
+                                // Menu delete: the same resolver
+                                // the bottom bar and Delete key
+                                // spend (applied below).
+                                if resp
+                                    .response
+                                    .context_menu(|ui| {
+                                        if ui.button(tr("删除")).clicked() {
+                                            menu_delete = Some(id.clone());
+                                            ui.close();
+                                        }
+                                    })
+                                    .is_some()
+                                {}
                                 if signals.select {
-                                    if kind == "duplicate" {
+                                    click = Some((
+                                        id.clone(),
+                                        ui.input(|i| i.modifiers),
+                                    ));
+                                    if kind == "duplicate"
+                                        && !ui.input(|i| {
+                                            i.modifiers.ctrl
+                                                || i.modifiers.command
+                                                || i.modifiers.shift
+                                        })
+                                    {
                                         jump_msg = Some((
                                             id.clone(),
                                             unread,
                                             s(message, "ref_id"),
                                         ));
-                                    } else {
+                                    } else if unread {
                                         read_id = Some(id.clone());
                                     }
                                 }
@@ -1310,8 +1385,36 @@ impl App {
                         }
                     });
             });
-        if let Some(id) = delete_id {
+        if let Some((id, mods)) = click {
+            apply_wall_select(
+                &mut self.workspace_controls.msg_anchor,
+                &mut self.workspace_controls.msg_multi,
+                &order,
+                &id,
+                mods,
+            );
+        }
+        if let Some(id) = menu_delete {
+            // Select-then-resolve: a card outside the
+            // effective set is selected alone first, then
+            // the one resolver names the targets.
+            if !selection_contains(
+                &self.workspace_controls.msg_anchor,
+                &self.workspace_controls.msg_multi,
+                &id,
+            ) {
+                self.workspace_controls.msg_anchor = Some(id);
+                self.workspace_controls.msg_multi.clear();
+            }
+            let targets = self.deckbar_delete_targets();
+            self.deckbar_delete_selection(targets);
+        } else if let Some(id) = delete_id {
             self.msg_delete(&id);
+            selection_remove(
+                &mut self.workspace_controls.msg_anchor,
+                &mut self.workspace_controls.msg_multi,
+                &[id],
+            );
         } else if let Some((id, was_unread, page_id)) = jump_msg {
             if was_unread {
                 self.msg_mark_read(&id);

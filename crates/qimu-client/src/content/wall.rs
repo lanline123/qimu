@@ -1024,33 +1024,24 @@ impl App {
                         ),
                         id.clone(),
                     );
-                    if shift {
-                        // The display-order range between the
-                        // anchor and the clicked card replaces
-                        // the multi set; the anchor stays.
-                        if let Some(anchor) = self.content.module_selected_id.clone() {
-                            let a = display_order.iter().position(|m| m == &anchor);
-                            let b = display_order.iter().position(|m| m == &id);
-                            if let (Some(a), Some(b)) = (a, b) {
-                                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                                self.content.module_multi =
-                                    display_order[lo..=hi].to_vec();
-                            }
-                        } else {
-                            self.content.module_selected_id = Some(id);
-                            self.content.module_multi.clear();
-                        }
-                    } else if ctrl {
-                        if let Some(at) = self.content.module_multi.iter().position(|m| m == &id) {
-                            self.content.module_multi.remove(at);
-                        } else {
-                            self.content.module_multi.push(id.clone());
-                        }
-                        self.content.module_selected_id = Some(id);
-                    } else {
-                        self.content.module_selected_id = Some(id);
-                        self.content.module_multi.clear();
-                    }
+                    // The shared wall selection model
+                    // (select.rs), the one every card wall
+                    // spends: the hand-rolled branches here
+                    // dropped the anchor on the first
+                    // Ctrl+click after a plain click (the
+                    // multi set was still empty, so toggling
+                    // against it lost the plain-clicked
+                    // card) and left a toggled-off anchor
+                    // lit. apply_wall_select materializes
+                    // the anchor and clears it when the set
+                    // empties.
+                    apply_wall_select(
+                        &mut self.content.module_selected_id,
+                        &mut self.content.module_multi,
+                        &display_order,
+                        &id,
+                        wall_modifiers(ctrl, shift),
+                    );
                 }
                 ModuleWallAct::Open(id) => {
                     // The drill lands on the #31 detail face
@@ -2111,15 +2102,11 @@ impl App {
                                             let selected = match session_pick_pos {
                                                 Some(_) => true,
                                                 None if in_session => false,
-                                                None => {
-                                                    self.content.module_selected_id.as_deref()
-                                                        == Some(id.as_str())
-                                                        || self
-                                                            .content
-                                                            .module_multi
-                                                            .iter()
-                                                            .any(|m| m == &id)
-                                                }
+                                                None => selection_contains(
+                                                    &self.content.module_selected_id,
+                                                    &self.content.module_multi,
+                                                    &id,
+                                                ),
                                             };
                                             let name = s(module, "name");
                                             let description = s(module, "description");
@@ -2490,18 +2477,11 @@ impl App {
                                                 // grip and size for
                                                 // the shared ghost.
                                                 let ids: Vec<String> = if selected {
-                                                    let mut wanted: Vec<String> =
-                                                        Vec::new();
-                                                    if let Some(anchor) =
-                                                        &self.content.module_selected_id
-                                                    {
-                                                        wanted.push(anchor.clone());
-                                                    }
-                                                    for m in &self.content.module_multi {
-                                                        if !wanted.contains(m) {
-                                                            wanted.push(m.clone());
-                                                        }
-                                                    }
+                                                    let wanted: Vec<String> =
+                                                        effective_selection(
+                                                            &self.content.module_selected_id,
+                                                            &self.content.module_multi,
+                                                        );
                                                     let mut ordered: Vec<String> =
                                                         Vec::new();
                                                     for sec in ctx.sections.iter() {

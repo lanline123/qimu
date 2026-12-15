@@ -359,8 +359,11 @@ impl App {
                     // multi set when it stands, else the
                     // single selected module (retire batch
                     // 2: the legacy wall arm is gone).
-                    (!self.content.module_multi.is_empty()
-                        || self.content.module_selected_id.is_some())
+                    !effective_selection(
+                        &self.content.module_selected_id,
+                        &self.content.module_multi,
+                    )
+                    .is_empty()
                         && !self.content.cache_open
                 }
             },
@@ -376,7 +379,8 @@ impl App {
             Page::Products => match self.products.stack.top() {
                 ProductsFrame::Detail(_) => true,
                 ProductsFrame::Wall => {
-                    !self.products.multi.is_empty() || self.products.selected.is_some()
+                    !effective_selection(&self.products.selected, &self.products.multi)
+                        .is_empty()
                 }
             },
             _ => false,
@@ -470,16 +474,10 @@ impl App {
                     // cache face is open the wall selection
                     // is not the object on show.
                     if !self.content.cache_open {
-                        let ids: Vec<String> =
-                            if !self.content.module_multi.is_empty() {
-                                self.content.module_multi.clone()
-                            } else if let Some(mid) =
-                                &self.content.module_selected_id
-                            {
-                                vec![mid.clone()]
-                            } else {
-                                Vec::new()
-                            };
+                        let ids: Vec<String> = effective_selection(
+                            &self.content.module_selected_id,
+                            &self.content.module_multi,
+                        );
                         ask.direct
                             .extend(self.canonical_wall_seat_targets(&ids));
                     }
@@ -510,11 +508,10 @@ impl App {
                     ask.products.push(st.product_id.clone());
                 }
                 ProductsFrame::Wall => {
-                    if !self.products.multi.is_empty() {
-                        ask.products.extend(self.products.multi.iter().cloned());
-                    } else if let Some(sel) = &self.products.selected {
-                        ask.products.push(sel.clone());
-                    }
+                    ask.products.extend(effective_selection(
+                        &self.products.selected,
+                        &self.products.multi,
+                    ));
                 }
             },
             _ => {}

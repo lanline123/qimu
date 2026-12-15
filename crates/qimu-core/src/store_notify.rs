@@ -1164,7 +1164,9 @@ impl Store {
 
     /// Purge: permanently delete the object (cascade per kind), then
     /// drop the overlay row. Returns the purged trash record.
-    /// Only the showroom kind remains (retire batch 5: the
+    /// Showroom and product kinds remain (a cached/local
+    /// product copy deletes into the trash, 2026-12-15;
+    /// retire batch 5: the
     /// unit / index / version overlay kinds retired with
     /// the old model — canonical modules and versions purge
     /// through their own bins, canonical indexes have no
@@ -1189,6 +1191,15 @@ impl Store {
                 )
                 .map_err(db_err)?;
                 tx.execute("DELETE FROM showroom WHERE id = ?1", params![oid])
+                    .map_err(db_err)?;
+            }
+            "product" => {
+                tx.execute(
+                    "DELETE FROM product_materials WHERE product_id = ?1",
+                    params![oid],
+                )
+                .map_err(db_err)?;
+                tx.execute("DELETE FROM products WHERE id = ?1", params![oid])
                     .map_err(db_err)?;
             }
             other => return Err(format!("unknown trash kind: {other}")),

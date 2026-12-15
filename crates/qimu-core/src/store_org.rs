@@ -1574,6 +1574,7 @@ impl Store {
     fn object_exists_on(conn: &rusqlite::Connection, kind: &str, id: &str) -> SResult<bool> {
         let table = match kind {
             "showroom" => "showroom",
+            "product" => "products",
             "module" => "modules",
             "module_index" => "module_indexes",
             other => return Err(format!("unknown trash kind: {other}")),

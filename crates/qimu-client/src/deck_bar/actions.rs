@@ -264,13 +264,10 @@ impl App {
         let wall_sel: Vec<String> = if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
         {
-            if !self.content.module_multi.is_empty() {
-                self.content.module_multi.clone()
-            } else if let Some(id) = &self.content.module_selected_id {
-                vec![id.clone()]
-            } else {
-                Vec::new()
-            }
+            effective_selection(
+                &self.content.module_selected_id,
+                &self.content.module_multi,
+            )
         } else {
             Vec::new()
         };
@@ -617,7 +614,7 @@ impl App {
         // selection is its own and does not feed this slot.
         let ov_multi: Vec<String> = Vec::new();
         let sr_multi: Vec<String> = if self.page == Page::Showroom {
-            self.showroom.multi.clone()
+            self.showroom.targets()
         } else {
             Vec::new()
         };
@@ -962,10 +959,10 @@ impl App {
         // editor door opens over bin content. The bin's
         // share stays dark by standing ruling (a trashed
         // object is not shared) — untouched here.
+        let trash_ids = self.trash.selected_ids();
         let trash_seat: Option<(String, String)> =
-            if self.page == Page::Trash && self.trash.selected.len() == 1 {
-                let version_id =
-                    self.trash.selected.iter().next().unwrap().clone();
+            if self.page == Page::Trash && trash_ids.len() == 1 {
+                let version_id = trash_ids[0].clone();
                 self.trash
                     .rows
                     .iter()
@@ -1852,9 +1849,24 @@ impl App {
                     || !entry_targets.is_empty()
                     || !ov_multi.is_empty()
                     || !sr_multi.is_empty()
+                    || (self.page == Page::Products
+                        && !effective_selection(
+                            &self.products.selected,
+                            &self.products.multi,
+                        )
+                        .is_empty())
                     || (self.page == Page::Index
                         && self.index.canonical_wall_selected_id.is_some())
-                    || (self.page == Page::Trash && !self.trash.selected.is_empty()),
+                    || (self.page == Page::Trash
+                        && (!self.trash.selected_ids().is_empty()
+                            || !self.trash.module_selected_ids().is_empty()
+                            || !self.trash.item_selected_ids().is_empty()))
+                    || (self.page == Page::Messages
+                        && !effective_selection(
+                            &self.workspace_controls.msg_anchor,
+                            &self.workspace_controls.msg_multi,
+                        )
+                        .is_empty()),
                 false,
                 true,
             )
@@ -1891,7 +1903,15 @@ impl App {
             // the bin's own batch bar spends the same set;
             // the bar's clear drops it whole.
             if self.page == Page::Trash {
-                self.trash.selected.clear();
+                self.trash.clear_selection();
+            }
+            if self.page == Page::Messages {
+                self.workspace_controls.msg_anchor = None;
+                self.workspace_controls.msg_multi.clear();
+            }
+            if self.page == Page::Products {
+                self.products.selected = None;
+                self.products.multi.clear();
             }
         }
         // 已选计数 — the selection count no longer renders

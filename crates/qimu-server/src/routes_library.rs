@@ -242,6 +242,31 @@ pub(crate) async fn rename_showroom(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// POST /v1/showroom/:id/takedown — take a published
+/// deck down for the whole organization (user ruling
+/// 2026-12-15, fifth item finalized): the submitter
+/// deleting their own published/shared deck, or an
+/// admin of the corresponding level or above deleting
+/// on the organization's behalf (core's
+/// `can_takedown_showroom` — super anywhere, dept_admin
+/// over their subtree). Everyone else is refused here
+/// and their client falls back to the local list
+/// removal; already-cached copies everywhere stand.
+pub(crate) async fn takedown_showroom(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    if !store.can_takedown_showroom(&user, &id).map_err(bad)? {
+        return Err(forbidden());
+    }
+    store.takedown_showroom(&id).map_err(bad)?;
+    let _ = store.record_org_audit(&user, "showroom.takedown", &id, "");
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// POST /v1/folders/:id/note — set the folder's note （备注）,
 /// edited in place on the content page's folder-flow header.
 pub(crate) async fn set_folder_note(

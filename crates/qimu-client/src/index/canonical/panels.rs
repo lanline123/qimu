@@ -33,13 +33,17 @@ impl App {
             // dismissal (cancel, ×, backdrop, Esc) lands
             // on the CancelIndexManage outcome the inline
             // form's 取消 produced.
-            let title = format!("删除索引「{}」？", manage.name);
+            let title = if manage.delete_ids.len() > 1 {
+                format!("删除选中的 {} 个索引？", manage.delete_ids.len())
+            } else {
+                format!("删除索引「{}」？", manage.name)
+            };
             match crate::modal_kit::confirm(
                 ui.ctx(),
                 egui::Id::new("canonical-index-delete"),
                 crate::modal_kit::ConfirmSpec::danger(
                     &title,
-                    "该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。",
+                    "索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。",
                     "删除",
                 ),
             ) {

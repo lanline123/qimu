@@ -317,6 +317,7 @@ impl App {
             name: s(record, "name"),
             folder_id: s(record, "folder_id"),
             note: s(record, "note"),
+            delete_ids: Vec::new(),
         });
     }
 
@@ -367,15 +368,28 @@ impl App {
 
     fn canonical_action_confirm_delete_index(&mut self) {
         let Some(manage) = self.index.canonical_index_manage.take() else { return };
-        match self.call_work("DELETE", &format!("/v1/module-indexes/{}", manage.index_id), None) {
-            Ok(_) => {
-                if self.index.canonical_wall_selected_id.as_deref() == Some(manage.index_id.as_str()) {
+        let ids = if manage.delete_ids.is_empty() {
+            vec![manage.index_id.clone()]
+        } else {
+            manage.delete_ids.clone()
+        };
+        let mut failures: Vec<String> = Vec::new();
+        let mut deleted: Vec<String> = Vec::new();
+        for id in &ids {
+            match self.call_work("DELETE", &format!("/v1/module-indexes/{id}"), None) {
+                Ok(_) => deleted.push(id.clone()),
+                Err(e) => failures.push(e),
+            }
+        }
+        if failures.is_empty() {
+            {
+                if self.index.canonical_wall_selected_id.as_ref().is_some_and(|x| deleted.contains(x)) {
                     self.index.canonical_wall_selected_id = None;
                 }
                 self.index
                     .canonical_wall_multi
-                    .retain(|x| x != &manage.index_id);
-                if self.index.canonical_selected_id.as_deref() == Some(manage.index_id.as_str()) {
+                    .retain(|x| !deleted.contains(x));
+                if self.index.canonical_selected_id.as_ref().is_some_and(|x| deleted.contains(x)) {
                     self.index.canonical_selected_id = None;
                     self.index.canonical_branch = "main".to_string();
                     self.index.canonical_branch_create = None;
@@ -389,10 +403,15 @@ impl App {
                             self.change_version = None;
                     self.page_ref.target.leave_workspace();
                 }
-                self.msg = "索引已删除".to_string();
+                self.msg = if deleted.len() > 1 {
+                    format!("已删除 {} 个索引", deleted.len())
+                } else {
+                    "索引已删除".to_string()
+                };
             }
-            Err(e) => {
-                self.msg = format!("删除失败：{e}");
+        } else {
+            self.msg = format!("删除失败：{}", failures.join("；"));
+            if deleted.is_empty() {
                 self.index.canonical_index_manage = Some(manage);
             }
         }
@@ -559,7 +578,7 @@ impl App {
         }
     }
 
-    fn canonical_action_delete_entry(&mut self, i: usize) {
+    pub(in crate::index) fn canonical_action_delete_entry(&mut self, i: usize) {
         let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
         let (stored, _) = self.canonical_head_entries(&index_id);
         if i >= stored.len() {

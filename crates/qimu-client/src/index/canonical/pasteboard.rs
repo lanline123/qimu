@@ -84,6 +84,27 @@ impl App {
         stored.iter().any(|e| canonical_entry_id(e) == entry_id)
     }
 
+    /// Delete the active entry through the face's own
+    /// entry-delete action (the menu's landing): the
+    /// resolver's execution for kind "index_entry", so
+    /// menu / Delete key / bottom bar land identically.
+    pub(crate) fn canonical_delete_active_entry(&mut self) -> bool {
+        let Some(entry_id) = self.canonical_active_entry_id() else {
+            return false;
+        };
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return false;
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        let Some(pos) =
+            stored.iter().position(|e| canonical_entry_id(e) == entry_id)
+        else {
+            return false;
+        };
+        self.canonical_action_delete_entry(pos);
+        true
+    }
+
     /// The stored entry behind the active card, when the
     /// active target is a card of THIS face's list.
     fn canonical_active_clip_entry(&mut self) -> Option<crate::page_ref_state::ClipEntry> {

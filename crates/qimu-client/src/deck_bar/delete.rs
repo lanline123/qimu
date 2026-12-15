@@ -45,12 +45,49 @@ impl App {
     /// Everywhere else (home, trash, settings, messages):
     /// nothing — the button greys.
     pub(crate) fn deckbar_delete_targets(&self) -> Vec<DelTarget> {
-        // A Light tops the stack: the delete resolution
-        // is the light's own (the #105 rail references,
-        // read by deckbar_page_ref_delete_count) — never
-        // the face beneath through it.
+        // The ONE delete resolver (S7): menu, Delete key
+        // and bottom bar all name their targets here and
+        // execute through deckbar_delete_selection. Kinds:
+        // page (page references, #31/#105), module,
+        // module_version, module_index, index_entry,
+        // showroom (presentation; takedown vs local list
+        // removal decided at execution by permission),
+        // library (un-bookmark), share (delete the share
+        // record, updates stop), product / product_wall /
+        // admin_product (admin: takedown vs own-list
+        // removal), product_material, message,
+        // trash_purge / trash_module / trash_item.
+        //
+        // A page-reference selection claims the delete
+        // first on its faces (the precedence both callers
+        // always had, now named as kind "page" here so
+        // the resolver is the whole story): the #105 rail
+        // when a Light tops the stack, else the #31
+        // face's selected references.
+        if let Some((_, ids)) = self.light_rail_delete_ctx() {
+            return ids
+                .into_iter()
+                .map(|id| DelTarget {
+                    kind: "page",
+                    id,
+                    label: "页面引用".to_string(),
+                })
+                .collect();
+        }
         if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
             return Vec::new();
+        }
+        if self.page == Page::Content {
+            if let Some((_, _, ids)) = self.canonical_delete_ctx() {
+                return ids
+                    .into_iter()
+                    .map(|id| DelTarget {
+                        kind: "page",
+                        id,
+                        label: "页面引用".to_string(),
+                    })
+                    .collect();
+            }
         }
         match self.page {
             Page::Content => match self.content.stack.top() {
@@ -96,14 +133,10 @@ impl App {
                     // stands down (the session's own bar
                     // governs).
                     if self.build_index.is_none() {
-                        let canon_ids: Vec<String> =
-                            if !self.content.module_multi.is_empty() {
-                                self.content.module_multi.clone()
-                            } else if let Some(sel) = &self.content.module_selected_id {
-                                vec![sel.clone()]
-                            } else {
-                                Vec::new()
-                            };
+                        let canon_ids: Vec<String> = effective_selection(
+                            &self.content.module_selected_id,
+                            &self.content.module_multi,
+                        );
                         if !canon_ids.is_empty() {
                             let modules = self
                                 .call_work("GET", "/v1/modules", None)
@@ -130,6 +163,17 @@ impl App {
                 }
             },
             Page::Index => {
+                // An active entry card deletes the ENTRY
+                // (it leaves the index; the module stays),
+                // ahead of the index itself — the menu's
+                // entry delete, named here for key/bar.
+                if let Some(entry_id) = self.canonical_active_entry_id() {
+                    return vec![DelTarget {
+                        kind: "index_entry",
+                        id: entry_id,
+                        label: "条目".to_string(),
+                    }];
+                }
                 // The canonical face's index (line WC): the
                 // open index, else the wall's selected card.
                 // Kind "module_index" routes at execution to
@@ -138,27 +182,35 @@ impl App {
                 // to the trash batch. The label comes from
                 // the same list read the share seat spends on
                 // this face.
-                let id = self
-                    .index
-                    .canonical_selected_id
-                    .clone()
-                    .or_else(|| self.index.canonical_wall_selected_id.clone());
-                let Some(id) = id else {
-                    return Vec::new();
+                // An open index is its own object; on the
+                // wall the effective selection names every
+                // picked index (S2).
+                let ids = match &self.index.canonical_selected_id {
+                    Some(id) => vec![id.clone()],
+                    None => effective_selection(
+                        &self.index.canonical_wall_selected_id,
+                        &self.index.canonical_wall_multi,
+                    ),
                 };
+                if ids.is_empty() {
+                    return Vec::new();
+                }
                 let indexes = self
                     .call_work("GET", "/v1/module-indexes", None)
                     .ok()
                     .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
                     .unwrap_or_default();
-                match indexes.iter().find(|ix| s(ix, "id") == id) {
-                    Some(record) => vec![DelTarget {
-                        kind: "module_index",
-                        id,
-                        label: s(record, "name"),
-                    }],
-                    None => Vec::new(),
-                }
+                ids.into_iter()
+                    .filter_map(|id| {
+                        indexes.iter().find(|ix| s(ix, "id") == id).map(
+                            |record| DelTarget {
+                                kind: "module_index",
+                                id,
+                                label: s(record, "name"),
+                            },
+                        )
+                    })
+                    .collect()
             }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
@@ -210,10 +262,9 @@ impl App {
                     // library row id is resolved from
                     // library_refs at execution time. My own
                     // decks and public decks trash as
-                    // showroom targets. Received / group
-                    // shares carry NO target — the deck is
-                    // someone else's and there is no
-                    // wall-level remove for a share.
+                    // showroom targets. Received shares
+                    // name share-record targets in their
+                    // own arm below.
                     let mut out = Vec::new();
                     let zone = self.showroom.zone.clone();
                     // The merged walls' entries carry each
@@ -231,7 +282,24 @@ impl App {
                     };
                     for id in self.showroom.targets() {
                         match zone.as_str() {
-                            "inbox" => {}
+                            "inbox" => {
+                                // A received share deletes
+                                // its RECORD (2026-12-15):
+                                // updates stop, saved/cached
+                                // copies stand. Target id is
+                                // the share record's own id.
+                                for e in self
+                                    .inbox
+                                    .iter()
+                                    .filter(|e| s(e, "item_id") == id)
+                                {
+                                    out.push(DelTarget {
+                                        kind: "share",
+                                        id: s(e, "id"),
+                                        label: s(e, "title"),
+                                    });
+                                }
+                            }
                             "library" => {
                                 if let Some(e) = self
                                     .library_refs
@@ -328,6 +396,19 @@ impl App {
                                             label,
                                         });
                                     }
+                                    "inbox" => {
+                                        for e in self
+                                            .inbox
+                                            .iter()
+                                            .filter(|e| s(e, "item_id") == id)
+                                        {
+                                            out.push(DelTarget {
+                                                kind: "share",
+                                                id: s(e, "id"),
+                                                label: s(e, "title"),
+                                            });
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -404,14 +485,21 @@ impl App {
                     // confirm, armed at execution), never
                     // the whole product under it.
                     if st.detail_edit && st.view_lang.is_none() {
-                        if let Some(mid) = &st.mat_selected {
-                            let material = st.detail["materials"]
+                        let mids = effective_selection(
+                            &st.mat_selected,
+                            &st.mat_multi,
+                        );
+                        if !mids.is_empty() && self.pd_detail_editable(st) {
+                            let materials = st.detail["materials"]
                                 .as_array()
-                                .and_then(|arr| {
-                                    arr.iter().find(|m| s(m, "id") == *mid)
-                                });
-                            if let Some(m) = material {
-                                if self.pd_detail_editable(st) {
+                                .cloned()
+                                .unwrap_or_default();
+                            let targets: Vec<DelTarget> = mids
+                                .into_iter()
+                                .filter_map(|mid| {
+                                    let m = materials
+                                        .iter()
+                                        .find(|m| s(m, "id") == mid)?;
                                     let label = {
                                         let t = s(m, "title");
                                         if !t.is_empty() {
@@ -425,12 +513,15 @@ impl App {
                                             }
                                         }
                                     };
-                                    return vec![DelTarget {
+                                    Some(DelTarget {
                                         kind: "product_material",
-                                        id: mid.clone(),
+                                        id: mid,
                                         label,
-                                    }];
-                                }
+                                    })
+                                })
+                                .collect();
+                            if !targets.is_empty() {
+                                return targets;
                             }
                         }
                     }
@@ -442,54 +533,131 @@ impl App {
                             .get("product")
                             .map(|p| s(p, "name"))
                             .unwrap_or_default();
+                        // An admin-dispatched product follows
+                        // the organization model: admin
+                        // delete = takedown, employee delete
+                        // = own list only (a cached copy
+                        // deletes into the trash instead —
+                        // the wall arm names that split; in
+                        // detail the local flag decides).
+                        let origin = st
+                            .detail
+                            .get("product")
+                            .map(|p| s(p, "origin"))
+                            .unwrap_or_default();
+                        let local = st.detail["local"] == true;
                         vec![DelTarget {
-                            kind: "product",
+                            kind: if origin == "admin" && !local {
+                                "admin_product"
+                            } else {
+                                "product"
+                            },
                             id: st.product_id.clone(),
                             label: name,
                         }]
                     }
                 }
                 ProductsFrame::Wall => {
-                    let ids: Vec<String> = if !self.products.multi.is_empty() {
-                        self.products.multi.clone()
-                    } else if let Some(sel) = &self.products.selected {
-                        vec![sel.clone()]
-                    } else {
-                        Vec::new()
-                    };
+                    let ids = effective_selection(
+                        &self.products.selected,
+                        &self.products.multi,
+                    );
                     ids.into_iter()
                         .map(|id| {
-                            let label = self
+                            let item = self
                                 .products
                                 .items
                                 .iter()
-                                .find(|p| s(p, "id") == id)
+                                .find(|p| s(p, "id") == id);
+                            let label = item
                                 .map(|p| s(p, "name"))
                                 .filter(|n| !n.is_empty())
                                 .unwrap_or_else(|| id.clone());
-                            DelTarget { kind: "product_wall", id, label }
+                            // Admin-dispatched and not cached
+                            // here: the organization model
+                            // kind. A cached copy (and every
+                            // personal product) is the wall
+                            // delete into the trash.
+                            let kind = match item {
+                                Some(p)
+                                    if s(p, "origin") == "admin"
+                                        && p["_local"].as_bool()
+                                            != Some(true) =>
+                                {
+                                    "admin_product"
+                                }
+                                _ => "product_wall",
+                            };
+                            DelTarget { kind, id, label }
                         })
                         .collect()
                 }
                 _ => Vec::new(),
             },
             Page::Trash => {
-                // The bin face's batch selection (line XT-6,
-                // gap G10): kind "trash_purge" — execution
-                // arms the face's own purge confirm; the bar
+                // The bin's selections, section by section:
+                // versions (trash_purge), whole modules
+                // (trash_module), deleted decks/products
+                // (trash_item) — execution arms each
+                // section's own purge confirm; the bar
                 // never purges directly.
-                self.trash
-                    .rows
-                    .iter()
-                    .filter(|r| self.trash.selected.contains(&r.version_id))
-                    .map(|r| DelTarget {
-                        kind: "trash_purge",
-                        id: r.version_id.clone(),
-                        label: format!(
-                            "{} · {}",
-                            r.module_name,
-                            r.version_label()
-                        ),
+                let mut out: Vec<DelTarget> = Vec::new();
+                let vids = self.trash.selected_ids();
+                out.extend(
+                    self.trash
+                        .rows
+                        .iter()
+                        .filter(|r| vids.contains(&r.version_id))
+                        .map(|r| DelTarget {
+                            kind: "trash_purge",
+                            id: r.version_id.clone(),
+                            label: format!(
+                                "{} · {}",
+                                r.module_name,
+                                r.version_label()
+                            ),
+                        }),
+                );
+                let mids = self.trash.module_selected_ids();
+                out.extend(
+                    self.trash
+                        .module_rows
+                        .iter()
+                        .filter(|r| mids.contains(&r.module_id))
+                        .map(|r| DelTarget {
+                            kind: "trash_module",
+                            id: r.module_id.clone(),
+                            label: r.name.clone(),
+                        }),
+                );
+                let iids = self.trash.item_selected_ids();
+                out.extend(
+                    self.trash
+                        .item_rows
+                        .iter()
+                        .filter(|r| iids.contains(&s(r, "id")))
+                        .map(|r| DelTarget {
+                            kind: "trash_item",
+                            id: s(r, "id"),
+                            label: s(r, "title"),
+                        }),
+                );
+                out
+            }
+            Page::Messages => {
+                let ids = effective_selection(
+                    &self.workspace_controls.msg_anchor,
+                    &self.workspace_controls.msg_multi,
+                );
+                ids.into_iter()
+                    .map(|id| {
+                        let label = self
+                            .messages
+                            .iter()
+                            .find(|m| s(m, "id") == id)
+                            .map(|m| s(m, "title"))
+                            .unwrap_or_else(|| id.clone());
+                        DelTarget { kind: "message", id, label }
                     })
                     .collect()
             }
@@ -517,8 +685,155 @@ impl App {
     /// 「移除」 button used to make. A bookmark removal has
     /// no local trash row to snapshot (re-adding is the pull
     /// dialog's job).
+    /// A card menu's delete seat (S7 three entrances, one
+    /// source): a card outside the effective selection is
+    /// selected alone first, then the ONE resolver names
+    /// the targets and the ONE execution runs them — the
+    /// menu can never disagree with Delete key / bar.
+    pub(crate) fn delete_showroom_card(&mut self, id: &str) {
+        if !self.showroom.targets().iter().any(|t| t == id) {
+            self.showroom.selected_card = Some(id.to_string());
+            self.showroom.multi.clear();
+        }
+        let targets = self.deckbar_delete_targets();
+        self.deckbar_delete_selection(targets);
+    }
+
+    /// The product wall card's delete seat, same posture.
+    pub(crate) fn delete_product_card(&mut self, id: &str) {
+        let effective =
+            effective_selection(&self.products.selected, &self.products.multi);
+        if !effective.iter().any(|t| t == id) {
+            self.products.selected = Some(id.to_string());
+            self.products.multi.clear();
+        }
+        let targets = self.deckbar_delete_targets();
+        self.deckbar_delete_selection(targets);
+    }
+
+    /// Withdraw the shares I issued of one deck (share
+    /// model 2026-12-15): uncached recipients can no
+    /// longer receive it, cached copies stand, updates
+    /// stop. Separate from deleting the deck itself and
+    /// from an approved publication's admin takedown.
+    pub(crate) fn withdraw_my_deck_shares(&mut self, id: &str) {
+        match self.call(
+            "POST",
+            "/v1/shares/withdraw-item",
+            Some(json!({ "item_kind": "showroom", "item_id": id })),
+        ) {
+            Ok(v) => {
+                let n = v["withdrawn"].as_u64().unwrap_or(0);
+                if n == 0 {
+                    self.say("没有可撤回的分享");
+                } else {
+                    self.say(format!(
+                        "已撤回 {n} 条分享（未缓存收不到，已缓存副本不受影响，更新停推）"
+                    ));
+                }
+            }
+            Err(e) => self.say(format!("撤回分享失败：{e}")),
+        }
+    }
+
+    /// Withdraw one share record (the group owner / super
+    /// seat on a group share's card).
+    pub(crate) fn withdraw_share_record(&mut self, share_id: &str) {
+        match self.call(
+            "POST",
+            &format!("/v1/shares/{share_id}/withdraw"),
+            Some(json!({})),
+        ) {
+            Ok(_) => {
+                self.inbox.retain(|e| s(e, "id") != share_id);
+                self.showroom.selected_card = None;
+                self.showroom.multi.clear();
+                self.say(
+                    "已撤回分享（未缓存收不到，已缓存副本不受影响，更新停推）",
+                );
+            }
+            Err(e) => self.say(format!("撤回分享失败：{e}")),
+        }
+    }
+
     pub(crate) fn deckbar_delete_selection(&mut self, targets: Vec<DelTarget>) {
         if targets.is_empty() {
+            return;
+        }
+        // Page-reference targets: the unified page-ref
+        // delete (its own wording/history), claimed whole.
+        let (page_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "page");
+        if !page_targets.is_empty() {
+            self.deckbar_delete_canonical_refs();
+        }
+        // Index-entry targets: the face's entry delete.
+        let (entry_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "index_entry");
+        for _ in &entry_targets {
+            self.canonical_delete_active_entry();
+        }
+        // Share-record targets: the recipient deletes
+        // their record — per-user dismissal, updates
+        // stop, cached copies stand. Withdrawing an
+        // issued share is its own seat (menu), never
+        // this delete.
+        let (share_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "share");
+        let mut share_lines: Vec<String> = Vec::new();
+        if !share_targets.is_empty() {
+            let mut ok = 0usize;
+            let mut failures: Vec<String> = Vec::new();
+            for t in &share_targets {
+                match self.call(
+                    "POST",
+                    &format!("/v1/shares/{}/dismiss", t.id),
+                    Some(json!({})),
+                ) {
+                    Ok(_) => {
+                        ok += 1;
+                        self.inbox.retain(|e| s(e, "id") != t.id);
+                    }
+                    Err(e) => failures.push(format!("「{}」：{e}", t.label)),
+                }
+            }
+            if ok > 0 {
+                self.showroom.selected_card = None;
+                self.showroom.multi.clear();
+                share_lines.push(if ok == 1 {
+                    "已删除分享记录，不再接收更新（已缓存副本不受影响）".to_string()
+                } else {
+                    format!("已删除 {ok} 条分享记录，不再接收更新")
+                });
+            }
+            if !failures.is_empty() {
+                share_lines.push(format!("未能删除：{}", failures.join("；")));
+            }
+        }
+        // Message targets: the local mirror delete.
+        let (message_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "message");
+        if !message_targets.is_empty() {
+            let ids: Vec<String> =
+                message_targets.iter().map(|t| t.id.clone()).collect();
+            for id in &ids {
+                self.msg_delete(id);
+            }
+            selection_remove(
+                &mut self.workspace_controls.msg_anchor,
+                &mut self.workspace_controls.msg_multi,
+                &ids,
+            );
+            share_lines.push(if ids.len() == 1 {
+                "已删除消息".to_string()
+            } else {
+                format!("已删除 {} 条消息", ids.len())
+            });
+        }
+        if !share_lines.is_empty()
+            && targets.is_empty()
+        {
+            self.say(share_lines.join("；"));
             return;
         }
         let (library_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
@@ -567,9 +882,13 @@ impl App {
         let (index_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
             targets.into_iter().partition(|t| t.kind == "module_index");
         let mut index_failures: Vec<(DelTarget, String)> = Vec::new();
-        for t in &index_targets {
-            if !self.canonical_arm_delete_index(&t.id) {
-                index_failures.push((t.clone(), "索引已不存在".to_string()));
+        if !index_targets.is_empty() {
+            let ids: Vec<String> =
+                index_targets.iter().map(|t| t.id.clone()).collect();
+            for missing in self.canonical_arm_delete_indexes(&ids) {
+                if let Some(t) = index_targets.iter().find(|t| t.id == missing) {
+                    index_failures.push((t.clone(), "索引已不存在".to_string()));
+                }
             }
         }
         // Canonical version targets (line WC): the in-face
@@ -660,11 +979,47 @@ impl App {
                 self.trash.confirm = Some(CanonTrashConfirm { purge: true, rows });
             }
         }
-        // Product-wall targets (line XT-6, gap G10): arm the
-        // wall's own standard confirm — the bar never deletes
-        // a product directly.
+        // Bin module / item targets: arm their sections'
+        // purge confirms, the version arm's posture.
+        let (trash_module_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "trash_module");
+        if !trash_module_targets.is_empty() {
+            let rows: Vec<CanonTrashModuleRow> = self
+                .trash
+                .module_rows
+                .iter()
+                .filter(|r| {
+                    trash_module_targets.iter().any(|t| t.id == r.module_id)
+                })
+                .cloned()
+                .collect();
+            if !rows.is_empty() {
+                self.trash.module_confirm =
+                    Some(CanonTrashModuleConfirm { purge: true, rows });
+            }
+        }
+        let (trash_item_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "trash_item");
+        if !trash_item_targets.is_empty() {
+            let rows: Vec<Value> = self
+                .trash
+                .item_rows
+                .iter()
+                .filter(|r| trash_item_targets.iter().any(|t| t.id == s(r, "id")))
+                .cloned()
+                .collect();
+            if !rows.is_empty() {
+                self.trash.item_confirm = Some((true, rows));
+            }
+        }
+        // Product-wall + admin-product targets: arm the
+        // wall's own standard confirm — the bar never
+        // deletes a product directly; the confirm's
+        // execution splits takedown / own-list / trash.
         let (product_wall_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
-            targets.into_iter().partition(|t| t.kind == "product_wall");
+            targets.into_iter().partition(|t| {
+                t.kind == "product_wall" || t.kind == "admin_product"
+            });
         if !product_wall_targets.is_empty() {
             self.products.wall_delete_confirm = Some(
                 product_wall_targets.into_iter().map(|t| (t.id, t.label)).collect(),
@@ -696,11 +1051,10 @@ impl App {
             targets
                 .into_iter()
                 .partition(|t| t.kind == "product_material");
-        for t in &material_targets {
+        if !material_targets.is_empty() {
             if let ProductsFrame::Detail(st) = self.products.stack.top_mut() {
-                if st.mat_selected.as_deref() == Some(t.id.as_str()) {
-                    st.confirm_delete_material = Some(t.id.clone());
-                }
+                st.confirm_delete_material =
+                    material_targets.iter().map(|t| t.id.clone()).collect();
             }
         }
         let (failures, removed_org, published_down) =
@@ -870,10 +1224,10 @@ impl App {
         match down_succeeded.len() {
             0 => {}
             1 => lines.push(format!(
-                "已下架「{}」并移入服务器回收站",
+                "已下架「{}」（全组织不可见，本地已缓存副本不受影响）",
                 down_succeeded[0].label
             )),
-            n => lines.push(format!("已下架 {n} 项并移入服务器回收站")),
+            n => lines.push(format!("已下架 {n} 项（全组织不可见，本地已缓存副本不受影响）")),
         }
         if !failures.is_empty() {
             let list = failures
@@ -936,6 +1290,7 @@ impl App {
                 lines.push(format!("已移出我的库 {n} 项；未能移出：{list}"));
             }
         }
+        lines.extend(share_lines);
         if !lines.is_empty() {
             self.say(lines.join("；"));
         }

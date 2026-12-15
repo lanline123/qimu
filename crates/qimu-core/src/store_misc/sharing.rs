@@ -95,6 +95,149 @@ impl Store {
         Ok(())
     }
 
+    /// The recipient deletes their share record (user
+    /// ruling 2026-12-15): the dismissal is per-user —
+    /// a dept/group share keeps reaching everyone else —
+    /// and it stops updates for this user: the inbox
+    /// drops the record and `share_reaches_user` no
+    /// longer grants through it, claim included. Already
+    /// saved/cached copies are untouched. Returns false
+    /// when no such share exists.
+    pub fn dismiss_share(&self, share_id: &str, user_id: &str) -> SResult<bool> {
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM shares WHERE id=?1",
+                params![share_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db_err)?
+            > 0;
+        if !exists {
+            return Ok(false);
+        }
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO share_dismissals(share_id, user_id, dismissed_ms) VALUES(?1,?2,?3)",
+                params![share_id, user_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM share_claims WHERE share_id=?1 AND user_id=?2",
+                params![share_id, user_id],
+            )
+            .map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// Share ids this user dismissed (deleted their
+    /// record of): the inbox and access scans skip them.
+    pub fn dismissed_share_ids(
+        &self,
+        user_id: &str,
+    ) -> SResult<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT share_id FROM share_dismissals WHERE user_id=?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Withdraw a share (user ruling 2026-12-15, share
+    /// model — separate from organization publication):
+    /// deleting a share one issued oneself withdraws it —
+    /// recipients who never cached/saved it can no longer
+    /// receive it, already-cached copies stand untouched,
+    /// and updates stop (the row, its claims and its
+    /// dismissals go, so inbox / resolve / access grant
+    /// all close at once). The group owner (or a super
+    /// admin) may likewise withdraw a share issued into
+    /// their group. A recipient's own delete is the
+    /// per-user dismissal above, never this. Returns
+    /// None when no such share exists, Some(false) when
+    /// the actor holds no withdraw right.
+    pub fn withdraw_share(
+        &self,
+        share_id: &str,
+        actor: &UserRec,
+    ) -> SResult<Option<bool>> {
+        let row: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT from_user, target_kind, target_id FROM shares WHERE id=?1",
+                params![share_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((from_user, target_kind, target_id)) = row else {
+            return Ok(None);
+        };
+        let mut allowed = from_user == actor.id || actor.role == "super";
+        if !allowed && target_kind == "group" {
+            if let Some((_, owner)) = self.custom_group(&target_id)? {
+                allowed = owner == actor.id;
+            }
+        }
+        if !allowed {
+            return Ok(Some(false));
+        }
+        self.conn
+            .execute("DELETE FROM shares WHERE id=?1", params![share_id])
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM share_claims WHERE share_id=?1",
+                params![share_id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM share_dismissals WHERE share_id=?1",
+                params![share_id],
+            )
+            .map_err(db_err)?;
+        Ok(Some(true))
+    }
+
+    /// Withdraw every share the actor issued of one item
+    /// (the sender's seat on their own card): same
+    /// landing as `withdraw_share`, counted. Only the
+    /// sender's own shares go — a group owner's withdraw
+    /// of someone else's group share is per-record.
+    pub fn withdraw_my_shares_of(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+        actor: &UserRec,
+    ) -> SResult<usize> {
+        let ids: Vec<String> = self
+            .list_shares()?
+            .into_iter()
+            .filter(|s| {
+                s["item_kind"] == item_kind
+                    && s["item_id"] == item_id
+                    && s["from_user"] == actor.id.as_str()
+            })
+            .filter_map(|s| s["id"].as_str().map(str::to_string))
+            .collect();
+        let mut n = 0;
+        for id in &ids {
+            if self.withdraw_share(id, actor)? == Some(true) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     pub fn share_claimed_by(&self, share_id: &str, user_id: &str) -> SResult<bool> {
         let n: i64 = self
             .conn
@@ -469,8 +612,14 @@ impl Store {
                 .map_err(db_err)?;
             rows.into_iter().collect()
         };
+        // A dismissed share record grants nothing and
+        // delivers no updates (user ruling 2026-12-15).
+        let dismissed = self.dismissed_share_ids(&user.id)?;
         for s in self.list_shares()? {
             if s["item_kind"] != item_kind || s["item_id"] != item_id {
+                continue;
+            }
+            if dismissed.contains(s["id"].as_str().unwrap_or("")) {
                 continue;
             }
             // An expired share is closed (share-code ruling

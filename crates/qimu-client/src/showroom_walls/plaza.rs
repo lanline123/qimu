@@ -217,11 +217,11 @@ impl App {
         let title = self.obj_name(item, "title", None);
         let cover = self.showroom_cover(&id);
         let cover_fb = self.showroom_cover_fell_back(&id);
-        let selected = if self.showroom.multi.is_empty() {
-            self.showroom.selected_card.as_deref() == Some(id.as_str())
-        } else {
-            self.showroom.multi.contains(&id)
-        };
+        let selected = selection_contains(
+            &self.showroom.selected_card,
+            &self.showroom.multi,
+            &id,
+        );
         // An unlanded canonical demo paints its cover
         // through the presentation channel; a landed one
         // paints the local cover version.
@@ -382,6 +382,14 @@ impl App {
                 tr("从列表移除")
             }),
         ));
+        if self.org_online()
+            && self
+                .user
+                .as_ref()
+                .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id"))
+        {
+            nodes.push(CardMenuNode::item(5, tr("撤回分享")));
+        }
         nodes.push(CardMenuNode::Separator);
         let cur = self.plaza_folder_of(&id);
         let options = self.plaza_folder_options();
@@ -419,6 +427,7 @@ impl App {
                 self.clip_register_selection(true);
             }
             Some(n) if n == 200 + SIX_DELETE => menu_action = Some("trash"),
+            Some(5) => menu_action = Some("withdraw"),
             Some(n) if n >= 100 => {
                 move_pick = Some(folder_targets[n - 100].clone());
             }
@@ -449,7 +458,10 @@ impl App {
                 }
             }
             Some("trash") => {
-                self.trash_add("showroom", &id);
+                self.delete_showroom_card(&id);
+            }
+            Some("withdraw") => {
+                self.withdraw_my_deck_shares(&id);
             }
             _ => {}
         }

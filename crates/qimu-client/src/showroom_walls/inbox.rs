@@ -62,11 +62,11 @@ impl App {
             &title,
             &cover,
             presentation.as_deref(),
-            if self.showroom.multi.is_empty() {
-                self.showroom.selected_card.as_deref() == Some(id.as_str())
-            } else {
-                self.showroom.multi.contains(&id)
-            },
+            selection_contains(
+                &self.showroom.selected_card,
+                &self.showroom.multi,
+                &id,
+            ),
             CardVariant::Normal,
             |app, ui| {
                 ui.label(
@@ -258,35 +258,34 @@ impl App {
                 nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
             }
             // The six-ability segment (line S6, base
-            // 100). Delete splits on permission (fifth
-            // item): group content follows the
-            // organisation model — the group owner /
-            // an admin / the submitter deletes as 下架,
-            // everyone else as 从列表移除 (the share
-            // record leaves this list and no further
-            // updates arrive; a cached copy is
-            // unaffected). Copy/cut/paste grey.
-            // An own share deletes as a takedown for
-            // the whole organisation; group content
-            // follows the organisation model (group
-            // owner / admin takedown — the submitter of
-            // an approved group publication has none).
-            // Share model (final, 2026-12-15): the
-            // sender withdraws their own share, a group
-            // owner/admin withdraws a group share —
-            // 撤回分享; the receiver deletes the record
-            // — 删除记录, no further updates.
-            let can_withdraw = matches!(self.role().as_str(), "super" | "dept_admin")
-                || self.user.as_ref().is_some_and(|u| {
-                    s(u, "id") == s(item, "from_id")
-                });
+            // 100). Share model (final, 2026-12-15):
+            // the sender withdraws their own share and
+            // the group owner / super withdraws a group
+            // share — 撤回分享 (uncached recipients can
+            // no longer receive it, cached copies stand,
+            // updates stop); the receiver deletes the
+            // record — 删除记录, no further updates,
+            // through the one resolver (S7). A
+            // multi-selection deletes records (dismiss),
+            // never a mixed withdraw.
+            let effective = self.showroom.targets();
+            let single = !effective.iter().any(|t| t == &id)
+                || effective.len() == 1;
+            let can_withdraw = single
+                && (s(item, "from_user") == self.my_id
+                    || (s(item, "target_kind") == "group"
+                        && (self.role() == "super"
+                            || self.my_teams.iter().any(|g| {
+                                s(g, "id") == s(item, "target_id")
+                                    && s(g, "owner_id") == self.my_id
+                            }))));
             nodes.extend(six_ability_nodes(
                 100,
                 SixAbility::new(
                     Some(true),
                     Some(true),
                     Some(false),
-                    Some(true),
+                    Some(self.org_online()),
                 )
                 .delete_label(if can_withdraw {
                     tr("撤回分享")
@@ -295,14 +294,15 @@ impl App {
                 }),
             ));
             // Right-click selects first (line S6).
-            let is_selected = if self.showroom.multi.is_empty() {
-                self.showroom.selected_card.as_deref() == Some(id.as_str())
-            } else {
-                self.showroom.multi.contains(&id)
-            };
+            let is_selected = selection_contains(
+                &self.showroom.selected_card,
+                &self.showroom.multi,
+                &id,
+            );
             if !is_selected && signals.response.secondary_clicked() {
                 self.showroom
                     .select_click(&[], &id, egui::Modifiers::NONE);
+            }
             }
             match card_context_menu(&signals.response, 160.0, &nodes) {
                 Some(0) => self.open_shared_ref(&kind, &id, &title),
@@ -318,19 +318,13 @@ impl App {
                     self.clip_register_selection(true);
                 }
                 Some(n) if n == 100 + SIX_DELETE => {
-                    // List removal through the shadow set
-                    // (the org wall's mechanism): the
-                    // record stays removed across
-                    // refreshes, no cache bundle is
-                    // dropped. The takedown word rides
-                    // the same funnel until the server
-                    // channel lands (semantics line).
-                    let record_id = s(item, "id");
-                    if !record_id.is_empty() {
-                        self.org_shadow_add(&record_id);
-                        self.inbox.retain(|x| s(x, "id") != record_id);
-                        self.say(tr("已从列表移除"));
+                    if can_withdraw {
+                        let sid = s(item, "id");
+                        self.withdraw_share_record(&sid);
+                    } else {
+                        self.delete_showroom_card(&id);
                     }
+                }
                 }
                 _ => {}
             }

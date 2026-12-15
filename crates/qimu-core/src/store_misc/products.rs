@@ -121,7 +121,13 @@ impl Store {
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
-        Ok(rows)
+        // A product in the trash (a deleted local/cached
+        // copy) hides from every list until restored.
+        let trashed = self.trashed_ids("product")?;
+        Ok(rows
+            .into_iter()
+            .filter(|p| !trashed.contains(&p.id))
+            .collect())
     }
 
     /// Field patch for a product header: absent fields keep

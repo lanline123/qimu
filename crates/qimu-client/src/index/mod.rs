@@ -642,6 +642,10 @@ pub(super) struct CanonicalIndexManage {
     pub(super) name: String,
     pub(super) folder_id: String,
     pub(super) note: String,
+    /// Delete kind only: the whole effective selection
+    /// when the wall multi-selected indexes (S2/S7);
+    /// empty means the single `index_id`.
+    pub(super) delete_ids: Vec<String>,
 }
 
 /// The canonical surface's new-branch dialog state (line
@@ -1121,6 +1125,7 @@ mod canonical_pick_session_tests {
                 name: "草稿名".to_string(),
                 folder_id: String::new(),
                 note: String::new(),
+                delete_ids: Vec::new(),
             }),
             canonical_submission: Some(CanonicalSubmission {
                 target: CanonicalSubmissionTarget::Index {

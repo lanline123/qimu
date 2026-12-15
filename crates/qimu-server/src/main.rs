@@ -934,6 +934,7 @@ async fn main() {
         .route("/v1/attachments/:id/download", get(download_attachment))
         .route("/v1/showroom", get(list_showroom))
         .route("/v1/showroom/:id/rename", post(rename_showroom))
+        .route("/v1/showroom/:id/takedown", post(takedown_showroom))
         .route("/v1/showroom/:id/folder", post(set_showroom_folder))
         .route("/v1/notifications", get(list_notifications))
         .route("/v1/submissions", get(list_submissions).post(create_submission))
@@ -969,6 +970,9 @@ async fn main() {
         .route("/v1/link-shares/resolve", post(resolve_link_share))
         .route("/v1/link-shares/claim", post(claim_link_share))
         .route("/v1/shares/:id/accept", post(accept_share))
+        .route("/v1/shares/:id/dismiss", post(dismiss_share))
+        .route("/v1/shares/:id/withdraw", post(withdraw_share))
+        .route("/v1/shares/withdraw-item", post(withdraw_my_shares))
         // The group-space endpoint is retired (line VX, plan
         // VG item 6): group-scope publications ride the
         // presentations channel (scope=group) and group

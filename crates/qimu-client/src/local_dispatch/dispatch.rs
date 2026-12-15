@@ -657,11 +657,36 @@ impl LocalStore {
                     // honest local error instead of the
                     // UNHANDLED sentinel.
                     let kind = str_field(&body, "kind").unwrap_or_default();
+                    let object_id = str_field(&body, "object_id").unwrap_or_default();
+                    let store = self.store.lock().unwrap();
+                    // A local/cached product copy deletes
+                    // into the trash too (2026-12-15): the
+                    // overlay hides it, restore brings the
+                    // copy back exactly as it was.
+                    if kind == "product" {
+                        let product = match store.get_product(&object_id) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                return Err(
+                                    "本地库中没有这个产品，无法移入回收站"
+                                        .to_string(),
+                                )
+                            }
+                        };
+                        let rec = store.trash_add(
+                            &kind,
+                            &object_id,
+                            &product.name,
+                            "产品",
+                            &self.owner.display_name,
+                        )?;
+                        return Ok(
+                            serde_json::to_value(&rec).unwrap_or(Value::Null)
+                        );
+                    }
                     if kind != "showroom" {
                         return Err("unknown trash kind".to_string());
                     }
-                    let object_id = str_field(&body, "object_id").unwrap_or_default();
-                    let store = self.store.lock().unwrap();
                     let item = match store.get_showroom(&object_id) {
                         Ok(Some(it)) => it,
                         Ok(None) => {
@@ -678,6 +703,28 @@ impl LocalStore {
                         "演示厅",
                         &self.owner.display_name,
                     )?;
+                    Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
+                }
+                // The trash overlay's list / restore /
+                // purge (the bin page's 已删演示/产品
+                // section): local rows only, the same
+                // overlay POST /v1/trash writes.
+                ("GET", ["v1", "trash"]) => {
+                    let store = self.store.lock().unwrap();
+                    let rows = store.trash_list()?;
+                    Ok(json!({
+                        "items": serde_json::to_value(&rows)
+                            .unwrap_or(Value::Null)
+                    }))
+                }
+                ("POST", ["v1", "trash", id, "restore"]) => {
+                    let store = self.store.lock().unwrap();
+                    let rec = store.trash_restore(id)?;
+                    Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
+                }
+                ("POST", ["v1", "trash", id, "purge"]) => {
+                    let store = self.store.lock().unwrap();
+                    let rec = store.trash_purge(id)?;
                     Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
                 }
                 // ---- showroom ----

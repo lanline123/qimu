@@ -9,13 +9,16 @@
 //! account (`org_admin_in_place`), whose deck rename rides
 //! the server's admin channel.
 //!
-//! DELETION is purely local (user ruling 2026-12-02 15:36):
-//! deleting a server deck shadows it (`org_remove_local`)
-//! and drops any stale cache bundle — the server original
-//! is untouched, nothing is sent anywhere, and the removal
-//! cannot fail for want of a server. Its inverse is lifting
-//! the shadow (the trash funnel's undo); the deck itself
-//! returns through the server-directory sync.
+//! DELETION splits by permission (user ruling
+//! 2026-12-15, fifth item finalized): the submitter, an
+//! admin of the corresponding level or above, or the
+//! group owner takes the deck down for the whole
+//! organization (the server's takedown door); everyone
+//! else's delete is a local list removal — shadow it
+//! (`org_remove_local`), server original untouched, and
+//! an already-cached copy stands unaffected (deleting
+//! the cached copy itself is a 我的库 action into the
+//! trash). Uncached, it is simply gone from the list.
 
 use super::*;
 
@@ -94,20 +97,26 @@ impl App {
         }
     }
 
-    /// Remove a server deck from this machine (user ruling
-    /// 2026-12-02 15:36, the deletion exception to the copy
-    /// rule): shadow it so no refresh resurrects it, and drop
-    /// any stale offline cache bundle. The server original is
-    /// untouched and nothing is sent anywhere — the removal
-    /// works offline and cannot fail. The callers (the trash
-    /// funnel) record the undo (lifting the shadow) and word
-    /// the result; this is only the state change.
+    /// Remove a server deck from this machine's lists
+    /// (user ruling 2026-12-15): shadow it so no refresh
+    /// resurrects it. The server original is untouched,
+    /// nothing is sent anywhere, and an already-cached
+    /// copy is NOT dropped — it stands in 我的库 until
+    /// deleted there (into the trash). The removal works
+    /// offline and cannot fail. The callers (the trash
+    /// funnel) record the undo (lifting the shadow) and
+    /// word the result; this is only the state change.
     pub(super) fn org_remove_local(&mut self, item_id: &str) {
         self.org_shadow_add(item_id);
-        let key = format!("sr_{item_id}");
-        if self.cache_entries.iter().any(|e| s(e, "key") == key) {
-            self.remove_cache(&key);
-        }
+    }
+
+    /// Drop a taken-down deck from the live lists at once
+    /// (no shadow: if it is ever re-published it must
+    /// return; the server list no longer carries it).
+    pub(super) fn org_drop_from_lists(&mut self, item_id: &str) {
+        self.showroom_live.retain(|it| s(it, "id") != item_id);
+        self.showroom_pending.retain(|it| s(it, "id") != item_id);
+        self.rebuild_group_spaces();
     }
 
     /// Land an organization presentation into this library

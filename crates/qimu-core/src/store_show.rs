@@ -450,7 +450,7 @@ impl Store {
         // The showroom state vocabulary is closed (audit L2).
         if !matches!(
             state,
-            "pending_dept" | "pending_admin" | "live" | "rejected"
+            "pending_dept" | "pending_admin" | "live" | "rejected" | "down"
         ) {
             return Err(format!("未知的演示状态：{state}"));
         }
@@ -772,6 +772,74 @@ impl Store {
             }
         }
         Ok(false)
+    }
+
+    /// May `actor` take a published showroom row down for
+    /// the whole organization (user ruling 2026-12-15,
+    /// fifth item, refined): once a publication is
+    /// approved and live at an organization/group scope,
+    /// that copy belongs to the admin level — the
+    /// corresponding-or-higher admin (super anywhere,
+    /// dept_admin over their subtree, the group owner
+    /// for group scope) deletes it down for everyone,
+    /// and the publisher no longer holds a takedown
+    /// right over the approved copy. Employees' local
+    /// cached copies stand either way; uncached, it is
+    /// gone. Only a not-yet-published / private row (one's
+    /// own share) is the submitter's to take down.
+    /// Everyone else's delete is a local list removal.
+    pub fn can_takedown_showroom(
+        &self,
+        actor: &UserRec,
+        showroom_id: &str,
+    ) -> SResult<bool> {
+        let row: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT submitted_by, state, scope FROM showroom WHERE id=?1",
+                params![showroom_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((submitter, state, scope)) = row else {
+            return Ok(false);
+        };
+        let approved_publication = state == "live" && scope != "private";
+        if submitter == actor.id && !approved_publication {
+            return Ok(true);
+        }
+        let scope = Some(scope);
+        if let Some(gid) = scope
+            .as_deref()
+            .and_then(|s| s.strip_prefix(crate::store::SCOPE_GROUP_PREFIX))
+        {
+            let owner: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT owner_id FROM custom_groups WHERE id=?1",
+                    params![gid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if owner.as_deref() == Some(actor.id.as_str()) {
+                return Ok(true);
+            }
+        }
+        self.can_manage_showroom_in_place(actor, showroom_id)
+    }
+
+    /// Take a published row down: state "down" — off
+    /// every live list and out of every other member's
+    /// access (`showroom_item_access` already refuses
+    /// non-live rows to non-submitters), while the row
+    /// and any already-cached local copies stand
+    /// untouched. Permission is the caller's gate
+    /// (`can_takedown_showroom`); this is only the state
+    /// change, through the closed-vocabulary setter.
+    pub fn takedown_showroom(&self, showroom_id: &str) -> SResult<()> {
+        self.set_showroom_state(showroom_id, "down")
     }
 
     /// Gate one passed for a submission whose scope travels

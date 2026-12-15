@@ -1046,9 +1046,15 @@ pub(crate) async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<
     let store = st.store.lock().unwrap();
     let my_depts = store.user_dept_ids(&user.id).map_err(bad)?;
     let library = store.list_library(&user.id).map_err(bad)?;
+    // Share records this user deleted: gone from the
+    // inbox and delivering no updates (2026-12-15).
+    let dismissed = store.dismissed_share_ids(&user.id).map_err(bad)?;
     let mut out = Vec::new();
     for s in store.list_shares().map_err(bad)? {
         if s["from_user"] == user.id {
+            continue;
+        }
+        if dismissed.contains(s["id"].as_str().unwrap_or("")) {
             continue;
         }
         let visible = match s["target_kind"].as_str() {
@@ -1174,6 +1180,69 @@ pub(crate) async fn accept_share(
         )
         .map_err(bad)?;
     Ok(Json(json!({ "library_id": lib_id })))
+}
+
+/// POST /v1/shares/:id/dismiss — the recipient deletes
+/// their share record (user ruling 2026-12-15): per-user
+/// dismissal, so a dept/group share keeps reaching
+/// everyone else, while this user stops receiving its
+/// updates (inbox + access grant, core's dismiss_share).
+/// Saved/cached copies stand. The sender deleting
+/// their issued share is the withdraw door below, and
+/// an approved publication's delete is the admin
+/// takedown — share and publication stay separate.
+pub(crate) async fn dismiss_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    if !store.dismiss_share(&id, &user.id).map_err(bad)? {
+        return Err(not_found());
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /v1/shares/:id/withdraw — withdraw an issued
+/// share (2026-12-15 share model): the sender, or the
+/// group owner / a super admin for a share issued into
+/// the group. Uncached recipients can no longer receive
+/// it, cached copies stand, updates stop.
+pub(crate) async fn withdraw_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    match store.withdraw_share(&id, &user).map_err(bad)? {
+        None => Err(not_found()),
+        Some(false) => Err(forbidden()),
+        Some(true) => Ok(Json(json!({ "ok": true }))),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WithdrawItemReq {
+    item_kind: String,
+    item_id: String,
+}
+
+/// POST /v1/shares/withdraw-item — the sender withdraws
+/// every share they issued of one item (their own
+/// card's seat); the count answers.
+pub(crate) async fn withdraw_my_shares(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<WithdrawItemReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let n = store
+        .withdraw_my_shares_of(&req.item_kind, &req.item_id, &user)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "withdrawn": n })))
 }
 
 #[derive(Deserialize)]

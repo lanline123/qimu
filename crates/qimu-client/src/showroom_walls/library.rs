@@ -156,12 +156,11 @@ impl App {
                     |app, ui, e, width| {
                         let item_id = s(e, "item_id");
                         let (cover, cover_fb) = app.library_cover(&item_id);
-                        let selected = if app.showroom.multi.is_empty() {
-                            app.showroom.selected_card.as_deref()
-                                == Some(item_id.as_str())
-                        } else {
-                            app.showroom.multi.contains(&item_id)
-                        };
+                        let selected = selection_contains(
+                            &app.showroom.selected_card,
+                            &app.showroom.multi,
+                            &item_id,
+                        );
                         // An unlanded canonical demo paints
                         // its cover through the presentation
                         // channel; a landed one paints the
@@ -289,24 +288,11 @@ impl App {
                             card_context_menu(&signals.response, 160.0, &fav_nodes)
                         {
                             if n == SIX_DELETE {
-                                let lid = app
-                                    .library_refs
-                                    .iter()
-                                    .find(|x| s(x, "item_id") == item_id)
-                                    .map(|x| s(x, "id"))
-                                    .unwrap_or_default();
-                                if !lid.is_empty()
-                                    && app
-                                        .call(
-                                            "POST",
-                                            &format!("/v1/library/{lid}/delete"),
-                                            Some(json!({})),
-                                        )
-                                        .is_ok()
-                                {
-                                    app.reread_library();
-                                    app.say(tr("已从列表移除"));
-                                }
+                                // The one resolver (S7): a
+                                // library bookmark
+                                // un-bookmarks, multi-set
+                                // included.
+                                app.delete_showroom_card(&item_id);
                             }
                         }
                         if signals.open
@@ -458,11 +444,11 @@ impl App {
         let (cover, cover_fb) =
             local_row_cover(e, &self.pref_lang()).unwrap_or_default();
         let lid = s(e, "id");
-        let selected = if self.showroom.multi.is_empty() {
-            self.showroom.selected_card.as_deref() == Some(lid.as_str())
-        } else {
-            self.showroom.multi.contains(&lid)
-        };
+        let selected = selection_contains(
+            &self.showroom.selected_card,
+            &self.showroom.multi,
+            &lid,
+        );
         let cover_rect = self.showroom_card(
             ui,
             width,
@@ -667,6 +653,9 @@ impl App {
         if self.showroom.zone == "library" {
             nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
         }
+        if self.org_online() {
+            nodes.push(CardMenuNode::item(3, tr("撤回分享")));
+        }
         match card_context_menu(&signals.response, 160.0, &nodes) {
             Some(10) | Some(11) => {
                 let folder = self.library_folder_of(&lid);
@@ -698,6 +687,7 @@ impl App {
                     self.start_present_from_deck(ui);
                 }
             }
+            Some(3) => self.withdraw_my_deck_shares(&s(e, "id")),
             Some(n) if n == 100 + SIX_COPY => {
                 self.clip_register_selection(false);
             }
@@ -707,7 +697,7 @@ impl App {
             Some(n) if n == 100 + SIX_PASTE => {
                 self.clip_paste_internal();
             }
-            Some(n) if n == 100 + SIX_DELETE => { self.trash_add("showroom", &s(e, "id")); }
+            Some(n) if n == 100 + SIX_DELETE => self.delete_showroom_card(&lid),
             _ => {}
         }
         if deck_armed {

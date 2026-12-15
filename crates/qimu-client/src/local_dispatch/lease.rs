@@ -122,6 +122,8 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "folders", _, "color"])
             | ("PUT", ["v1", "settings", "languages"])
             | ("POST", ["v1", "trash"])
+            | ("POST", ["v1", "trash", _, "restore"])
+            | ("POST", ["v1", "trash", _, "purge"])
             | ("POST", ["v1", "showroom", _, "rename"])
             | ("POST", ["v1", "attachments"])
             | ("POST", ["v1", "local-messages", "system"])

@@ -160,7 +160,9 @@ impl App {
                     if let Some(items) = self.products.list_partial.as_mut() {
                         let held: Vec<String> = items.iter().map(|p| s(p, "id")).collect();
                         for mut p in v["products"].as_array().cloned().unwrap_or_default() {
-                            if held.contains(&s(&p, "id")) {
+                            if held.contains(&s(&p, "id"))
+                                || self.org_shadowed.contains(&s(&p, "id"))
+                            {
                                 continue;
                             }
                             // The dispatched payload carries the
@@ -305,18 +307,19 @@ impl App {
         }
     }
 
-    /// Uncache: drop the local copy of a dispatched product;
-    /// it returns to reference-only and its card offers 缓存
-    /// again whenever the server is reachable.
+    /// Uncache: the cached copy deletes into the trash
+    /// (2026-12-15, recoverable from the bin page); the
+    /// dispatched product returns to reference-only.
     pub(super) fn pd_uncache_product(&mut self, id: &str, name: &str) {
         match self.call_work(
             "POST",
-            &format!("/v1/products/{id}/uncache"),
-            Some(json!({})),
+            "/v1/trash",
+            Some(json!({ "kind": "product", "object_id": id })),
         ) {
             Ok(_) => {
                 self.products.stale = true;
-                self.msg = format!("已取消缓存：{name}");
+                self.trash.loaded = false;
+                self.msg = format!("已取消缓存（副本在回收站可恢复）：{name}");
             }
             Err(e) => self.msg = format!("取消缓存失败：{e}"),
         }
@@ -355,11 +358,12 @@ impl App {
                 pdf_path: String::new(),
                 link_title: String::new(),
                 link_url: String::new(),
-                confirm_delete_material: None,
+                confirm_delete_material: Vec::new(),
                 confirm_delete_product: false,
                 info_editing: false,
                 add_mat_open: false,
                 mat_selected: None,
+                mat_multi: Vec::new(),
                 mat_rects: std::collections::HashMap::new(),
                 intro_open: None,
                 intro_title_draft: String::new(),
@@ -549,7 +553,7 @@ impl App {
                     "{}「{}」{}",
                     tr("产品"),
                     pending[0].1,
-                    tr("将被删除，不可恢复。")
+                    tr("将被删除（本地副本进回收站可恢复；下发产品按权限下架或只从自己列表移除）。")
                 ),
             )
         } else {
@@ -566,7 +570,7 @@ impl App {
                     pending.len(),
                     tr("个产品"),
                     names,
-                    tr("将被删除，不可恢复。")
+                    tr("将被删除（本地副本进回收站可恢复；下发产品按权限下架或只从自己列表移除）。")
                 ),
             )
         };
@@ -586,11 +590,59 @@ impl App {
                 let mut ok = 0usize;
                 let mut failures: Vec<String> = Vec::new();
                 for (id, name) in &pending {
-                    match self.call_work(
-                        "POST",
-                        &format!("/v1/products/{id}/delete"),
-                        Some(json!({})),
-                    ) {
+                    // The organization model (2026-12-15):
+                    // an admin-dispatched product not cached
+                    // here — admin deletes = takedown
+                    // (shelf off, whole org; cached copies
+                    // stand), employee deletes = own list
+                    // only (shadow). A cached/local copy
+                    // deletes into the trash, recoverable.
+                    // A personal server row keeps its route.
+                    let item = self
+                        .products
+                        .items
+                        .iter()
+                        .find(|p| s(p, "id") == *id)
+                        .cloned();
+                    let admin_remote = item.as_ref().is_some_and(|p| {
+                        s(p, "origin") == "admin"
+                            && p["_local"].as_bool() != Some(true)
+                    });
+                    let local = item
+                        .as_ref()
+                        .is_some_and(|p| p["_local"].as_bool() == Some(true));
+                    let result = if admin_remote {
+                        if self.role() == "super" {
+                            self.call(
+                                "POST",
+                                &format!("/v1/admin/products/{id}/shelf"),
+                                Some(json!({ "on": false })),
+                            )
+                            .map(|_| ())
+                        } else {
+                            self.org_shadow_add(id);
+                            self.products.items.retain(|p| s(p, "id") != *id);
+                            Ok(())
+                        }
+                    } else if local {
+                        self.call_work(
+                            "POST",
+                            "/v1/trash",
+                            Some(json!({
+                                "kind": "product",
+                                "object_id": id,
+                            })),
+                        )
+                        .map(|_| ())
+                    } else {
+                        self.call_work(
+                            "POST",
+                            &format!("/v1/products/{id}/delete"),
+                            Some(json!({})),
+                        )
+                        .map(|_| ())
+                    };
+                    match result {
                         Ok(_) => {
                             ok += 1;
                             self.products.multi.retain(|m| m != id);
@@ -599,10 +651,24 @@ impl App {
                             {
                                 self.products.selected = None;
                             }
+                            self.trash.loaded = false;
                         }
                         Err(e) => {
                             failures.push(format!("「{name}」：{e}"));
                         }
+                    }
+                }
+                // A detail frame whose product just went
+                // away closes to the wall.
+                if ok > 0 {
+                    let close_detail = match self.products.stack.top() {
+                        ProductsFrame::Detail(st) => pending
+                            .iter()
+                            .any(|(id, _)| id == &st.product_id),
+                        _ => false,
+                    };
+                    if close_detail {
+                        self.products.stack.pop();
                     }
                 }
                 if ok > 0 {
@@ -1337,11 +1403,11 @@ impl App {
                 self.product_folder_name(&fid)
             }
         };
-        let selected = if self.products.multi.is_empty() {
-            self.products.selected.as_deref() == Some(id.as_str())
-        } else {
-            self.products.multi.contains(&id)
-        };
+        let selected = selection_contains(
+            &self.products.selected,
+            &self.products.multi,
+            &id,
+        );
         // The whole-card gesture read (line XF),
         // allocated BEFORE the card so the card's own
         // cache-row actions — created after it, inside
@@ -1522,12 +1588,15 @@ impl App {
         // bar arms); an admin product follows the
         // organisation model — an admin deletes as
         // 下架, an employee only removes it from their
-        // own list (uncache). Copy/cut/paste grey.
+        // own list; a cached copy deletes into the
+        // trash. Execution is the one resolver (S7).
         let (del_enabled, del_label) = if origin == "admin" {
             if self.role() == "super" {
                 (self.org_online(), tr("下架"))
+            } else if cached {
+                (true, tr("删除副本"))
             } else {
-                (cached, tr("从列表移除"))
+                (true, tr("从列表移除"))
             }
         } else {
             (cover_editable, tr("删除"))
@@ -1608,30 +1677,7 @@ impl App {
                     self.clip_paste_internal();
                 }
                 Some(n) if n == 100 + SIX_DELETE => {
-                    if origin == "admin" && self.role() != "super" {
-                        self.pd_uncache_product(&id, &name);
-                    } else {
-                        let sel: Vec<String> =
-                            if self.products.multi.contains(&id) {
-                                self.products.multi.clone()
-                            } else {
-                                vec![id.clone()]
-                            };
-                        let armed: Vec<(String, String)> = sel
-                            .iter()
-                            .map(|pid| {
-                                let pname = self
-                                    .products
-                                    .items
-                                    .iter()
-                                    .find(|x| s(x, "id") == *pid)
-                                    .map(|x| s(x, "name"))
-                                    .unwrap_or_else(|| name.clone());
-                                (pid.clone(), pname)
-                            })
-                            .collect();
-                        self.products.wall_delete_confirm = Some(armed);
-                    }
+                    self.delete_product_card(&id);
                 }
                 _ => {}
             }
@@ -2564,6 +2610,12 @@ impl App {
                     );
                 }
             }
+            let mat_order: Vec<String> = sections
+                .iter()
+                .flat_map(|(_, _, _, rows)| {
+                    rows.iter().map(|m| s(m, "id")).collect::<Vec<_>>()
+                })
+                .collect();
             let scroll_target = st.mat_folder_scroll.take();
             if matches!(scroll_target, Some(None)) {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));
@@ -2601,7 +2653,7 @@ impl App {
                                 .iter()
                                 .position(|x| s(x, "id") == s(m, "id"))
                                 .unwrap_or(0);
-                            self.pd_material_card(ui, st, m, editable, pos, width);
+                            self.pd_material_card(ui, st, m, editable, pos, width, &mat_order);
                         }
                     });
                 }
@@ -2690,20 +2742,37 @@ impl App {
                         egui::Id::new("product-delete"),
                         crate::modal_kit::ConfirmSpec::danger(
                             &title,
-                            tr("该产品将被删除，不可恢复。"),
+                            tr("该产品将被删除（本地副本进回收站可恢复）。"),
                             tr("删除"),
                         ),
                     ) {
                         crate::modal_kit::ConfirmOutcome::Confirmed => {
                             st.confirm_delete_product = false;
-                            match self.call_work(
-                                "POST",
-                                &format!("/v1/products/{pid}/delete"),
-                                Some(json!({})),
-                            ) {
+                            // A local copy deletes into the
+                            // trash (recoverable); a server
+                            // row keeps its delete route.
+                            let result = if st.detail["local"] == true {
+                                self.call_work(
+                                    "POST",
+                                    "/v1/trash",
+                                    Some(json!({
+                                        "kind": "product",
+                                        "object_id": pid,
+                                    })),
+                                )
+                            } else {
+                                self.call_work(
+                                    "POST",
+                                    &format!("/v1/products/{pid}/delete"),
+                                    Some(json!({})),
+                                )
+                            };
+                            match result {
                                 Ok(_) => {
                                     self.products.stale = true;
-                                    self.msg = "产品已删除".into();
+                                    self.trash.loaded = false;
+                                    self.msg =
+                                        "产品已移入回收站，可恢复".into();
                                     close = true;
                                 }
                                 Err(e) => self.msg = format!("删除产品失败：{e}"),
@@ -3296,6 +3365,7 @@ impl App {
         editable: bool,
         pos: usize,
         width: f32,
+        order: &[String],
     ) {
         let kind = s(m, "kind");
         let view_lang = st.view_lang.clone();
@@ -3392,7 +3462,7 @@ impl App {
             "model3d" => tr("3D 模型"),
             _ => tr("网址"),
         };
-        let selected = st.mat_selected.as_deref() == Some(mid.as_str());
+        let selected = selection_contains(&st.mat_selected, &st.mat_multi, &mid);
         let signals = st.mat_rects.get(&mid).map(|rect| {
             std_card_signals(
                 ui,
@@ -3492,7 +3562,14 @@ impl App {
             if signals.open {
                 want_open = true;
             } else if signals.select {
-                st.mat_selected = Some(mid.clone());
+                let mods = ui.input(|i| i.modifiers);
+                apply_wall_select(
+                    &mut st.mat_selected,
+                    &mut st.mat_multi,
+                    order,
+                    &mid,
+                    mods,
+                );
             }
             // Right-click selects first (line S6), and a
             // dragged material released over this card
@@ -3626,10 +3703,31 @@ impl App {
             self.pd_open_material(st, m);
         }
         if want_delete {
-            st.confirm_delete_material = Some(mid.clone());
+            // Menu/button = bar = Delete key: the armed
+            // set is the effective selection (this card
+            // alone when it stood outside it), the same
+            // set deckbar_delete_targets names.
+            if !selection_contains(&st.mat_selected, &st.mat_multi, &mid) {
+                st.mat_selected = Some(mid.clone());
+                st.mat_multi.clear();
+            }
+            st.confirm_delete_material =
+                effective_selection(&st.mat_selected, &st.mat_multi);
         }
-        if editable && st.confirm_delete_material.as_deref() == Some(mid.as_str()) {
-            let title = format!("{}「{}」？", tr("删除材料"), title);
+        if editable
+            && st.confirm_delete_material.first().map(String::as_str)
+                == Some(mid.as_str())
+        {
+            let title = if st.confirm_delete_material.len() > 1 {
+                format!(
+                    "{} {} {}？",
+                    tr("删除选中的"),
+                    st.confirm_delete_material.len(),
+                    tr("个材料")
+                )
+            } else {
+                format!("{}「{}」？", tr("删除材料"), title)
+            };
             match crate::modal_kit::confirm(
                 ui.ctx(),
                 egui::Id::new("product-material-delete"),
@@ -3640,20 +3738,36 @@ impl App {
                 ),
             ) {
                 crate::modal_kit::ConfirmOutcome::Confirmed => {
-                    st.confirm_delete_material = None;
-                    match self.call_work(
-                        "POST",
-                        &format!("/v1/products/{pid}/materials/{mid}/delete"),
-                        Some(json!({})),
-                    ) {
-                        Ok(_) => {
-                            self.pd_reload_detail(st);
+                    let armed = std::mem::take(&mut st.confirm_delete_material);
+                    let mut failures: Vec<String> = Vec::new();
+                    for m_id in &armed {
+                        if let Err(e) = self.call_work(
+                            "POST",
+                            &format!(
+                                "/v1/products/{pid}/materials/{m_id}/delete"
+                            ),
+                            Some(json!({})),
+                        ) {
+                            failures.push(e);
                         }
-                        Err(e) => self.msg = format!("删除材料失败：{e}"),
+                    }
+                    selection_remove(
+                        &mut st.mat_selected,
+                        &mut st.mat_multi,
+                        &armed,
+                    );
+                    if failures.is_empty() {
+                        self.pd_reload_detail(st);
+                    } else {
+                        self.msg = format!(
+                            "删除材料失败：{}",
+                            failures.join("；")
+                        );
+                        self.pd_reload_detail(st);
                     }
                 }
                 crate::modal_kit::ConfirmOutcome::Cancelled => {
-                    st.confirm_delete_material = None;
+                    st.confirm_delete_material.clear();
                 }
                 _ => {}
             }
@@ -4093,8 +4207,9 @@ pub(super) struct ProductDetailState {
     pub(super) pdf_path: String,
     pub(super) link_title: String,
     pub(super) link_url: String,
-    /// Material id armed for the two-step inline delete.
-    pub(super) confirm_delete_material: Option<String>,
+    /// Material ids armed for the two-step inline delete
+    /// (the effective selection the resolver named).
+    pub(super) confirm_delete_material: Vec<String>,
     pub(super) confirm_delete_product: bool,
     /// Info edit mode (detail redesign 2026-12-13): the
     /// header info stands as display text until 编辑
@@ -4102,9 +4217,11 @@ pub(super) struct ProductDetailState {
     pub(super) info_editing: bool,
     /// The add-material standard modal's open state.
     pub(super) add_mat_open: bool,
-    /// The material card wall's single selection
-    /// (material id; double click opens).
+    /// The material card wall's selection: the shared
+    /// model's (anchor, multi) pair over material ids
+    /// (double click opens).
     pub(super) mat_selected: Option<String>,
+    pub(super) mat_multi: Vec<String>,
     /// Material card rects from the previous render
     /// (whole-card gesture read, the product wall's
     /// card_rects discipline).

@@ -515,9 +515,11 @@ impl App {
                                     ui.horizontal_top(|ui| {
                                         for index in row {
                                             let id = s(index, "id");
-                                            let selected = wall_selected_id.as_deref()
-                                                == Some(id.as_str())
-                                                || wall_multi.iter().any(|x| x == &id);
+                                            let selected = selection_contains(
+                                                &wall_selected_id,
+                                                &wall_multi,
+                                                &id,
+                                            );
                                             let name = s(index, "name");
                                             let note = s(index, "note");
                                             let fact = wall_facts.get(&id);
@@ -842,9 +844,7 @@ impl App {
                                                     Some(2) => Some(
                                                         CanonicalIndexManageKind::MoveFolder,
                                                     ),
-                                                    Some(n) if n == 100 + SIX_DELETE => {
-                                                        Some(CanonicalIndexManageKind::Delete)
-                                                    }
+                                                    Some(n) if n == 100 + SIX_DELETE => None,
                                                     _ => None,
                                                 };
                                                 // Copy/cut register
@@ -853,6 +853,25 @@ impl App {
                                                 // and paste runs
                                                 // S3's dispatch
                                                 // (line S6 wiring).
+                                                if pick == Some(100 + SIX_DELETE) {
+                                                    // The one resolver
+                                                    // (S7): the
+                                                    // effective wall
+                                                    // selection when
+                                                    // this card stands
+                                                    // in it, else this
+                                                    // card alone.
+                                                    let effective = effective_selection(
+                                                        &self.index.canonical_wall_selected_id,
+                                                        &self.index.canonical_wall_multi,
+                                                    );
+                                                    if effective.iter().any(|x| x == &id) {
+                                                        let targets = self.deckbar_delete_targets();
+                                                        self.deckbar_delete_selection(targets);
+                                                    } else {
+                                                        self.canonical_arm_delete_indexes(&[id.clone()]);
+                                                    }
+                                                }
                                                 match pick {
                                                     Some(n) if n == 100 + SIX_COPY => {
                                                         self.clip_register_selection(false);
@@ -975,13 +994,15 @@ impl App {
                             .map(|x| s(x, "name"))
                             .unwrap_or_default();
                         let now = ui.input(|i| i.time);
-                        let drag_ids = if self
-                            .index
-                            .canonical_wall_multi
-                            .iter()
-                            .any(|x| x == &pid)
-                        {
-                            self.index.canonical_wall_multi.clone()
+                        let drag_ids = if selection_contains(
+                            &self.index.canonical_wall_selected_id,
+                            &self.index.canonical_wall_multi,
+                            &pid,
+                        ) {
+                            effective_selection(
+                                &self.index.canonical_wall_selected_id,
+                                &self.index.canonical_wall_multi,
+                            )
                         } else {
                             vec![pid.clone()]
                         };

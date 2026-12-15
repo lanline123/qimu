@@ -113,6 +113,52 @@ pub(super) fn effective_selection(
     }
 }
 
+/// Whether `id` stands in the effective set — the card
+/// stroke's read, so a face never paints the union of
+/// anchor and multi (after a Ctrl toggle-off the anchor
+/// names the card just removed; the union would keep it
+/// lit while every consumer reads it as unselected).
+pub(super) fn selection_contains(
+    anchor: &Option<String>,
+    multi: &[String],
+    id: &str,
+) -> bool {
+    if multi.is_empty() {
+        anchor.as_deref() == Some(id)
+    } else {
+        multi.iter().any(|x| x == id)
+    }
+}
+
+/// The modifiers a collected card intent carries when the
+/// face captured only the two booleans (the #30 wall's
+/// Select act): rebuilds the egui modifiers
+/// apply_wall_select reads, so such a face spends the
+/// shared model instead of hand-rolling its branches.
+pub(super) fn wall_modifiers(ctrl: bool, shift: bool) -> egui::Modifiers {
+    egui::Modifiers {
+        ctrl,
+        command: ctrl,
+        shift,
+        ..Default::default()
+    }
+}
+
+/// Drop ids from an (anchor, multi) pair after they left
+/// the face (deleted / restored / purged): the multi set
+/// sheds them, and an anchor naming a gone id clears —
+/// the one cleanup every face's delete landing spends.
+pub(super) fn selection_remove(
+    anchor: &mut Option<String>,
+    multi: &mut Vec<String>,
+    gone: &[String],
+) {
+    multi.retain(|id| !gone.contains(id));
+    if anchor.as_ref().is_some_and(|a| gone.contains(a)) {
+        *anchor = None;
+    }
+}
+
 /// Blank-background click test for the id-keyed walls
 /// (the #7c entry wall's shape): on a primary release,
 /// the press origin and the release point both inside
@@ -143,3 +189,47 @@ pub(super) fn blank_click_clear(ui: &egui::Ui, content: &[egui::Rect]) -> bool {
 /// 2026-11-26): egui's own click travel — a press that moves
 /// further is a scroll or drag gesture, never a click.
 pub(super) const BLANK_CLICK_TRAVEL: f32 = 6.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order() -> Vec<String> {
+        ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn first_ctrl_click_keeps_the_anchor() {
+        // The #30 defect: plain click a (anchor only),
+        // then Ctrl+click b must select both.
+        let order = order();
+        let (mut anchor, mut multi) = (None, Vec::new());
+        apply_wall_select(&mut anchor, &mut multi, &order, "a", wall_modifiers(false, false));
+        apply_wall_select(&mut anchor, &mut multi, &order, "b", wall_modifiers(true, false));
+        assert_eq!(effective_selection(&anchor, &multi), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn ctrl_toggle_off_unlights_the_anchor() {
+        let order = order();
+        let (mut anchor, mut multi) = (None, Vec::new());
+        apply_wall_select(&mut anchor, &mut multi, &order, "a", wall_modifiers(false, false));
+        apply_wall_select(&mut anchor, &mut multi, &order, "b", wall_modifiers(true, false));
+        apply_wall_select(&mut anchor, &mut multi, &order, "b", wall_modifiers(true, false));
+        assert_eq!(effective_selection(&anchor, &multi), vec!["a"]);
+        assert!(!selection_contains(&anchor, &multi, "b"));
+        assert!(selection_contains(&anchor, &multi, "a"));
+    }
+
+    #[test]
+    fn shift_range_and_remove() {
+        let order = order();
+        let (mut anchor, mut multi) = (None, Vec::new());
+        apply_wall_select(&mut anchor, &mut multi, &order, "b", wall_modifiers(false, false));
+        apply_wall_select(&mut anchor, &mut multi, &order, "d", wall_modifiers(false, true));
+        assert_eq!(effective_selection(&anchor, &multi), vec!["b", "c", "d"]);
+        selection_remove(&mut anchor, &mut multi, &["b".to_string(), "d".to_string()]);
+        assert_eq!(effective_selection(&anchor, &multi), vec!["c"]);
+        assert_eq!(anchor, None);
+    }
+}

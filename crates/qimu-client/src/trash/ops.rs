@@ -4,130 +4,21 @@
 use super::*;
 
 impl App {
-    /// Move an object to the trash (soft delete) — the producers:
-    /// unit detail, index detail, showroom cards.
-    pub(crate) fn trash_add(&mut self, kind: &str, object_id: &str) -> bool {
-        // Trashing a staged import's wrapper mid-grouping fails
-        // the whole group stage after half of it already landed
-        // (audit N1); refuse until the import settles.
-        if kind == "unit"
-            && self.importing.is_some()
-            && self.import_open_units.iter().any(|u| u == object_id)
-        {
-            self.say("正在导入成块，暂不能移入回收站");
-            return false;
-        }
-        // A showroom item this library does not hold is a
-        // server (organization) deck, and deleting one is the
-        // standing exception to the copy rule (user ruling
-        // 2026-12-02 15:36): no copy is materialized — the
-        // deck is REMOVED LOCALLY (org_copy.rs's
-        // org_remove_local: shadowed, cache bundle dropped),
-        // the server original is never written, and the
-        // removal cannot fail for want of a server. The
-        // deck returns through the server-directory sync.
-        // Local decks, and every unit
-        // / index / version, go through the local face below
-        // with no network at all.
-        if kind == "showroom"
-            && self.local.is_some()
-            && !self.showroom_is_local(object_id)
-        {
-            // Retirement (line XK, rulings 2026-12-06
-            // 23:28 + 2026-12-07 01:06): the publish-side
-            // takedown that used to fire here — an own
-            // published deck also deleted on the server
-            // through the old /v1/trash face — is retired
-            // with the organization trash funnel. Deleting
-            // an own published deck now ends at the local
-            // removal below: the server original stays
-            // published for everyone else.
-            let name = self
-                .showroom_live
-                .iter()
-                .chain(self.local_showroom.iter())
-                .find(|x| s(x, "id") == object_id)
-                .map(|x| s(x, "title"))
-                .unwrap_or_default();
-            self.org_remove_local(object_id);
-            // Line YS: the removal joins the application
-            // history — a pure shadow record (no trash rows).
-            self.hist_record_local(
-                crate::page_history::RefOpRecord::RemovedDecks {
-                    rows: Vec::new(),
-                    org_ids: vec![object_id.to_string()],
-                },
-            );
-            self.say(tr("已从本地移除，服务器原件保留"));
-            self.changed(Change::ShowroomLive);
-            return true;
-        }
-        let trash_id = object_id.to_string();
-        match self.call_work(
-            "POST",
-            "/v1/trash",
-            Some(json!({ "kind": kind, "object_id": trash_id })),
-        ) {
-            Ok(resp) => {
-                // Line YS: record the delete with the trash
-                // row the route wrote (the response IS the
-                // row), so its undo drops exactly that row.
-                if let Ok(rec) =
-                    serde_json::from_value::<qimu_core::store::TrashRec>(resp)
-                {
-                    self.hist_record_local(
-                        crate::page_history::RefOpRecord::TrashBatch {
-                            rows: vec![rec],
-                        },
-                    );
-                }
-                self.say("已移入回收站，可随时恢复");
-                self.trash.loaded = false;
-                // Phase-1 (design §3.1 point 18): the source
-                // slice follows the trashed kind (this funnel
-                // serves the unit / index / showroom walls);
-                // Trash itself is invalidated above and marked
-                // here for the slice machinery's bookkeeping.
-                // (The per-kind set is delete-freeze round 2's
-                // narrowing, in event form.)
-                if kind == "showroom" {
-                    // The local walls (#12 / #10) render from
-                    // the cached local list, which the
-                    // ShowroomLive slice does not re-read:
-                    // without this the trashed local deck's
-                    // card stays on the wall (2026-12-13).
-                    self.reread_local_showroom();
-                    self.changed(Change::ShowroomLive);
-                }
-                self.changed(Change::Trash);
-                true
-            }
-            Err(e) => {
-                self.say(format!("删除失败：{e}"));
-                false
-            }
-        }
-    }
-
-    /// The batch face of trash_add for the bottom bar's delete
+    /// The batch delete funnel for the bottom bar / Delete
+    /// key / card menus (the single-item trash_add channel
+    /// retired into this one, S7)
     /// (user ruling 2026-11-25: every selected object, of every
     /// kind, deletes in one click; failures report per item and
     /// never block the rest). Each local target goes through
     /// the same POST /v1/trash the single-item path uses — the
-    /// importing guard is trash_add's own, repeated here
-    /// because trash_add folds its verdict into the message
-    /// bar, while the batch needs the reason per item. Server
-    /// decks never reach the route at all: their delete is a
-    /// local removal (the 15:36 exception in trash_add), so
-    /// they cannot fail and create no trash row. (One's OWN
-    /// published decks used to delete publish-side here —
-    /// the server trashed the item and the ids rode the
-    /// third return list; that takedown was retired with
-    /// the organization trash funnel, line XK, and the list
-    /// now always comes back empty.) Returns the failures
-    /// as (target, reason), the ids of the server decks
-    /// removed locally, and the (now always empty) third
-    /// list; successes only mark the trash stale — the
+    /// importing guard rides here, reporting its reason
+    /// per item. Server decks never reach the trash route:
+    /// their delete is the takedown door or a local list
+    /// removal (2026-12-15 fifth item, below), creating no
+    /// trash row. Returns the failures as (target,
+    /// reason), the ids of the server decks removed
+    /// locally, and the ids taken down for the whole
+    /// organization; successes only mark the trash stale — the
     /// caller refreshes once, scoped to the kinds that
     /// actually went away (refresh_after_trash_delete).
     pub(crate) fn trash_add_many(
@@ -139,10 +30,11 @@ impl App {
         // Line YS: the trash rows this batch writes, collected
         // from the route responses for the history record.
         let mut trash_rows: Vec<qimu_core::store::TrashRec> = Vec::new();
-        // Never filled since the publish-side takedown's
-        // retirement (line XK); kept as the return's third
-        // list so the caller's wording code stands.
-        let published_down: Vec<String> = Vec::new();
+        // Decks taken down for the whole organization
+        // (2026-12-15): the corresponding-or-higher admin
+        // / group owner path, and the submitter only for
+        // a not-yet-approved / private row.
+        let mut published_down: Vec<String> = Vec::new();
         let mut any_ok = false;
         for t in targets {
             if t.kind == "unit"
@@ -155,19 +47,52 @@ impl App {
                 ));
                 continue;
             }
-            // The deletion exception, as in trash_add (user
-            // ruling 2026-12-02 15:36): a server deck is
-            // removed locally — shadowed, cache bundle
-            // dropped. No materialization, no trash row, no
-            // network: this arm cannot fail. (The publish-
-            // side takedown an own published deck used to
-            // take here — the server's own trash route —
-            // was retired with the organization trash
-            // funnel, line XK.)
+            // A server deck (user ruling 2026-12-15,
+            // fifth item): first ask the server's
+            // takedown door — it admits an admin of the
+            // corresponding level or above and the group
+            // owner (the submitter only before approval /
+            // at private scope; an approved publication
+            // belongs to the admin level, so the
+            // publisher's own delete lands in the local
+            // removal below), and then the deck is
+            // down for the whole organization. A refusal
+            // （没有权限） is the ordinary member's verdict:
+            // the delete becomes a local list removal
+            // (shadow; a cached copy stands). Any other
+            // failure (offline, server error) is reported
+            // as a failure rather than silently pretending
+            // either semantics happened — except when no
+            // server session stands at all, where the
+            // local removal is the only lawful landing.
             if t.kind == "showroom"
                 && self.local.is_some()
                 && !self.showroom_is_local(&t.id)
             {
+                if self.user.is_some() && self.org_online() {
+                    match self.call(
+                        "POST",
+                        &format!("/v1/showroom/{}/takedown", t.id),
+                        Some(json!({})),
+                    ) {
+                        Ok(_) => {
+                            self.org_drop_from_lists(&t.id);
+                            published_down.push(t.id.clone());
+                            any_ok = true;
+                            continue;
+                        }
+                        Err(e) if e.contains("没有权限") => {
+                            self.org_remove_local(&t.id);
+                            removed_org.push(t.id.clone());
+                            any_ok = true;
+                            continue;
+                        }
+                        Err(e) => {
+                            failures.push((t.clone(), e));
+                            continue;
+                        }
+                    }
+                }
                 self.org_remove_local(&t.id);
                 removed_org.push(t.id.clone());
                 any_ok = true;
