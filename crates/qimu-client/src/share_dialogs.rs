@@ -2408,7 +2408,7 @@ Err(error) => {
                 .shape(OrgShape::PullSave {
                     folder: folder.clone(),
                 });
-            match &state.share_id {
+            let _ = match &state.share_id {
                 Some(share_id) => self.org_write_submit(
                     OrgChannel::Rest,
                     "POST",
