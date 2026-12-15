@@ -787,6 +787,16 @@ pub(super) struct IndexState {
     /// open index alone, so this selection survives the
     /// return to the wall.
     pub(super) canonical_wall_selected_id: Option<String>,
+    /// The wall's multi set (user report 2026-12-15: Ctrl /
+    /// Shift multi-select never worked on #20 — the wall
+    /// carried the anchor alone and no click ever read the
+    /// modifiers). The shared wall model (select.rs) over
+    /// this set + the anchor above, exactly as the
+    /// showroom and product walls carry it: plain click
+    /// single-selects, Ctrl toggles, Shift ranges over
+    /// the wall's display order. Empty = the anchor alone
+    /// is the selection.
+    pub(super) canonical_wall_multi: Vec<String>,
     /// The toolbar search's term on this wall (line XW,
     /// user ruling 2026-12-07 09:21): the toolbar run on
     /// the index wall leaves its term here and the wall's
@@ -974,6 +984,7 @@ impl Default for IndexState {
         Self {
             canonical_selected_id: None,
             canonical_wall_selected_id: None,
+            canonical_wall_multi: Vec::new(),
             canonical_search: String::new(),
             canonical_branch: "main".to_string(),
             canonical_history: None,

@@ -108,8 +108,16 @@ pub(in crate::index) enum CanonicalAction {
     /// A wall card's single click (user ruling
     /// 2026-12-06 21:42): select the index on the wall
     /// without opening it — the drill opens on the
-    /// card's double click (SelectIndex) alone.
-    WallSelectIndex(String),
+    /// card's double click (SelectIndex) alone. The
+    /// modifiers and the wall's display order ride
+    /// along so the shared wall model (select.rs) can
+    /// run Ctrl-toggle / Shift-range (user report
+    /// 2026-12-15: neither worked on #20).
+    WallSelectIndex {
+        id: String,
+        mods: egui::Modifiers,
+        order: Vec<String>,
+    },
     OpenWorkFace,
     OpenHistoryList,
     OpenPinsFace,

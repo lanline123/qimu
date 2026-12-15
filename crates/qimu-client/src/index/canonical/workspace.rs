@@ -268,6 +268,16 @@ impl App {
 
         let selected_id = self.index.canonical_selected_id.clone();
         let wall_selected_id = self.index.canonical_wall_selected_id.clone();
+        let wall_multi = self.index.canonical_wall_multi.clone();
+        // The wall's display order (sections in render
+        // order, rows within): the Shift-range's chain
+        // for the shared wall model, collected once per
+        // frame and cloned into a click action only when
+        // a card is actually clicked.
+        let wall_order: Vec<String> = sections
+            .iter()
+            .flat_map(|sec| sec.rows.iter().map(|r| s(r, "id")))
+            .collect();
         // The drill form (user ruling 2026-12-06, line UG):
         // the original's whole-page drill in place of the
         // split columns this face opened with — no OPEN
@@ -506,8 +516,9 @@ impl App {
                                     ui.horizontal_top(|ui| {
                                         for index in row {
                                             let id = s(index, "id");
-                                            let selected =
-                                                wall_selected_id.as_deref() == Some(id.as_str());
+                                            let selected = wall_selected_id.as_deref()
+                                                == Some(id.as_str())
+                                                || wall_multi.iter().any(|x| x == &id);
                                             let name = s(index, "name");
                                             let note = s(index, "note");
                                             let fact = wall_facts.get(&id);
@@ -723,9 +734,17 @@ impl App {
                                                 actions
                                                     .push(CanonicalAction::SelectIndex(id.clone()));
                                             } else if card_signals.select {
-                                                actions.push(CanonicalAction::WallSelectIndex(
-                                                    id.clone(),
-                                                ));
+                                                // The modifiers at the
+                                                // click frame, read the
+                                                // way the product wall
+                                                // reads them, so Ctrl /
+                                                // Shift reach the shared
+                                                // wall model.
+                                                actions.push(CanonicalAction::WallSelectIndex {
+                                                    id: id.clone(),
+                                                    mods: ui.input(|inp| inp.modifiers),
+                                                    order: wall_order.clone(),
+                                                });
                                             }
                                             if !card_drag_armed {
                                                 let pick = card_context_menu(
@@ -798,6 +817,7 @@ impl App {
                 && blank_click_clear(ui, &wall_content_rects)
             {
                 self.index.canonical_wall_selected_id = None;
+                self.index.canonical_wall_multi.clear();
             }
             // A fresh primary press on a card starts the
             // wall drag's long-press watch (the gate
@@ -808,9 +828,11 @@ impl App {
             // real-built card (the legacy overview's
             // discipline). A press while another is live,
             // or while a face dialog stands, never starts.
-            // The dragged set is the pressed card alone:
-            // this wall's selection is a single card (line
-            // UR), so there is no multi-card batch to carry.
+            // The dragged set: the whole selection when
+            // the pressed card stands in it (the multi
+            // set, or the anchor alone), else the pressed
+            // card alone — the reseat and the folder
+            // filing both already speak id lists.
             if self.index.canonical_wall_press.is_none()
                 && self.index.canonical_index_manage.is_none()
                 && self.index.canonical_submission.is_none()
@@ -829,8 +851,18 @@ impl App {
                             .map(|x| s(x, "name"))
                             .unwrap_or_default();
                         let now = ui.input(|i| i.time);
+                        let drag_ids = if self
+                            .index
+                            .canonical_wall_multi
+                            .iter()
+                            .any(|x| x == &pid)
+                        {
+                            self.index.canonical_wall_multi.clone()
+                        } else {
+                            vec![pid.clone()]
+                        };
                         self.index.canonical_wall_press = Some(IndexPress {
-                            ids: vec![pid],
+                            ids: drag_ids,
                             title,
                             folder: pfolder,
                             gate: LongPressGate::start(now, pos),
@@ -1323,8 +1355,20 @@ impl App {
                     .filter(|(_, f, _)| *f == press.folder)
                     .map(|(id, _, _)| id.clone())
                     .collect();
+                // A multi-selection can span folder
+                // groups; the in-wall reseat speaks one
+                // group's order, so only the dragged ids
+                // homed in this group reseat — the rest
+                // keep their seats (the folder filing,
+                // by contrast, carries the whole set).
+                let dragged_here: Vec<String> = press
+                    .ids
+                    .iter()
+                    .filter(|id| group.contains(id))
+                    .cloned()
+                    .collect();
                 if let Some(order) =
-                    canonical_wall_reseat_order(&group, &press.ids, before.as_deref())
+                    canonical_wall_reseat_order(&group, &dragged_here, before.as_deref())
                 {
                     actions.push(CanonicalAction::ReseatIndexes(order));
                 }

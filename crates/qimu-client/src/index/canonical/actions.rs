@@ -12,7 +12,9 @@ impl App {
         for action in actions {
             match action {
                 CanonicalAction::SelectIndex(id) => self.canonical_action_select_index(id),
-                CanonicalAction::WallSelectIndex(id) => self.canonical_action_wall_select_index(id),
+                CanonicalAction::WallSelectIndex { id, mods, order } => {
+                    self.canonical_action_wall_select_index(id, mods, order)
+                }
                 CanonicalAction::OpenWorkFace => self.canonical_action_open_work_face(),
                 CanonicalAction::OpenHistoryList => self.canonical_action_open_history_list(),
                 CanonicalAction::OpenPinsFace => self.canonical_action_open_pins_face(),
@@ -91,12 +93,29 @@ impl App {
         }
     }
 
-    fn canonical_action_wall_select_index(&mut self, id: String) {
+    fn canonical_action_wall_select_index(
+        &mut self,
+        id: String,
+        mods: egui::Modifiers,
+        order: Vec<String>,
+    ) {
         // The wall selection alone (user ruling
         // 2026-12-06 21:42): no open, no session
         // clearing — the drill opens on the
         // card's double click (SelectIndex) only.
-        self.index.canonical_wall_selected_id = Some(id);
+        // The click itself runs the shared wall model
+        // (select.rs): plain single-selects, Ctrl
+        // toggles, Shift ranges over the display
+        // order — the anchor field above is the
+        // model's anchor, canonical_wall_multi its
+        // set (user report 2026-12-15).
+        apply_wall_select(
+            &mut self.index.canonical_wall_selected_id,
+            &mut self.index.canonical_wall_multi,
+            &order,
+            &id,
+            mods,
+        );
     }
 
     fn canonical_action_open_work_face(&mut self) {
@@ -353,6 +372,9 @@ impl App {
                 if self.index.canonical_wall_selected_id.as_deref() == Some(manage.index_id.as_str()) {
                     self.index.canonical_wall_selected_id = None;
                 }
+                self.index
+                    .canonical_wall_multi
+                    .retain(|x| x != &manage.index_id);
                 if self.index.canonical_selected_id.as_deref() == Some(manage.index_id.as_str()) {
                     self.index.canonical_selected_id = None;
                     self.index.canonical_branch = "main".to_string();
