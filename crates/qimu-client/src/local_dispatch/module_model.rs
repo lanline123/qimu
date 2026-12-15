@@ -855,7 +855,25 @@ fn post_module_pages_merge_preview(local: &LocalStore, body: &Value) -> Result<V
 fn get_modules_by_module_id_trashed_versions(local: &LocalStore, module_id: &str) -> Result<Value, String> {
     let store = local.store.lock().unwrap();
     let versions = store.list_trashed_module_versions(module_id)?;
-    Ok(json!({ "versions": versions }))
+    // Each row carries the version's language codes (line
+    // 91-thumb): the bin card's cover must name a group
+    // the version actually holds — resolving through the
+    // preference chain alone leaves a version whose only
+    // group is outside the preference + base order with
+    // no cover at all.
+    let mut out = Vec::with_capacity(versions.len());
+    for v in &versions {
+        let mut value =
+            serde_json::to_value(v).map_err(|e| e.to_string())?;
+        let languages: Vec<String> = store
+            .list_module_languages(&v.id)?
+            .into_iter()
+            .map(|l| l.language)
+            .collect();
+        value["languages"] = json!(languages);
+        out.push(value);
+    }
+    Ok(json!({ "versions": out }))
 }
 
 fn post_modules_merge(local: &LocalStore, body: &Value) -> Result<Value, String> {
@@ -1495,7 +1513,43 @@ fn get_modules_trashed(local: &LocalStore) -> Result<Value, String> {
     // store and has no server counterpart.
     let store = local.store.lock().unwrap();
     let modules = store.list_trashed_module_records()?;
-    Ok(json!({ "modules": modules }))
+    // Each row carries a cover version (line 91-thumb):
+    // the bin card's cover slot resolves a VERSION id
+    // through the thumbnail channel, and the face used
+    // to hand it the module id, which never resolves —
+    // module cards stood coverless. The cover is the
+    // module's first trashed formal version (the list
+    // reads newest-trashed first), else its first
+    // trashed version, with that version's language
+    // codes riding along for the same reason the
+    // version rows carry theirs.
+    let mut out = Vec::with_capacity(modules.len());
+    for m in &modules {
+        let mut value =
+            serde_json::to_value(m).map_err(|e| e.to_string())?;
+        let versions = store.list_trashed_module_versions(&m.module.id)?;
+        let cover = versions
+            .iter()
+            .find(|v| v.kind == VersionKind::Formal)
+            .or_else(|| versions.first());
+        match cover {
+            Some(v) => {
+                let languages: Vec<String> = store
+                    .list_module_languages(&v.id)?
+                    .into_iter()
+                    .map(|l| l.language)
+                    .collect();
+                value["cover_version_id"] = json!(v.id);
+                value["cover_languages"] = json!(languages);
+            }
+            None => {
+                value["cover_version_id"] = json!("");
+                value["cover_languages"] = json!([]);
+            }
+        }
+        out.push(value);
+    }
+    Ok(json!({ "modules": out }))
 }
 
 fn post_modules(local: &LocalStore, body: &Value) -> Result<Value, String> {

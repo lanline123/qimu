@@ -38,6 +38,13 @@ pub(super) struct CanonTrashRow {
     /// Formal versions only; drafts carry none.
     pub(super) number: Option<String>,
     pub(super) trashed_ms: i64,
+    /// The version's language codes (line 91-thumb):
+    /// the cover names the preference group when the
+    /// version holds it, else its first group — a
+    /// version whose only group sits outside the
+    /// preference + base order otherwise resolves to
+    /// no cover through the standing chain.
+    pub(super) languages: Vec<String>,
 }
 
 impl CanonTrashRow {
@@ -77,6 +84,27 @@ pub(super) struct CanonTrashModuleRow {
     pub(super) module_id: String,
     pub(super) name: String,
     pub(super) trashed_ms: i64,
+    /// The version the card's cover paints (line
+    /// 91-thumb): the cover slot resolves a version id,
+    /// never the module id this row used to hand it.
+    pub(super) cover_version_id: String,
+    pub(super) cover_languages: Vec<String>,
+}
+
+/// The cover language for a bin card (line 91-thumb):
+/// the preference group when the version holds it,
+/// else the version's first group; None only when the
+/// version holds no group at all (the standing
+/// preference resolution then keeps its placeholder).
+fn trash_cover_lang<'a>(
+    languages: &'a [String],
+    pref: &str,
+) -> Option<&'a str> {
+    languages
+        .iter()
+        .find(|l| l.as_str() == pref)
+        .or_else(|| languages.first())
+        .map(String::as_str)
 }
 
 /// The module bin's standing confirmation (line XT-6):
@@ -248,6 +276,18 @@ impl App {
                                         .filter(|n| !n.is_empty())
                                         .map(str::to_string),
                                     trashed_ms: i(ver, "trashed_ms"),
+                                    languages: ver
+                                        .get("languages")
+                                        .and_then(|x| x.as_array())
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(|x| {
+                                                    x.as_str()
+                                                        .map(str::to_string)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default(),
                                 });
                             }
                         }
@@ -287,6 +327,18 @@ impl App {
                                 module_id: s(m, "id"),
                                 name: s(m, "name"),
                                 trashed_ms: i(m, "trashed_ms"),
+                                cover_version_id: s(m, "cover_version_id"),
+                                cover_languages: m
+                                    .get("cover_languages")
+                                    .and_then(|x| x.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|x| {
+                                                x.as_str().map(str::to_string)
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
                             })
                             .filter(|r| !r.module_id.is_empty())
                             .collect();
@@ -325,6 +377,8 @@ impl App {
 
 impl App {
     pub(super) fn trash_list_ui(&mut self, ui: &mut egui::Ui) {
+        // Cover language snapshot (line 91-thumb).
+        let pref = self.pref_lang();
         let rows = self.trash.rows.clone();
         let module_rows = self.trash.module_rows.clone();
         let selected = self.trash.selected.clone();
@@ -499,7 +553,10 @@ impl App {
                                 title: &row.module_name,
                                 cover: &row.version_id,
                                 cover_page: 0,
-                                cover_lang: None,
+                                cover_lang: trash_cover_lang(
+                                    &row.languages,
+                                    &pref,
+                                ),
                                 cover_presentation: None,
                                 selected: selected.contains(&row.version_id),
                                 scope: None,
@@ -655,9 +712,12 @@ impl App {
                                         + CARD_BODY_H
                                         + 56.0,
                                     title: &row.name,
-                                    cover: &row.module_id,
+                                    cover: &row.cover_version_id,
                                     cover_page: 0,
-                                    cover_lang: None,
+                                    cover_lang: trash_cover_lang(
+                                        &row.cover_languages,
+                                        &pref,
+                                    ),
                                     cover_presentation: None,
                                     selected: false,
                                     scope: None,
