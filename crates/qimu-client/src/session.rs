@@ -1302,6 +1302,8 @@ impl App {
         self.pull_dialog = None;
         self.share_code_dialog = None;
         self.share_sent_dialog = None;
+        self.share_unlock_dialog = None;
+        self.link_update_queue.clear();
         self.pdf_view = None;
         // Overlays: the DeckInfo overlay snapshots an org showroom
         // item; an armed Confirm would execute against the NEW
@@ -1321,6 +1323,8 @@ impl App {
         self.messages.clear();
         self.msg_filter = None;
         self.msg_pull_since = 0;
+        self.msg_pull_seq = 0;
+        self.msg_wait_unsupported = false;
         self.msg_clear_open = false;
         self.workspace_controls.unread = 0;
         // In-flight translation belongs to the previous account:

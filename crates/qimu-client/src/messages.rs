@@ -138,8 +138,22 @@ impl App {
                     return;
                 }
             }
-            let since = (self.msg_pull_since - 60_000).max(0);
-            let path = format!("/v1/notifications?since={since}");
+            // Instant channel (tail D): park a long-poll
+            // wait on the server keyed by the exact seq
+            // cursor — a share push (or any notification)
+            // lands the moment it is written, not on the
+            // sweep beat. A server predating the wait
+            // face falls back to the plain overlapping
+            // pull for this session.
+            let path = if self.msg_wait_unsupported {
+                let since = (self.msg_pull_since - 60_000).max(0);
+                format!("/v1/notifications?since={since}")
+            } else {
+                format!(
+                    "/v1/notifications/wait?since_seq={}&wait_ms=25000",
+                    self.msg_pull_seq
+                )
+            };
             match self.remote_submit_get(RemoteKind::MessagesPull, "messages", path) {
                 SubmitResult::Flight(token) => {
                     self.msg_pull_state = CallState::Pending {
@@ -173,16 +187,43 @@ impl App {
                     if max_ms > self.msg_pull_since {
                         self.msg_pull_since = max_ms;
                     }
+                    let max_seq = arr.iter().map(|m| i(m, "seq")).max().unwrap_or(0);
+                    if max_seq > self.msg_pull_seq {
+                        self.msg_pull_seq = max_seq;
+                    }
                     // Follow-latest push (share architecture,
-                    // 2026-12-15): a share_update notification
-                    // means a followed share's server snapshot
-                    // advanced — re-read the inbox and library
-                    // seats at once instead of waiting for a
-                    // manual refresh.
-                    if arr.iter().any(|m| s(m, "kind") == "share_update") {
+                    // 2026-12-15; instant channel tail D): a
+                    // share_update / share_received
+                    // notification re-reads the inbox and
+                    // library seats at once. A link_share
+                    // update additionally auto-claims the
+                    // new package by identity (the saved
+                    // copy's auto-update; no link re-paste)
+                    // and lands it as a fresh copy — the
+                    // copy already in my library is never
+                    // overwritten.
+                    if arr.iter().any(|m| {
+                        matches!(s(m, "kind").as_str(), "share_update" | "share_received")
+                    }) {
                         self.reread_inbox();
                         self.reread_library();
-                        self.msg = "分享已更新，已跟随最新同步".into();
+                        if arr.iter().any(|m| s(m, "kind") == "share_received") {
+                            self.msg = "收到新的分享，已到收件箱".into();
+                        } else {
+                            self.msg = "分享已更新，已跟随最新同步".into();
+                        }
+                    }
+                    let link_refs: Vec<String> = arr
+                        .iter()
+                        .filter(|m| {
+                            s(m, "kind") == "share_update"
+                                && s(m, "ref_kind") == "link_share"
+                                && !s(m, "ref_id").is_empty()
+                        })
+                        .map(|m| s(m, "ref_id"))
+                        .collect();
+                    for ref_id in link_refs {
+                        self.auto_claim_link_update(&ref_id);
                     }
                 }
                 let _ = self.remote_submit_work(
@@ -193,8 +234,31 @@ impl App {
                     Some(json!({ "items": items })),
                     None,
                 );
+                // Re-arm the instant channel at once
+                // (tail D): the wait that just landed —
+                // with rows or on a quiet timeout — is
+                // replaced immediately, so the channel
+                // stands parked for the next push
+                // instead of waiting for the sweep. The
+                // plain-pull fallback keeps the sweep
+                // cadence (re-arming it would spin).
+                if !self.msg_wait_unsupported && self.user.is_some() {
+                    self.pull_notifications();
+                }
             }
-            Err(_) => self.refresh_messages(),
+            Err(_) => {
+                if !self.msg_wait_unsupported && self.user.is_some() {
+                    // The wait face failed (older server,
+                    // or transport): degrade to the plain
+                    // pull for this session and fetch now,
+                    // so notifications never stall on a
+                    // missing endpoint.
+                    self.msg_wait_unsupported = true;
+                    self.pull_notifications();
+                } else {
+                    self.refresh_messages();
+                }
+            }
         }
     }
 

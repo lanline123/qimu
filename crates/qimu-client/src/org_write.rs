@@ -142,6 +142,13 @@ pub(super) enum OrgShape {
     /// the plain sent line and the code dialog (the landing
     /// itself lives in share_dialogs.rs).
     ShareCreate { valid_days: i64 },
+    /// Inbox password unlock (tail D): the landing
+    /// replays the interrupted gesture, or reopens
+    /// the dialog with the verdict (share_dialogs.rs).
+    ShareUnlock {
+        item: Value,
+        action: crate::share_dialogs::ShareUnlockAction,
+    },
     /// Pull-into-library save: the success line names the
     /// chosen folder.
     PullSave { folder: String },
@@ -437,6 +444,9 @@ impl App {
                 Ok(v) => self.share_created_landed(&v, valid_days),
                 Err(e) => self.org_write_speak_err(&ctx, e),
             },
+            OrgShape::ShareUnlock { item, action } => {
+                self.share_unlock_landed(item, action, outcome)
+            }
             _ => match outcome {
                 Ok(v) => {
                     self.org_write_apply_clears(&ctx);

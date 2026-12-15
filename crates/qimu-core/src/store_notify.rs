@@ -116,7 +116,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, user_id, kind, title, body, ref_kind, ref_id, created_ms, read, source FROM notifications WHERE user_id=?1 AND created_ms>?2 ORDER BY created_ms DESC, rowid DESC LIMIT 500",
+                "SELECT id, user_id, kind, title, body, ref_kind, ref_id, created_ms, read, source, rowid FROM notifications WHERE user_id=?1 AND created_ms>?2 ORDER BY created_ms DESC, rowid DESC LIMIT 500",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -132,6 +132,44 @@ impl Store {
                     created_ms: r.get(7)?,
                     read: r.get(8)?,
                     source: r.get(9)?,
+                    seq: r.get(10)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// The instant channel's read (tail D): rows strictly
+    /// after the client's seq cursor, oldest first so a
+    /// burst lands in order. The wait handler re-asks
+    /// this until a row stands or its window closes.
+    pub fn list_notifications_after_seq(
+        &self,
+        user_id: &str,
+        since_seq: i64,
+    ) -> SResult<Vec<NotificationRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, user_id, kind, title, body, ref_kind, ref_id, created_ms, read, source, rowid FROM notifications WHERE user_id=?1 AND rowid>?2 ORDER BY rowid ASC LIMIT 500",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![user_id, since_seq], |r| {
+                Ok(NotificationRec {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    title: r.get(3)?,
+                    body: r.get(4)?,
+                    ref_kind: r.get(5)?,
+                    ref_id: r.get(6)?,
+                    created_ms: r.get(7)?,
+                    read: r.get(8)?,
+                    source: r.get(9)?,
+                    seq: r.get(10)?,
                 })
             })
             .map_err(db_err)?
@@ -182,6 +220,7 @@ impl Store {
             created_ms: now_ms(),
             read: 0,
             source: "local".into(),
+            seq: 0,
         };
         self.conn
             .execute(
@@ -270,6 +309,7 @@ impl Store {
                     created_ms: r.get(7)?,
                     read: r.get(8)?,
                     source: r.get(9)?,
+                    seq: 0,
                 })
             })
             .map_err(db_err)?

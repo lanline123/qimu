@@ -342,6 +342,117 @@ pub(crate) async fn list_notifications(
     Ok(Json(json!({ "items": items })))
 }
 
+/// Instant push channel (tail D, 2026-12-15): the
+/// wake every notification-producing seat rings so a
+/// parked long-poll returns at once instead of riding
+/// the client's message-pull beat. A process-wide
+/// Notify, not AppState state: producers sit in core
+/// fan-outs and route handlers alike, and a missed
+/// ring is harmless — the wait handler also re-checks
+/// the store on a short tick, so the worst case is
+/// that tick, never the old sweep cadence.
+pub(crate) static NOTIFY_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn wake_notifications() {
+    NOTIFY_WAKE.notify_waiters();
+}
+
+/// GET /v1/notifications/wait?since_seq=N&wait_ms=M —
+/// the long-poll face of the instant channel. Holds
+/// the request (default 25 s, capped 30 s) until a
+/// notification row stands after the client's seq
+/// cursor, then answers with those rows; an empty
+/// answer means the window closed quietly and the
+/// client re-arms at once. Auth is the pull face's
+/// own named identity; guests never reach here.
+pub(crate) async fn wait_notifications(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let since_seq: i64 = q
+        .get("since_seq")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let wait_ms: u64 = q
+        .get("wait_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25_000)
+        .min(30_000);
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        // Register the wake BEFORE the store check, so
+        // a notification landing between check and park
+        // still rings this waiter.
+        let notified = NOTIFY_WAKE.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        {
+            let store = st.store.lock().unwrap();
+            let items = store
+                .list_notifications_after_seq(&user.id, since_seq)
+                .map_err(bad)?;
+            if !items.is_empty() {
+                return Ok(Json(json!({ "items": items })));
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(Json(json!({ "items": [] })));
+        }
+        let tick = std::time::Duration::from_millis(500)
+            .min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(tick) => {}
+        }
+    }
+}
+
+/// Follow-latest sweep (tail D): the detection half
+/// of instant share push. Source edits land through
+/// dozens of doors, so no single mutation seat can
+/// ring the bell; instead this task re-asks every
+/// live share / link share whether its source
+/// fingerprint moved (the standing lazy-refresh
+/// seats, run proactively), and a real change fans
+/// the share_update notification out and rings the
+/// instant channel — recipients see the update
+/// within one sweep tick plus the wake, with no
+/// manual refresh and no read seat needing to touch
+/// the share first. Five seconds: fingerprint reads
+/// are entry/version facts, cheap next to the deck
+/// assembly only a real change pays for.
+pub(crate) async fn share_follow_task(st: St) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let changed = {
+            let store = st.store.lock().unwrap();
+            let mut changed = false;
+            if let Ok(shares) = store.list_shares() {
+                for share in &shares {
+                    if refresh_share_snapshot_changed(&store, share).1 {
+                        changed = true;
+                    }
+                }
+            }
+            if let Ok(links) = store.list_link_shares() {
+                for (token_hash, _row) in &links {
+                    if refresh_link_share(&store, token_hash).1 {
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        if changed {
+            wake_notifications();
+        }
+    }
+}
+
 pub(crate) fn require_reviewer_or_submitter(
     user: &UserRec,
     submitter_id: &str,
@@ -1028,6 +1139,34 @@ pub(crate) async fn create_share(
             has_snapshot = true;
         }
     }
+    // Instant delivery (tail D): identity recipients
+    // learn of the share at once through the instant
+    // channel, not on their next inbox sweep. A
+    // password share's notice names the gate; the
+    // content itself stays shut until unlock.
+    if let Ok(Some(share)) = store
+        .list_shares()
+        .map(|rows| rows.into_iter().find(|s| s["id"] == id.as_str()))
+    {
+        if let Ok(recipients) = store.share_recipients(&share) {
+            for uid in recipients {
+                let _ = store.notify_user(
+                    &uid,
+                    "share_received",
+                    &format!("收到分享：{title}"),
+                    if share["has_password"] == true {
+                        "对方分享了内容给你，打开时需输入分享密码。"
+                    } else {
+                        "对方分享了内容给你，可在收件箱打开或保存到我的库。"
+                    },
+                    "share",
+                    &id,
+                );
+            }
+        }
+    }
+    drop(store);
+    wake_notifications();
     Ok(Json(json!({
         "share_id": id,
         "code": code,
@@ -1050,15 +1189,25 @@ pub(crate) async fn create_share(
 /// standing snapshot untouched. Returns the share row
 /// as it now stands.
 pub(crate) fn refresh_share_snapshot(store: &Store, share: &Value) -> Value {
+    refresh_share_snapshot_changed(store, share).0
+}
+
+/// The same refresh, also reporting whether the
+/// snapshot actually advanced (the follow sweep and
+/// the instant channel ring only on a real change).
+pub(crate) fn refresh_share_snapshot_changed(
+    store: &Store,
+    share: &Value,
+) -> (Value, bool) {
     let share_id = share["id"].as_str().unwrap_or("");
     if share_id.is_empty() || share_expired(share) {
-        return share.clone();
+        return (share.clone(), false);
     }
     let item_kind = share["item_kind"].as_str().unwrap_or("");
     let item_id = share["item_id"].as_str().unwrap_or("");
     let fingerprint = store.share_source_fingerprint(item_kind, item_id);
     if fingerprint.is_empty() {
-        return share.clone();
+        return (share.clone(), false);
     }
     let stored = store
         .share_snapshot(share_id)
@@ -1067,13 +1216,13 @@ pub(crate) fn refresh_share_snapshot(store: &Store, share: &Value) -> Value {
         .map(|(_, _, fp)| fp)
         .unwrap_or_default();
     if stored == fingerprint {
-        return share.clone();
+        return (share.clone(), false);
     }
     let Ok(Some(bytes)) = store.share_snapshot_bytes(item_kind, item_id) else {
-        return share.clone();
+        return (share.clone(), false);
     };
     let Ok(file_hash) = store.file_put(&bytes) else {
-        return share.clone();
+        return (share.clone(), false);
     };
     let title = share["title"].as_str().unwrap_or("");
     match store.set_share_snapshot(
@@ -1090,10 +1239,11 @@ pub(crate) fn refresh_share_snapshot(store: &Store, share: &Value) -> Value {
                 .unwrap_or_else(|| share.clone());
             if changed {
                 store.notify_share_update(&fresh);
+                wake_notifications();
             }
-            fresh
+            (fresh, changed)
         }
-        Err(_) => share.clone(),
+        Err(_) => (share.clone(), false),
     }
 }
 
@@ -1200,10 +1350,100 @@ pub(crate) async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<
             }
             let mut s = s;
             s["in_library"] = json!(library.iter().any(|e| e["item_id"] == s["item_id"]));
+            // Inbox password gate (tail D): the card
+            // stands, but a locked share shows no note
+            // and grants nothing until the recipient
+            // presents the password (unlock door).
+            let gate_ok = store
+                .share_password_gate_ok(&s, &user)
+                .map_err(bad)?;
+            s["password_unlocked"] = json!(gate_ok);
+            if !gate_ok {
+                s["note"] = json!("");
+            }
             out.push(s);
         }
     }
     Ok(Json(json!({ "shares": out })))
+}
+
+/// Whether `user` is a legitimate recipient of this
+/// share — targeted directly, by department subtree,
+/// by group membership, or by an earlier code claim.
+/// The one recipient test accept / unlock share.
+pub(crate) fn share_recipient_ok(
+    store: &Store,
+    user: &UserRec,
+    share: &Value,
+) -> SResult<bool> {
+    let my_depts = store.user_dept_ids(&user.id)?;
+    let recipient = match share["target_kind"].as_str() {
+        Some("user") => share["target_id"] == user.id,
+        Some("dept") => {
+            let t = share["target_id"].as_str().unwrap_or("");
+            let mut v = false;
+            for d in &my_depts {
+                if store.dept_within(d, t)? {
+                    v = true;
+                    break;
+                }
+            }
+            v
+        }
+        Some("group") => store
+            .custom_group_members(share["target_id"].as_str().unwrap_or(""))?
+            .iter()
+            .any(|m| m == &user.id),
+        _ => false,
+    };
+    Ok(recipient
+        || store.share_claimed_by(share["id"].as_str().unwrap_or(""), &user.id)?)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UnlockShareReq {
+    password: Option<String>,
+}
+
+/// POST /v1/shares/:id/unlock — present the share
+/// password from the inbox (tail D). Only a
+/// legitimate recipient may try; a correct password
+/// records the per-user unlock that accept /
+/// snapshot / content access then honor. The sender
+/// and a super admin need no unlock.
+pub(crate) async fn unlock_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UnlockShareReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let share = store
+        .list_shares()
+        .map_err(bad)?
+        .into_iter()
+        .find(|s| s["id"] == id)
+        .ok_or_else(|| not_found())?;
+    if share_expired(&share) {
+        return Err(bad("分享已过期"));
+    }
+    if share["from_user"] != user.id.as_str()
+        && user.role != "super"
+        && !share_recipient_ok(&store, &user, &share).map_err(bad)?
+    {
+        return Err(forbidden());
+    }
+    let presented = req.password.as_deref().unwrap_or("");
+    if !store.share_password_ok(&id, presented).map_err(bad)? {
+        return Err(bad(if presented.is_empty() {
+            "该分享需要密码，请输入分享密码"
+        } else {
+            "分享密码不正确"
+        }));
+    }
+    store.unlock_share(&id, &user.id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "password_unlocked": true })))
 }
 
 #[derive(Deserialize)]
@@ -1233,35 +1473,16 @@ pub(crate) async fn accept_share(
         return Err(bad("分享已过期"));
     }
     let share = refresh_share_snapshot(&store, &share);
-    // must be a legitimate recipient (same rules as inbox / group space)
-    let my_depts = store.user_dept_ids(&user.id).map_err(bad)?;
-    let recipient = match share["target_kind"].as_str() {
-        Some("user") => share["target_id"] == user.id,
-        Some("dept") => {
-            let t = share["target_id"].as_str().unwrap_or("");
-            let mut v = false;
-            for d in &my_depts {
-                if store.dept_within(d, t).map_err(bad)? {
-                    v = true;
-                    break;
-                }
-            }
-            v
-        }
-        Some("group") => store
-            .custom_group_members(share["target_id"].as_str().unwrap_or(""))
-            .map_err(bad)?
-            .iter()
-            .any(|m| m == &user.id),
-        _ => false,
-    };
-    // A user who resolved this share by its code claimed it
-    // (resolve_share records the claim): the code is the
-    // credential, so a claimer accepts on the same footing
-    // as a targeted recipient.
-    let recipient = recipient || store.share_claimed_by(&id, &user.id).map_err(bad)?;
-    if !recipient {
+    // Must be a legitimate recipient (same rules as
+    // inbox / group space; a code claimer stands on
+    // the same footing — the code is the credential).
+    if !share_recipient_ok(&store, &user, &share).map_err(bad)? {
         return Err(forbidden());
+    }
+    // Inbox password gate (tail D): identity delivery
+    // no longer bypasses the share password.
+    if !store.share_password_gate_ok(&share, &user).map_err(bad)? {
+        return Err(bad("该分享需要密码，请先在收件箱输入分享密码解锁"));
     }
     // The share record alone is not proof: revalidate the payload
     // the way save_to_library does — gone is 404, unreachable is 403.
@@ -1348,6 +1569,9 @@ pub(crate) async fn claim_share_snapshot(
     if !allowed {
         return Err(forbidden());
     }
+    if !store.share_password_gate_ok(&share, &user).map_err(bad)? {
+        return Err(bad("该分享需要密码，请先在收件箱输入分享密码解锁"));
+    }
     let (file_hash, file_name, _) = store
         .share_snapshot(&id)
         .map_err(bad)?
@@ -1395,10 +1619,37 @@ pub(crate) async fn withdraw_share(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
+    // Recipients learn of the withdrawal at once
+    // (tail D instant channel); cached copies stand.
+    let share = store
+        .list_shares()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|s| s["id"] == id.as_str()));
     match store.withdraw_share(&id, &user).map_err(bad)? {
         None => Err(not_found()),
         Some(false) => Err(forbidden()),
-        Some(true) => Ok(Json(json!({ "ok": true }))),
+        Some(true) => {
+            if let Some(share) = share {
+                if let Ok(recipients) = store.share_recipients(&share) {
+                    for uid in recipients {
+                        let _ = store.notify_user(
+                            &uid,
+                            "share_update",
+                            &format!(
+                                "分享已撤回：{}",
+                                share["title"].as_str().unwrap_or("")
+                            ),
+                            "分享方撤回了这份分享；你已保存的副本不受影响。",
+                            "share",
+                            &id,
+                        );
+                    }
+                }
+            }
+            drop(store);
+            wake_notifications();
+            Ok(Json(json!({ "ok": true })))
+        }
     }
 }
 
@@ -1504,6 +1755,9 @@ pub(crate) async fn resolve_share(
     store
         .claim_share(share["id"].as_str().unwrap_or(""), &user.id)
         .map_err(bad)?;
+    // The password was presented here; record the
+    // unlock beside the claim (tail D).
+    let _ = store.unlock_share(share["id"].as_str().unwrap_or(""), &user.id);
     Ok(Json(json!({ "share": share })))
 }
 
@@ -1722,35 +1976,61 @@ pub(crate) fn live_link_share(
             "分享密码不正确"
         }));
     }
-    // Follow-latest (share architecture, 2026-12-15):
-    // a link recorded against a server-presentable
-    // source advances its server package to the
-    // source's latest at acquisition, and recorded
-    // claimers get the share_update push. A vanished
-    // source leaves the standing package.
+    let (fresh, _changed) = refresh_link_share(&store, &token_hash);
+    Ok((token, fresh.unwrap_or(share)))
+}
+
+/// Follow-latest refresh of one link share's server
+/// package (share architecture 2026-12-15, tail D
+/// sweep): a link recorded against a
+/// server-presentable source advances to the source's
+/// latest, and recorded claimers get the share_update
+/// push (core's update seat). A vanished source, an
+/// expired link, or an unmoved fingerprint leaves the
+/// standing package. Returns (row as it now stands,
+/// whether the package actually changed).
+pub(crate) fn refresh_link_share(
+    store: &Store,
+    token_hash: &str,
+) -> (Option<Value>, bool) {
+    let Ok(Some(share)) = store.get_link_share(token_hash) else {
+        return (None, false);
+    };
+    if share["expires_ms"].as_i64().unwrap_or(0) > 0
+        && share["expires_ms"].as_i64().unwrap_or(0) <= qimu_core::auth::now_ms()
+    {
+        return (Some(share), false);
+    }
     let source_kind = share["source_kind"].as_str().unwrap_or("");
     let source_id = share["source_id"].as_str().unwrap_or("");
-    if !source_kind.is_empty() && !source_id.is_empty() {
-        let fingerprint = store.share_source_fingerprint(source_kind, source_id);
-        if !fingerprint.is_empty()
-            && fingerprint != share["source_fingerprint"].as_str().unwrap_or("")
-        {
-            if let Ok(Some(bytes)) = store.share_snapshot_bytes(source_kind, source_id) {
-                if let Ok(file_hash) = store.file_put(&bytes) {
-                    let _ = store.update_link_share_package(
-                        &token_hash,
-                        &file_hash,
-                        bytes.len() as i64,
-                        &fingerprint,
-                    );
-                    if let Ok(Some(fresh)) = store.get_link_share(&token_hash) {
-                        return Ok((token, fresh));
-                    }
-                }
-            }
-        }
+    if source_kind.is_empty() || source_id.is_empty() {
+        return (Some(share), false);
     }
-    Ok((token, share))
+    let fingerprint = store.share_source_fingerprint(source_kind, source_id);
+    if fingerprint.is_empty()
+        || fingerprint == share["source_fingerprint"].as_str().unwrap_or("")
+    {
+        return (Some(share), false);
+    }
+    let Ok(Some(bytes)) = store.share_snapshot_bytes(source_kind, source_id) else {
+        return (Some(share), false);
+    };
+    let Ok(file_hash) = store.file_put(&bytes) else {
+        return (Some(share), false);
+    };
+    let changed = store
+        .update_link_share_package(
+            token_hash,
+            &file_hash,
+            bytes.len() as i64,
+            &fingerprint,
+        )
+        .unwrap_or(false);
+    if changed {
+        wake_notifications();
+    }
+    let fresh = store.get_link_share(token_hash).ok().flatten();
+    (fresh.or(Some(share)), changed)
 }
 
 /// Resolve a true link to its summary (DESIGN §2): the
@@ -1793,13 +2073,72 @@ pub(crate) async fn claim_link_share(
     let store = st.store.lock().unwrap();
     let (token, share) =
         live_link_share(&store, &req.token, req.password.as_deref().unwrap_or(""))?;
-    // Record the claimer for the follow-latest push.
+    // Record the claimer and the delivered package
+    // hash: the follow-latest push's addressee, and
+    // the auto-update cursor (tail D).
     let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
-    let _ = store.claim_link_share_record(&token_hash, &user.id);
+    let _ = store.claim_link_share_record(
+        &token_hash,
+        &user.id,
+        share["file_hash"].as_str().unwrap_or(""),
+    );
     let bytes = store
         .file_get(share["file_hash"].as_str().unwrap_or(""))
         .map_err(bad)?;
     Ok(Json(json!({
+        "title": share["title"],
+        "kind": share["kind"],
+        "file_name": share["file_name"],
+        "data_base64": b64e(&bytes),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LinkUpdateClaimReq {
+    ref_id: String,
+}
+
+/// POST /v1/link-shares/claim-update — the saved
+/// copy's auto-update door (tail D). A recorded
+/// claimer (they presented link + password at the
+/// first claim and saved the copy) fetches the
+/// follow-latest package by identity alone: no link
+/// re-paste, no password re-ask. The notification's
+/// ref_id names the link; only a claimer of THAT
+/// link may use it, and each new package is
+/// delivered exactly once (delivered_hash cursor).
+/// The client lands the new package through its
+/// import pipeline as a fresh copy — the copy the
+/// user already edits is never overwritten (each
+/// side edits its own library).
+pub(crate) async fn claim_link_share_update(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<LinkUpdateClaimReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let token_hash = req.ref_id.trim();
+    let delivered = store
+        .link_claim_delivered(token_hash, &user.id)
+        .map_err(bad)?
+        .ok_or_else(|| forbidden())?;
+    let (share, _changed) = refresh_link_share(&store, token_hash);
+    let share = share.ok_or_else(|| bad("链接无效或已被删除"))?;
+    if share["expires_ms"].as_i64().unwrap_or(0) > 0
+        && share["expires_ms"].as_i64().unwrap_or(0) <= qimu_core::auth::now_ms()
+    {
+        let _ = store.delete_link_share(token_hash);
+        return Err(bad("分享已过期"));
+    }
+    let file_hash = share["file_hash"].as_str().unwrap_or("");
+    if file_hash == delivered {
+        return Ok(Json(json!({ "updated": false, "title": share["title"] })));
+    }
+    let bytes = store.file_get(file_hash).map_err(bad)?;
+    let _ = store.claim_link_share_record(token_hash, &user.id, file_hash);
+    Ok(Json(json!({
+        "updated": true,
         "title": share["title"],
         "kind": share["kind"],
         "file_name": share["file_name"],
@@ -2583,5 +2922,228 @@ mod share_route_tests {
                 && !e["snapshot_hash"].as_str().unwrap_or("").is_empty()),
             "library entry must follow the share: {library:?}"
         );
+    }
+
+    /// Tail D (2026-12-15): the password gates
+    /// identity-addressed inbox delivery, a saved
+    /// link copy auto-claims its follow-latest package
+    /// by identity exactly once, and the instant
+    /// channel's wait answers by seq cursor.
+    #[tokio::test]
+    async fn tail_d_password_inbox_link_auto_update_and_wait() {
+        let (st, _group, root_token, bob_token, carol_token, bob_id, index_id, _item_id) =
+            fixture("taild");
+
+        // A password share delivered straight to bob's
+        // inbox: the card stands locked.
+        let Json(created) = create_share(
+            State(st.clone()),
+            headers(&root_token),
+            Json(ShareReq {
+                item_kind: "module_index".to_string(),
+                item_id: index_id.clone(),
+                target_kind: "user".to_string(),
+                target_id: bob_id.clone(),
+                note: Some("秘密备注".to_string()),
+                valid_days: None,
+                password: Some("open-sesame".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        let share_id = created["share_id"].as_str().unwrap().to_string();
+
+        let Json(inbox) = list_inbox(State(st.clone()), headers(&bob_token))
+            .await
+            .unwrap();
+        let row = inbox["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == share_id.as_str())
+            .expect("share must land in bob's inbox")
+            .clone();
+        assert_eq!(row["has_password"], true);
+        assert_eq!(row["password_unlocked"], false);
+        assert_eq!(row["note"], "", "locked share must not show its note");
+
+        // Locked: accept and snapshot both refuse, and
+        // a bystander cannot even try the password.
+        assert!(accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .is_err());
+        assert!(claim_share_snapshot(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+        )
+        .await
+        .is_err());
+        assert!(unlock_share(
+            State(st.clone()),
+            headers(&carol_token),
+            Path(share_id.clone()),
+            Json(UnlockShareReq {
+                password: Some("open-sesame".to_string()),
+            }),
+        )
+        .await
+        .is_err());
+        // Wrong password refuses; the right one unlocks
+        // for bob alone and accept proceeds.
+        assert!(unlock_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(UnlockShareReq {
+                password: Some("wrong".to_string()),
+            }),
+        )
+        .await
+        .is_err());
+        unlock_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(UnlockShareReq {
+                password: Some("open-sesame".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .unwrap();
+
+        // Instant channel: bob's share_received notice
+        // stands after seq 0, and a wait past the last
+        // seq closes quietly instead of hanging.
+        let Json(waited) = wait_notifications(
+            State(st.clone()),
+            headers(&bob_token),
+            Query(std::collections::HashMap::from([
+                ("since_seq".to_string(), "0".to_string()),
+                ("wait_ms".to_string(), "10".to_string()),
+            ])),
+        )
+        .await
+        .unwrap();
+        let items = waited["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|m| m["kind"] == "share_received"),
+            "instant channel must carry the delivery: {waited}"
+        );
+        let max_seq = items.iter().map(|m| m["seq"].as_i64().unwrap_or(0)).max().unwrap();
+        assert!(max_seq > 0);
+        let Json(quiet) = wait_notifications(
+            State(st.clone()),
+            headers(&bob_token),
+            Query(std::collections::HashMap::from([
+                ("since_seq".to_string(), max_seq.to_string()),
+                ("wait_ms".to_string(), "10".to_string()),
+            ])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(quiet["items"].as_array().unwrap().len(), 0);
+
+        // Link auto-update: root mints a password link
+        // over the index; bob claims it once with link
+        // + password, then the follow package advances
+        // and bob claims the new package by identity
+        // alone, exactly once. Carol, who never
+        // claimed, is refused.
+        let pkg = page_package("链接页");
+        let Json(link) = create_link_share(
+            State(st.clone()),
+            headers(&root_token),
+            Json(CreateLinkShareReq {
+                title: "链接分享".to_string(),
+                kind: "module_index".to_string(),
+                note: None,
+                file_name: Some("链接分享.pptx".to_string()),
+                data_base64: b64e(&pkg),
+                valid_days: Some(0),
+                password: Some("link-pw".to_string()),
+                source_kind: Some("module_index".to_string()),
+                source_id: Some(index_id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        let token = link["token"].as_str().unwrap().to_string();
+        claim_link_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkTokenReq {
+                token: token.clone(),
+                password: Some("link-pw".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+        // Nothing new yet: the auto door answers quiet.
+        let Json(none) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none["updated"], false);
+        // The follow package advances (the sweep's
+        // landing seat, driven directly here).
+        {
+            let store = st.store.lock().unwrap();
+            let bytes = page_package("链接新版页");
+            let hash = store.file_put(&bytes).unwrap();
+            assert!(store
+                .update_link_share_package(&token_hash, &hash, bytes.len() as i64, "fp-new")
+                .unwrap());
+        }
+        assert!(claim_link_share_update(
+            State(st.clone()),
+            headers(&carol_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+            }),
+        )
+        .await
+        .is_err());
+        let Json(upd) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd["updated"], true);
+        assert!(!upd["data_base64"].as_str().unwrap().is_empty());
+        // Exactly once: the cursor advanced.
+        let Json(again) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["updated"], false);
     }
 }

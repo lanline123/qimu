@@ -79,6 +79,12 @@ pub(super) enum ProduceJob {
     /// POST + artifact write, landed through the
     /// import pipeline like a link claim.
     ShareSnapshotClaim { share_id: String },
+    /// Link-share auto-update claim (tail D): the
+    /// saved copy's new package, claimed by identity
+    /// through the notification's ref — no link, no
+    /// password. `updated:false` lands as a silent
+    /// no-op report.
+    LinkUpdateClaim { ref_id: String },
     /// The canonical presentation landing (line VZ, VG
     /// items 11/12): the member-side fetch GET for one
     /// organization presentation, the wire decode, core's
@@ -126,6 +132,8 @@ pub(super) enum ProduceCtx {
     SnapshotClaim {
         title: String,
     },
+    /// Link auto-update landing (tail D).
+    LinkUpdate,
     /// The CanonLand production's finish: `copy` selects the
     /// wording （落地 / 复制）; the landed deck itself already
     /// stands in the local library when this runs — the
@@ -328,6 +336,9 @@ impl App {
             }
             ProduceCtx::SnapshotClaim { title } => {
                 self.finish_snapshot_claim(&title, &report);
+            }
+            ProduceCtx::LinkUpdate => {
+                self.finish_link_update(&report);
             }
             ProduceCtx::ExtOpen { door } => {
                 self.finish_ext_open(door, &report);
@@ -768,6 +779,59 @@ pub(super) async fn exec_produce(
                                 }
                             }
                         },
+                    }
+                }
+                Err(f) => json!({ "error": f.into_string() }),
+            }
+        }
+        ProduceJob::LinkUpdateClaim { ref_id } => {
+            let r = client
+                .call(
+                    &snap.server,
+                    snap.token.as_deref(),
+                    "POST",
+                    "/v1/link-shares/claim-update",
+                    Some(json!({ "ref_id": ref_id })),
+                )
+                .await;
+            knocked = true;
+            match r {
+                Ok(response) => {
+                    if response["updated"] != true {
+                        json!({ "updated": false })
+                    } else {
+                        let title = s(&response, "title");
+                        match response
+                            .get("data_base64")
+                            .and_then(|x| x.as_str())
+                            .and_then(|d| b64d(d).ok())
+                        {
+                            None => json!({ "error": "服务端未返回分享包" }),
+                            Some(bytes) => {
+                                let name = s(&response, "file_name");
+                                let file_name = if name.is_empty() {
+                                    format!("{}.pptx", sanitize_file_stem(&title))
+                                } else {
+                                    sanitize_file_stem(
+                                        name.strip_suffix(".pptx").unwrap_or(&name),
+                                    ) + ".pptx"
+                                };
+                                let dir = cache_dir().join("share");
+                                let path = dir.join(&file_name);
+                                match std::fs::create_dir_all(&dir)
+                                    .and_then(|_| std::fs::write(&path, &bytes))
+                                {
+                                    Ok(()) => json!({
+                                        "updated": true,
+                                        "title": title,
+                                        "path": path.display().to_string(),
+                                    }),
+                                    Err(e) => {
+                                        json!({ "error": format!("写入失败：{e}") })
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Err(f) => json!({ "error": f.into_string() }),

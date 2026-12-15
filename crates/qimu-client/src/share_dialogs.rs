@@ -173,6 +173,28 @@ pub(super) struct ShareCodeState {
     link_token: String,
 }
 
+/// What a locked inbox share was about to do when
+/// the password gate stopped it (tail D): the unlock
+/// landing replays exactly this gesture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShareUnlockAction {
+    Open,
+    Save,
+    Snapshot,
+}
+
+/// The inbox password-unlock dialog (tail D): a
+/// password share delivered by identity stands locked
+/// in the inbox until the recipient presents the
+/// password once; the server records the per-user
+/// unlock and the interrupted gesture proceeds.
+pub(super) struct ShareUnlockState {
+    pub(super) item: Value,
+    pub(super) action: ShareUnlockAction,
+    pub(super) password: String,
+    pub(super) error: String,
+}
+
 pub(super) struct ShareSentState {
     code: String,
     valid_days: i64,
@@ -466,7 +488,7 @@ fn share_options_ui(ui: &mut egui::Ui, valid_days: &mut i64, password: &mut Stri
         [ui.available_width(), 30.0],
         egui::TextEdit::singleline(password)
             .password(true)
-            .hint_text(tr("设置后，对方通过链接 / 分享码获取时需输入")),
+            .hint_text(tr("设置后，对方获取时需输入（含收件箱打开 / 保存）")),
     );
 }
 
@@ -492,6 +514,216 @@ impl App {
         self.pull_dialog_ui(ctx);
         self.share_code_dialog_ui(ctx);
         self.share_sent_dialog_ui(ctx);
+        self.share_unlock_dialog_ui(ctx);
+    }
+
+    /// Whether this inbox share stands password-locked
+    /// for me (tail D). Rows from an older server carry
+    /// no password_unlocked stamp; has_password alone
+    /// then reads locked, and the unlock door (or its
+    /// refusal) settles the truth.
+    pub(super) fn share_locked(&self, item: &Value) -> bool {
+        item["has_password"] == true && item["password_unlocked"] != true
+    }
+
+    /// Open the unlock dialog for a locked inbox share,
+    /// remembering the gesture it interrupted.
+    pub(super) fn open_share_unlock(
+        &mut self,
+        item: &Value,
+        action: ShareUnlockAction,
+    ) {
+        self.share_unlock_dialog = Some(ShareUnlockState {
+            item: item.clone(),
+            action,
+            password: String::new(),
+            error: String::new(),
+        });
+    }
+
+    fn share_unlock_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.share_unlock_dialog.take() else {
+            return;
+        };
+        let mut submit = false;
+        let title = s(&state.item, "title");
+        let dialog = super::modal_kit::show(
+            ctx,
+            super::modal_kit::ModalSpec::new(
+                egui::Id::unique("share-unlock"),
+                tr("输入分享密码"),
+                ChromeIcon::Share,
+            )
+            .subtitle(tr("这份分享设置了密码，输入正确后即可打开或保存"))
+            .width(460.0),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(title.clone())
+                        .strong()
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(10.0);
+                let response = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut state.password)
+                        .password(true)
+                        .hint_text(tr("分享密码")),
+                );
+                if response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    submit = true;
+                }
+                if !state.error.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(state.error.clone())
+                            .size(12.0)
+                            .color(palette_color(ROSE)),
+                    );
+                }
+                submit = super::modal_kit::footer(ui, tr("解锁"), true) || submit;
+            },
+        );
+        if dialog.should_close() && !submit {
+            return;
+        }
+        if submit {
+            if !self.require_org_online("输入分享密码") {
+                self.share_unlock_dialog = Some(state);
+                return;
+            }
+            let share_id = s(&state.item, "id");
+            let password = state.password.trim().to_string();
+            self.org_write_submit(
+                OrgChannel::Rest,
+                "POST",
+                format!("/v1/shares/{share_id}/unlock"),
+                Some(json!({ "password": password })),
+                OrgWriteCtx::new("share:unlock").shape(OrgShape::ShareUnlock {
+                    item: state.item.clone(),
+                    action: state.action,
+                }),
+            );
+            return;
+        }
+        self.share_unlock_dialog = Some(state);
+    }
+
+    /// The unlock landing (tail D): success stamps the
+    /// inbox row unlocked and replays the interrupted
+    /// gesture; failure reopens the dialog with the
+    /// server's verdict in its error seat.
+    pub(super) fn share_unlock_landed(
+        &mut self,
+        item: Value,
+        action: ShareUnlockAction,
+        outcome: Result<Value, CallFail>,
+    ) {
+        match outcome {
+            Ok(_) => {
+                let share_id = s(&item, "id");
+                for row in self.inbox.iter_mut() {
+                    if s(row, "id") == share_id {
+                        row["password_unlocked"] = json!(true);
+                    }
+                }
+                let mut item = item;
+                item["password_unlocked"] = json!(true);
+                match action {
+                    ShareUnlockAction::Open => {
+                        let kind = s(&item, "item_kind");
+                        if kind == "product" {
+                            self.open_shared_product(&s(&item, "item_id"));
+                        } else {
+                            self.open_shared_ref(
+                                &kind,
+                                &s(&item, "item_id"),
+                                &s(&item, "title"),
+                            );
+                        }
+                    }
+                    ShareUnlockAction::Save => {
+                        let sid = s(&item, "id");
+                        self.open_pull_dialog(&item, Some(sid));
+                    }
+                    ShareUnlockAction::Snapshot => {
+                        self.claim_share_snapshot(
+                            &s(&item, "id"),
+                            &s(&item, "title"),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.share_unlock_dialog = Some(ShareUnlockState {
+                    item,
+                    action,
+                    password: String::new(),
+                    error: e.into_string(),
+                });
+            }
+        }
+    }
+
+    /// Auto-claim a link share's follow-latest package
+    /// (tail D): fired by the instant channel's
+    /// share_update for a link this user already
+    /// claimed and saved. Identity alone claims it;
+    /// the landing imports it as a fresh copy.
+    pub(super) fn auto_claim_link_update(&mut self, ref_id: &str) {
+        if !self.org_online() || self.user.is_none() {
+            return;
+        }
+        let _ = self.submit_produce(
+            RemoteKind::LinkClaim,
+            "link-update-claim",
+            ProduceJob::LinkUpdateClaim {
+                ref_id: ref_id.to_string(),
+            },
+            ProduceCtx::LinkUpdate,
+        );
+    }
+
+    /// The auto-update landing: a new package imports
+    /// at once (or queues behind a running import);
+    /// the copy already in my library is never
+    /// overwritten — each side edits its own library.
+    pub(super) fn finish_link_update(&mut self, report: &Value) {
+        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
+            self.msg = format!("分享新版自动同步失败：{e}");
+            return;
+        }
+        if report["updated"] != true {
+            return;
+        }
+        let title = s(report, "title");
+        let path = std::path::PathBuf::from(s(report, "path"));
+        if self.importing.is_some() {
+            self.link_update_queue.push((title, path));
+            return;
+        }
+        let folder_id = self.content.folder_filter.clone();
+        self.import_ppt_path(path, folder_id, None);
+        self.msg = format!(
+            "「{title}」新版已自动同步到我的库，你原来的副本未被覆盖"
+        );
+    }
+
+    /// Drain one queued auto-update package whenever
+    /// the import pipeline idles (frame point beside
+    /// the paste queue).
+    pub(super) fn drain_link_update_queue(&mut self) {
+        if self.importing.is_some() || self.link_update_queue.is_empty() {
+            return;
+        }
+        let (title, path) = self.link_update_queue.remove(0);
+        let folder_id = self.content.folder_filter.clone();
+        self.import_ppt_path(path, folder_id, None);
+        self.msg = format!(
+            "「{title}」新版已自动同步到我的库，你原来的副本未被覆盖"
+        );
     }
 
     pub(super) fn open_share_dialog(&mut self, item: &Value) {

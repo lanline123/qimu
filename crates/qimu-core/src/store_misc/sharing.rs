@@ -97,10 +97,12 @@ impl Store {
     // these; no second copy of the rules lives there.
 
     /// Set (or clear, with an empty hash) a share's
-    /// acquisition password. The password gates the
-    /// code/link acquisition channel; identity-addressed
-    /// delivery (the inbox) is already addressed to its
-    /// recipients and does not re-ask it.
+    /// acquisition password. The password gates every
+    /// acquisition channel (tail D, 2026-12-15): code,
+    /// link, and identity-addressed inbox delivery
+    /// alike — a recipient opens / accepts / claims the
+    /// snapshot only after presenting it once, which
+    /// records a per-user unlock (`share_unlocks`).
     pub fn set_share_password(&self, share_id: &str, password_hash: &str) -> SResult<()> {
         self.conn
             .execute(
@@ -129,6 +131,54 @@ impl Store {
             Some(h) if h.is_empty() => true,
             Some(h) => crate::auth::verify_password(password, &h),
         })
+    }
+
+    /// Record that `user_id` presented this share's
+    /// password correctly (inbox gate, tail D): the
+    /// unlock is per user, so a dept/group share stays
+    /// locked for everyone who has not presented it.
+    pub fn unlock_share(&self, share_id: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO share_unlocks(share_id, user_id, unlocked_ms) VALUES(?1,?2,?3)",
+                params![share_id, user_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn share_unlocked_by(&self, share_id: &str, user_id: &str) -> SResult<bool> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM share_unlocks WHERE share_id=?1 AND user_id=?2",
+                params![share_id, user_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(n > 0)
+    }
+
+    /// The one password gate every acquisition seat
+    /// asks (tail D): open when the share carries no
+    /// password, for its sender, for a super admin
+    /// managing it, for a code claimer (the claim
+    /// already presented the password), and for a
+    /// recipient who unlocked it from the inbox.
+    pub fn share_password_gate_ok(
+        &self,
+        share: &serde_json::Value,
+        user: &UserRec,
+    ) -> SResult<bool> {
+        if share["has_password"] != true
+            || share["from_user"] == user.id.as_str()
+            || user.role == "super"
+        {
+            return Ok(true);
+        }
+        let share_id = share["id"].as_str().unwrap_or("");
+        Ok(self.share_claimed_by(share_id, &user.id)?
+            || self.share_unlocked_by(share_id, &user.id)?)
     }
 
     /// The snapshot seat of one share: (file hash, file
@@ -540,25 +590,76 @@ impl Store {
                     &uid,
                     "share_update",
                     &format!("分享已更新：{title}"),
-                    "分享方更新了内容，链接背后的服务器包已跟随最新；你库里的副本不受影响，重新获取链接即可拿到新版。",
+                    "分享方更新了内容，新版已自动同步到你的库；你原来那份副本不受影响，不会被覆盖。",
                     "link_share",
-                    "",
+                    token_hash,
                 );
             }
         }
         Ok(changed)
     }
 
-    /// Record a link-share claimer, so a follow-latest
-    /// package update can push to them.
-    pub fn claim_link_share_record(&self, token_hash: &str, user_id: &str) -> SResult<()> {
+    /// Record a link-share claimer and the package hash
+    /// just delivered to them (tail D): the claim is
+    /// what lets a later follow-latest update reach
+    /// this user by identity alone — no link re-paste,
+    /// no password re-ask (both were presented at the
+    /// first claim) — and `delivered_hash` is the
+    /// exactly-once cursor for that auto-delivery.
+    pub fn claim_link_share_record(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        delivered_hash: &str,
+    ) -> SResult<()> {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO link_share_claims(token_hash, user_id, claimed_ms) VALUES(?1,?2,?3)",
-                params![token_hash, user_id, now_ms()],
+                "INSERT INTO link_share_claims(token_hash, user_id, claimed_ms, delivered_hash) VALUES(?1,?2,?3,?4) ON CONFLICT(token_hash, user_id) DO UPDATE SET delivered_hash=excluded.delivered_hash",
+                params![token_hash, user_id, now_ms(), delivered_hash],
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// The package hash last delivered to this claimer,
+    /// or None when they never claimed the link (the
+    /// auto-update door then refuses: identity alone
+    /// grants nothing without the first claim).
+    pub fn link_claim_delivered(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+    ) -> SResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT delivered_hash FROM link_share_claims WHERE token_hash=?1 AND user_id=?2",
+                params![token_hash, user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Every link share carrying a follow source, as
+    /// (token_hash, row) — the server sweep's work list
+    /// for follow-latest detection (tail D).
+    pub fn list_link_shares(&self) -> SResult<Vec<(String, serde_json::Value)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT token_hash FROM link_shares WHERE source_kind<>'' AND source_id<>''")
+            .map_err(db_err)?;
+        let hashes = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for hash in hashes {
+            if let Some(row) = self.get_link_share(&hash)? {
+                out.push((hash, row));
+            }
+        }
+        Ok(out)
     }
 
     /// Tie a library entry to the share it was saved
@@ -627,6 +728,12 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM share_claims WHERE share_id=?1 AND user_id=?2",
+                params![share_id, user_id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM share_unlocks WHERE share_id=?1 AND user_id=?2",
                 params![share_id, user_id],
             )
             .map_err(db_err)?;
@@ -713,6 +820,12 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM share_dismissals WHERE share_id=?1",
+                params![share_id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM share_unlocks WHERE share_id=?1",
                 params![share_id],
             )
             .map_err(db_err)?;
@@ -1168,6 +1281,17 @@ impl Store {
             }
             if claimed.contains(s["id"].as_str().unwrap_or("")) {
                 return Ok(true);
+            }
+            // Inbox password gate (tail D): a password
+            // share grants no content access to an
+            // identity recipient who has not unlocked
+            // it — the card stands in the inbox, the
+            // content behind it stays shut.
+            if s["has_password"] == true
+                && s["from_user"] != user.id.as_str()
+                && !self.share_unlocked_by(s["id"].as_str().unwrap_or(""), &user.id)?
+            {
+                continue;
             }
             match s["target_kind"].as_str() {
                 Some("user") if s["target_id"] == user.id => return Ok(true),

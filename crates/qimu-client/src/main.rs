@@ -105,6 +105,7 @@ mod modal_kit;
 use present::*;
 use share_dialogs::{
     sanitize_file_stem, PullDialogState, ShareCodeState, ShareDialogState,
+    ShareUnlockState,
     ShareSentState,
 };
 
@@ -648,6 +649,16 @@ struct App {
     messages: Vec<Value>,
     msg_filter: Option<String>,
     msg_pull_since: i64,
+    /// Instant channel cursor (tail D): the highest
+    /// server notification seq merged; the long-poll
+    /// wait keys on it exactly (no overlap window, so
+    /// a parked wait never returns old rows).
+    msg_pull_seq: i64,
+    /// The connected server predates the wait face
+    /// (its long-poll failed): fall back to the plain
+    /// pull for this session, retry the wait next
+    /// sign-in.
+    msg_wait_unsupported: bool,
     /// The notification pull's TM slot (async L0): `Pending`
     /// while a pull is in flight — the org sweep re-enters
     /// `pull_notifications` every cycle, and the in-flight pull
@@ -1209,6 +1220,11 @@ struct App {
     pull_dialog: Option<PullDialogState>,
     share_code_dialog: Option<ShareCodeState>,
     share_sent_dialog: Option<ShareSentState>,
+    /// Inbox password-unlock dialog (tail D).
+    share_unlock_dialog: Option<ShareUnlockState>,
+    /// Link-share auto-update packages waiting for the
+    /// import pipeline to idle (tail D): (title, path).
+    link_update_queue: Vec<(String, std::path::PathBuf)>,
 }
 
 fn icon_png(b64: &str) -> &'static [u8] {
@@ -1333,6 +1349,8 @@ impl App {
             messages: vec![],
             msg_filter: None,
             msg_pull_since: 0,
+            msg_pull_seq: 0,
+            msg_wait_unsupported: false,
             msg_pull_state: CallState::Idle,
             sweep_flights: SweepFlights::default(),
             org_write_ctx: std::collections::HashMap::new(),
@@ -1517,6 +1535,8 @@ impl App {
             pull_dialog: None,
             share_code_dialog: None,
             share_sent_dialog: None,
+            share_unlock_dialog: None,
+            link_update_queue: Vec::new(),
         };
         // Library discovery (2026-11-25): when this launch relocated
         // an old library into the standard directory and the new
@@ -2517,6 +2537,9 @@ impl eframe::App for App {
         // next queued CF_HDROP file whenever the import
         // pipeline is idle.
         self.paste_import_drain();
+        // Link-share auto-updates (tail D) drain beside
+        // the paste queue, one import at a time.
+        self.drain_link_update_queue();
         // Drag-and-drop import queue: same one-at-a-time
         // discipline, drained beside the paste queue.
         self.drop_import_drain();

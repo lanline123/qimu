@@ -131,6 +131,16 @@ impl App {
                             CHIP_GRAY_BG,
                         );
                     }
+                    // Inbox password gate (tail D): a
+                    // locked share says so on its face.
+                    if app.share_locked(item) {
+                        chip(
+                            ui,
+                            tr("需分享密码"),
+                            palette_color(CHIP_ORANGE_FG),
+                            CHIP_ORANGE_BG,
+                        );
+                    }
                 });
                 // No visible button row (style
                 // convergence, user ruling 2026-12-07
@@ -331,11 +341,33 @@ impl App {
                     .select_click(&[], &id, egui::Modifiers::NONE);
             }
             match card_context_menu(&signals.response, 160.0, &nodes) {
+                // Password gate (tail D): open / save /
+                // snapshot on a locked share ask for the
+                // password first; the unlock landing
+                // replays the gesture.
+                Some(0) | Some(1) if self.share_locked(item) => {
+                    self.open_share_unlock(
+                        item,
+                        crate::share_dialogs::ShareUnlockAction::Open,
+                    );
+                }
                 Some(0) => self.open_shared_ref(&kind, &id, &title),
                 Some(1) => self.open_shared_product(&id),
+                Some(2) if self.share_locked(item) => {
+                    self.open_share_unlock(
+                        item,
+                        crate::share_dialogs::ShareUnlockAction::Save,
+                    );
+                }
                 Some(2) => {
                     let sid = s(item, "id");
                     self.open_pull_dialog(item, Some(sid));
+                }
+                Some(3) if self.share_locked(item) => {
+                    self.open_share_unlock(
+                        item,
+                        crate::share_dialogs::ShareUnlockAction::Snapshot,
+                    );
                 }
                 Some(3) => {
                     let sid = s(item, "id");
@@ -362,6 +394,11 @@ impl App {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping
             // resolves the release).
+        } else if signals.open && self.share_locked(item) {
+            self.open_share_unlock(
+                item,
+                crate::share_dialogs::ShareUnlockAction::Open,
+            );
         } else if signals.open && self.share_ref_openable(item, &id) {
             let kind = s(item, "item_kind");
             self.open_shared_ref(&kind, &id, &title);

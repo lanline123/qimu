@@ -942,6 +942,7 @@ async fn main() {
         .route("/v1/showroom/:id/takedown", post(takedown_showroom))
         .route("/v1/showroom/:id/folder", post(set_showroom_folder))
         .route("/v1/notifications", get(list_notifications))
+        .route("/v1/notifications/wait", get(wait_notifications))
         .route("/v1/submissions", get(list_submissions).post(create_submission))
         .route("/v1/submissions/:id/review", post(review_submission))
         .route("/v1/submissions/:id/manifest", get(submission_manifest_view))
@@ -974,7 +975,12 @@ async fn main() {
         .route("/v1/link-shares", post(create_link_share))
         .route("/v1/link-shares/resolve", post(resolve_link_share))
         .route("/v1/link-shares/claim", post(claim_link_share))
+        .route(
+            "/v1/link-shares/claim-update",
+            post(claim_link_share_update),
+        )
         .route("/v1/shares/:id/accept", post(accept_share))
+        .route("/v1/shares/:id/unlock", post(unlock_share))
         .route("/v1/shares/:id/snapshot", post(claim_share_snapshot))
         .route("/v1/shares/:id/dismiss", post(dismiss_share))
         .route("/v1/shares/:id/withdraw", post(withdraw_share))
@@ -1100,6 +1106,9 @@ async fn main() {
         }
     }
     tokio::spawn(submission_ttl_task(state.clone()));
+    // Share follow-latest sweep (tail D): proactive
+    // change detection behind the instant channel.
+    tokio::spawn(share_follow_task(state.clone()));
     tokio::spawn(stats_report_task(state.clone()));
     tokio::spawn(discovery_task(port));
     // Graceful shutdown has two triggers: the controlled admin
