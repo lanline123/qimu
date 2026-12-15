@@ -4079,3 +4079,130 @@ fn local_module_search_route_returns_canonical_hits() {
     drop(local);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Line E: the duplicate / transfer paste family's holding
+/// rule — a locally held object is answered by this library
+/// and never reaches REST （本地路径不回退）; an object this
+/// library does not hold is an organization/server object
+/// and falls through (NotHeld) to the server routes; exactly
+/// one side held is a cross-library move, refused locally.
+#[test]
+fn duplicate_transfer_family_falls_through_only_for_unheld_objects() {
+    use crate::local_dispatch::DispatchOutcome;
+    let root = root();
+    let local = LocalStore::open(&root).unwrap();
+    let make_module = |name: &str| -> String {
+        call(&local, "POST", &["v1", "modules"], "", json!({
+            "name":name,"description":"","group_id":local.default_group_id.clone(),"folder_id":"folder-a"
+        }))["module"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let module_a = make_module("Held A");
+    let module_b = make_module("Held B");
+    let version_a = call(
+        &local,
+        "POST",
+        &["v1", "modules", &module_a, "versions"],
+        "",
+        json!({"kind":"draft"}),
+    )["version"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let seat = |path: &str, body: Value| local.dispatch_ui_outcome("POST", path, Some(&body));
+
+    // Duplicate: held answers locally with a fresh identity,
+    // unheld falls through to the server route.
+    match seat(
+        &format!("/v1/modules/{module_a}/duplicate"),
+        json!({ "folder_id": "folder-a" }),
+    ) {
+        DispatchOutcome::Answered(Ok(v)) => {
+            assert_ne!(v["module"]["id"].as_str().unwrap(), module_a);
+        }
+        _ => panic!("held duplicate must answer locally"),
+    }
+    assert!(matches!(
+        seat("/v1/modules/org-module/duplicate", json!({ "folder_id": "f" })),
+        DispatchOutcome::NotHeld
+    ));
+    // Folder (cut paste) and reseat (landing seam) follow
+    // the same rule; a mixed reseat batch refuses locally.
+    assert!(matches!(
+        seat("/v1/modules/org-module/folder", json!({ "folder_id": "f" })),
+        DispatchOutcome::NotHeld
+    ));
+    assert!(matches!(
+        seat("/v1/modules/reseat", json!({ "ids": ["org-module"], "before_id": null })),
+        DispatchOutcome::NotHeld
+    ));
+    assert!(matches!(
+        seat(
+            "/v1/modules/reseat",
+            json!({ "ids": [module_a.clone(), "org-module"], "before_id": null })
+        ),
+        DispatchOutcome::Answered(Err(_))
+    ));
+    assert!(matches!(
+        seat(
+            "/v1/modules/reseat",
+            json!({ "ids": [module_a.clone()], "before_id": null })
+        ),
+        DispatchOutcome::Answered(Ok(_))
+    ));
+    // Transfer: neither side held falls through; one side
+    // held is cross-library and refused here; both held
+    // lands locally with identity kept.
+    assert!(matches!(
+        seat(
+            "/v1/module-versions/org-version/transfer",
+            json!({ "target_module_id": "org-module" })
+        ),
+        DispatchOutcome::NotHeld
+    ));
+    assert!(matches!(
+        seat(
+            &format!("/v1/module-versions/{version_a}/transfer"),
+            json!({ "target_module_id": "org-module" })
+        ),
+        DispatchOutcome::Answered(Err(_))
+    ));
+    assert!(matches!(
+        seat(
+            "/v1/module-versions/org-version/transfer",
+            json!({ "target_module_id": module_b.clone() })
+        ),
+        DispatchOutcome::Answered(Err(_))
+    ));
+    match seat(
+        &format!("/v1/module-versions/{version_a}/transfer"),
+        json!({ "target_module_id": module_b.clone() }),
+    ) {
+        DispatchOutcome::Answered(Ok(v)) => {
+            assert_eq!(v["version"]["id"], version_a.as_str());
+            assert_eq!(v["version"]["module_id"], module_b.as_str());
+        }
+        _ => panic!("held transfer must answer locally"),
+    }
+    // Version copy (the same zone's copy paste): unheld
+    // pair falls through, one side held refuses locally.
+    assert!(matches!(
+        seat(
+            "/v1/modules/org-module/versions/copy",
+            json!({ "source_version_id": "org-version" })
+        ),
+        DispatchOutcome::NotHeld
+    ));
+    assert!(matches!(
+        seat(
+            "/v1/modules/org-module/versions/copy",
+            json!({ "source_version_id": version_a.clone() })
+        ),
+        DispatchOutcome::Answered(Err(_))
+    ));
+
+    drop(local);
+    let _ = std::fs::remove_dir_all(root);
+}

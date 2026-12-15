@@ -4,6 +4,16 @@ use super::*;
 /// the same string the REST path puts in the `error` field.
 pub(super) const NOT_FOUND: &str = "不存在";
 
+/// Sentinel for "the local face does not own this call" inside
+/// the dispatcher closure — a control-character prefix makes a
+/// collision with a real core error message impossible. Raised
+/// only from inside a matched arm whose target object this
+/// library does not hold (DispatchOutcome::NotHeld — the REST
+/// fallthrough for organization/server objects, line E).
+/// Shared by dispatch.rs and module_model.rs: one sentinel,
+/// one conversion seat in dispatch_impl.
+pub(super) const UNHANDLED: &str = "\u{0}qimu-local-unhandled";
+
 /// A string field of a request body (`None` when absent or not a
 /// string).
 pub(super) fn str_field(body: &Value, key: &str) -> Option<String> {

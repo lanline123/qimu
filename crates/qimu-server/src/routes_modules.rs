@@ -347,6 +347,33 @@ pub(crate) struct ModuleFolderReq {
     folder_id: String,
 }
 
+/// Whole-module duplicate body (line E): `folder_id` absent
+/// files the copy with its source, present (empty included)
+/// files it there — the local dispatch's exact reading.
+#[derive(Deserialize)]
+pub(crate) struct ModuleDuplicateReq {
+    #[serde(default)]
+    folder_id: Option<String>,
+}
+
+/// Version transfer body (line E): the module the version
+/// truly moves into.
+#[derive(Deserialize)]
+pub(crate) struct ModuleVersionTransferReq {
+    #[serde(default)]
+    target_module_id: String,
+}
+
+/// Module reseat body (line E): the batch and the neighbour
+/// it seats in front of (absent/empty = the group end).
+#[derive(Deserialize)]
+pub(crate) struct ModuleReseatReq {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    before_id: Option<String>,
+}
+
 /// Re-file a module under another folder (line UF, the local
 /// dispatch's POST /v1/modules/:id/folder twin): filing only —
 /// identity, versions and index references stay where they are.
@@ -362,6 +389,98 @@ pub(crate) async fn set_module_folder_v2(
     store.update_module_folder(&id, &req.folder_id).map_err(bad)?;
     let module = store.get_module_record(&id).map_err(bad)?.ok_or_else(not_found)?;
     Ok(Json(json!({ "module": module })))
+}
+
+/// Duplicate a whole module (line E, user ruling 2026-12-15:
+/// 复制模块＝整模块副本含全部版本；the local dispatch's
+/// POST /v1/modules/:id/duplicate twin): a fresh module
+/// identity in the source's group carrying every ACTIVE
+/// version — formals keep their numbers, drafts travel,
+/// language groups and page references re-mint against the
+/// same page entities, the in-use pin re-points at the
+/// copied version; recycle-bin and consumed versions stay
+/// behind (core `duplicate_module`, one transaction). The
+/// copy is born in the source's group with its drafts
+/// aboard, so publish on that group gates the write — a
+/// derived-visibility read grant never duplicates what it
+/// cannot see whole. Seat unseated; the caller reseats the
+/// copy at the paste seam.
+pub(crate) async fn duplicate_module_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ModuleDuplicateReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &id, "publish")?;
+    let mut store = st.store.lock().unwrap();
+    let module = store
+        .duplicate_module(&id, req.folder_id.as_deref())
+        .map_err(bad)?;
+    Ok(Json(json!({ "module": module })))
+}
+
+/// Transfer a version into another module (line E, user
+/// ruling 2026-12-15: 版本剪切跨模块真过户，正式脱号变草
+/// 稿；the local dispatch's POST
+/// /v1/module-versions/:version_id/transfer twin): the
+/// version identity survives — same id, language groups,
+/// page references and card name — a formal arrives demoted
+/// to a numberless draft, and the source module keeps at
+/// least one active formal or the whole transfer refuses
+/// (core `transfer_version`, one transaction; consumed and
+/// recycle-bin versions never transfer, both in-use pins
+/// refresh). The version leaves one module and lands in
+/// another, so publish on BOTH modules gates the write,
+/// mirroring the module merge's per-module checks.
+pub(crate) async fn transfer_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+    Json(req): Json<ModuleVersionTransferReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if req.target_module_id.trim().is_empty() {
+        return Err(bad("缺少目标模块"));
+    }
+    let version = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &version.module_id, "publish")?;
+    module_for_access(&st, &user, &req.target_module_id, "publish")?;
+    let mut store = st.store.lock().unwrap();
+    let version = store
+        .transfer_module_version(&version_id, &req.target_module_id)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": version })))
+}
+
+/// Reseat a batch of modules inside their shared home
+/// folder group (line E, the local dispatch's POST
+/// /v1/modules/reseat twin): the duplicate/cut paste's
+/// landing seam on the organization wall — without it a
+/// server-side copy seats at the group end instead of the
+/// seam it was pasted at. Filing is never touched; core
+/// refuses a cross-folder batch whole. Publish on every
+/// named module gates the write (an empty batch is the
+/// local face's no-op, answered the same).
+pub(crate) async fn reseat_modules_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModuleReseatReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    for id in &req.ids {
+        module_for_access(&st, &user, id, "publish")?;
+    }
+    let before = req
+        .before_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let store = st.store.lock().unwrap();
+    store.reseat_modules(&req.ids, before).map_err(bad)?;
+    Ok(Json(json!({ "reseated": req.ids.len() })))
 }
 
 pub(crate) async fn create_module_version_v2(
@@ -2122,6 +2241,173 @@ mod import_route_tests {
             }
         }
         !crc
+    }
+
+    /// Line E: the server duplicate / transfer / reseat
+    /// routes — whole-module copy with every active version,
+    /// true version transfer demoting a formal and keeping
+    /// the source's last formal, the paste-seam reseat, and
+    /// the publish gates on all three.
+    #[tokio::test]
+    async fn server_module_duplicate_transfer_and_reseat_routes() {
+        let (st, group_id, super_token, member_token) = fixture("dup-transfer");
+        let (source_id, target_id, formal_id) = {
+            let mut store = st.store.lock().unwrap();
+            let source = store
+                .create_module_in_group("源模块", "", &group_id, "folder-a")
+                .unwrap();
+            let target = store
+                .create_module_in_group("目标模块", "", &group_id, "folder-a")
+                .unwrap();
+            let draft = store
+                .create_module_version(&source.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page(&draft.id, "zh", "hash-a", "P1", "")
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Minor)
+                .unwrap();
+            store
+                .create_module_version(&source.id, VersionKind::Draft, None)
+                .unwrap();
+            (source.id, target.id, formal.id)
+        };
+
+        // A member with no grants duplicates nothing.
+        let denied = duplicate_module_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Path(source_id.clone()),
+            Json(ModuleDuplicateReq { folder_id: None }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // Duplicate: fresh identity, source group, named
+        // folder, formal + draft both aboard, formal number
+        // kept, source untouched.
+        let Json(copied) = duplicate_module_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(source_id.clone()),
+            Json(ModuleDuplicateReq {
+                folder_id: Some("folder-b".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        let copy_id = copied["module"]["id"].as_str().unwrap().to_string();
+        assert_ne!(copy_id, source_id);
+        assert_eq!(copied["module"]["group_id"], group_id.as_str());
+        assert_eq!(copied["module"]["folder_id"], "folder-b");
+        {
+            let store = st.store.lock().unwrap();
+            let versions = store.list_module_versions(&copy_id).unwrap();
+            assert_eq!(versions.len(), 2, "formal + draft both travel");
+            let copied_formal = versions
+                .iter()
+                .find(|v| v.kind == VersionKind::Formal)
+                .expect("formal travels");
+            assert!(copied_formal.number.is_some());
+            assert_ne!(copied_formal.id, formal_id);
+            assert_eq!(store.list_module_versions(&source_id).unwrap().len(), 2);
+        }
+
+        // Transfer: the source's last formal never leaves.
+        let refused = transfer_module_version_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(formal_id.clone()),
+            Json(ModuleVersionTransferReq {
+                target_module_id: target_id.clone(),
+            }),
+        )
+        .await;
+        assert!(refused.is_err(), "last formal stays");
+        // A member with no grants transfers nothing either.
+        let denied = transfer_module_version_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Path(formal_id.clone()),
+            Json(ModuleVersionTransferReq {
+                target_module_id: target_id.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+        // With a second formal standing, the first truly
+        // transfers: same identity, arrives a numberless
+        // draft in the target.
+        {
+            let mut store = st.store.lock().unwrap();
+            let draft = store
+                .create_module_version(&source_id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page(&draft.id, "zh", "hash-b", "P2", "")
+                .unwrap();
+            store
+                .formalize_module_version(&draft.id, Increment::Minor)
+                .unwrap();
+        }
+        let Json(moved) = transfer_module_version_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(formal_id.clone()),
+            Json(ModuleVersionTransferReq {
+                target_module_id: target_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved["version"]["id"], formal_id.as_str());
+        assert_eq!(moved["version"]["module_id"], target_id.as_str());
+        assert_eq!(moved["version"]["kind"], "draft");
+        assert_eq!(moved["version"]["number"], Value::Null);
+        {
+            let store = st.store.lock().unwrap();
+            let remaining = store.list_module_versions(&source_id).unwrap();
+            assert_eq!(
+                remaining
+                    .iter()
+                    .filter(|v| v.kind == VersionKind::Formal)
+                    .count(),
+                1,
+                "source keeps one formal"
+            );
+        }
+
+        // Reseat: the target seats in front of the source in
+        // their shared folder group; a member reseats
+        // nothing.
+        let denied = reseat_modules_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Json(ModuleReseatReq {
+                ids: vec![target_id.clone()],
+                before_id: Some(source_id.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+        let Json(reseated) = reseat_modules_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleReseatReq {
+                ids: vec![target_id.clone()],
+                before_id: Some(source_id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reseated["reseated"], 1);
+        {
+            let store = st.store.lock().unwrap();
+            let target = store.get_module_record(&target_id).unwrap().unwrap();
+            let source = store.get_module_record(&source_id).unwrap().unwrap();
+            assert!(target.seat >= 1 && target.seat < source.seat);
+        }
     }
 
     fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {

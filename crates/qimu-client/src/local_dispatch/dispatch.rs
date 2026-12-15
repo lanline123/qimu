@@ -1,7 +1,7 @@
 use super::*;
 use super::module_model;
 use super::deck::{payload_with_names, query_param};
-use super::payload::{b64_field, bool_field, opt_str_field, str_field, NOT_FOUND};
+use super::payload::{b64_field, bool_field, opt_str_field, str_field, NOT_FOUND, UNHANDLED};
 
 /// The nine heavy dispatch arms of the phase-1 measurement plan
 /// (design §4.1 M2): routes that hold the store lock through
@@ -217,6 +217,14 @@ impl LocalStore {
         if let Some(result) = module_model::dispatch(self, method, &seg, q, &body) {
             return match result {
                 Ok(value) => DispatchOutcome::Answered(Ok(value)),
+                // An arm whose target object this library does
+                // not hold (organization/server object, line E:
+                // module duplicate/transfer/reseat/folder and
+                // version copy) falls through to REST exactly
+                // like the product arms below; a locally held
+                // object is answered here and never reaches
+                // the server.
+                Err(error) if error == UNHANDLED => DispatchOutcome::NotHeld,
                 Err(error) => DispatchOutcome::Answered(Err(error)),
             };
         }
@@ -1408,13 +1416,6 @@ impl LocalStore {
         }
     }
 }
-
-/// Sentinel for "the local face does not own this call" inside
-/// the dispatcher closure — a control-character prefix makes a
-/// collision with a real core error message impossible. Raised
-/// only from inside a matched arm whose target object this
-/// library does not hold (DispatchOutcome::NotHeld).
-const UNHANDLED: &str = "\u{0}qimu-local-unhandled";
 
 /// Sibling sentinel for "no arm owns this (method, path) shape
 /// at all" — raised only by the route match's default arm

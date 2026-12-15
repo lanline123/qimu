@@ -1,6 +1,6 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
 use super::deck::query_param;
-use super::payload::b64_field;
+use super::payload::{b64_field, UNHANDLED};
 use super::*;
 use qimu_core::import::{ImportBlockSpec, ModuleImportOpened};
 use qimu_core::module_model::{
@@ -677,6 +677,22 @@ fn post_modules_by_module_id_versions_copy(local: &LocalStore, body: &Value, mod
         .and_then(Value::as_str)
         .unwrap_or_default();
     let mut store = local.store.lock().unwrap();
+    // Same holding rule as the transfer arm (line E): the
+    // version-zone copy paste of an organization version into
+    // an organization module rides the server versions/copy
+    // route; one side held locally is cross-library and
+    // refused here; both held stays local.
+    let source_held = store.get_module_version(source_id)?.is_some();
+    let target_held = store.get_module_record(module_id)?.is_some();
+    match (source_held, target_held) {
+        (true, true) => {}
+        (false, false) => return Err(UNHANDLED.to_string()),
+        _ => {
+            return Err(
+                "版本与目标模块不在同一库中，不能跨本地库与组织库复制".into(),
+            )
+        }
+    }
     let version =
         store.copy_module_version(source_id, module_id, VersionKind::Draft, None)?;
     Ok(json!({ "version": version }))
@@ -685,9 +701,16 @@ fn post_modules_by_module_id_versions_copy(local: &LocalStore, body: &Value, mod
 // Whole-module duplicate (line S3): the clipboard copy's
 // landing — every active version travels, page entities
 // shared; folder_id absent files the copy with its source.
+// A module this library does not hold is an organization/
+// server object: fall through to the server duplicate route
+// (line E) instead of answering a local not-found; a locally
+// held module is duplicated here and never reaches REST.
 fn post_modules_by_id_duplicate(local: &LocalStore, body: &Value, id: &str) -> Result<Value, String> {
     let folder = body.get("folder_id").and_then(Value::as_str);
     let mut store = local.store.lock().unwrap();
+    if store.get_module_record(id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
     let module = store.duplicate_module(id, folder)?;
     Ok(json!({ "module": module }))
 }
@@ -704,6 +727,23 @@ fn post_module_versions_by_version_id_transfer(local: &LocalStore, body: &Value,
         return Err("缺少目标模块".into());
     }
     let mut store = local.store.lock().unwrap();
+    // Organization/server path (line E): neither side held
+    // locally falls through to the server transfer route;
+    // exactly one side held is a cross-library move, which
+    // no route can land whole — refused here in local words
+    // (收进我的库 is the explicit road between the layers).
+    // Both sides held stays local, core guards and all.
+    let version_held = store.get_module_version(version_id)?.is_some();
+    let target_held = store.get_module_record(target)?.is_some();
+    match (version_held, target_held) {
+        (true, true) => {}
+        (false, false) => return Err(UNHANDLED.to_string()),
+        _ => {
+            return Err(
+                "版本与目标模块不在同一库中，不能跨本地库与组织库过户".into(),
+            )
+        }
+    }
     let version = store.transfer_module_version(version_id, target)?;
     Ok(json!({ "version": version }))
 }
@@ -1686,6 +1726,12 @@ fn post_modules_by_id_folder(local: &LocalStore, body: &Value, id: &str) -> Resu
         .and_then(Value::as_str)
         .unwrap_or_default();
     let store = local.store.lock().unwrap();
+    // An organization module's re-file (the module cut paste,
+    // line E) rides the server folder route; a locally held
+    // module is re-filed here and never reaches REST.
+    if store.get_module_record(id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
     store.update_module_folder(id, folder)?;
     let module = store
         .get_module_record(id)?
@@ -1754,6 +1800,26 @@ fn post_modules_reseat(local: &LocalStore, body: &Value) -> Result<Value, String
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let store = local.store.lock().unwrap();
+    // The paste landing seam (line E): a batch this library
+    // holds none of is an organization batch and reseats on
+    // the server route; a mixed batch can reseat on neither
+    // side whole and is refused here; a locally held batch
+    // (and the empty no-op) stays local.
+    let held = ids
+        .iter()
+        .filter(|id| {
+            store
+                .get_module_record(id)
+                .map(|m| m.is_some())
+                .unwrap_or(false)
+        })
+        .count();
+    if !ids.is_empty() && held == 0 {
+        return Err(UNHANDLED.to_string());
+    }
+    if held != ids.len() {
+        return Err("要重排的模块不在同一库中".into());
+    }
     store.reseat_modules(&ids, before)?;
     Ok(json!({ "reseated": ids.len() }))
 }
