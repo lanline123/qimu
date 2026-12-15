@@ -6,12 +6,23 @@
 //! 归核心操作服务（Page Reference Operation Service），UI 接入归
 //! 各页面线；本模块是它们之间的状态契约。
 //!
-//! 载荷种类（线 L4 扩展）：剪贴板只有一份、管理器只有一个，
-//! 但载荷有三类——页面引用（§四的原形）、索引条目（#20.1.1 的
-//! 条目级复制/剪切）、模块版本（§4.5 经用户 2026-12-06 01:21
-//! 裁定：跨到 #20 的单位是（模块，版本））。Copy/Cut 与载荷种
-//! 类正交：消费规则只看 op 与粘贴结果（§5.2），降级与否由粘
-//! 贴方按目标工作区判定、结果以 `PasteOutcome` 回报。
+//! 载荷种类（线 L4 扩展、线 S3 扩类）：剪贴板只有一份、管理
+//! 器只有一个，但载荷有多类——页面引用（§四的原形）、索引条
+//! 目（#20.1.1 的条目级复制/剪切）、模块版本（§4.5 经用户
+//! 2026-12-06 01:21 裁定：跨到 #20 的单位是（模块，版本）），
+//! 以及 S3 按用户 2026-12-15 六能力裁定补齐的模块 / 索引 /
+//! 演示 / 卡片（产品·材料）四类。Copy/Cut 与载荷种类正交：
+//! 消费规则只看 op 与粘贴结果（§5.2），降级与否由粘贴方按
+//! 目标工作区判定、结果以 `PasteOutcome` 回报。
+//!
+//! 粘贴分发表（线 S3）：载荷类 × 落点面一张表
+//! （`paste_route`），各面只登记自己的落点（`PasteFace`），
+//! 不再各自判断载荷。内部载荷与落点面兼容时优先于外部通道
+//! （PowerPoint/WPS 捕获与文件通道）；不兼容时回退外部通道，
+//! 而不是报错吞掉这次粘贴。未登记的面（搜索 / 消息 / 最近 /
+//! 回收站 / 投稿 / 演示厅全部·组织·分享·群组 / 媒体 / 设置
+//! 等）以 `PasteFace::Registered` 点名登记，一律不兼容——
+//! 它们接线时在表里加行，不另起判断。
 //!
 //! 与旧剪贴板域的关系：旧域以「片段文件＋页面实体 ID＋槽位
 //! 下标」为货币，服务宿主互通与旧模型页搬移；本模块以「引用
@@ -286,6 +297,39 @@ impl ClipboardState {
             _ => &[],
         }
     }
+
+    /// 模块载荷的只读视图（线 S3）。
+    pub(crate) fn modules(&self) -> &[ClipModule] {
+        match &self.payload {
+            ClipPayload::Modules(modules) => modules,
+            _ => &[],
+        }
+    }
+
+    /// 索引载荷的只读视图（线 S3）。
+    pub(crate) fn indexes(&self) -> &[ClipIndex] {
+        match &self.payload {
+            ClipPayload::Indexes(indexes) => indexes,
+            _ => &[],
+        }
+    }
+
+    /// 演示载荷的只读视图（线 S3）。
+    pub(crate) fn presentations(&self) -> &[ClipPresentation] {
+        match &self.payload {
+            ClipPayload::Presentations(items) => items,
+            _ => &[],
+        }
+    }
+
+    /// 卡片载荷的只读视图（线 S3）：域与条目，载荷不是卡片
+    /// 时为 None。
+    pub(crate) fn cards(&self) -> Option<(ClipCardDomain, &[ClipCard])> {
+        match &self.payload {
+            ClipPayload::Cards { domain, items } => Some((*domain, items)),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -339,9 +383,60 @@ pub(crate) struct ClipVersion {
     pub version_id: String,
 }
 
-/// 剪贴板载荷（线 L4）：一份剪贴板只有一类载荷。Copy/Cut
-/// （`ClipboardState::op`）与载荷类别正交，消费规则（§5.2）
-/// 只看 op 与粘贴结果，不看载荷类别。
+/// 剪贴板中的一个模块（线 S3，用户 2026-12-15 裁定）：复制
+/// ＝整模块副本含全部版本（core `duplicate_module`）；剪切粘
+/// #30＝移籍改夹＋reseat，身份存续的真剪切。载荷只带模块
+/// ID——内容在粘贴时从库里读，剪贴板不存快照（与版本载荷
+/// 同一口径）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipModule {
+    pub module_id: String,
+}
+
+/// 剪贴板中的一个索引（线 S3）：复制＝结构副本落缝（core
+/// `duplicate_index`：条目结构原样、引用不复制）；剪切粘
+/// #20 墙＝改夹＋reseat，身份存续。`branch` 是复制时所在的
+/// 分支（结构副本复制全部分支，落点面据此知道来源面）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipIndex {
+    pub index_id: String,
+    pub branch: String,
+}
+
+/// 剪贴板中的一份演示（线 S3）：复制粘「我的」＝复制为新演
+/// 示；组织演示剪切降级为复制（不消费剪切状态，§4.5 同
+/// 理）；本地演示剪切粘「我的」＝真移动（身份存续）。
+/// `local` 是复制时这份演示是否在本库（决定降级与否的唯一
+/// 事实，粘贴时不再猜）；`title` 供组织演示落地命名与回报。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipPresentation {
+    pub item_id: String,
+    pub title: String,
+    pub local: bool,
+}
+
+/// 卡片载荷的域（线 S3）：产品墙的产品卡与产品详情的材料
+/// 卡共用一类载荷、域来区分——两者的复制语义不同（产品＝
+/// 深复制，材料行复制、被引不复制；材料＝材料行全字段），
+/// 落点面也不同（产品墙 / 产品详情）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ClipCardDomain {
+    Product,
+    Material,
+}
+
+/// 剪贴板中的一张卡（线 S3）：`id` 是产品 ID 或材料 ID；
+/// 材料卡另带来源 `product_id`（剪切移动的来源核对与同产品
+/// 落夹判定），产品卡该字段为空。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipCard {
+    pub id: String,
+    pub product_id: String,
+}
+
+/// 剪贴板载荷（线 L4，S3 扩类）：一份剪贴板只有一类载荷。
+/// Copy/Cut（`ClipboardState::op`）与载荷类别正交，消费规则
+/// （§5.2）只看 op 与粘贴结果，不看载荷类别。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ClipPayload {
     /// 页面引用（§4.1 的原形）：（引用 ID, 实体 ID），选择顺序。
@@ -350,6 +445,172 @@ pub(crate) enum ClipPayload {
     Entries(Vec<ClipEntry>),
     /// 模块版本（线 L4，§4.5 裁定口径）：（模块，版本），选择顺序。
     Versions(Vec<ClipVersion>),
+    /// 模块（线 S3）：模块 ID，选择顺序。
+    Modules(Vec<ClipModule>),
+    /// 索引（线 S3）：（索引，分支），选择顺序。
+    Indexes(Vec<ClipIndex>),
+    /// 演示（线 S3）：演示条目，选择顺序。
+    Presentations(Vec<ClipPresentation>),
+    /// 卡片（线 S3）：域＋条目，选择顺序。
+    Cards {
+        domain: ClipCardDomain,
+        items: Vec<ClipCard>,
+    },
+}
+
+/// 载荷类别（线 S3）：分发表的行键。卡片类带域——产品卡与
+/// 材料卡在表里是两行，不靠落点面再分辨。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ClipPayloadKind {
+    PageRefs,
+    Entries,
+    Versions,
+    Modules,
+    Indexes,
+    Presentations,
+    Cards(ClipCardDomain),
+}
+
+impl ClipPayload {
+    pub(crate) fn kind(&self) -> ClipPayloadKind {
+        match self {
+            ClipPayload::PageRefs(_) => ClipPayloadKind::PageRefs,
+            ClipPayload::Entries(_) => ClipPayloadKind::Entries,
+            ClipPayload::Versions(_) => ClipPayloadKind::Versions,
+            ClipPayload::Modules(_) => ClipPayloadKind::Modules,
+            ClipPayload::Indexes(_) => ClipPayloadKind::Indexes,
+            ClipPayload::Presentations(_) => ClipPayloadKind::Presentations,
+            ClipPayload::Cards { domain, .. } => ClipPayloadKind::Cards(*domain),
+        }
+    }
+
+    /// 载荷条目的身份 ID 集（选择顺序）：剪切的来源验证快照
+    /// （§4.4/§6.2）统一从这里取，各类载荷不再各写一份。
+    pub(crate) fn item_ids(&self) -> Vec<String> {
+        match self {
+            ClipPayload::PageRefs(items) => {
+                items.iter().map(|i| i.reference_id.clone()).collect()
+            }
+            ClipPayload::Entries(entries) => {
+                entries.iter().map(|e| e.entry_id.clone()).collect()
+            }
+            ClipPayload::Versions(versions) => {
+                versions.iter().map(|v| v.version_id.clone()).collect()
+            }
+            ClipPayload::Modules(modules) => {
+                modules.iter().map(|m| m.module_id.clone()).collect()
+            }
+            ClipPayload::Indexes(indexes) => {
+                indexes.iter().map(|i| i.index_id.clone()).collect()
+            }
+            ClipPayload::Presentations(items) => {
+                items.iter().map(|i| i.item_id.clone()).collect()
+            }
+            ClipPayload::Cards { items, .. } => {
+                items.iter().map(|c| c.id.clone()).collect()
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.item_ids().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------
+// 粘贴分发表（线 S3）：载荷类 × 落点面，一张表
+// ---------------------------------------------------------------------
+
+/// 粘贴落点面：每个面只登记自己是哪一面，载荷兼容与否全在
+/// `paste_route` 一张表里。已接线的最小面是 #30 / #31 / #20
+/// （墙与条目墙两面）/ 演示「我的」/ 产品（墙与详情两面）；
+/// 其余面以 `Registered` 点名登记（搜索、消息、最近、回收
+/// 站、投稿、演示厅其余四区、媒体、设置……），表里一律不兼
+/// 容——接线时给它一个变体并在表里加行，不在面内另判载荷。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum PasteFace {
+    /// #30 模块墙（缝/卡目标的 list key＝文件夹，邻居＝模块）。
+    ModuleWall,
+    /// #31 模块详情（页墙＋版本区两落点，路由再分）。
+    UnitDetail,
+    /// #20 索引墙（未打开索引时的卡墙）。
+    IndexWall,
+    /// #20.1.1 条目墙（已打开索引的条目列表）。
+    IndexEntries,
+    /// 演示厅「我的」区。
+    ShowroomMine,
+    /// 演示厅其余区（全部/组织/分享/群组）：只登记，不接粘贴。
+    ShowroomOther,
+    /// #40 产品墙。
+    ProductWall,
+    /// 产品详情（材料墙）。
+    ProductDetail,
+    /// 已点名登记、尚未接线的面（名字即登记点）。
+    Registered(&'static str),
+}
+
+/// 分发表的格：这次粘贴走哪条执行路，或不兼容（回退外部
+/// 通道）。执行路的语义由用户 2026-12-15 裁定逐格定死，执行
+/// 本体在各落点面（面只登记落点，不重判载荷）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PasteRoute {
+    /// 页引用 → #31 页面组（§五原路）。
+    PageGroup,
+    /// 页引用 → #30：整组建一个新模块落缝。
+    ModuleWallFromPageRefs,
+    /// 版本 → #31 版本区：复制＝新草稿落入；剪切跨模块＝真
+    /// 过户（正式脱号变草稿、原模块至少留一正式版守卫）。
+    VersionZone,
+    /// 版本 → #20.1.1：逐版本钉版条目（§4.5，剪切降级复制）。
+    IndexEntriesFromVersions,
+    /// 条目 → #20.1.1：复制铸新条目、剪切真移动（线 L4 原路）。
+    IndexEntriesFromEntries,
+    /// 模块 → #20.1.1：逐模块一条保持最新条目。
+    IndexEntriesFromModules,
+    /// 模块 → #30：复制＝整模块副本、剪切＝移籍改夹＋reseat。
+    ModuleWallFromModules,
+    /// 索引 → #20 墙：复制＝结构副本落缝、剪切＝改夹＋reseat。
+    IndexWallFromIndexes,
+    /// 演示 → 「我的」：复制为新演示；组织演示剪切降级复制。
+    ShowroomMineFromPresentations,
+    /// 产品卡 → 产品墙：深复制（材料行复制、被引不复制）；
+    /// 剪切＝改夹移动，身份存续。
+    ProductWallFromCards,
+    /// 材料卡 → 产品详情：材料行全字段复制；剪切＝过户移动。
+    ProductDetailFromCards,
+    /// 不兼容：内部载荷不落此面，粘贴回退外部通道。
+    Incompatible,
+}
+
+impl PasteRoute {
+    pub(crate) fn is_compatible(self) -> bool {
+        !matches!(self, PasteRoute::Incompatible)
+    }
+}
+
+/// 粘贴分发表（线 S3）：载荷类 × 落点面 → 执行路。唯一判
+/// 定处——面内不得再按载荷类别分支决定去留；表外组合一律
+/// 不兼容，调用方回退外部通道（内部兼容载荷优先于外部通
+/// 道，不兼容不报错吞粘贴）。
+pub(crate) fn paste_route(kind: ClipPayloadKind, face: PasteFace) -> PasteRoute {
+    use ClipCardDomain::{Material, Product};
+    use ClipPayloadKind as K;
+    use PasteFace as F;
+    use PasteRoute as R;
+    match (kind, face) {
+        (K::PageRefs, F::UnitDetail) => R::PageGroup,
+        (K::PageRefs, F::ModuleWall) => R::ModuleWallFromPageRefs,
+        (K::Versions, F::UnitDetail) => R::VersionZone,
+        (K::Versions, F::IndexEntries) => R::IndexEntriesFromVersions,
+        (K::Entries, F::IndexEntries) => R::IndexEntriesFromEntries,
+        (K::Modules, F::IndexEntries) => R::IndexEntriesFromModules,
+        (K::Modules, F::ModuleWall) => R::ModuleWallFromModules,
+        (K::Indexes, F::IndexWall) => R::IndexWallFromIndexes,
+        (K::Presentations, F::ShowroomMine) => R::ShowroomMineFromPresentations,
+        (K::Cards(Product), F::ProductWall) => R::ProductWallFromCards,
+        (K::Cards(Material), F::ProductDetail) => R::ProductDetailFromCards,
+        _ => R::Incompatible,
+    }
 }
 
 /// 应用级单份剪贴板内容（§4.1）。始终至多一份：新复制/新剪切
@@ -432,10 +693,23 @@ impl ClipboardManager {
 
     /// 版本剪切（线 L4）：整体替换，来源验证快照＝被剪版本 ID
     /// 集。登记语义同 §4.4：版本此刻不删、不离开模块；粘到
-    /// #20 时按 §4.5 降级为复制（见 `PasteOutcome` 的消费表）。
+    /// #20 时按 §4.5 降级为复制（见 `PasteOutcome` 的消费表）；
+    /// 粘到 #31 版本区（线 S3）才真过户，登记时同样不动来源。
     pub(crate) fn set_cut_versions(&mut self, versions: Vec<ClipVersion>, source: ListId) {
         let verify_refs = versions.iter().map(|v| v.version_id.clone()).collect();
         self.set(ClipOp::Cut, ClipPayload::Versions(versions), source, verify_refs);
+    }
+
+    /// 通用登记（线 S3）：任意载荷类经同一入口整体替换，剪切
+    /// 的来源验证快照统一取载荷条目 ID 集（§4.4/§6.2）。新载
+    /// 荷类的复制/剪切座位只组装载荷，不再各写 setter。
+    pub(crate) fn set_payload(&mut self, op: ClipOp, payload: ClipPayload, source: ListId) {
+        let verify_refs = if op == ClipOp::Cut {
+            payload.item_ids()
+        } else {
+            Vec::new()
+        };
+        self.set(op, payload, source, verify_refs);
     }
 
     /// Esc：清除当前待处理剪贴板（§4.2/§4.5——降级到 #20 的待
@@ -926,5 +1200,92 @@ mod tests {
         assert_eq!(st.page_items()[0].reference_id, "r1");
         assert_eq!(st.page_items()[1].reference_id, "r2");
         assert_eq!(st.verify_refs, ids(&["r1", "r2"]));
+    }
+
+    // ---- 线 S3：扩载荷类与粘贴分发表 ----
+
+    #[test]
+    fn paste_route_table_is_the_single_compatibility_judge() {
+        use ClipCardDomain::{Material, Product};
+        use ClipPayloadKind as K;
+        use PasteFace as F;
+        use PasteRoute as R;
+        // 已接线最小面的每一格（用户 2026-12-15 裁定逐格）。
+        assert_eq!(paste_route(K::PageRefs, F::UnitDetail), R::PageGroup);
+        assert_eq!(paste_route(K::PageRefs, F::ModuleWall), R::ModuleWallFromPageRefs);
+        assert_eq!(paste_route(K::Versions, F::UnitDetail), R::VersionZone);
+        assert_eq!(paste_route(K::Versions, F::IndexEntries), R::IndexEntriesFromVersions);
+        assert_eq!(paste_route(K::Entries, F::IndexEntries), R::IndexEntriesFromEntries);
+        assert_eq!(paste_route(K::Modules, F::IndexEntries), R::IndexEntriesFromModules);
+        assert_eq!(paste_route(K::Modules, F::ModuleWall), R::ModuleWallFromModules);
+        assert_eq!(paste_route(K::Indexes, F::IndexWall), R::IndexWallFromIndexes);
+        assert_eq!(
+            paste_route(K::Presentations, F::ShowroomMine),
+            R::ShowroomMineFromPresentations
+        );
+        assert_eq!(paste_route(K::Cards(Product), F::ProductWall), R::ProductWallFromCards);
+        assert_eq!(
+            paste_route(K::Cards(Material), F::ProductDetail),
+            R::ProductDetailFromCards
+        );
+        // 表外一律不兼容（回退外部通道，不报错）：含卡片域错位、
+        // 演示粘其余区、已登记未接线面。
+        for (kind, face) in [
+            (K::Versions, F::ModuleWall),
+            (K::Modules, F::UnitDetail),
+            (K::Indexes, F::IndexEntries),
+            (K::Presentations, F::ShowroomOther),
+            (K::Cards(Product), F::ProductDetail),
+            (K::Cards(Material), F::ProductWall),
+            (K::Modules, F::Registered("search")),
+            (K::PageRefs, F::Registered("trash")),
+        ] {
+            assert_eq!(paste_route(kind, face), R::Incompatible, "{kind:?} x {face:?}");
+            assert!(!paste_route(kind, face).is_compatible());
+        }
+    }
+
+    #[test]
+    fn new_payload_kinds_register_through_the_one_entry() {
+        let src = list(WorkspaceKind::ContentWall, "wall:30");
+        let mut c = ClipboardManager::new();
+        c.set_payload(
+            ClipOp::Cut,
+            ClipPayload::Modules(vec![
+                ClipModule { module_id: "m2".into() },
+                ClipModule { module_id: "m1".into() },
+            ]),
+            src.clone(),
+        );
+        let st = c.current().expect("modules set");
+        assert_eq!(st.payload.kind(), ClipPayloadKind::Modules);
+        // 选择顺序原样（§7.1），验证快照＝被剪模块 ID 集。
+        assert_eq!(st.modules()[0].module_id, "m2");
+        assert_eq!(st.verify_refs, ids(&["m2", "m1"]));
+        assert!(st.page_items().is_empty() && st.versions().is_empty());
+        // 新操作连载荷类别一起替换（§4.2），卡片域随载荷走。
+        c.set_payload(
+            ClipOp::Copy,
+            ClipPayload::Cards {
+                domain: ClipCardDomain::Material,
+                items: vec![ClipCard { id: "mat1".into(), product_id: "p1".into() }],
+            },
+            src,
+        );
+        let st = c.current().expect("cards set");
+        assert_eq!(
+            st.payload.kind(),
+            ClipPayloadKind::Cards(ClipCardDomain::Material)
+        );
+        assert!(st.modules().is_empty());
+        assert!(st.verify_refs.is_empty(), "copy carries no source verification");
+        let (domain, items) = st.cards().expect("cards view");
+        assert_eq!(domain, ClipCardDomain::Material);
+        assert_eq!(items[0].product_id, "p1");
+        // 消费表与旧载荷同表（§5.2）：复制成功保留、真移动消费。
+        c.on_paste_outcome(PasteOutcome::CopySucceeded);
+        assert!(c.current().is_some());
+        c.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+        assert!(c.current().is_none());
     }
 }

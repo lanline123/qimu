@@ -5526,3 +5526,114 @@
         let report = find_duplicate_index_for_deck(&conn, &[]).unwrap();
         assert!(report.matched.is_none());
     }
+
+    // ---- line S3: duplicate module / transfer version /
+    // duplicate index (clipboard semantics, ruling 2026-12-15)
+
+    #[test]
+    fn duplicate_module_carries_every_active_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module_in_group(&conn, "Deck", "notes", "g", "fa").unwrap();
+        let draft = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let page = append_page(&mut conn, &draft.id, "zh", "hash-a", "P1", "").unwrap();
+        let formal = formalize_version(&mut conn, &draft.id, Increment::Minor).unwrap();
+        let draft2 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &draft2.id, "en", "hash-b", "P2", "").unwrap();
+        set_module_in_use_pin(&mut conn, &module.id, &formal.id).unwrap();
+
+        let copy = duplicate_module(&mut conn, &module.id, Some("fb")).unwrap();
+        assert_ne!(copy.id, module.id);
+        assert_eq!(copy.name, "Deck 副本");
+        assert_eq!(copy.folder_id, "fb");
+        assert_eq!(copy.description, "notes");
+        let versions = list_versions(&conn, &copy.id).unwrap();
+        assert_eq!(versions.len(), 2, "formal + draft both travel");
+        let copied_formal = versions
+            .iter()
+            .find(|v| v.kind == VersionKind::Formal)
+            .expect("formal travels");
+        assert_eq!(copied_formal.number.as_deref(), formal.number.as_deref());
+        assert_ne!(copied_formal.id, formal.id);
+        // The pin re-points at the copied formal.
+        assert_eq!(
+            copy.pinned_in_use_version_id.as_deref(),
+            Some(copied_formal.id.as_str())
+        );
+        // References copy, the page entity is shared.
+        let pages = list_pages(&conn, &copied_formal.id, "zh").unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].id, page.id);
+        assert_ne!(pages[0].reference_id, "");
+        // The source is untouched.
+        assert_eq!(list_versions(&conn, &module.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn transfer_version_demotes_formal_and_keeps_source_formal() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let source = create_module(&conn, "Src", "").unwrap();
+        let target = create_module(&conn, "Dst", "").unwrap();
+        let d1 = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &d1.id, "zh", "hash-a", "P1", "").unwrap();
+        let f1 = formalize_version(&mut conn, &d1.id, Increment::Minor).unwrap();
+        // The last formal never leaves.
+        assert!(transfer_version(&mut conn, &f1.id, &target.id).is_err());
+        assert_eq!(get_version(&conn, &f1.id).unwrap().unwrap().module_id, source.id);
+        // A draft always may.
+        let draft = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let moved_draft = transfer_version(&mut conn, &draft.id, &target.id).unwrap();
+        assert_eq!(moved_draft.id, draft.id);
+        assert_eq!(moved_draft.module_id, target.id);
+        // With a second formal standing, the first transfers
+        // and arrives demoted: same identity, draft, no number.
+        let d2 = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &d2.id, "zh", "hash-b", "P2", "").unwrap();
+        formalize_version(&mut conn, &d2.id, Increment::Minor).unwrap();
+        let moved = transfer_version(&mut conn, &f1.id, &target.id).unwrap();
+        assert_eq!(moved.id, f1.id, "identity survives the transfer");
+        assert_eq!(moved.module_id, target.id);
+        assert_eq!(moved.kind, VersionKind::Draft);
+        assert_eq!(moved.number, None);
+        assert_eq!(list_pages(&conn, &moved.id, "zh").unwrap().len(), 1);
+        assert_eq!(active_formal_versions(&conn, &source.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_index_copies_branch_structure_by_reference() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module_in_group(&conn, "Deck", "", "g", "").unwrap();
+        let draft = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &draft.id, "zh", "hash-a", "P1", "").unwrap();
+        let formal = formalize_version(&mut conn, &draft.id, Increment::Minor).unwrap();
+        let index = create_index_in_group(&mut conn, "Idx", "g", "fa").unwrap();
+        let entry = ModuleIndexEntry {
+            version_id: formal.id.clone(),
+            language: "zh".into(),
+            policy_json: "{\"mode\":\"latest\"}".into(),
+            entry_json: format!(
+                "{{\"module_id\":\"{}\",\"version_id\":\"{}\"}}",
+                module.id, formal.id
+            ),
+        };
+        commit_index_entries(&mut conn, &index.id, "main", "me", "seed", &[entry]).unwrap();
+        create_index_branch(&conn, &index.id, "alt", Some("main")).unwrap();
+
+        let copy = duplicate_index(&mut conn, &index.id, Some("fb"), "me").unwrap();
+        assert_ne!(copy.id, index.id);
+        assert_eq!(copy.name, "Idx 副本");
+        assert_eq!(copy.folder_id, "fb");
+        let branches = list_index_branches(&conn, &copy.id).unwrap();
+        assert_eq!(branches.len(), 2, "main + alt both travel");
+        for (branch, head) in &branches {
+            let head = head.as_ref().unwrap_or_else(|| panic!("{branch} head"));
+            let entries = read_index_entries(&conn, head).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].version_id, formal.id);
+            assert_eq!(entries[0].policy_json, "{\"mode\":\"latest\"}");
+        }
+        // The source index is untouched.
+        assert_eq!(get_index(&conn, &index.id).unwrap().unwrap().folder_id, "fa");
+    }

@@ -133,15 +133,25 @@ impl App {
             self.msg = "粘贴失败：激活目标已失效（规范 §3.4）".to_string();
             return;
         };
+        // The dispatch table's IndexEntries cells (line S3):
+        // Versions / Entries are the standing landings,
+        // Modules joins them (one follow-latest entry per
+        // module). Every other payload kind has no landing
+        // here — the chord never routes it in (it falls back
+        // to the external channel), so reaching this arm is
+        // the in-face paste seat naming the mismatch.
         match &clip.payload {
-            ClipPayload::PageRefs(_) => {
-                self.msg = "粘贴失败：页面引用不能粘贴到索引——跨到 #20 的单位是（模块，版本）（裁定 2026-12-06 01:21）".to_string();
-            }
             ClipPayload::Versions(versions) => {
                 self.canonical_paste_versions(&index_id, &stored, at, &clip, versions);
             }
             ClipPayload::Entries(entries) => {
                 self.canonical_paste_entries(&index_id, &stored, at, &clip, entries);
+            }
+            ClipPayload::Modules(modules) => {
+                self.canonical_paste_modules(&index_id, &stored, at, &clip, modules);
+            }
+            _ => {
+                self.msg = "粘贴失败：这类内容不能粘贴到索引条目——跨到 #20 的单位是（模块，版本）（裁定 2026-12-06 01:21）".to_string();
             }
         }
     }
@@ -293,6 +303,92 @@ impl App {
                 )
             } else {
                 format!("已粘贴 {} 条固定条目（各钉所复制版本）", prepared.len())
+            };
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+        }
+    }
+
+    /// Module-payload paste execution (dispatch table
+    /// IndexEntriesFromModules, line S3): one follow-latest
+    /// entry per pasted module, in selection order, anchored
+    /// on the module's latest formal version — the insert
+    /// panel's latest pick, spent from the clipboard. A
+    /// module with no formal version, or whose latest slot
+    /// this index already holds, fails the whole paste
+    /// before any commit (SS7.2). A cut downgrades to a copy
+    /// exactly as a versions cut does (SS4.5): the entry
+    /// references the module, the module never leaves the
+    /// wall, and the cut state is not consumed.
+    fn canonical_paste_modules(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        modules: &[crate::page_ref_state::ClipModule],
+    ) {
+        use crate::page_ref_state::{ClipOp, PasteOutcome};
+        if modules.is_empty() {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        }
+        let taken: Vec<(String, String)> =
+            stored.iter().map(canonical_stored_entry_slot).collect();
+        let candidates: Vec<(String, String)> = modules
+            .iter()
+            .map(|m| (m.module_id.clone(), "latest".to_string()))
+            .collect();
+        if canonical_first_slot_collision(&taken, &candidates).is_some() {
+            self.msg = "粘贴失败：所粘模块已在本索引中有一条保持最新条目".to_string();
+            return;
+        }
+        let mut new_rows: Vec<Value> = Vec::new();
+        for module in modules {
+            let detail = self
+                .call_work("GET", &format!("/v1/modules/{}", module.module_id), None)
+                .ok();
+            let versions = detail
+                .as_ref()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let Some(row) = canonical_latest_formal(&versions).and_then(|latest| {
+                let language = self.canonical_resolved_landing_language(&latest);
+                if language.is_empty() {
+                    None
+                } else {
+                    canonical_pick_entry(&versions, None, &language)
+                }
+            }) else {
+                self.msg = "粘贴失败：所粘模块没有可引用的正式版".to_string();
+                return;
+            };
+            new_rows.push(row);
+        }
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(&rows, at, &new_rows);
+        if self.canonical_commit_entries(index_id, rows, "粘贴模块为条目") {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(index_id, &branch);
+            self.canonical_record_entry_history(vec![(
+                index_id.to_string(),
+                branch,
+                stored.to_vec(),
+                after,
+            )]);
+            let outcome = if clip.op == ClipOp::Cut {
+                PasteOutcome::CutDowngradedToIndex
+            } else {
+                PasteOutcome::CopySucceeded
+            };
+            self.page_ref.on_paste_outcome(outcome);
+            self.msg = if clip.op == ClipOp::Cut {
+                format!(
+                    "已粘贴 {} 条保持最新条目；来源模块保留，剪切状态未消费，可重复粘贴",
+                    modules.len()
+                )
+            } else {
+                format!("已粘贴 {} 条保持最新条目", modules.len())
             };
         } else {
             self.page_ref.on_paste_outcome(PasteOutcome::Failed);

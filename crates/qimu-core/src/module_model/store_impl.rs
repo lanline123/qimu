@@ -545,6 +545,25 @@ impl crate::store::Store {
         copy_version(&mut self.conn, source_version_id, target_module_id, kind, number).map_err(|e| e.to_string())
     }
 
+    /// Whole-module duplicate (line S3): every active version
+    /// travels, page entities shared. See `duplicate_module`.
+    pub fn duplicate_module(&mut self, source_module_id: &str, folder_id: Option<&str>) -> Result<Module, String> {
+        duplicate_module(&mut self.conn, source_module_id, folder_id).map_err(|e| e.to_string())
+    }
+
+    /// Version transfer (line S3): identity survives, a formal
+    /// arrives demoted to a numberless draft, the source keeps
+    /// at least one formal. See `transfer_version`.
+    pub fn transfer_module_version(&mut self, version_id: &str, target_module_id: &str) -> Result<ModuleVersion, String> {
+        transfer_version(&mut self.conn, version_id, target_module_id).map_err(|e| e.to_string())
+    }
+
+    /// Index structure duplicate (line S3): every branch head's
+    /// entries verbatim, references only. See `duplicate_index`.
+    pub fn duplicate_module_index(&mut self, source_index_id: &str, folder_id: Option<&str>, author: &str) -> Result<ModuleIndex, String> {
+        duplicate_index(&mut self.conn, source_index_id, folder_id, author).map_err(|e| e.to_string())
+    }
+
     pub fn reorder_module_pages(
         &mut self,
         version_id: &str,

@@ -1,0 +1,760 @@
+//! 剪贴板粘贴分发的接线层（线 S3，用户 2026-12-15 六能力
+//! 裁定）：载荷类 × 落点面的判定只在
+//! `page_ref_state::paste_route` 一张表里，本文件只做三件
+//! 事——登记当前面是哪一面（`clip_face`）、把各面的选择组
+//! 装成载荷（`clip_selection_payload`，底栏座位与 Ctrl+C/X
+//! 共用）、执行分发表路由到本文件的落点（#30 墙 / #20 墙 /
+//! 演示「我的」/ 产品墙与详情）。#31 与 #20.1.1 的执行本体
+//! 在它们自己的面里（ref_ops / pasteboard），本文件只把路
+//! 由交过去。
+//!
+//! 内部优先（S3 修两处）：内部载荷与当前面兼容时 Ctrl+V 必
+//! 走内部（修 #30 内部载荷被忽略、直落外部通道）；不兼容
+//! 时回退外部通道（修 #31 Versions 载荷报错不回退——现在
+//! Versions 在 #31 有版本区落点，其余不兼容组合回退外部，
+//! 不报错吞粘贴）。判定入口是 `clip_paste_internal`：返回
+//! true 表示已处理，false 表示调用方走外部/文件通道。
+
+use super::*;
+use crate::page_ref_state::{
+    paste_route, ActivationTarget, ClipCard, ClipCardDomain, ClipIndex, ClipModule, ClipOp,
+    ClipPayload, ClipPresentation, ListId, PasteFace, PasteOutcome, PasteRoute, WorkspaceKind,
+};
+
+impl App {
+    /// 当前面登记为哪个落点面。只登记、不判载荷——兼容与否
+    /// 是分发表的事。未接线的面点名登记（Registered），表里
+    /// 一律不兼容，Ctrl+V 回退外部通道。
+    pub(crate) fn clip_face(&self) -> PasteFace {
+        match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Wall(_) => PasteFace::ModuleWall,
+                ContentFrame::Unit(_) => PasteFace::UnitDetail,
+            },
+            Page::Index => {
+                if self.index.canonical_selected_id.is_some() {
+                    PasteFace::IndexEntries
+                } else {
+                    PasteFace::IndexWall
+                }
+            }
+            Page::Showroom => match self.showroom.stack.top() {
+                SrFrame::Wall if self.showroom.zone == "library" => PasteFace::ShowroomMine,
+                SrFrame::Wall => PasteFace::ShowroomOther,
+                SrFrame::Deck(_) => PasteFace::Registered("showroom-detail"),
+            },
+            Page::Products => match self.products.stack.top() {
+                ProductsFrame::Wall => PasteFace::ProductWall,
+                ProductsFrame::Detail(_) => PasteFace::ProductDetail,
+            },
+            Page::Home => PasteFace::Registered("home"),
+            Page::Trash => PasteFace::Registered("trash"),
+            Page::Settings => PasteFace::Registered("settings"),
+            Page::Messages => PasteFace::Registered("messages"),
+            Page::Media => PasteFace::Registered("media"),
+            Page::Search => PasteFace::Registered("search"),
+        }
+    }
+
+    /// 当前面的选择组装成的载荷（线 S3）：#30 墙的模块选择、
+    /// #20 墙的索引选择、演示墙的演示选择、产品墙/详情的卡
+    /// 片选择。#31 页选择与 #20.1.1 条目选择有它们自己的座
+    /// 位（页引用/条目载荷），不在这里重复组装。返回值带量
+    /// 词供回报文案（「已复制 N 个模块」）。
+    pub(crate) fn clip_selection_payload(
+        &self,
+    ) -> Option<(ClipPayload, ListId, &'static str)> {
+        match self.clip_face() {
+            PasteFace::ModuleWall => {
+                let ids = if !self.content.module_multi.is_empty() {
+                    self.content.module_multi.clone()
+                } else {
+                    self.content.module_selected_id.clone().into_iter().collect()
+                };
+                if ids.is_empty() {
+                    return None;
+                }
+                Some((
+                    ClipPayload::Modules(
+                        ids.into_iter()
+                            .map(|module_id| ClipModule { module_id })
+                            .collect(),
+                    ),
+                    ListId::new(WorkspaceKind::ContentWall, "wall:30"),
+                    "个模块",
+                ))
+            }
+            PasteFace::IndexWall => {
+                let ids = if !self.index.canonical_wall_multi.is_empty() {
+                    self.index.canonical_wall_multi.clone()
+                } else {
+                    self.index
+                        .canonical_wall_selected_id
+                        .clone()
+                        .into_iter()
+                        .collect()
+                };
+                if ids.is_empty() {
+                    return None;
+                }
+                let branch = self.index.canonical_branch.clone();
+                Some((
+                    ClipPayload::Indexes(
+                        ids.into_iter()
+                            .map(|index_id| ClipIndex {
+                                index_id,
+                                branch: branch.clone(),
+                            })
+                            .collect(),
+                    ),
+                    ListId::new(WorkspaceKind::Index, "wall:20"),
+                    "个索引",
+                ))
+            }
+            PasteFace::ShowroomMine | PasteFace::ShowroomOther => {
+                let ids = self.showroom.targets();
+                if ids.is_empty() {
+                    return None;
+                }
+                let items = ids
+                    .into_iter()
+                    .map(|item_id| {
+                        let title = self
+                            .local_showroom
+                            .iter()
+                            .chain(self.showroom_live.iter())
+                            .find(|it| s(it, "id") == item_id)
+                            .map(|it| s(it, "title"))
+                            .unwrap_or_default();
+                        ClipPresentation {
+                            local: self.showroom_is_local(&item_id),
+                            item_id,
+                            title,
+                        }
+                    })
+                    .collect();
+                Some((
+                    ClipPayload::Presentations(items),
+                    ListId::new(
+                        WorkspaceKind::Other,
+                        format!("showroom:{}", self.showroom.zone),
+                    ),
+                    "份演示",
+                ))
+            }
+            PasteFace::ProductWall => {
+                let ids = if !self.products.multi.is_empty() {
+                    self.products.multi.clone()
+                } else {
+                    self.products.selected.clone().into_iter().collect()
+                };
+                if ids.is_empty() {
+                    return None;
+                }
+                Some((
+                    ClipPayload::Cards {
+                        domain: ClipCardDomain::Product,
+                        items: ids
+                            .into_iter()
+                            .map(|id| ClipCard {
+                                id,
+                                product_id: String::new(),
+                            })
+                            .collect(),
+                    },
+                    ListId::new(WorkspaceKind::Other, "products:wall"),
+                    "个产品",
+                ))
+            }
+            PasteFace::ProductDetail => {
+                let ProductsFrame::Detail(st) = self.products.stack.top() else {
+                    return None;
+                };
+                let material_id = st.mat_selected.clone()?;
+                Some((
+                    ClipPayload::Cards {
+                        domain: ClipCardDomain::Material,
+                        items: vec![ClipCard {
+                            id: material_id,
+                            product_id: st.product_id.clone(),
+                        }],
+                    },
+                    ListId::new(
+                        WorkspaceKind::Other,
+                        format!("products:{}", st.product_id),
+                    ),
+                    "个材料",
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Ctrl+C / Ctrl+X 在 S3 面上的登记（底栏座位走同一组
+    /// 装）：有选择才登记并返回 true，弦才被消费。
+    pub(crate) fn clip_register_selection(&mut self, cut: bool) -> bool {
+        let Some((payload, source, noun)) = self.clip_selection_payload() else {
+            return false;
+        };
+        let count = payload.item_ids().len();
+        self.page_ref.clipboard.set_payload(
+            if cut { ClipOp::Cut } else { ClipOp::Copy },
+            payload,
+            source,
+        );
+        self.msg = if cut {
+            format!("已剪切 {count} {noun}：到目标位置粘贴即完成移动")
+        } else {
+            format!("已复制 {count} {noun}")
+        };
+        true
+    }
+
+    /// Ctrl+V 的内部分发（线 S3）：剪贴板为空或载荷与当前面
+    /// 不兼容时返回 false，调用方回退外部/文件通道；兼容时
+    /// 执行并返回 true——成功失败都在内部回报，不再落外部。
+    pub(crate) fn clip_paste_internal(&mut self) -> bool {
+        let Some(clip) = self.page_ref.clipboard.current().cloned() else {
+            return false;
+        };
+        if clip.payload.is_empty() {
+            return false;
+        }
+        let route = paste_route(clip.payload.kind(), self.clip_face());
+        match route {
+            PasteRoute::Incompatible => false,
+            // #31 的两格执行本体在 ref_ops（页组/版本区）。
+            PasteRoute::PageGroup | PasteRoute::VersionZone => {
+                self.canonical_paste_key();
+                true
+            }
+            // #20.1.1 的三格执行本体在 pasteboard。
+            PasteRoute::IndexEntriesFromVersions
+            | PasteRoute::IndexEntriesFromEntries
+            | PasteRoute::IndexEntriesFromModules => {
+                self.canonical_service_paste();
+                true
+            }
+            PasteRoute::ModuleWallFromModules => {
+                self.clip_paste_modules_to_wall(&clip);
+                true
+            }
+            PasteRoute::ModuleWallFromPageRefs => {
+                self.clip_paste_page_refs_to_wall(&clip);
+                true
+            }
+            PasteRoute::IndexWallFromIndexes => {
+                self.clip_paste_indexes_to_wall(&clip);
+                true
+            }
+            PasteRoute::ShowroomMineFromPresentations => {
+                self.clip_paste_presentations_to_mine(&clip);
+                true
+            }
+            PasteRoute::ProductWallFromCards => {
+                self.clip_paste_products_to_wall(&clip);
+                true
+            }
+            PasteRoute::ProductDetailFromCards => {
+                self.clip_paste_materials_to_detail(&clip);
+                true
+            }
+        }
+    }
+
+    /// #30 墙的粘贴落点：激活缝（文件夹＋后邻居）或激活卡
+    /// （其文件夹、卡后一位）。没有激活目标返回 None——粘贴
+    /// 不默认追加（规范 §五），调用方回报先点缝/卡。
+    fn clip_wall_landing(&self) -> Option<(String, Option<String>)> {
+        match self.page_ref.target.current() {
+            ActivationTarget::Seam(anchor)
+                if anchor.list.kind == WorkspaceKind::ContentWall =>
+            {
+                Some((anchor.list.key.clone(), anchor.after.clone()))
+            }
+            ActivationTarget::Card(card)
+                if card.list.kind == WorkspaceKind::ContentWall =>
+            {
+                let folder = card.list.key.clone();
+                // 卡后一位：同文件夹显示序（座位序、未座在后）
+                // 中该卡的下一张；读不到就落组尾。
+                let next = self
+                    .call_work("GET", "/v1/modules", None)
+                    .ok()
+                    .and_then(|v| {
+                        let mut rows: Vec<Value> = v
+                            .get("modules")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|m| s(m, "folder_id") == folder)
+                            .collect();
+                        rows.sort_by_key(|m| {
+                            let seat = m.get("seat").and_then(Value::as_i64).unwrap_or(0);
+                            (seat == 0, seat)
+                        });
+                        let pos = rows.iter().position(|m| s(m, "id") == card.reference_id)?;
+                        rows.get(pos + 1).map(|m| s(m, "id"))
+                    });
+                Some((folder, next))
+            }
+            _ => None,
+        }
+    }
+
+    /// 模块 → #30（分发表 ModuleWallFromModules）：复制＝整
+    /// 模块副本落缝（duplicate 路由＋reseat 到缝位）；剪切＝
+    /// 移籍改夹＋reseat，身份存续，真剪切消费剪切状态。
+    fn clip_paste_modules_to_wall(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let modules = clip.modules().to_vec();
+        let Some((folder, before)) = self.clip_wall_landing() else {
+            self.msg = "粘贴失败：先点击一条插入缝或一张模块卡片定位落点".to_string();
+            return;
+        };
+        let mut landed: Vec<String> = Vec::new();
+        let mut failure: Option<String> = None;
+        for m in &modules {
+            let result = match clip.op {
+                ClipOp::Copy => self
+                    .call_work(
+                        "POST",
+                        &format!("/v1/modules/{}/duplicate", m.module_id),
+                        Some(json!({ "folder_id": folder })),
+                    )
+                    .map(|v| {
+                        v.get("module")
+                            .map(|module| s(module, "id"))
+                            .unwrap_or_default()
+                    }),
+                ClipOp::Cut => self
+                    .call_work(
+                        "POST",
+                        &format!("/v1/modules/{}/folder", m.module_id),
+                        Some(json!({ "folder_id": folder })),
+                    )
+                    .map(|_| m.module_id.clone()),
+            };
+            match result {
+                Ok(id) if !id.is_empty() => landed.push(id),
+                Ok(_) => {
+                    failure = Some("副本没有返回模块身份".to_string());
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        if !landed.is_empty() {
+            // 落缝：整批 reseat 到后邻居之前（邻居在批内或
+            // 缺席时落组尾，core 的 reseat 口径）。
+            let before = before.filter(|b| !landed.contains(b));
+            let _ = self.call_work(
+                "POST",
+                "/v1/modules/reseat",
+                Some(json!({ "ids": landed, "before_id": before })),
+            );
+        }
+        match (failure, clip.op) {
+            (None, ClipOp::Copy) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                self.msg = format!("已粘贴 {} 个模块副本（含全部版本）", landed.len());
+            }
+            (None, ClipOp::Cut) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+                self.msg = format!("已移动 {} 个模块", landed.len());
+            }
+            (Some(e), _) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = if landed.is_empty() {
+                    format!("粘贴失败：{e}")
+                } else {
+                    format!("已落 {} 个，其余失败：{e}（剪贴板保留）", landed.len())
+                };
+            }
+        }
+    }
+
+    /// 页引用 → #30（分发表 ModuleWallFromPageRefs，用户
+    /// 2026-12-15 裁定）：整组建一个新模块落缝（from-refs 的
+    /// group 形）；剪切在建成后移除来源引用，真移动消费。
+    fn clip_paste_page_refs_to_wall(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let items = clip.page_items().to_vec();
+        let Some((folder, before)) = self.clip_wall_landing() else {
+            self.msg = "粘贴失败：先点击一条插入缝或一张模块卡片定位落点".to_string();
+            return;
+        };
+        let reference_ids: Vec<String> =
+            items.iter().map(|i| i.reference_id.clone()).collect();
+        let built = self.call_work(
+            "POST",
+            "/v1/page-ref-ops/from-refs",
+            Some(json!({
+                "reference_ids": reference_ids,
+                "mode": "group",
+                "folder_id": folder,
+            })),
+        );
+        let module_id = match built {
+            Ok(v) => v
+                .get("modules")
+                .and_then(Value::as_array)
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get("module"))
+                .map(|m| s(m, "id"))
+                .unwrap_or_default(),
+            Err(e) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = format!("粘贴失败：{e}");
+                return;
+            }
+        };
+        if !module_id.is_empty() {
+            let before = before.filter(|b| b != &module_id);
+            let _ = self.call_work(
+                "POST",
+                "/v1/modules/reseat",
+                Some(json!({ "ids": [module_id], "before_id": before })),
+            );
+        }
+        if clip.op == ClipOp::Cut {
+            // 来源引用在新模块建成后才移除（§7.3）。
+            match self.call_work(
+                "POST",
+                "/v1/page-ref-ops/delete",
+                Some(json!({ "reference_ids": reference_ids })),
+            ) {
+                Ok(_) => {
+                    self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+                    self.msg = format!("已把 {} 页整组移成一个新模块", items.len());
+                }
+                Err(e) => {
+                    self.msg = format!(
+                        "新模块已建成，但来源引用移除失败：{e}（剪切状态保留）"
+                    );
+                }
+            }
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+            self.msg = format!("已把 {} 页整组建成一个新模块", items.len());
+        }
+    }
+
+    /// 索引 → #20 墙（分发表 IndexWallFromIndexes）：复制＝
+    /// 结构副本落缝；剪切＝改夹＋reseat，身份存续。落点取墙
+    /// 选择卡的文件夹与其后一位，无选择时落当前文件夹筛选
+    /// （或未分类）组尾——索引墙的缝座位由 S2 线登记，本线
+    /// 先以选择卡为落点锚。
+    fn clip_paste_indexes_to_wall(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let indexes = clip.indexes().to_vec();
+        let rows: Vec<Value> = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let anchor = self
+            .index
+            .canonical_wall_selected_id
+            .clone()
+            .filter(|id| rows.iter().any(|r| s(r, "id") == *id));
+        let folder = match &anchor {
+            Some(id) => rows
+                .iter()
+                .find(|r| s(r, "id") == *id)
+                .map(|r| s(r, "folder_id"))
+                .unwrap_or_default(),
+            None => self.index.canonical_filter.clone().unwrap_or_default(),
+        };
+        let mut landed: Vec<String> = Vec::new();
+        let mut failure: Option<String> = None;
+        for ix in &indexes {
+            let result = match clip.op {
+                ClipOp::Copy => self
+                    .call_work(
+                        "POST",
+                        &format!("/v1/module-indexes/{}/duplicate", ix.index_id),
+                        Some(json!({ "folder_id": folder })),
+                    )
+                    .map(|v| {
+                        v.get("index")
+                            .map(|index| s(index, "id"))
+                            .unwrap_or_default()
+                    }),
+                ClipOp::Cut => {
+                    // 改夹走索引管理写（name/note 原样带回）。
+                    let row = rows.iter().find(|r| s(r, "id") == ix.index_id);
+                    match row {
+                        Some(row) => self
+                            .call_work(
+                                "PUT",
+                                &format!("/v1/module-indexes/{}", ix.index_id),
+                                Some(json!({
+                                    "name": s(row, "name"),
+                                    "folder_id": folder,
+                                    "note": s(row, "note"),
+                                })),
+                            )
+                            .map(|_| ix.index_id.clone()),
+                        None => Err("所剪索引已不存在".to_string()),
+                    }
+                }
+            };
+            match result {
+                Ok(id) if !id.is_empty() => landed.push(id),
+                Ok(_) => {
+                    failure = Some("副本没有返回索引身份".to_string());
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        if !landed.is_empty() {
+            // 落缝：目标文件夹组全序重排，落批插在锚卡之后
+            // （无锚落组尾），reorder 路由收全组新序。
+            let mut group: Vec<String> = rows
+                .iter()
+                .filter(|r| s(r, "folder_id") == folder)
+                .map(|r| s(r, "id"))
+                .filter(|id| !landed.contains(id))
+                .collect();
+            let at = anchor
+                .as_ref()
+                .and_then(|id| group.iter().position(|g| g == id))
+                .map(|pos| pos + 1)
+                .unwrap_or(group.len());
+            for (k, id) in landed.iter().enumerate() {
+                group.insert(at + k, id.clone());
+            }
+            let _ = self.call_work(
+                "POST",
+                "/v1/module-indexes/reorder",
+                Some(json!({ "index_ids": group })),
+            );
+        }
+        match (failure, clip.op) {
+            (None, ClipOp::Copy) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                self.msg = format!("已粘贴 {} 个索引副本（结构原样）", landed.len());
+            }
+            (None, ClipOp::Cut) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+                self.msg = format!("已移动 {} 个索引", landed.len());
+            }
+            (Some(e), _) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = if landed.is_empty() {
+                    format!("粘贴失败：{e}")
+                } else {
+                    format!("已落 {} 个，其余失败：{e}（剪贴板保留）", landed.len())
+                };
+            }
+        }
+    }
+
+    /// 演示 → 「我的」（分发表 ShowroomMineFromPresentations，
+    /// 用户 2026-12-15 裁定）：复制＝复制为新演示（既有
+    /// copy_presentation 通道：本地按引用复制、组织演示落
+    /// 地为本地副本）；组织演示剪切降级为复制（不消费剪切
+    /// 状态）；本地演示剪切粘回「我的」＝真移动（已在本库，
+    /// 身份存续，消费剪切状态）。
+    fn clip_paste_presentations_to_mine(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let items = clip.presentations().to_vec();
+        let mut copied = 0usize;
+        let mut downgraded = false;
+        for item in &items {
+            if clip.op == ClipOp::Cut && item.local {
+                // 本地演示已在「我的」：真移动落定，身份不变。
+                continue;
+            }
+            if clip.op == ClipOp::Cut && !item.local {
+                downgraded = true;
+            }
+            self.copy_presentation(&json!({
+                "id": item.item_id,
+                "title": item.title,
+            }));
+            copied += 1;
+        }
+        if clip.op == ClipOp::Cut && !downgraded {
+            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+            self.msg = format!("已移动 {} 份演示到「我的」", items.len());
+        } else if downgraded {
+            self.page_ref
+                .on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+            self.msg =
+                "组织演示不能剪走：已按复制落地为新演示，剪切状态保留".to_string();
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+            if copied > 0 {
+                self.msg = format!("已复制 {copied} 份演示为新演示，在「我的」");
+            }
+        }
+    }
+
+    /// 产品卡 → 产品墙（分发表 ProductWallFromCards）：复制
+    /// ＝深复制（材料行复制、被引不复制）；剪切＝改夹移动，
+    /// 身份存续。落夹取墙的文件夹筛选/选择，无则与来源同夹
+    /// （复制）或原地落定（剪切）。
+    fn clip_paste_products_to_wall(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let Some((_, cards)) = clip.cards() else {
+            return;
+        };
+        let cards = cards.to_vec();
+        let folder: Option<Option<String>> = match (
+            &self.products.folder_filter,
+            &self.products.folder_sel,
+        ) {
+            (Some(f), _) | (_, Some(f)) => {
+                if f.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(f.clone()))
+                }
+            }
+            _ => None,
+        };
+        let mut landed = 0usize;
+        let mut failure: Option<String> = None;
+        for card in &cards {
+            let result = match clip.op {
+                ClipOp::Copy => {
+                    let mut body = json!({});
+                    if let Some(folder) = &folder {
+                        body["folder_id"] = match folder {
+                            Some(f) => json!(f),
+                            None => Value::Null,
+                        };
+                    }
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/products/{}/duplicate", card.id),
+                        Some(body),
+                    )
+                    .map(|_| ())
+                }
+                ClipOp::Cut => match &folder {
+                    // 无落夹指定：已在墙上，真移动原地落定。
+                    None => Ok(()),
+                    Some(folder) => self
+                        .call_work(
+                            "PATCH",
+                            &format!("/v1/products/{}", card.id),
+                            Some(json!({
+                                "folder_id": match folder {
+                                    Some(f) => json!(f),
+                                    None => Value::Null,
+                                }
+                            })),
+                        )
+                        .map(|_| ()),
+                },
+            };
+            match result {
+                Ok(()) => landed += 1,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        self.products.stale = true;
+        match (failure, clip.op) {
+            (None, ClipOp::Copy) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                self.msg = format!("已粘贴 {landed} 个产品副本（深复制）");
+            }
+            (None, ClipOp::Cut) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+                self.msg = format!("已移动 {landed} 个产品");
+            }
+            (Some(e), _) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = if landed == 0 {
+                    format!("粘贴失败：{e}")
+                } else {
+                    format!("已落 {landed} 个，其余失败：{e}（剪贴板保留）")
+                };
+            }
+        }
+    }
+
+    /// 材料卡 → 产品详情（分发表 ProductDetailFromCards）：
+    /// 复制＝材料行全字段复制进当前产品；剪切＝过户移动，
+    /// 身份存续。详情面随后重读（stale 标记走墙的口径，详情
+    /// 本体由面内重读座位刷新）。
+    fn clip_paste_materials_to_detail(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let Some((_, cards)) = clip.cards() else {
+            return;
+        };
+        let cards = cards.to_vec();
+        let ProductsFrame::Detail(st) = self.products.stack.top() else {
+            return;
+        };
+        let target_product = st.product_id.clone();
+        let mut landed = 0usize;
+        let mut failure: Option<String> = None;
+        for card in &cards {
+            let verb = match clip.op {
+                ClipOp::Copy => "duplicate",
+                ClipOp::Cut => "transfer",
+            };
+            let result = self.call_work(
+                "POST",
+                &format!(
+                    "/v1/products/{}/materials/{}/{verb}",
+                    card.product_id, card.id
+                ),
+                Some(json!({ "target_product_id": target_product })),
+            );
+            match result {
+                Ok(_) => landed += 1,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        self.products.stale = true;
+        match (failure, clip.op) {
+            (None, ClipOp::Copy) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                self.msg = format!("已粘贴 {landed} 个材料（全字段复制）");
+            }
+            (None, ClipOp::Cut) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+                self.msg = format!("已移动 {landed} 个材料到本产品");
+            }
+            (Some(e), _) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = if landed == 0 {
+                    format!("粘贴失败：{e}")
+                } else {
+                    format!("已落 {landed} 个，其余失败：{e}（剪贴板保留）")
+                };
+            }
+        }
+    }
+}

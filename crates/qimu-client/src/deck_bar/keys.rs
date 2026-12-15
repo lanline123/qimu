@@ -873,22 +873,18 @@ impl App {
             paste_log("paste_key", "pressed; deck light on top -> swallowed");
             return;
         }
-        if self.canonical_unit_face_active() {
-            paste_log("paste_key", "pressed; canonical face -> page-ref paste");
+        // Internal-first dispatch (line S3): the payload x
+        // face table (page_ref_state::paste_route) decides —
+        // a compatible internal payload always lands inside
+        // (the #30 wall's internal payloads used to be ignored
+        // here and fall straight to the external channel, and
+        // a Versions payload on #31 errored with no fallback);
+        // an incompatible one returns false and the external /
+        // file channels below take the press, exactly as an
+        // empty in-app clipboard always has.
+        if self.clip_paste_internal() {
+            paste_log("paste_key", "pressed; internal payload compatible -> dispatch table");
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
-            self.canonical_paste_key();
-            return;
-        }
-        // Canonical #20 face (line DF1): the canonical index
-        // surface is the index page's default face, so Ctrl+V
-        // there is the face's own service paste against the
-        // one app clipboard (spec SS5) — the fragment dispatch
-        // below keys its index landings on the legacy index
-        // stack and must never fire under this face.
-        if self.page == Page::Index {
-            paste_log("paste_key", "pressed; canonical index face -> service paste");
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
-            self.canonical_service_paste();
             return;
         }
         // Line R4: the fragment dispatch (paste_dispatch)
@@ -1026,10 +1022,23 @@ impl App {
                 self.page_ref.clipboard.set_copy(items, source);
                 self.say(format!("已复制 {count} 页"));
             }
+            return;
         }
-        // No canonical selection: the chord does nothing
-        // and is not consumed (the legacy fall-throughs
-        // retired with the domain, see cut_key).
+        if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
+            return;
+        }
+        // Line S3 faces: the #30 wall's modules, the #20
+        // wall's indexes, the showroom walls' presentations
+        // and the product wall/detail cards register their
+        // payloads through the same one clipboard (the
+        // assembly is clipboard_dispatch's, shared with the
+        // bottom bar's copy/cut seat).
+        if self.clip_register_selection(cut) {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key));
+        }
+        // No selection anywhere: the chord does nothing and
+        // is not consumed (the legacy fall-throughs retired
+        // with the domain, see cut_key).
     }
 
     /// Whether an in-progress pointer/keyboard interaction owns

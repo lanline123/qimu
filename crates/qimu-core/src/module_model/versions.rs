@@ -559,3 +559,80 @@ pub fn entry_policy_is_latest(policy_json: &str) -> bool {
         })
         .unwrap_or(false)
 }
+
+/// Transfer a version to another module (line S3, user
+/// ruling 2026-12-15: 版本剪切跨模块真过户，正式脱号变草
+/// 稿）: the version identity survives — same id, language
+/// groups, page references and card name — only its home
+/// module changes, and a formal version arrives as a DRAFT
+/// with its number stripped (the number was the source
+/// module's business label; the target formalizes it afresh
+/// when the user says so). Guards, all refusing whole before
+/// anything moves:
+/// - a consumed tombstone or a version in the recycle bin
+///   never transfers;
+/// - the source module keeps at least one active formal
+///   version: transferring its LAST formal away is refused
+///   (任一模块至少保留一个正式版） — a draft may always leave;
+/// - the target module must exist and not sit in the bin.
+/// Transferring into the version's own module is the same
+/// demotion in place (cut, paste back into the version
+/// zone), under the same last-formal guard. Both modules'
+/// in-use pins are refreshed in the same transaction (the
+/// source pin may have named the departing version; a
+/// demoted version can no longer stand pinned anywhere).
+/// Index entries fixed on the transferred version need no
+/// rewrite: their target is no longer formal, so the
+/// standing resolution converts them to follow-latest
+/// (ruling 2026-12-05 23:47), entry identity kept.
+pub fn transfer_version(
+    conn: &mut Connection,
+    version_id: &str,
+    target_module_id: &str,
+) -> rusqlite::Result<ModuleVersion> {
+    let tx = conn.transaction()?;
+    if resolve_version_id(&tx, version_id)? != version_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot transfer a consumed version".into(),
+        ));
+    }
+    let version = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if version.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot transfer a version in the recycle bin".into(),
+        ));
+    }
+    get_module(&tx, target_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if is_module_trashed(&tx, target_module_id)? {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot transfer a version into a module in the recycle bin".into(),
+        ));
+    }
+    if version.kind == VersionKind::Formal {
+        let remaining = active_formal_versions(&tx, &version.module_id)?
+            .iter()
+            .filter(|v| v.id != version_id)
+            .count();
+        if remaining == 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "原模块至少保留一个正式版，不能移走最后一个正式版".into(),
+            ));
+        }
+    }
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
+        params![target_module_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE module_versions SET module_id=?2,kind='draft',number=NULL,position=?3 WHERE id=?1",
+        params![version_id, target_module_id, position],
+    )?;
+    refresh_in_use_pin_tx(&tx, &version.module_id)?;
+    if target_module_id != version.module_id {
+        refresh_in_use_pin_tx(&tx, target_module_id)?;
+    }
+    let moved = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(moved)
+}

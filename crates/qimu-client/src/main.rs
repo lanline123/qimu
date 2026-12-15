@@ -8,6 +8,7 @@
 mod account_menu;
 mod assemblies;
 mod cards;
+mod clipboard_dispatch;
 mod cache_crypto;
 mod canon_present;
 mod chrome_icons;

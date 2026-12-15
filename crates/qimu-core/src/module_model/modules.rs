@@ -325,3 +325,128 @@ pub fn reseat_modules(
     tx.commit()?;
     Ok(())
 }
+
+/// Duplicate a whole module (line S3, user ruling
+/// 2026-12-15: 复制模块＝整模块副本含全部版本）: a fresh
+/// module identity carrying every ACTIVE version of the
+/// source — drafts and formals alike, kind, formal number,
+/// card name and position preserved (numbers are per-module,
+/// so the copy's formals keep theirs), every language group
+/// with its page references re-minted against the SAME page
+/// entities (references copy, entities never do — the
+/// `copy_version` stance), provenance carried verbatim, and
+/// the in-use pin re-pointed at the copied version it named.
+/// Versions in the recycle bin and consumed tombstones are
+/// not active stock and do not travel (the bin is a deletion
+/// state, not content). The copy files under `folder_id`
+/// (None = the source's own folder), named with the standing
+/// 副本 suffix, seat unseated — the caller reseats it at the
+/// paste seam. One transaction: a failed duplicate leaves
+/// nothing behind.
+pub fn duplicate_module(
+    conn: &mut Connection,
+    source_module_id: &str,
+    folder_id: Option<&str>,
+) -> rusqlite::Result<Module> {
+    let tx = conn.transaction()?;
+    let source = get_module(&tx, source_module_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if is_module_trashed(&tx, source_module_id)? {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot duplicate a module in the recycle bin".into(),
+        ));
+    }
+    let copy = Module {
+        id: crate::auth::new_id("mod"),
+        name: format!("{} 副本", source.name),
+        description: source.description.clone(),
+        group_id: source.group_id.clone(),
+        folder_id: folder_id
+            .map(|f| f.trim().to_string())
+            .unwrap_or_else(|| source.folder_id.clone()),
+        created_ms: crate::auth::now_ms(),
+        seat: 0,
+        pinned_in_use_version_id: None,
+    };
+    tx.execute(
+        "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![copy.id, copy.name, copy.description, copy.group_id, copy.folder_id, copy.created_ms],
+    )?;
+    let mut pin_copy: Option<String> = None;
+    for version in list_versions(&tx, source_module_id)? {
+        let new_version_id = crate::auth::new_id("mv");
+        tx.execute(
+            "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position,name)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                new_version_id,
+                copy.id,
+                version.kind.as_str(),
+                version.number,
+                crate::auth::now_ms(),
+                version.position,
+                version.name
+            ],
+        )?;
+        if source.pinned_in_use_version_id.as_deref() == Some(version.id.as_str()) {
+            pin_copy = Some(new_version_id.clone());
+        }
+        // Review marks travel with the copied version (the
+        // mark is the version's own fact, 机翻/需复核 included);
+        // the table lives in the store schema, so its absence
+        // (a bare module-model connection) is not an error.
+        let marks_installed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='version_review_marks')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        if marks_installed {
+            tx.execute(
+                "INSERT OR IGNORE INTO version_review_marks(version_id,source,marked_ms)
+                 SELECT ?2,source,marked_ms FROM version_review_marks WHERE version_id=?1",
+                params![version.id, new_version_id],
+            )?;
+        }
+        for language in list_languages(&tx, &version.id)? {
+            let (_, target_group) =
+                ensure_language_group(&tx, &new_version_id, &language.language)?;
+            let refs = {
+                let mut stmt = tx.prepare(
+                    "SELECT page_id,position,provenance FROM module_page_references
+                     WHERE group_id=?1 ORDER BY position",
+                )?;
+                let rows = stmt.query_map(params![language.page_group_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (page_id, position, provenance) in refs {
+                tx.execute(
+                    "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        crate::auth::new_id("pref"),
+                        target_group.id,
+                        page_id,
+                        position,
+                        crate::auth::now_ms(),
+                        provenance
+                    ],
+                )?;
+            }
+        }
+    }
+    if let Some(pin) = &pin_copy {
+        tx.execute(
+            "UPDATE modules SET pinned_in_use_version_id=?2 WHERE id=?1",
+            params![copy.id, pin],
+        )?;
+    }
+    let module = get_module(&tx, &copy.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(module)
+}

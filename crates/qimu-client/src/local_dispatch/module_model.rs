@@ -32,6 +32,9 @@ pub(super) fn dispatch(
             ("POST", ["v1", "modules", id, "restore"]) => post_modules_by_id_restore(local, id),
             ("POST", ["v1", "modules", id, "purge"]) => post_modules_by_id_purge(local, id),
             ("POST", ["v1", "modules", id, "folder"]) => post_modules_by_id_folder(local, body, id),
+            ("POST", ["v1", "modules", id, "duplicate"]) => post_modules_by_id_duplicate(local, body, id),
+            ("POST", ["v1", "module-versions", version_id, "transfer"]) => post_module_versions_by_version_id_transfer(local, body, version_id),
+            ("POST", ["v1", "module-indexes", index_id, "duplicate"]) => post_module_indexes_by_index_id_duplicate(local, body, index_id),
             ("POST", ["v1", "modules", id, "in-use-pin"]) => post_modules_by_id_in_use_pin(local, body, id),
             ("POST", ["v1", "modules", id, "in-use-pin", "clear"]) => post_modules_by_id_in_use_pin_clear(local, id),
             ("POST", ["v1", "modules", "combine"]) => post_modules_combine(local, body),
@@ -677,6 +680,42 @@ fn post_modules_by_module_id_versions_copy(local: &LocalStore, body: &Value, mod
     let version =
         store.copy_module_version(source_id, module_id, VersionKind::Draft, None)?;
     Ok(json!({ "version": version }))
+}
+
+// Whole-module duplicate (line S3): the clipboard copy's
+// landing — every active version travels, page entities
+// shared; folder_id absent files the copy with its source.
+fn post_modules_by_id_duplicate(local: &LocalStore, body: &Value, id: &str) -> Result<Value, String> {
+    let folder = body.get("folder_id").and_then(Value::as_str);
+    let mut store = local.store.lock().unwrap();
+    let module = store.duplicate_module(id, folder)?;
+    Ok(json!({ "module": module }))
+}
+
+// Version transfer (line S3): the version cut's true move —
+// identity survives, a formal arrives demoted to a draft,
+// the source module keeps at least one formal (core guard).
+fn post_module_versions_by_version_id_transfer(local: &LocalStore, body: &Value, version_id: &str) -> Result<Value, String> {
+    let target = body
+        .get("target_module_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if target.is_empty() {
+        return Err("缺少目标模块".into());
+    }
+    let mut store = local.store.lock().unwrap();
+    let version = store.transfer_module_version(version_id, target)?;
+    Ok(json!({ "version": version }))
+}
+
+// Index structure duplicate (line S3): every branch head's
+// entries verbatim into a fresh index; folder_id absent
+// files the copy with its source.
+fn post_module_indexes_by_index_id_duplicate(local: &LocalStore, body: &Value, index_id: &str) -> Result<Value, String> {
+    let folder = body.get("folder_id").and_then(Value::as_str);
+    let mut store = local.store.lock().unwrap();
+    let index = store.duplicate_module_index(index_id, folder, &local.owner.display_name)?;
+    Ok(json!({ "index": index }))
 }
 
 fn post_module_versions_merge(local: &LocalStore, body: &Value) -> Result<Value, String> {

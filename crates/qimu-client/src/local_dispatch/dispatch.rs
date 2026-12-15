@@ -1072,6 +1072,69 @@ impl LocalStore {
                         "local": true,
                     }))
                 }
+                // Deep-copy a product (line S3): material rows
+                // and the file tree copy, references never do;
+                // the copy is the copier's personal product.
+                // folder_id absent files it with its source,
+                // null/"" unfiles it.
+                ("POST", ["v1", "products", id, "duplicate"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let folder_id = match body.get("folder_id") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(v) => Some(v.as_str()),
+                    };
+                    let p = store.duplicate_product(id, folder_id)?;
+                    Ok(json!({
+                        "product": serde_json::to_value(&p).unwrap_or(Value::Null),
+                        "materials": serde_json::to_value(
+                            store.list_product_materials(&p.id)?,
+                        )
+                        .unwrap_or(Value::Null),
+                        "local": true,
+                    }))
+                }
+                // Copy / transfer one material row (line S3):
+                // copy carries all fields into the target
+                // product (default: its own), transfer moves
+                // the very row there.
+                ("POST", ["v1", "products", id, "materials", mid, "duplicate"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let m = store
+                        .get_product_material(mid)
+                        .map_err(|_| NOT_FOUND.to_string())?;
+                    if m.product_id != *id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    let target = str_field(&body, "target_product_id")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| id.to_string());
+                    let m = store.duplicate_product_material(mid, &target)?;
+                    Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
+                }
+                ("POST", ["v1", "products", id, "materials", mid, "transfer"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let m = store
+                        .get_product_material(mid)
+                        .map_err(|_| NOT_FOUND.to_string())?;
+                    if m.product_id != *id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    let target = str_field(&body, "target_product_id")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| id.to_string());
+                    let m = store.transfer_product_material(mid, &target)?;
+                    Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
+                }
                 ("POST", ["v1", "products", id, "delete"]) => {
                     let store = self.store.lock().unwrap();
                     if store.get_product(id).is_err() {

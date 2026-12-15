@@ -856,6 +856,203 @@ impl Store {
         self.get_product_material(id)
     }
 
+    /// Deep-copy a product (line S3, user ruling 2026-12-15:
+    /// 产品复制＝深复制，材料行复制、被引不复制）: a fresh
+    /// product identity carrying the header (name with the
+    /// standing 副本 suffix, intro, cover reference), the
+    /// whole material file tree (folders re-minted, parents
+    /// remapped) and every material row with all its fields —
+    /// the rows copy, what they reference (indexes, versions,
+    /// files, links) never does. The copy is the copier's own
+    /// personal product even when the source was a dispatched
+    /// (admin) catalog entry: origin lands 'personal', shelf
+    /// state 'on', owner carried. Files under `folder_id`
+    /// (None = the source's own folder; Some("") = unfiled),
+    /// sort appended at the wall's end.
+    pub fn duplicate_product(
+        &self,
+        id: &str,
+        folder_id: Option<Option<&str>>,
+    ) -> SResult<ProductRec> {
+        let source = self.get_product(id)?;
+        let materials = self.list_product_materials(id)?;
+        let folders = self.list_product_material_folders(id)?;
+        let copy_id = new_id("prd");
+        let sort: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort),0)+1 FROM products", [], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+        let now = now_ms();
+        let folder = match folder_id {
+            None => source.folder_id.clone(),
+            Some(None) => None,
+            Some(Some(f)) if f.is_empty() => None,
+            Some(Some(f)) => Some(f.to_string()),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status) VALUES(?1,?2,?3,?4,'personal',?5,?6,?7,?7,?8,'on')",
+                params![
+                    copy_id,
+                    format!("{} 副本", source.name),
+                    source.intro,
+                    source.cover_ref,
+                    source.owner_id,
+                    folder,
+                    now,
+                    sort
+                ],
+            )
+            .map_err(db_err)?;
+        let mut folder_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for f in &folders {
+            folder_map.insert(f.id.clone(), new_id("pmf"));
+        }
+        for f in &folders {
+            let parent = if f.parent_id.is_empty() {
+                String::new()
+            } else {
+                folder_map.get(&f.parent_id).cloned().unwrap_or_default()
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO product_material_folders(id, product_id, parent_id, name, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![folder_map[&f.id], copy_id, parent, f.name, f.sort, now],
+                )
+                .map_err(db_err)?;
+        }
+        for m in &materials {
+            let folder = if m.folder_id.is_empty() {
+                String::new()
+            } else {
+                folder_map.get(&m.folder_id).cloned().unwrap_or_default()
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        new_id("prm"),
+                        copy_id,
+                        m.kind,
+                        m.title,
+                        m.ref_kind,
+                        m.ref_id,
+                        m.path,
+                        m.url,
+                        m.body,
+                        folder,
+                        m.sort,
+                        now
+                    ],
+                )
+                .map_err(db_err)?;
+        }
+        self.get_product(&copy_id)
+    }
+
+    /// Copy one material row with all its fields (line S3,
+    /// user ruling 2026-12-15: 材料复制＝材料行全字段） into
+    /// `target_product_id` (the same product for an in-place
+    /// duplicate): kind, title, reference, path, url and intro
+    /// body verbatim — what the row references is never
+    /// copied. The file-tree folder carries only within the
+    /// same product (a foreign folder id names nothing in the
+    /// target's tree, so a cross-product copy lands unfiled);
+    /// sort appends at the target's end.
+    pub fn duplicate_product_material(
+        &self,
+        id: &str,
+        target_product_id: &str,
+    ) -> SResult<ProductMaterialRec> {
+        let source = self.get_product_material(id)?;
+        // The target must exist; a copy into nothing is refused.
+        self.get_product(target_product_id)?;
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_materials WHERE product_id=?1",
+                params![target_product_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let folder = if source.product_id == target_product_id {
+            source.folder_id.clone()
+        } else {
+            String::new()
+        };
+        let new_id = new_id("prm");
+        self.conn
+            .execute(
+                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    new_id,
+                    target_product_id,
+                    source.kind,
+                    source.title,
+                    source.ref_kind,
+                    source.ref_id,
+                    source.path,
+                    source.url,
+                    source.body,
+                    folder,
+                    sort,
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE products SET updated_ms=?2 WHERE id=?1",
+                params![target_product_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(&new_id)
+    }
+
+    /// Move one material row to another product (line S3: the
+    /// material cut's true move — identity survives, all
+    /// fields verbatim). The file-tree folder clears across
+    /// products (it names the source product's tree); within
+    /// the same product the move is a re-seat at the end and
+    /// the folder stands.
+    pub fn transfer_product_material(
+        &self,
+        id: &str,
+        target_product_id: &str,
+    ) -> SResult<ProductMaterialRec> {
+        let source = self.get_product_material(id)?;
+        self.get_product(target_product_id)?;
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_materials WHERE product_id=?1",
+                params![target_product_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let folder = if source.product_id == target_product_id {
+            source.folder_id.clone()
+        } else {
+            String::new()
+        };
+        self.conn
+            .execute(
+                "UPDATE product_materials SET product_id=?2, folder_id=?3, sort=?4 WHERE id=?1",
+                params![id, target_product_id, folder, sort],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE products SET updated_ms=?2 WHERE id IN (?1,?3)",
+                params![source.product_id, now_ms(), target_product_id],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(id)
+    }
+
     pub fn delete_product_material(&self, id: &str) -> SResult<()> {
         self.conn
             .execute("DELETE FROM product_materials WHERE id=?1", params![id])

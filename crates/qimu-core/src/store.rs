@@ -1875,6 +1875,59 @@ mod product_tests {
     }
 
     #[test]
+    fn product_duplicate_deep_copies_material_rows_not_references() {
+        let (store, root) = store();
+        let p = store
+            .create_product("储能柜", "工商业储能", "admin", "", None)
+            .unwrap();
+        let folder_id = store
+            .create_product_material_folder(&p.id, "", "资料")
+            .unwrap()
+            .id;
+        let m = store
+            .add_product_material_body(
+                &p.id, "intro", "介绍", "", "", "", "", "正文",
+            )
+            .unwrap();
+        store.move_product_material(&m.id, &folder_id).unwrap();
+        store
+            .add_product_material(&p.id, "ppt", "演示", "module_index", "idx1", "", "")
+            .unwrap();
+
+        // Deep copy (line S3): header + file tree + material
+        // rows travel; the referenced index does not, and the
+        // copy is the copier's own personal product.
+        let copy = store.duplicate_product(&p.id, None).unwrap();
+        assert_ne!(copy.id, p.id);
+        assert_eq!(copy.name, "储能柜 副本");
+        assert_eq!(copy.origin, "personal");
+        let copied_folders = store.list_product_material_folders(&copy.id).unwrap();
+        assert_eq!(copied_folders.len(), 1);
+        assert_ne!(copied_folders[0].id, folder_id);
+        let copied = store.list_product_materials(&copy.id).unwrap();
+        assert_eq!(copied.len(), 2);
+        let intro = copied.iter().find(|m| m.kind == "intro").unwrap();
+        assert_eq!(intro.body, "正文");
+        assert_eq!(intro.folder_id, copied_folders[0].id);
+        let ppt = copied.iter().find(|m| m.kind == "ppt").unwrap();
+        assert_eq!(ppt.ref_id, "idx1", "the reference rides verbatim");
+
+        // Material copy carries all fields; transfer moves the
+        // very row (identity survives).
+        let dup = store.duplicate_product_material(&m.id, &copy.id).unwrap();
+        assert_ne!(dup.id, m.id);
+        assert_eq!(dup.body, "正文");
+        assert_eq!(dup.folder_id, "", "cross-product copy lands unfiled");
+        let moved = store.transfer_product_material(&m.id, &copy.id).unwrap();
+        assert_eq!(moved.id, m.id);
+        assert_eq!(moved.product_id, copy.id);
+        assert_eq!(store.list_product_materials(&p.id).unwrap().len(), 1);
+
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn product_shelf_state_roundtrip() {
         let (store, root) = store();
         // New rows start on-shelf; withdrawing keeps the row

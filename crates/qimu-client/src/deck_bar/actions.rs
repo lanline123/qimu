@@ -92,6 +92,14 @@ enum BarClipSeat {
         Vec<crate::page_ref_state::ClipVersion>,
         crate::page_ref_state::ListId,
     ),
+    /// A line-S3 payload assembled by clipboard_dispatch
+    /// (modules / indexes / presentations / product or
+    /// material cards) with its count noun for the report.
+    Payload(
+        crate::page_ref_state::ClipPayload,
+        crate::page_ref_state::ListId,
+        &'static str,
+    ),
     /// The #105 rail selection's page references — the
     /// keyboard copy/cut payload verbatim, so bar and
     /// chord never disagree while the light tops.
@@ -265,12 +273,6 @@ impl App {
             }
         } else {
             Vec::new()
-        };
-        let wall_one_version: Option<(String, String)> = if wall_sel.len() == 1 {
-            self.canonical_module_seat_target(&wall_sel[0])
-                .map(|(version_id, _name)| (wall_sel[0].clone(), version_id))
-        } else {
-            None
         };
         // The #30 wall's canonical view / export seats
         // (line WC): every selected module whose card-face
@@ -573,38 +575,17 @@ impl App {
                     }
                 })
                 .or_else(|| {
-                    if let Some((module_id, version_id)) =
-                        &wall_one_version
-                    {
-                        Some(BarClipSeat::Versions(
-                            vec![crate::page_ref_state::ClipVersion {
-                                module_id: module_id.clone(),
-                                version_id: version_id.clone(),
-                            }],
-                            crate::page_ref_state::ListId::new(
-                                crate::page_ref_state::WorkspaceKind::ContentWall,
-                                format!("module:{module_id}"),
-                            ),
-                        ))
-                    } else if wall_seats.len() > 1 {
-                        Some(BarClipSeat::Versions(
-                            wall_seats
-                                .iter()
-                                .map(|(module_id, version_id, _, _)| {
-                                    crate::page_ref_state::ClipVersion {
-                                        module_id: module_id.clone(),
-                                        version_id: version_id.clone(),
-                                    }
-                                })
-                                .collect(),
-                            crate::page_ref_state::ListId::new(
-                                crate::page_ref_state::WorkspaceKind::ContentWall,
-                                "wall:selection".to_string(),
-                            ),
-                        ))
-                    } else {
-                        None
-                    }
+                    // Line S3: the wall seats MODULES, not the
+                    // seat versions it used to degrade to —
+                    // copying a module is the whole module
+                    // (ruling 2026-12-15), and the index wall /
+                    // showroom / product selections seat their
+                    // own payload kinds through the same
+                    // assembly the chords spend.
+                    self.clip_selection_payload()
+                        .map(|(payload, source, noun)| {
+                            BarClipSeat::Payload(payload, source, noun)
+                        })
                 })
         };
         // Index-detail entry selection (user ruling
@@ -2533,6 +2514,23 @@ impl App {
                 } else {
                     self.canonical_service_copy();
                 }
+            }
+            BarClipSeat::Payload(payload, source, noun) => {
+                let count = payload.item_ids().len();
+                self.page_ref.clipboard.set_payload(
+                    if cut {
+                        crate::page_ref_state::ClipOp::Cut
+                    } else {
+                        crate::page_ref_state::ClipOp::Copy
+                    },
+                    payload.clone(),
+                    source.clone(),
+                );
+                self.msg = if cut {
+                    format!("已剪切 {count} {noun}：到目标位置粘贴即完成移动")
+                } else {
+                    format!("已复制 {count} {noun}")
+                };
             }
         }
     }

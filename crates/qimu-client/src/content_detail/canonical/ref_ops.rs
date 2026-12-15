@@ -584,14 +584,43 @@ impl App {
         Some((st.unit_id.clone(), cu.pages.clone(), ids))
     }
 
-    /// The Ctrl+V path on the canonical #31 face: paste
-    /// through the unified service, report, reload.
+    /// The Ctrl+V path on the canonical #31 face: the
+    /// dispatch table (line S3) routes by payload — page
+    /// references land in the shown page group (the standing
+    /// service paste), versions land in the version zone
+    /// (`canonical_paste_versions_to_zone`). Before S3 a
+    /// Versions payload here errored inside the page paste
+    /// with no fallback; now it has its own landing, and
+    /// payloads with no #31 landing never reach this face
+    /// (the chord falls back to the external channel).
     pub(crate) fn canonical_paste_key(&mut self) {
+        let unit_id = match self.content.stack.top() {
+            ContentFrame::Unit(st)
+                if st.canonical.as_ref().is_some_and(|cu| cu.found) =>
+            {
+                st.unit_id.clone()
+            }
+            _ => return,
+        };
+        let is_versions = self
+            .page_ref
+            .clipboard
+            .current()
+            .is_some_and(|clip| !clip.versions().is_empty());
+        if is_versions {
+            match self.canonical_paste_versions_to_zone(&unit_id) {
+                Ok(msg) => {
+                    self.say(msg);
+                    self.reload_canonical_frame(&unit_id);
+                }
+                Err(e) => self.say(format!("粘贴失败：{e}")),
+            }
+            return;
+        }
         let ctx = match self.content.stack.top() {
             ContentFrame::Unit(st) => st.canonical.as_ref().and_then(|cu| {
                 cu.current_group_id().map(|group_id| {
                     (
-                        st.unit_id.clone(),
                         group_id,
                         cu.pages.clone(),
                         cu.selected().map(|v| v.id.clone()).unwrap_or_default(),
@@ -601,8 +630,7 @@ impl App {
             }),
             _ => None,
         };
-        let Some((unit_id, group_id, pages, version_id, language)) = ctx
-        else {
+        let Some((group_id, pages, version_id, language)) = ctx else {
             return;
         };
         match self.page_ref_paste(&group_id, &pages, &version_id, &language) {
@@ -612,6 +640,67 @@ impl App {
             }
             Err(e) => self.say(format!("粘贴失败：{e}")),
         }
+    }
+
+    /// Versions → the #31 version zone (dispatch table
+    /// VersionZone, line S3; user ruling 2026-12-15): a copy
+    /// lands as a NEW DRAFT in this module (the standing
+    /// versions/copy route — page entities shared, references
+    /// re-minted); a cut is a true transfer (core
+    /// transfer_version: identity survives, a formal arrives
+    /// demoted to a numberless draft, the source module keeps
+    /// at least one formal or the whole paste refuses at that
+    /// version). Consumption follows §5.2: copy retained, a
+    /// completed transfer consumes the cut, a failure keeps
+    /// both sides — versions already landed stay landed and
+    /// the message says so.
+    pub(crate) fn canonical_paste_versions_to_zone(
+        &mut self,
+        unit_id: &str,
+    ) -> Result<String, String> {
+        let Some(clip) = self.page_ref.clipboard.current().cloned() else {
+            return Err("剪贴板为空".to_string());
+        };
+        let versions = clip.versions().to_vec();
+        if versions.is_empty() {
+            return Err("剪贴板中没有版本".to_string());
+        }
+        let mut landed = 0usize;
+        for version in &versions {
+            let result = match clip.op {
+                ClipOp::Copy => self.call_work(
+                    "POST",
+                    &format!("/v1/modules/{unit_id}/versions/copy"),
+                    Some(json!({ "source_version_id": version.version_id })),
+                ),
+                ClipOp::Cut => self.call_work(
+                    "POST",
+                    &format!("/v1/module-versions/{}/transfer", version.version_id),
+                    Some(json!({ "target_module_id": unit_id })),
+                ),
+            };
+            match result {
+                Ok(_) => landed += 1,
+                Err(e) => {
+                    self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                    return Err(if landed == 0 {
+                        e
+                    } else {
+                        format!("已落 {landed} 个版本，其余失败：{e}（剪贴板保留）")
+                    });
+                }
+            }
+        }
+        self.page_ref.on_paste_outcome(match clip.op {
+            ClipOp::Copy => PasteOutcome::CopySucceeded,
+            ClipOp::Cut => PasteOutcome::CutMoveSucceeded,
+        });
+        Ok(match clip.op {
+            ClipOp::Copy => format!("已粘贴 {landed} 个版本为新草稿"),
+            ClipOp::Cut => {
+                format!("已把 {landed} 个版本过户到本模块（正式版脱号为草稿）")
+            }
+        })
     }
 
     /// Execute one deferred page-reference wiring action.
@@ -644,6 +733,20 @@ impl App {
                     )))
                 }
                 CanonicalRefAct::PasteRefs => {
+                    // The dispatch table's VersionZone cell
+                    // (line S3): a versions payload pastes
+                    // into the version zone, not the page
+                    // group — the in-face paste seat and the
+                    // chord speak one routing.
+                    if self
+                        .page_ref
+                        .clipboard
+                        .current()
+                        .is_some_and(|clip| !clip.versions().is_empty())
+                    {
+                        let msg = self.canonical_paste_versions_to_zone(unit_id)?;
+                        return Ok(Some(msg));
+                    }
                     let Some(cu) = st.canonical.as_ref() else {
                         return Ok(None);
                     };

@@ -791,3 +791,76 @@ pub fn search_module_model(
 
     Ok(hits)
 }
+
+/// Duplicate an index's structure (line S3, user ruling
+/// 2026-12-15: 索引复制＝结构副本落缝）: a fresh index
+/// identity carrying the source's note and EVERY branch's
+/// head entry sequence verbatim — same modules, versions,
+/// languages and policies, references only, nothing the
+/// entries name is copied. Entry IDs are re-minted by the
+/// commit's own parent-head rule (the copy's heads start
+/// empty, so no incoming ID is honoured). The pin board,
+/// export ledger and lineage do not travel: the copy is a
+/// working index, unpublished, with no history of its own
+/// beyond the duplicate commits. Files under `folder_id`
+/// (None = the source's own folder), named with the standing
+/// 副本 suffix, seat unseated — the caller reseats it at
+/// the paste seam. One transaction: a head whose entries can
+/// no longer commit (a fixed target since consumed or
+/// trashed) fails the whole duplicate and leaves nothing.
+pub fn duplicate_index(
+    conn: &mut Connection,
+    source_index_id: &str,
+    folder_id: Option<&str>,
+    author: &str,
+) -> rusqlite::Result<ModuleIndex> {
+    let tx = conn.transaction()?;
+    let source = get_index(&tx, source_index_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let branches = list_index_branches(&tx, source_index_id)?;
+    let mut heads: Vec<(String, Vec<ModuleIndexEntry>)> = Vec::new();
+    for (branch, head) in &branches {
+        let entries = match head {
+            Some(commit_id) => read_index_entries(&tx, commit_id)?,
+            None => Vec::new(),
+        };
+        heads.push((branch.clone(), entries));
+    }
+    let copy = ModuleIndex {
+        id: crate::auth::new_id("idx"),
+        name: format!("{} 副本", source.name),
+        group_id: source.group_id.clone(),
+        folder_id: folder_id
+            .map(|f| f.trim().to_string())
+            .unwrap_or_else(|| source.folder_id.clone()),
+        note: source.note.clone(),
+        created_ms: crate::auth::now_ms(),
+        seat: 0,
+    };
+    tx.execute(
+        "INSERT INTO module_indexes(id,name,group_id,folder_id,note,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![copy.id, copy.name, copy.group_id, copy.folder_id, copy.note, copy.created_ms],
+    )?;
+    // main always exists on the copy, even if the source
+    // somehow lost it; every other source branch follows.
+    let mut branch_names: Vec<String> = vec!["main".to_string()];
+    for (branch, _) in &heads {
+        if branch != "main" {
+            branch_names.push(branch.clone());
+        }
+    }
+    for branch in &branch_names {
+        tx.execute(
+            "INSERT INTO module_index_branches(index_id,name,head_commit_id,created_ms) VALUES(?1,?2,NULL,?3)",
+            params![copy.id, branch, copy.created_ms],
+        )?;
+    }
+    for (branch, entries) in &heads {
+        if !entries.is_empty() {
+            commit_index_entries_tx(&tx, &copy.id, branch, author, "复制索引", entries)?;
+        }
+    }
+    let index = get_index(&tx, &copy.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(index)
+}
