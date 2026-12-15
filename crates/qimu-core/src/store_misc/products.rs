@@ -1023,7 +1023,15 @@ impl Store {
         };
         // The canonical PPT deck, assembled exactly as
         // the standing share snapshot assembled it.
-        let deck_hash = match self.product_snapshot_deck_bytes(product_id)? {
+        // The deck leg is soft: a canonical target that
+        // no longer resolves (or an assembly refusal)
+        // empties the deck blob, never the whole
+        // snapshot — the non-PPT materials still travel.
+        let deck_hash = match self
+            .product_snapshot_deck_bytes(product_id)
+            .ok()
+            .flatten()
+        {
             Some(bytes) => {
                 let hash = self.file_put(&bytes)?;
                 push_blob(&mut blobs, &hash);
