@@ -2100,7 +2100,7 @@ mod product_tests {
 
         // Landing into a fresh store: the whole product
         // stands as the receiver's own, blobs verified.
-        let (store2, root2) = store();
+        let (store2, root2) = self::store();
         let blob_bytes: Vec<(String, Vec<u8>)> = blobs
             .iter()
             .map(|h| (h.clone(), store.file_get(h).unwrap()))
