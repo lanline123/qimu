@@ -218,8 +218,10 @@ impl App {
 
     pub(crate) fn showroom_deck_pages(&mut self, ui: &mut egui::Ui, st: &mut DeckState, item: &Value) {
         if st.pages.is_empty() {
+            // No early return (user ruling 2026-12-15):
+            // the empty wall below still seats seam 0,
+            // so a paste can land as the first page.
             ui.label(egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)));
-            return;
         }
         // The wall renders the working order while a reorder is
         // in progress (deck_display_pages); the pinned order in
@@ -296,6 +298,18 @@ impl App {
                 // The drag ghost uses the wall's computed width
                 // and follows automatically.
                 let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
+                // An empty deck still seats seam 0 (user
+                // ruling 2026-12-15): a strip where the
+                // first card would stand.
+                let empty_area = if pages.is_empty() {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(wall_w, 28.0),
+                        egui::Sense::hover(),
+                    );
+                    Some(rect)
+                } else {
+                    None
+                };
                 let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                 for (row_index, row) in pages.chunks(columns).enumerate() {
                     ui.horizontal_top(|ui| {
@@ -346,6 +360,19 @@ impl App {
                                 if response.clicked() && st.page_drag.is_none() {
                                     st.selected_page = Some(index);
                                     open = response.double_clicked();
+                                    // Point-card tops seam,
+                                    // site-wide (user ruling
+                                    // 2026-12-15).
+                                    self.page_ref.target.activate_card(
+                                        crate::page_ref_state::ListId::new(
+                                            crate::page_ref_state::WorkspaceKind::Other,
+                                            format!(
+                                                "deck:{}",
+                                                item["id"].as_str().unwrap_or_default()
+                                            ),
+                                        ),
+                                        format!("{}:{}", page.version_id, page.slot),
+                                    );
                                 }
                                 // 整份语言切换 (line C): a
                                 // page whose entry kept its
@@ -548,7 +575,7 @@ impl App {
                 // own deck_drag_target over the collected
                 // rects, inside the wall's band, and never
                 // while a page drag is armed.
-                if st.page_drag.is_none() && !rects.is_empty() {
+                if st.page_drag.is_none() {
                     let page_ids: Vec<String> = pages
                         .iter()
                         .map(|pg| format!("{}:{}", pg.version_id, pg.slot))
@@ -562,6 +589,7 @@ impl App {
                         &rects,
                         &page_ids,
                         Some(list),
+                        empty_area,
                         &mut self.page_ref.target,
                     );
                 }

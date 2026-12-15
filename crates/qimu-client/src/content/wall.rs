@@ -956,10 +956,14 @@ impl App {
         // Picking sessions keep their click semantics
         // whole — the seat stands on the standing wall
         // only, and never while a card drag is armed.
+        // No non-empty gate (user ruling 2026-12-15): a
+        // wholly empty wall still seats its folders'
+        // seams — drag_seam_target resolves an empty
+        // block to its append seat and paint_drag_seam
+        // frames the empty placeholder.
         if self.build_index.is_none()
             && self.insert_pick.is_none()
             && drag_source.is_none()
-            && !card_rects.is_empty()
         {
             let rects_only: Vec<egui::Rect> =
                 card_rects.iter().map(|(_, _, r)| *r).collect();
@@ -1083,6 +1087,23 @@ impl App {
         for act in acts {
             match act {
                 ModuleWallAct::Select { id, ctrl, shift } => {
+                    // Point-card tops seam, site-wide
+                    // (user ruling 2026-12-15, overturning
+                    // this wall's seam/selection
+                    // coexistence): the clicked card
+                    // becomes the activation target; the
+                    // selection model below is untouched.
+                    let folder = card_rects
+                        .iter()
+                        .find(|(cid, _, _)| cid == &id)
+                        .and_then(|(_, f, _)| f.clone());
+                    self.page_ref.target.activate_card(
+                        crate::page_ref_state::ListId::new(
+                            crate::page_ref_state::WorkspaceKind::ContentWall,
+                            folder.unwrap_or_default(),
+                        ),
+                        id.clone(),
+                    );
                     if shift {
                         // The display-order range between the
                         // anchor and the clicked card replaces

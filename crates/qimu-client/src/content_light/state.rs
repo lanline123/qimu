@@ -195,6 +195,12 @@ pub(crate) struct RailDrag {
 #[derive(Clone)]
 pub(crate) struct CanonGroup {
     pub language: String,
+    /// The group's own id, carried beside its rows so
+    /// an empty group is still a paste landing (user
+    /// ruling 2026-12-15: empty lists seat seam 0) —
+    /// the first row's group_id cannot name a group
+    /// with no rows.
+    pub group_id: String,
     pub pages: Vec<crate::content_detail::CanonicalPage>,
 }
 
@@ -359,6 +365,7 @@ impl App {
                 };
                 canon_groups.push(CanonGroup {
                     language,
+                    group_id: s(row, "page_group_id"),
                     pages: group_pages,
                 });
             }
@@ -366,6 +373,10 @@ impl App {
         if !canon_groups.iter().any(|g| g.language == resolved) {
             canon_groups.push(CanonGroup {
                 language: resolved.clone(),
+                group_id: pages
+                    .first()
+                    .map(|p| p.group_id.clone())
+                    .unwrap_or_default(),
                 pages: pages.clone(),
             });
         }
@@ -593,7 +604,11 @@ impl App {
                             .map(|g| g.pages.clone())
                             .unwrap_or_default(),
                     };
-                    groups.push(CanonGroup { language, pages });
+                    groups.push(CanonGroup {
+                        group_id: s(row, "page_group_id"),
+                        language,
+                        pages,
+                    });
                 }
             }
         }
@@ -711,13 +726,17 @@ impl App {
             .cloned();
         let result = match group {
             Some(group) => {
-                let group_id = group
-                    .pages
-                    .first()
-                    .map(|p| p.group_id.clone())
-                    .unwrap_or_default();
+                let group_id = if group.group_id.is_empty() {
+                    group
+                        .pages
+                        .first()
+                        .map(|p| p.group_id.clone())
+                        .unwrap_or_default()
+                } else {
+                    group.group_id.clone()
+                };
                 if group_id.is_empty() {
-                    Err("目标语言组为空，无法粘贴".to_string())
+                    Err("目标语言组不存在，无法粘贴".to_string())
                 } else {
                     self.page_ref_paste(
                         &group_id,

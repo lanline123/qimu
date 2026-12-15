@@ -694,7 +694,10 @@ pub(super) fn paint_seam_line_before(
     located: bool,
 ) {
     let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
-    let x = (rect.left() - 6.0).max(clip.left() + 1.0);
+    // Inset from the clip edge (user ruling 2026-12-15):
+    // the first card's seam line never hugs the wall's
+    // left edge, where it was hard to aim at.
+    let x = (rect.left() - 6.0).max(clip.left() + 4.0);
     let top = egui::pos2(x, rect.top() + 2.0);
     let bottom = egui::pos2(x, rect.bottom() - 2.0);
     painter.line_segment([top, bottom], accent);
@@ -884,14 +887,27 @@ pub(super) fn grid_seam_seat(
     slots: &[(usize, egui::Rect)],
     ids: &[String],
     list: Option<crate::page_ref_state::ListId>,
+    empty_area: Option<egui::Rect>,
     target: &mut crate::page_ref_state::TargetManager,
 ) {
+    if slots.is_empty() {
+        empty_seam_seat(ui, empty_area, list, target);
+        return;
+    }
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
+    // The band widens 12px on every side (user ruling
+    // 2026-12-15): the first card's left seam and the
+    // last card's right seam get the same hit room the
+    // card gaps between cards already had.
     let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
     let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
+    let band_left = slots.iter().map(|(_, r)| r.left()).fold(f32::MAX, f32::min) - 12.0;
+    let band_right = slots.iter().map(|(_, r)| r.right()).fold(f32::MIN, f32::max) + 12.0;
     let in_band = |pos: egui::Pos2| {
         band_top.is_some_and(|t| pos.y >= t)
             && band_bottom.is_some_and(|b| pos.y <= b)
+            && pos.x >= band_left
+            && pos.x <= band_right
     };
     if let Some(pos) = gap_click_pos(ui, &card_rects) {
         if in_band(pos) {
@@ -922,6 +938,53 @@ pub(super) fn grid_seam_seat(
         if in_band(pos) {
             let seam = deck_drag_target(slots, pos);
             paint_grid_seam(ui.painter(), slots, seam, clip, false);
+        }
+    }
+}
+
+/// The empty list's seam seat (user ruling 2026-12-15):
+/// an empty wall / group still carries seam 0, the
+/// #20.1.1 entry wall's standing form — the caller
+/// allocates a strip where the first card would stand,
+/// clicking it locates the seam (both neighbours None,
+/// a paste lands as the list's first entry), hovering
+/// previews the line, and the located seam stays lit
+/// with endpoint dots. Shared by grid_seam_seat and
+/// column_seam_seat so every empty list seats alike.
+fn empty_seam_seat(
+    ui: &egui::Ui,
+    empty_area: Option<egui::Rect>,
+    list: Option<crate::page_ref_state::ListId>,
+    target: &mut crate::page_ref_state::TargetManager,
+) {
+    let (Some(area), Some(list)) = (empty_area, list) else {
+        return;
+    };
+    if let Some(pos) = gap_click_pos(ui, &[]) {
+        if area.contains(pos) {
+            target.activate_seam(crate::page_ref_state::SeamAnchor {
+                list: list.clone(),
+                before: None,
+                after: None,
+            });
+        }
+    }
+    let located = matches!(
+        target.current(),
+        crate::page_ref_state::ActivationTarget::Seam(anchor)
+            if anchor.list == list
+    );
+    let hover = gap_hover_pos(ui, &[]).is_some_and(|pos| area.contains(pos));
+    if located || hover {
+        let y = area.center().y;
+        let a = egui::pos2(area.left() + 4.0, y);
+        let b = egui::pos2(area.right() - 4.0, y);
+        ui.painter().line_segment(
+            [a, b],
+            egui::Stroke::new(2.0, palette_color(ACCENT)),
+        );
+        if located {
+            paint_seam_endpoints(ui.painter(), a, b);
         }
     }
 }
@@ -1008,14 +1071,23 @@ pub(super) fn column_seam_seat(
     slots: &[(usize, egui::Rect)],
     ids: &[String],
     list: Option<crate::page_ref_state::ListId>,
+    empty_area: Option<egui::Rect>,
     target: &mut crate::page_ref_state::TargetManager,
 ) {
+    if slots.is_empty() {
+        empty_seam_seat(ui, empty_area, list, target);
+        return;
+    }
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
     let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
     let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
+    let band_left = slots.iter().map(|(_, r)| r.left()).fold(f32::MAX, f32::min) - 12.0;
+    let band_right = slots.iter().map(|(_, r)| r.right()).fold(f32::MIN, f32::max) + 12.0;
     let in_band = |pos: egui::Pos2| {
         band_top.is_some_and(|t| pos.y >= t)
             && band_bottom.is_some_and(|b| pos.y <= b)
+            && pos.x >= band_left
+            && pos.x <= band_right
     };
     if let Some(pos) = gap_click_pos(ui, &card_rects) {
         if in_band(pos) {

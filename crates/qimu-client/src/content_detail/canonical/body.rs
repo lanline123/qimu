@@ -178,6 +178,20 @@ impl App {
             // the resolve after the grid.
             let mut page_rects: Vec<(usize, egui::Rect)> = Vec::new();
             let shown_pages = cu.pages.clone();
+            // An empty group still seats seam 0 (user
+            // ruling 2026-12-15): a strip where the first
+            // card would stand, clicking it locates the
+            // seam so a paste lands as the group's first
+            // page — the #20.1.1 empty form.
+            let empty_area = if shown_pages.is_empty() {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(wall_w, 28.0),
+                    egui::Sense::hover(),
+                );
+                Some(rect)
+            } else {
+                None
+            };
             let version_id = version.id.clone();
             let (_, page_cell_w) = showroom_columns_for_width(wall_w, 280.0);
             let prev_spacing = ui.spacing().item_spacing;
@@ -613,12 +627,13 @@ impl App {
             // only inside the page wall's band, and never
             // while a page drag is armed (the drag owns
             // the seam then).
-            if cu.page_drag.is_none() && !page_rects.is_empty() {
+            if cu.page_drag.is_none() {
                 grid_seam_seat(
                     ui,
                     &page_rects,
                     &refs,
                     cu.page_list_id(),
+                    empty_area,
                     &mut self.page_ref.target,
                 );
             }
@@ -1002,6 +1017,18 @@ impl App {
                         });
                     } else if signals.select {
                         acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                        // Point-card tops seam, site-wide
+                        // (user ruling 2026-12-15): the
+                        // version card becomes the
+                        // activation target, replacing any
+                        // located page seam above.
+                        self.page_ref.target.activate_card(
+                            crate::page_ref_state::ListId::new(
+                                crate::page_ref_state::WorkspaceKind::Other,
+                                format!("version:{vid}"),
+                            ),
+                            vid.clone(),
+                        );
                     }
                     if signals.response.drag_started() {
                         // The drag's press record (line

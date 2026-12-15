@@ -1507,9 +1507,28 @@ impl App {
                                             // Never while a rail drag
                                             // is armed — the drag
                                             // owns the seam then.
-                                            if light.rail_drag.is_none()
-                                                && !slots.is_empty()
-                                            {
+                                            // An empty group still
+                                            // seats seam 0 (user
+                                            // ruling 2026-12-15):
+                                            // a strip where the
+                                            // first card would
+                                            // stand.
+                                            let empty_area =
+                                                if slots.is_empty() {
+                                                    let (rect, _) = ui
+                                                        .allocate_exact_size(
+                                                            egui::vec2(
+                                                                side_width,
+                                                                28.0,
+                                                            ),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                    rail_content.push(rect);
+                                                    Some(rect)
+                                                } else {
+                                                    None
+                                                };
+                                            if light.rail_drag.is_none() {
                                                 column_seam_seat(
                                                     ui,
                                                     &slots,
@@ -1518,6 +1537,7 @@ impl App {
                                                         &target_id,
                                                         &module.code,
                                                     )),
+                                                    empty_area,
                                                     &mut self.page_ref.target,
                                                 );
                                             }
