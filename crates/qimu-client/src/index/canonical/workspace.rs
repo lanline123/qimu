@@ -314,22 +314,12 @@ impl App {
             // wall's), and the post-render watch retires
             // whatever is left when the gesture ends, so a
             // release nobody consumed is a cancel.
-            enum WallPressStep {
-                Keep,
-                Cancel,
-                Arm,
-            }
-            let wall_step = match &mut self.index.canonical_wall_press {
-                None => WallPressStep::Keep,
-                Some(press) => match press.gate.update(ui.ctx()) {
-                    LongPressStep::Keep => WallPressStep::Keep,
-                    LongPressStep::Cancel => WallPressStep::Cancel,
-                    LongPressStep::Arm => WallPressStep::Arm,
-                },
-            };
-            match wall_step {
-                WallPressStep::Cancel => self.index.canonical_wall_press = None,
-                WallPressStep::Arm => {
+            match gate_housekeep(
+                ui,
+                self.index.canonical_wall_press.as_mut().map(|p| &mut p.gate),
+            ) {
+                DragSeatStep::Cancel => self.index.canonical_wall_press = None,
+                DragSeatStep::Arm => {
                     if let Some(press) = &self.index.canonical_wall_press {
                         egui::DragAndDrop::set_payload(
                             ui.ctx(),
@@ -339,7 +329,7 @@ impl App {
                         );
                     }
                 }
-                WallPressStep::Keep => {}
+                DragSeatStep::Keep => {}
             }
             if let Some(press) = &self.index.canonical_wall_press {
                 if press.gate.armed {
@@ -379,6 +369,7 @@ impl App {
             // bottom) in the same folder keying.
             let mut wall_drag_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
             let mut wall_block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
+            let mut wall_empty_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
             // The wall's content margin (line UM, the UK
             // #30 posture): the folder sections scroll
             // inside a uniform 20px frame, so the group
@@ -489,6 +480,14 @@ impl App {
                                         Some(tr("导入 PPT")),
                                     );
                                     wall_content_rects.push(rect);
+                                    wall_empty_rects.push((
+                                        if sec.key == "__root__" {
+                                            None
+                                        } else {
+                                            Some(sec.key.clone())
+                                        },
+                                        rect,
+                                    ));
                                     sec_bottom = sec_bottom.max(rect.bottom());
                                     if want_new {
                                         empty_new = Some((sec.key.clone(), sec.label.clone()));
@@ -668,11 +667,7 @@ impl App {
                                                     p.gate.armed && p.ids.iter().any(|d| d == &id)
                                                 });
                                             if press_armed {
-                                                ui.painter().rect_filled(
-                                                    resp.response.rect,
-                                                    6.0,
-                                                    palette_color(APP_BG).gamma_multiply(0.55),
-                                                );
+                                                paint_armed_wash(ui, resp.response.rect);
                                             }
                                             // The card's gestures are
                                             // the standard card's
@@ -747,16 +742,52 @@ impl App {
                                                 });
                                             }
                                             if !card_drag_armed {
+                                                let mut menu_nodes = vec![
+                                                    CardMenuNode::item(0, "重命名"),
+                                                    CardMenuNode::item(1, "编辑备注"),
+                                                    CardMenuNode::item(2, "移动到文件夹"),
+                                                    CardMenuNode::item(3, "删除索引"),
+                                                ];
+                                                menu_nodes.extend(seam_menu_nodes(
+                                                    10,
+                                                    !self.page_ref.clipboard.is_empty(),
+                                                ));
                                                 let pick = card_context_menu(
                                                     &card_signals.response,
                                                     140.0,
-                                                    &[
-                                                        CardMenuNode::item(0, "重命名"),
-                                                        CardMenuNode::item(1, "编辑备注"),
-                                                        CardMenuNode::item(2, "移动到文件夹"),
-                                                        CardMenuNode::item(3, "删除索引"),
-                                                    ],
+                                                    &menu_nodes,
                                                 );
+                                                if seam_menu_pick(pick, 10).is_some() {
+                                                    // S4 seam segment:
+                                                    // locate in front of
+                                                    // this card in its
+                                                    // folder group; the
+                                                    // paste dispatch
+                                                    // (S3) consumes the
+                                                    // index-wall list.
+                                                    let folder = if sec.key == "__root__" {
+                                                        None
+                                                    } else {
+                                                        Some(sec.key.clone())
+                                                    };
+                                                    let group_ids: Vec<String> = sec
+                                                        .rows
+                                                        .iter()
+                                                        .map(|r| s(r, "id"))
+                                                        .collect();
+                                                    locate_seam_before(
+                                                        &mut self.page_ref.target,
+                                                        crate::page_ref_state::ListId::new(
+                                                            crate::page_ref_state::WorkspaceKind::Index,
+                                                            format!(
+                                                                "index-wall:{}",
+                                                                folder.clone().unwrap_or_default()
+                                                            ),
+                                                        ),
+                                                        &group_ids,
+                                                        &id,
+                                                    );
+                                                }
                                                 let kind = match pick {
                                                     Some(0) => {
                                                         Some(CanonicalIndexManageKind::Rename)
@@ -807,11 +838,42 @@ impl App {
                             }
                         });
                 });
+            // The insertion-seam seat (S4 partitioned seat):
+            // gap click locates, hover previews, empty
+            // folders seat their append seam. List identity
+            // for the paste dispatch (S3): Index +
+            // "index-wall:{folder_id}" (bare prefix = the
+            // folder-less group; identity never depends on
+            // a card, so an empty folder pastes into being
+            // filed there). Never while the wall drag is
+            // armed or a face dialog stands.
+            let seam_located = if self.index.canonical_index_manage.is_none()
+                && self.index.canonical_submission.is_none()
+                && !self.index.canonical_pick_open
+                && !matches!(&self.index.canonical_wall_press, Some(p) if p.gate.armed)
+            {
+                let cfg = PartitionedSeamConfig {
+                    kind: crate::page_ref_state::WorkspaceKind::Index,
+                    key_prefix: "index-wall:".to_string(),
+                    fallback: None,
+                };
+                partitioned_seam_seat(
+                    ui,
+                    &wall_drag_rects,
+                    &wall_block_rects,
+                    &wall_empty_rects,
+                    &cfg,
+                    &mut self.page_ref.target,
+                )
+            } else {
+                false
+            };
             // The shared wall model (select.rs): a blank
             // click clears the wall selection. It stands
             // down while any face dialog is up — those
             // clicks belong to the dialog, not the wall.
-            if self.index.canonical_index_manage.is_none()
+            if !seam_located
+                && self.index.canonical_index_manage.is_none()
                 && self.index.canonical_submission.is_none()
                 && !self.index.canonical_pick_open
                 && blank_click_clear(ui, &wall_content_rects)
@@ -861,14 +923,7 @@ impl App {
                         } else {
                             vec![pid.clone()]
                         };
-                        self.index.canonical_wall_press = Some(IndexPress {
-                            ids: drag_ids,
-                            title,
-                            folder: pfolder,
-                            gate: LongPressGate::start(now, pos),
-                            grab: pos - prect.min,
-                            size: prect.size(),
-                        });
+                        self.index.canonical_wall_press = Some(IndexPress::new(drag_ids, title, pfolder, pos, prect, now));
                     }
                 }
             }

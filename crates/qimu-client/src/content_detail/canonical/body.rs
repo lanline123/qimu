@@ -347,8 +347,21 @@ impl App {
                             .response
                             .interact_pointer_pos()
                             .unwrap_or(resp.response.rect.center());
+                        let drag_ids: Vec<String> = if cu
+                            .selected_refs
+                            .iter()
+                            .any(|r| r == &page.reference_id)
+                        {
+                            cu.selected_in_shown_order()
+                                .iter()
+                                .map(|p| p.reference_id.clone())
+                                .collect()
+                        } else {
+                            vec![page.reference_id.clone()]
+                        };
                         cu.page_drag = Some(CanonCardDrag {
                             id: page.reference_id.clone(),
+                            ids: drag_ids,
                             title: title.clone(),
                             grab: grab_pos - resp.response.rect.min,
                             size: resp.response.rect.size(),
@@ -570,29 +583,28 @@ impl App {
                                 false,
                             );
                             if released {
-                                if let Some(from) = refs
+                                // Batch reseat (S5): the whole
+                                // dragged set lands as one
+                                // block at the seam.
+                                let before_id = refs[target.min(refs.len())..]
                                     .iter()
-                                    .position(|r| r == &drag.id)
-                                {
-                                    let mut at = target;
-                                    if at > from {
-                                        at -= 1;
-                                    }
-                                    if at != from {
-                                        let mut ids = refs.clone();
-                                        let moved = ids.remove(from);
-                                        ids.insert(at.min(ids.len()), moved);
-                                        acts.push(
-                                            CanonicalAct::ReorderPages {
-                                                version_id: version_id
-                                                    .clone(),
-                                                language: cu
-                                                    .pages_language
-                                                    .clone(),
-                                                ordered_reference_ids: ids,
-                                            },
-                                        );
-                                    }
+                                    .find(|r| !drag.ids.iter().any(|d| d == *r))
+                                    .cloned();
+                                if let Some(ids) = batch_reseat_order(
+                                    &refs,
+                                    &drag.ids,
+                                    before_id.as_deref(),
+                                ) {
+                                    acts.push(
+                                        CanonicalAct::ReorderPages {
+                                            version_id: version_id
+                                                .clone(),
+                                            language: cu
+                                                .pages_language
+                                                .clone(),
+                                            ordered_reference_ids: ids,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -610,7 +622,7 @@ impl App {
                         )),
                         ghost,
                         &drag.title,
-                        1,
+                        drag.ids.len(),
                     );
                 }
             }
@@ -1025,7 +1037,7 @@ impl App {
                         self.page_ref.target.activate_card(
                             crate::page_ref_state::ListId::new(
                                 crate::page_ref_state::WorkspaceKind::Other,
-                                format!("version:{vid}"),
+                                format!("versions:{}", s(&cu.module, "id")),
                             ),
                             vid.clone(),
                         );
@@ -1041,6 +1053,7 @@ impl App {
                             .unwrap_or(resp.response.rect.center());
                         cu.version_drag = Some(CanonCardDrag {
                             id: vid.clone(),
+                            ids: vec![vid.clone()],
                             title: title.clone(),
                             grab: grab_pos - resp.response.rect.min,
                             size: resp.response.rect.size(),
@@ -1068,24 +1081,7 @@ impl App {
                             egui::Sense::hover(),
                         );
                         if drop.hovered() {
-                            let r = resp.response.rect.shrink(0.5);
-                            let stroke =
-                                egui::Stroke::new(1.0, palette_color(ACCENT));
-                            let corners = [
-                                r.left_top(),
-                                r.right_top(),
-                                r.right_bottom(),
-                                r.left_bottom(),
-                                r.left_top(),
-                            ];
-                            for shape in egui::Shape::dashed_line(
-                                &corners,
-                                stroke,
-                                5.0,
-                                4.0,
-                            ) {
-                                ui.painter().add(shape);
-                            }
+                            paint_onto_frame(ui.painter(), resp.response.rect);
                             if ui.input(|i| i.pointer.any_released())
                             {
                                 // The drop fires the merge
@@ -1124,32 +1120,17 @@ impl App {
                             egui::Sense::hover(),
                         );
                         if drop.hovered() {
-                            let r = resp.response.rect.shrink(0.5);
-                            let stroke =
-                                egui::Stroke::new(1.0, palette_color(ACCENT));
-                            let corners = [
-                                r.left_top(),
-                                r.right_top(),
-                                r.right_bottom(),
-                                r.left_bottom(),
-                                r.left_top(),
-                            ];
-                            for shape in egui::Shape::dashed_line(
-                                &corners,
-                                stroke,
-                                5.0,
-                                4.0,
-                            ) {
-                                ui.painter().add(shape);
-                            }
+                            paint_onto_frame(ui.painter(), resp.response.rect);
                             if ui.input(|i| i.pointer.any_released())
                             {
-                                ref_acts.push(
-                                    CanonicalRefAct::MoveRefToVersion {
-                                        reference_id: pdrag.id.clone(),
-                                        target_version_id: vid.clone(),
-                                    },
-                                );
+                                for rid in &pdrag.ids {
+                                    ref_acts.push(
+                                        CanonicalRefAct::MoveRefToVersion {
+                                            reference_id: rid.clone(),
+                                            target_version_id: vid.clone(),
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1316,6 +1297,10 @@ impl App {
                 // The menu hangs on the pre-allocated
                 // read's response (line YA); a card in its
                 // first frame offers no menu yet.
+                version_nodes.extend(seam_menu_nodes(
+                    600,
+                    !self.page_ref.clipboard.is_empty(),
+                ));
                 let picked = pre_signals.as_ref().and_then(|signals| {
                     card_context_menu(&signals.response, 160.0, &version_nodes)
                 });
@@ -1420,6 +1405,17 @@ impl App {
                             },
                         );
                     }
+                    Some(600) | Some(601) => {
+                        locate_seam_before(
+                            &mut self.page_ref.target,
+                            crate::page_ref_state::ListId::new(
+                                crate::page_ref_state::WorkspaceKind::Other,
+                                format!("versions:{}", s(&cu.module, "id")),
+                            ),
+                            &order,
+                            &vid,
+                        );
+                    }
                     Some(504) => {
                         acts.push(CanonicalAct::RemoveLanguage {
                             version_id: vid.clone(),
@@ -1436,6 +1432,41 @@ impl App {
             versions_snapshot.iter().any(|v| &v.id == id)
         });
         ui.spacing_mut().item_spacing = prev_spacing;
+        // The version wall's insertion-seam seat (S4 grid
+        // seat): gap click locates, hover previews, empty
+        // version list seats seam 0 on a strip. List
+        // identity for the paste dispatch (S3): Other +
+        // "versions:{module_id}" -- independent of any
+        // version card existing. Never while a drag rides.
+        if cu.version_drag.is_none() && cu.page_drag.is_none() {
+            let slots: Vec<(usize, egui::Rect)> = order
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| cu.version_card_rects.get(id).map(|r| (i, *r)))
+                .collect();
+            let empty_area = if slots.is_empty() {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(wall_w, 28.0),
+                    egui::Sense::hover(),
+                );
+                Some(rect)
+            } else {
+                None
+            };
+            grid_seam_seat_cfg(
+                ui,
+                &slots,
+                &order,
+                &SeamSeatConfig::new(
+                    Some(crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::Other,
+                        format!("versions:{}", s(&cu.module, "id")),
+                    )),
+                    empty_area,
+                ),
+                &mut self.page_ref.target,
+            );
+        }
         // The version drag's ghost (line WK): the shared
         // transparent title ghost on the Foreground layer —
         // the layer the page drag's ghost rides above.

@@ -441,18 +441,13 @@ impl App {
                         // view is read-only — its pages never
                         // arm the reorder drag (the working
                         // order addresses the original pages).
-                        if st.page_press.is_none()
-                            && st.view_lang.is_none()
-                            && ui.input(|i| i.pointer.primary_pressed())
-                        {
-                            if let Some(origin) =
-                                ui.input(|i| i.pointer.press_origin())
+                        if st.page_press.is_none() && st.view_lang.is_none() {
+                            if let Some((idx, rect, origin, _)) =
+                                page_press_hit(ui, &rects)
                             {
-                                if let Some((idx, rect)) =
-                                    rects.iter().find(|(_, r)| r.contains(origin))
                                 {
                                     st.page_press = Some(PagePress {
-                                        slot: *idx,
+                                        slot: idx,
                                         // The frame's own
                                         // titles first (line
                                         // WK — canon decks
@@ -464,7 +459,7 @@ impl App {
                                         // titles never landed.
                                         title: st
                                             .titles
-                                            .get(*idx)
+                                            .get(idx)
                                             .cloned()
                                             .unwrap_or_default(),
                                         gate: LongPressGate::start(now, origin),
@@ -474,83 +469,23 @@ impl App {
                                 }
                             }
                         }
-                        let mut cancel = false;
-                        let mut arm = None;
-                        if let Some(press) = &mut st.page_press {
-                            match press.gate.update(ui.ctx()) {
-                                LongPressStep::Keep => {}
-                                LongPressStep::Cancel => cancel = true,
-                                LongPressStep::Arm => arm = Some(press.slot),
-                            }
-                        }
-                        if cancel {
-                            st.page_press = None;
-                        }
-                        if let Some(slot) = arm {
+                        if let Some(slot) = page_press_step(ui, &mut st.page_press) {
                             st.page_drag = Some(slot);
                         }
                     }
                     if let Some(from) = st.page_drag {
                         let target = deck_drag_target(&rects, pos);
-                        let painter = ui.painter();
-                        // Insertion seam at the target card's
-                        // left edge (or the last card's right).
-                        if let Some((_, r)) = rects.get(target) {
-                            let x = r.left() - 6.0;
-                            painter.line_segment(
-                                [
-                                    egui::pos2(x, r.top()),
-                                    egui::pos2(x, r.bottom()),
-                                ],
-                                egui::Stroke::new(2.5, ACCENT),
-                            );
-                        } else if let Some((_, r)) = rects.last() {
-                            let x = r.right() + 6.0;
-                            painter.line_segment(
-                                [
-                                    egui::pos2(x, r.top()),
-                                    egui::pos2(x, r.bottom()),
-                                ],
-                                egui::Stroke::new(2.5, ACCENT),
-                            );
-                        }
-                        // The dragged card floats with the
-                        // pointer.
+                        paint_page_drag_seam(ui, &rects, target);
                         if let Some(page) = pages.get(from) {
-                            let ghost = egui::Rect::from_min_size(
-                                pos - egui::vec2(width / 2.0, 10.0),
-                                egui::vec2(width, width * 9.0 / 16.0),
-                            );
-                            if let Some(tex) = self.thumb_lang(
-                                &page.version_id,
-                                page.slot,
-                                (!page.lang.is_empty())
-                                    .then_some(page.lang.as_str()),
-                            ) {
-                                painter.image(
-                                    tex.id(),
-                                    ghost,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        255, 255, 255, 205,
-                                    ),
-                                );
-                            } else {
-                                painter.rect_filled(
-                                    ghost,
-                                    0.0,
-                                    palette_color(HOVER_BG),
-                                );
-                            }
-                            painter.rect_stroke(
-                                ghost,
-                                0.0,
-                                egui::Stroke::new(1.5, ACCENT),
-                                egui::StrokeKind::Middle,
-                            );
+                            let tex = self
+                                .thumb_lang(
+                                    &page.version_id,
+                                    page.slot,
+                                    (!page.lang.is_empty())
+                                        .then_some(page.lang.as_str()),
+                                )
+                                .map(|t| t.id());
+                            paint_page_drag_ghost(ui, pos, width, tex);
                         }
                     }
                     if primary_released {

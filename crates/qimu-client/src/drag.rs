@@ -717,7 +717,7 @@ pub(super) fn paint_seam_line_before(
     clip: egui::Rect,
     located: bool,
 ) {
-    let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
+    let accent = seam_stroke();
     // Inset from the clip edge (user ruling 2026-12-15):
     // the first card's seam line never hugs the wall's
     // left edge, where it was hard to aim at.
@@ -753,7 +753,7 @@ pub(super) fn paint_seam_line_after(
     clip: egui::Rect,
     located: bool,
 ) {
-    let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
+    let accent = seam_stroke();
     let (a, b) = if rect.right() + 12.0 < clip.right() {
         let x = rect.right() + 6.0;
         (
@@ -914,8 +914,20 @@ pub(super) fn grid_seam_seat(
     empty_area: Option<egui::Rect>,
     target: &mut crate::page_ref_state::TargetManager,
 ) {
+    grid_seam_seat_cfg(ui, slots, ids, &SeamSeatConfig::new(list, empty_area), target);
+}
+
+/// grid_seam_seat on the S4 configuration interface.
+pub(super) fn grid_seam_seat_cfg(
+    ui: &egui::Ui,
+    slots: &[(usize, egui::Rect)],
+    ids: &[String],
+    cfg: &SeamSeatConfig,
+    target: &mut crate::page_ref_state::TargetManager,
+) {
+    let list = &cfg.list;
     if slots.is_empty() {
-        empty_seam_seat(ui, empty_area, list, target);
+        empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
         return;
     }
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
@@ -980,10 +992,11 @@ fn empty_seam_seat(
     empty_area: Option<egui::Rect>,
     list: Option<crate::page_ref_state::ListId>,
     target: &mut crate::page_ref_state::TargetManager,
-) {
+) -> bool {
     let (Some(area), Some(list)) = (empty_area, list) else {
-        return;
+        return false;
     };
+    let mut located_now = false;
     if let Some(pos) = gap_click_pos(ui, &[]) {
         if area.contains(pos) {
             target.activate_seam(crate::page_ref_state::SeamAnchor {
@@ -991,6 +1004,7 @@ fn empty_seam_seat(
                 before: None,
                 after: None,
             });
+            located_now = true;
         }
     }
     let located = matches!(
@@ -1005,12 +1019,13 @@ fn empty_seam_seat(
         let b = egui::pos2(area.right() - 4.0, y);
         ui.painter().line_segment(
             [a, b],
-            egui::Stroke::new(2.0, palette_color(ACCENT)),
+            seam_stroke(),
         );
         if located {
             paint_seam_endpoints(ui.painter(), a, b);
         }
     }
+    located_now
 }
 
 /// The seam slot a pointer indicates in a single-column
@@ -1060,7 +1075,7 @@ pub(super) fn paint_column_seam(
     };
     let a = egui::pos2(clip.left() + 4.0, y);
     let b = egui::pos2(clip.right() - 4.0, y);
-    painter.line_segment([a, b], egui::Stroke::new(2.0, palette_color(ACCENT)));
+    painter.line_segment([a, b], seam_stroke());
     if located {
         paint_seam_endpoints(painter, a, b);
     }
@@ -1098,8 +1113,20 @@ pub(super) fn column_seam_seat(
     empty_area: Option<egui::Rect>,
     target: &mut crate::page_ref_state::TargetManager,
 ) {
+    column_seam_seat_cfg(ui, slots, ids, &SeamSeatConfig::new(list, empty_area), target);
+}
+
+/// column_seam_seat on the S4 configuration interface.
+pub(super) fn column_seam_seat_cfg(
+    ui: &egui::Ui,
+    slots: &[(usize, egui::Rect)],
+    ids: &[String],
+    cfg: &SeamSeatConfig,
+    target: &mut crate::page_ref_state::TargetManager,
+) {
+    let list = &cfg.list;
     if slots.is_empty() {
-        empty_seam_seat(ui, empty_area, list, target);
+        empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
         return;
     }
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
@@ -1213,5 +1240,646 @@ pub(super) fn paint_flat_seam(
                 paint_seam_line_after(painter, *r, clip, false);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// S4/S5 shared seats (six-capability foundation, 2026-12-15):
+// ONE seam-seat configuration interface and ONE card-drag seat,
+// so a card face only wires geometry + list identity + its drop
+// callback -- it never hand-rolls press/armed/housekeep/seam
+// paint again. Search / messages / recent, selection sessions
+// and the home action cards are exempt by ruling and wire
+// neither seat.
+// ---------------------------------------------------------------------
+
+/// THE insertion-seam line width, site-wide (S5 convergence:
+/// the page walls' hand-painted 2.5pt lines retire onto this).
+pub(super) const SEAM_LINE_W: f32 = 2.0;
+
+pub(super) fn seam_stroke() -> egui::Stroke {
+    egui::Stroke::new(SEAM_LINE_W, palette_color(ACCENT))
+}
+
+/// The centre-drop feedback: the dashed onto frame a card
+/// wears while a drag hovers its centre (merge / move-in).
+/// One painter for every wall that resolves centre drops.
+pub(super) fn paint_onto_frame(painter: &egui::Painter, rect: egui::Rect) {
+    let r = rect.shrink(0.5);
+    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+    let corners = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+        painter.add(shape);
+    }
+}
+
+/// The armed-drag wash a carried card wears (one ink, every
+/// wall -- the hand copies retire onto this).
+pub(super) fn paint_armed_wash(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().rect_filled(
+        rect,
+        6.0,
+        palette_color(APP_BG).gamma_multiply(0.55),
+    );
+}
+
+/// S4 seam-seat configuration: the list identity a located
+/// seam names plus the empty list's seam-0 strip. The
+/// identity NEVER depends on a card: an empty group / a
+/// group-less wall still seats, and the paste consumer
+/// (S3's dispatch table) creates the group on landing when
+/// the named list has no rows yet.
+#[derive(Clone)]
+pub(super) struct SeamSeatConfig {
+    pub(super) list: Option<crate::page_ref_state::ListId>,
+    pub(super) empty_area: Option<egui::Rect>,
+}
+
+impl SeamSeatConfig {
+    pub(super) fn new(
+        list: Option<crate::page_ref_state::ListId>,
+        empty_area: Option<egui::Rect>,
+    ) -> Self {
+        Self { list, empty_area }
+    }
+}
+
+/// The partitioned (folder-section) grid wall's seam-seat
+/// configuration: every section is one list, named
+/// `{key_prefix}{folder_id}` (the folder-less group is the
+/// bare prefix) under `kind`. `fallback` is the no-group
+/// seat: a wall with no sections at all still seats seam 0
+/// on the caller's strip, under a list identity that does
+/// not depend on any card or group existing yet.
+pub(super) struct PartitionedSeamConfig {
+    pub(super) kind: crate::page_ref_state::WorkspaceKind,
+    pub(super) key_prefix: String,
+    pub(super) fallback: Option<(crate::page_ref_state::ListId, egui::Rect)>,
+}
+
+impl PartitionedSeamConfig {
+    pub(super) fn list_of(&self, folder: &Option<String>) -> crate::page_ref_state::ListId {
+        crate::page_ref_state::ListId::new(
+            self.kind,
+            format!("{}{}", self.key_prefix, folder.clone().unwrap_or_default()),
+        )
+    }
+    fn folder_of(&self, anchor: &crate::page_ref_state::SeamAnchor) -> Option<Option<String>> {
+        if anchor.list.kind != self.kind {
+            return None;
+        }
+        let rest = anchor.list.key.strip_prefix(&self.key_prefix)?;
+        Some(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        })
+    }
+}
+
+/// The partitioned grid wall's insertion-seam seat whole
+/// (S4): gap click locates, hover previews, the located
+/// seam repaints from the shared target -- the #30 module
+/// wall's hand-rolled seat, generalised so #20 / product /
+/// library walls seat identically. Empty groups seat too:
+/// their block resolves to the append seat and paints the
+/// placeholder frame, or a seam line across the block when
+/// the face hangs no placeholder there. Returns true when
+/// this frame's click located a seam (the caller then
+/// suppresses its blank-click clear). Callers gate the
+/// seat: never while a drag is armed, never in a picking
+/// session.
+pub(super) fn partitioned_seam_seat(
+    ui: &egui::Ui,
+    cards: &[(String, Option<String>, egui::Rect)],
+    blocks: &[(Option<String>, egui::Rect)],
+    empty_rects: &[(Option<String>, egui::Rect)],
+    cfg: &PartitionedSeamConfig,
+    target: &mut crate::page_ref_state::TargetManager,
+) -> bool {
+    if blocks.is_empty() {
+        if let Some((list, area)) = &cfg.fallback {
+            return empty_seam_seat(ui, Some(*area), Some(list.clone()), target);
+        }
+        return false;
+    }
+    let rects_only: Vec<egui::Rect> = cards.iter().map(|(_, _, r)| *r).collect();
+    let in_block = |pos: egui::Pos2| blocks.iter().any(|(_, r)| r.contains(pos));
+    let mut located_now = false;
+    if let Some(pos) = gap_click_pos(ui, &rects_only) {
+        if in_block(pos) {
+            if let Some((folder, before)) = drag_seam_target(cards, blocks, pos, None) {
+                let prev = match &before {
+                    Some(bid) => cards
+                        .iter()
+                        .take_while(|(id, _, _)| id != bid)
+                        .filter(|(_, f, _)| *f == folder)
+                        .last()
+                        .map(|(id, _, _)| id.clone()),
+                    None => cards
+                        .iter()
+                        .filter(|(_, f, _)| *f == folder)
+                        .last()
+                        .map(|(id, _, _)| id.clone()),
+                };
+                target.activate_seam(crate::page_ref_state::SeamAnchor {
+                    list: cfg.list_of(&folder),
+                    before: prev,
+                    after: before,
+                });
+                located_now = true;
+            }
+        }
+    }
+    let paint = |folder: &Option<String>, before: &Option<String>, located: bool| {
+        paint_drag_seam(ui.painter(), cards, empty_rects, ui.clip_rect(), folder, before, located);
+        // Empty group with no placeholder frame: the seam
+        // line across its block, so the seat is visible.
+        let group_empty = !cards.iter().any(|(_, f, _)| f == folder);
+        let has_frame = empty_rects.iter().any(|(f, _)| f == folder);
+        if group_empty && !has_frame {
+            if let Some((_, block)) = blocks.iter().find(|(f, _)| f == folder) {
+                let y = block.bottom() - 6.0;
+                let a = egui::pos2(block.left() + 4.0, y);
+                let b = egui::pos2(block.right() - 4.0, y);
+                ui.painter().line_segment([a, b], seam_stroke());
+                if located {
+                    paint_seam_endpoints(ui.painter(), a, b);
+                }
+            }
+        }
+    };
+    let located = match target.current() {
+        crate::page_ref_state::ActivationTarget::Seam(anchor) => {
+            cfg.folder_of(anchor).map(|folder| (folder, anchor.after.clone()))
+        }
+        _ => None,
+    };
+    if let Some((folder, before)) = located {
+        paint(&folder, &before, true);
+    } else if let Some(pos) = gap_hover_pos(ui, &rects_only) {
+        if in_block(pos) {
+            if let Some((folder, before)) = drag_seam_target(cards, blocks, pos, None) {
+                paint(&folder, &before, false);
+            }
+        }
+    }
+    located_now
+}
+
+/// The shared seam segment of a card's right-click menu
+/// (S4): locate the seam in front of this card, or paste
+/// at it. Ids are `base` (locate) and `base + 1` (paste);
+/// the caller reads the pick back through seam_menu_pick
+/// and spends it on its own list identity -- the segment
+/// itself owns no list.
+pub(super) fn seam_menu_nodes<'a>(base: usize, can_paste: bool) -> Vec<CardMenuNode<'a>> {
+    vec![
+        CardMenuNode::Separator,
+        CardMenuNode::item(base, tr("定位插入缝（此卡前）")),
+        CardMenuNode::item_enabled(base + 1, tr("粘贴到此卡前"), can_paste),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SeamMenuPick {
+    Locate,
+    Paste,
+}
+
+pub(super) fn seam_menu_pick(picked: Option<usize>, base: usize) -> Option<SeamMenuPick> {
+    match picked {
+        Some(n) if n == base => Some(SeamMenuPick::Locate),
+        Some(n) if n == base + 1 => Some(SeamMenuPick::Paste),
+        _ => None,
+    }
+}
+
+/// Locate the seam in front of `id` in `ids` under `list`
+/// (the seam menu segment's landing, and any face's
+/// programmatic locate): neighbours are the card and its
+/// predecessor, None at the list head.
+pub(super) fn locate_seam_before(
+    target: &mut crate::page_ref_state::TargetManager,
+    list: crate::page_ref_state::ListId,
+    ids: &[String],
+    id: &str,
+) {
+    let at = ids.iter().position(|x| x == id).unwrap_or(ids.len());
+    target.activate_seam(crate::page_ref_state::SeamAnchor {
+        list,
+        before: at.checked_sub(1).and_then(|i| ids.get(i).cloned()),
+        after: ids.get(at).cloned(),
+    });
+}
+
+/// S5: THE card-drag seat. One press record shape for
+/// every card wall: the dragged set in display order
+/// (multi-selection travels whole), the ghost's title /
+/// grip / size, and the shared long-press gate. Faces keep
+/// only their drop callback; press creation, arming,
+/// housekeeping and the seam/centre resolution live here.
+#[derive(Clone)]
+pub(super) struct CardDragSeat {
+    pub(super) ids: Vec<String>,
+    pub(super) title: String,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
+impl CardDragSeat {
+    pub(super) fn new(
+        ids: Vec<String>,
+        title: String,
+        origin: egui::Pos2,
+        card: egui::Rect,
+        now: f64,
+    ) -> Self {
+        Self {
+            ids,
+            title,
+            gate: LongPressGate::start(now, origin),
+            grab: origin - card.min,
+            size: card.size(),
+        }
+    }
+    pub(super) fn armed(&self) -> bool {
+        self.gate.armed
+    }
+    pub(super) fn carries(&self, id: &str) -> bool {
+        self.gate.armed && self.ids.iter().any(|d| d == id)
+    }
+}
+
+/// The seat's per-frame housekeeping verdict.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DragSeatStep {
+    Keep,
+    Cancel,
+    Arm,
+}
+
+/// Run one seat's gate for this frame (the long-press
+/// housekeeping every wall hand-rolled): Cancel retires
+/// the seat here; Arm is reported so the face can set its
+/// payload / commit positional editors exactly once.
+pub(super) fn card_drag_housekeep(
+    ui: &egui::Ui,
+    seat: &mut Option<CardDragSeat>,
+) -> DragSeatStep {
+    let step = match seat {
+        None => DragSeatStep::Keep,
+        Some(s) => match s.gate.update(ui.ctx()) {
+            LongPressStep::Keep => DragSeatStep::Keep,
+            LongPressStep::Cancel => DragSeatStep::Cancel,
+            LongPressStep::Arm => DragSeatStep::Arm,
+        },
+    };
+    if step == DragSeatStep::Cancel {
+        *seat = None;
+    }
+    step
+}
+
+/// The folder-drag press housekeeping (moved from the
+/// showroom walls, S5): gate, payload keep-warm, ghost,
+/// Escape mirror, release retire -- one body for the deck
+/// and inbox presses alike.
+pub(super) fn folder_drag_housekeep<P: FolderDragPress>(ui: &mut egui::Ui, press: &mut Option<P>) {
+    enum Step {
+        Keep,
+        Cancel,
+        Arm,
+    }
+    let step = match press {
+        None => Step::Keep,
+        Some(press) => match press.gate_mut().update(ui.ctx()) {
+            LongPressStep::Keep => Step::Keep,
+            LongPressStep::Cancel => Step::Cancel,
+            LongPressStep::Arm => Step::Arm,
+        },
+    };
+    match step {
+        Step::Cancel => *press = None,
+        Step::Arm => {
+            if let Some(press) = press {
+                egui::DragAndDrop::set_payload(ui.ctx(), press.payload());
+            }
+        }
+        Step::Keep => {}
+    }
+    if let Some(press) = press {
+        if press.armed() {
+            egui::DragAndDrop::set_payload(ui.ctx(), press.payload());
+            if let Some(pos) =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+            {
+                let (title, count, grab, size) = press.ghost();
+                let ghost = egui::Rect::from_min_size(pos - grab, size);
+                paint_drag_ghost(ui, ghost, title, count);
+            }
+        }
+    }
+    if matches!(press, Some(p) if p.armed())
+        && egui::DragAndDrop::payload::<P::Payload>(ui.ctx()).is_none()
+        && ui.input(|i| i.pointer.primary_down())
+    {
+        *press = None;
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        *press = None;
+    }
+}
+
+/// The drop resolution every card wall shares: the seam
+/// sorts, the centre merges / moves in. A lone dragged
+/// card over another card's centre half is the centre
+/// drop; everything else is the seam the caller resolves
+/// with its own geometry (drag_seam_target /
+/// deck_drag_target / column_seam_slot). Multi-card drags
+/// never centre-drop, so a batch can never merge by
+/// accident.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum CardDropTarget {
+    Seam,
+    Centre(String),
+}
+
+pub(super) fn centre_drop_target(
+    cards: &[(String, egui::Rect)],
+    pos: egui::Pos2,
+    dragged: &[String],
+) -> CardDropTarget {
+    if dragged.len() == 1 {
+        if let Some((hid, hrect)) = cards
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(id, r)| (id.clone(), *r))
+        {
+            if hid != dragged[0] {
+                let centre = egui::Rect::from_center_size(hrect.center(), hrect.size() * 0.5);
+                if centre.contains(pos) {
+                    return CardDropTarget::Centre(hid);
+                }
+            }
+        }
+    }
+    CardDropTarget::Seam
+}
+
+/// Reseat a dragged batch at a seam in one list order
+/// (multi-select batch drag, S5): the batch keeps its
+/// display order, lands as one block in front of the
+/// seam's card (None = the list end), and the rest keep
+/// their relative order. None when nothing would move.
+pub(super) fn batch_reseat_order(
+    order: &[String],
+    dragged: &[String],
+    before: Option<&str>,
+) -> Option<Vec<String>> {
+    let batch: Vec<String> = order
+        .iter()
+        .filter(|id| dragged.iter().any(|d| d == *id))
+        .cloned()
+        .collect();
+    if batch.is_empty() {
+        return None;
+    }
+    let rest: Vec<String> = order
+        .iter()
+        .filter(|id| !dragged.iter().any(|d| d == *id))
+        .cloned()
+        .collect();
+    let at = match before {
+        Some(bid) => rest.iter().position(|id| id == bid).unwrap_or(rest.len()),
+        None => rest.len(),
+    };
+    let mut out = rest[..at].to_vec();
+    out.extend(batch);
+    out.extend_from_slice(&rest[at..]);
+    if out == order {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// The page walls' drag ghost: the dragged page's
+/// thumbnail floating with the pointer, accent-framed --
+/// one painter for the deck detail / normal rail /
+/// presenter rows / sort wall copies. `tex` is the
+/// caller's thumbnail lookup; without one the ghost is
+/// the plain ground.
+pub(super) fn paint_page_drag_ghost(
+    ui: &egui::Ui,
+    pos: egui::Pos2,
+    width: f32,
+    tex: Option<egui::TextureId>,
+) {
+    let painter = ui.painter();
+    let ghost = egui::Rect::from_min_size(
+        pos - egui::vec2(width / 2.0, 10.0),
+        egui::vec2(width, width * 9.0 / 16.0),
+    );
+    if let Some(tex) = tex {
+        painter.image(
+            tex,
+            ghost,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+        );
+    } else {
+        painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+    }
+    painter.rect_stroke(
+        ghost,
+        0.0,
+        egui::Stroke::new(1.5, palette_color(ACCENT)),
+        egui::StrokeKind::Middle,
+    );
+}
+
+/// Paint a grid page wall's drag seam at its slot (the
+/// 2pt shared line; the hand-painted 2.5pt copies retire).
+pub(super) fn paint_page_drag_seam(
+    ui: &egui::Ui,
+    slots: &[(usize, egui::Rect)],
+    seam: usize,
+) {
+    paint_grid_seam(ui.painter(), slots, seam, ui.clip_rect(), false);
+}
+
+/// Paint a single-column page list's drag seam at its
+/// slot: the horizontal shared line across the row.
+pub(super) fn paint_column_drag_seam(
+    ui: &egui::Ui,
+    slots: &[(usize, egui::Rect)],
+    seam: usize,
+) {
+    let painter = ui.painter();
+    if let Some((_, r)) = slots.get(seam) {
+        painter.hline(r.x_range(), r.top() - 4.0, seam_stroke());
+    } else if let Some((_, r)) = slots.last() {
+        painter.hline(r.x_range(), r.bottom() + 4.0, seam_stroke());
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn batch_reseat_moves_the_whole_batch_as_one_block() {
+        let order = ids(&["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            batch_reseat_order(&order, &ids(&["b", "d"]), Some("e")),
+            Some(ids(&["a", "c", "b", "d", "e"]))
+        );
+        assert_eq!(
+            batch_reseat_order(&order, &ids(&["c", "d"]), None),
+            Some(ids(&["a", "b", "e", "c", "d"]))
+        );
+        // Landing back on the standing order is no move.
+        assert_eq!(batch_reseat_order(&order, &ids(&["b"]), Some("c")), None);
+        assert_eq!(batch_reseat_order(&order, &ids(&["zz"]), Some("c")), None);
+    }
+
+    #[test]
+    fn centre_drop_needs_a_lone_dragged_card() {
+        let cards = vec![
+            ("a".to_string(), egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))),
+            ("b".to_string(), egui::Rect::from_min_size(egui::pos2(120.0, 0.0), egui::vec2(100.0, 100.0))),
+        ];
+        let centre = egui::pos2(170.0, 50.0);
+        assert_eq!(
+            centre_drop_target(&cards, centre, &ids(&["a"])),
+            CardDropTarget::Centre("b".to_string())
+        );
+        assert_eq!(
+            centre_drop_target(&cards, centre, &ids(&["a", "c"])),
+            CardDropTarget::Seam
+        );
+        // The card's edge zone is the seam, not the centre.
+        assert_eq!(
+            centre_drop_target(&cards, egui::pos2(125.0, 50.0), &ids(&["a"])),
+            CardDropTarget::Seam
+        );
+    }
+
+    #[test]
+    fn partitioned_list_identity_survives_an_empty_group() {
+        let cfg = PartitionedSeamConfig {
+            kind: crate::page_ref_state::WorkspaceKind::Other,
+            key_prefix: "product-wall:".to_string(),
+            fallback: None,
+        };
+        assert_eq!(cfg.list_of(&None).key, "product-wall:");
+        assert_eq!(cfg.list_of(&Some("f1".to_string())).key, "product-wall:f1");
+    }
+}
+
+/// A fresh primary press landing on a page card: the
+/// press-creation half every page wall hand-rolled.
+/// Returns (slot, card rect, origin, now) for the caller
+/// to seat its PagePress with its own title lookup.
+pub(super) fn page_press_hit(
+    ui: &egui::Ui,
+    rects: &[(usize, egui::Rect)],
+) -> Option<(usize, egui::Rect, egui::Pos2, f64)> {
+    if !ui.input(|i| i.pointer.primary_pressed()) {
+        return None;
+    }
+    let origin = ui.input(|i| i.pointer.press_origin())?;
+    let (idx, rect) = rects.iter().find(|(_, r)| r.contains(origin))?;
+    Some((*idx, *rect, origin, ui.input(|i| i.time)))
+}
+
+/// Run a page press's long-press gate: Some(slot) on the
+/// arming frame, the press retired on cancel. The
+/// housekeeping detail / normal rail / presenter rows
+/// each hand-rolled.
+pub(super) fn page_press_step(
+    ui: &egui::Ui,
+    press: &mut Option<PagePress>,
+) -> Option<usize> {
+    let mut cancel = false;
+    let mut arm = None;
+    if let Some(p) = press {
+        match p.gate.update(ui.ctx()) {
+            LongPressStep::Keep => {}
+            LongPressStep::Cancel => cancel = true,
+            LongPressStep::Arm => arm = Some(p.slot),
+        }
+    }
+    if cancel {
+        *press = None;
+    }
+    arm
+}
+
+/// Press constructors on the one seat (S5): every wall's
+/// press creation block collapses to its identity fields
+/// plus the pressed card's geometry -- gate/grab/size are
+/// the seat's, written once.
+impl DeckPress {
+    pub(super) fn new(ids: Vec<String>, title: String, library: bool, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+        let seat = CardDragSeat::new(ids, title, origin, card, now);
+        Self { ids: seat.ids, title: seat.title, library, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+}
+impl InboxPress {
+    pub(super) fn new(ids: Vec<String>, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+        let seat = CardDragSeat::new(ids, title, origin, card, now);
+        Self { ids: seat.ids, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+}
+impl DeckOrderPress {
+    pub(super) fn new(ids: Vec<String>, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+        let seat = CardDragSeat::new(ids, title, origin, card, now);
+        Self { ids: seat.ids, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+}
+impl IndexPress {
+    pub(super) fn new(ids: Vec<String>, title: String, folder: Option<String>, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+        let seat = CardDragSeat::new(ids, title, origin, card, now);
+        Self { ids: seat.ids, title: seat.title, folder, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+}
+impl EntryPress {
+    pub(super) fn new(pos: usize, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+        let seat = CardDragSeat::new(Vec::new(), title, origin, card, now);
+        Self { pos, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+}
+impl PagePress {
+    pub(super) fn new(slot: usize, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+        let seat = CardDragSeat::new(Vec::new(), title, origin, card, now);
+        Self { slot, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+}
+
+/// One gate's housekeeping step, for presses that keep
+/// their own record shape (entry / index / order): the
+/// caller retires its press on Cancel and spends Arm on
+/// its payload. The step machine itself lives here once.
+pub(super) fn gate_housekeep(ui: &egui::Ui, gate: Option<&mut LongPressGate>) -> DragSeatStep {
+    match gate {
+        None => DragSeatStep::Keep,
+        Some(gate) => match gate.update(ui.ctx()) {
+            LongPressStep::Keep => DragSeatStep::Keep,
+            LongPressStep::Cancel => DragSeatStep::Cancel,
+            LongPressStep::Arm => DragSeatStep::Arm,
+        },
     }
 }

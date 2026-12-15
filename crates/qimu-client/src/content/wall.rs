@@ -940,113 +940,33 @@ impl App {
         };
         self.module_wall_body(ui, &mut ctx);
 
-        // The insertion-seam seat (user rulings
-        // 2026-12-11 / 2026-12-12, the shared grid seat
-        // in drag.rs): clicking the gap between two
-        // module cards shows and locates the seam there
-        // — it becomes the activation target, its line
-        // stays lit, and a later paste lands in that
-        // seam's folder (host_capture's wall landing
-        // reads the located seam). Hovering a gap
-        // previews the seam line; the located seam
-        // repaints from the shared target every frame.
-        // The seat resolution and painting are the card
-        // drag's own (drag_seam_target / paint_drag_seam)
-        // over the geometry the body just collected.
-        // Picking sessions keep their click semantics
-        // whole — the seat stands on the standing wall
-        // only, and never while a card drag is armed.
-        // No non-empty gate (user ruling 2026-12-15): a
-        // wholly empty wall still seats its folders'
-        // seams — drag_seam_target resolves an empty
-        // block to its append seat and paint_drag_seam
-        // frames the empty placeholder.
+        // The insertion-seam seat (S4 partitioned seat in
+        // drag.rs): gap click locates, hover previews, the
+        // located seam repaints from the shared target;
+        // empty folders seat their append seam. Picking
+        // sessions keep their click semantics whole, and
+        // never while a card drag is armed. List identity:
+        // ContentWall + folder id (bare prefix, the
+        // standing #30 identity host_capture reads).
         if self.build_index.is_none()
             && self.insert_pick.is_none()
             && drag_source.is_none()
         {
-            let rects_only: Vec<egui::Rect> =
-                card_rects.iter().map(|(_, _, r)| *r).collect();
-            let in_block = |pos: egui::Pos2| {
-                block_rects.iter().any(|(_, r)| r.contains(pos))
+            let cfg = PartitionedSeamConfig {
+                kind: crate::page_ref_state::WorkspaceKind::ContentWall,
+                key_prefix: String::new(),
+                fallback: None,
             };
-            if let Some(pos) = gap_click_pos(ui, &rects_only) {
-                if in_block(pos) {
-                    if let Some((folder, before)) =
-                        drag_seam_target(&card_rects, &block_rects, pos, None)
-                    {
-                        let prev = match &before {
-                            Some(bid) => card_rects
-                                .iter()
-                                .take_while(|(id, _, _)| id != bid)
-                                .filter(|(_, f, _)| *f == folder)
-                                .last()
-                                .map(|(id, _, _)| id.clone()),
-                            None => card_rects
-                                .iter()
-                                .filter(|(_, f, _)| *f == folder)
-                                .last()
-                                .map(|(id, _, _)| id.clone()),
-                        };
-                        self.page_ref.target.activate_seam(
-                            crate::page_ref_state::SeamAnchor {
-                                list: crate::page_ref_state::ListId::new(
-                                    crate::page_ref_state::WorkspaceKind::ContentWall,
-                                    folder.clone().unwrap_or_default(),
-                                ),
-                                before: prev,
-                                after: before,
-                            },
-                        );
-                        // The seam click is not a blank
-                        // click: it locates, it does not
-                        // clear the standing selection.
-                        blank_clear = false;
-                    }
-                }
-            }
-            let located = match self.page_ref.target.current() {
-                crate::page_ref_state::ActivationTarget::Seam(anchor)
-                    if anchor.list.kind
-                        == crate::page_ref_state::WorkspaceKind::ContentWall =>
-                {
-                    Some((
-                        if anchor.list.key.is_empty() {
-                            None
-                        } else {
-                            Some(anchor.list.key.clone())
-                        },
-                        anchor.after.clone(),
-                    ))
-                }
-                _ => None,
-            };
-            if let Some((folder, before)) = located {
-                paint_drag_seam(
-                    ui.painter(),
-                    &card_rects,
-                    &empty_rects,
-                    ui.clip_rect(),
-                    &folder,
-                    &before,
-                    true,
-                );
-            } else if let Some(pos) = gap_hover_pos(ui, &rects_only) {
-                if in_block(pos) {
-                    if let Some((folder, before)) =
-                        drag_seam_target(&card_rects, &block_rects, pos, None)
-                    {
-                        paint_drag_seam(
-                            ui.painter(),
-                            &card_rects,
-                            &empty_rects,
-                            ui.clip_rect(),
-                            &folder,
-                            &before,
-                            false,
-                        );
-                    }
-                }
+            if partitioned_seam_seat(
+                ui,
+                &card_rects,
+                &block_rects,
+                &empty_rects,
+                &cfg,
+                &mut self.page_ref.target,
+            ) {
+                // The seam click is not a blank click.
+                blank_clear = false;
             }
         }
 
@@ -1875,48 +1795,14 @@ impl App {
             }
             if let Some(from) = sort_drag {
                 let target = deck_drag_target(&rects, pos);
-                let painter = ui.painter();
-                if let Some((_, r)) = rects.get(target) {
-                    let x = r.left() - 6.0;
-                    painter.line_segment(
-                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                        egui::Stroke::new(2.5, ACCENT),
-                    );
-                } else if let Some((_, r)) = rects.last() {
-                    let x = r.right() + 6.0;
-                    painter.line_segment(
-                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                        egui::Stroke::new(2.5, ACCENT),
-                    );
-                }
+                paint_page_drag_seam(ui, &rects, target);
                 if let Some((_, cover, _)) = tiles.get(from) {
                     let ghost_w = rects
                         .get(from)
                         .map(|(_, r)| r.width())
                         .unwrap_or(280.0);
-                    let ghost = egui::Rect::from_min_size(
-                        pos - egui::vec2(ghost_w / 2.0, 10.0),
-                        egui::vec2(ghost_w, ghost_w * 9.0 / 16.0),
-                    );
-                    if let Some(tex) = self.thumb(cover, 0) {
-                        painter.image(
-                            tex.id(),
-                            ghost,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
-                        );
-                    } else {
-                        painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
-                    }
-                    painter.rect_stroke(
-                        ghost,
-                        0.0,
-                        egui::Stroke::new(1.5, ACCENT),
-                        egui::StrokeKind::Middle,
-                    );
+                    let tex = self.thumb(cover, 0).map(|t| t.id());
+                    paint_page_drag_ghost(ui, pos, ghost_w, tex);
                 }
                 if ui.input(|i| i.pointer.primary_released()) {
                     if let Some((_, draft_slot, drag)) = self.pick_sort_fields() {
@@ -2924,53 +2810,24 @@ impl App {
                         Merge(String),
                     }
                     let mut target: Option<Drop> = None;
-                    // The merge target is checked first,
-                    // against the hovered card: a lone source
-                    // on a different card's centre (the hit
-                    // geometry is the retired wall's — the
-                    // card's centre is the merge, the gaps
-                    // are the seam). A multi-card drag can
-                    // never merge: it falls through to the
-                    // plain seam, so a mistaken merge can
-                    // never happen.
-                    if drag.ids.len() == 1 {
-                        if let Some((hid, hrect)) = ctx
-                            .card_rects
-                            .iter()
-                            .find(|(_, _, r)| r.contains(pos))
-                            .map(|(id, _, r)| (id.clone(), *r))
+                    // Seam sorts, centre merges (S5
+                    // centre_drop_target): a lone card on
+                    // another card's centre arms the merge;
+                    // a batch never centre-drops.
+                    let centre_cards: Vec<(String, egui::Rect)> = ctx
+                        .card_rects
+                        .iter()
+                        .map(|(id, _, r)| (id.clone(), *r))
+                        .collect();
+                    if let CardDropTarget::Centre(hid) =
+                        centre_drop_target(&centre_cards, pos, &drag.ids)
+                    {
+                        if let Some((_, _, hrect)) =
+                            ctx.card_rects.iter().find(|(id, _, _)| id == &hid)
                         {
-                            if hid != drag.ids[0] {
-                                let centre = egui::Rect::from_center_size(
-                                    hrect.center(),
-                                    hrect.size() * 0.5,
-                                );
-                                if centre.contains(pos) {
-                                    // ONTO feedback: the
-                                    // folder tree's dashed
-                                    // frame.
-                                    let r = hrect.shrink(0.5);
-                                    let stroke =
-                                        egui::Stroke::new(1.0, palette_color(ACCENT));
-                                    let corners = [
-                                        r.left_top(),
-                                        r.right_top(),
-                                        r.right_bottom(),
-                                        r.left_bottom(),
-                                        r.left_top(),
-                                    ];
-                                    for shape in egui::Shape::dashed_line(
-                                        &corners,
-                                        stroke,
-                                        5.0,
-                                        4.0,
-                                    ) {
-                                        ui.painter().add(shape);
-                                    }
-                                    target = Some(Drop::Merge(hid));
-                                }
-                            }
+                            paint_onto_frame(ui.painter(), *hrect);
                         }
+                        target = Some(Drop::Merge(hid));
                     }
                     if target.is_none() {
                         target = drag_seam_target(

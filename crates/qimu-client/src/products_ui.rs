@@ -908,9 +908,18 @@ impl App {
                                 );
                             }
                         }
+                        // S4 seam geometry beside the render.
+                        let mut seam_cards: Vec<(String, Option<String>, egui::Rect)> =
+                            Vec::new();
+                        let mut seam_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
+                        let mut seam_empty: Vec<(Option<String>, egui::Rect)> = Vec::new();
                         for (gi, (gfid, name, note, depth, group)) in
                             groups.iter().enumerate()
                         {
+                            let mut sec_top: Option<f32> = None;
+                            let mut sec_left = 0.0f32;
+                            let mut sec_right = 0.0f32;
+                            let mut sec_bottom = 0.0f32;
                             if gi > 0 {
                                 // 8 here plus the 4 after
                                 // each section totals the
@@ -928,6 +937,10 @@ impl App {
                                 // wall shares.
                                 let hdr =
                                     group_header(ui, name, note.as_deref(), *depth, |_| {});
+                                sec_top = Some(hdr.top());
+                                sec_left = hdr.left();
+                                sec_right = hdr.right();
+                                sec_bottom = hdr.bottom();
                                 // The click's landing: this
                                 // group is the one the
                                 // sidebar click named — a
@@ -970,6 +983,8 @@ impl App {
                                         tr("新建产品"),
                                         None,
                                     );
+                                seam_empty.push((gfid.clone(), _rect));
+                                sec_bottom = sec_bottom.max(_rect.bottom());
                                 if want_new {
                                     empty_new = gfid.clone();
                                 }
@@ -982,6 +997,7 @@ impl App {
                             // standing spacing.
                             let prev_spacing = ui.spacing().item_spacing;
                             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                            let sec_start = self.products.frame_rects.len();
                             for row in group.chunks(columns.max(1)) {
                                 ui.horizontal_top(|ui| {
                                     for p in row {
@@ -990,8 +1006,53 @@ impl App {
                                 });
                             }
                             ui.spacing_mut().item_spacing = prev_spacing;
+                            for (prod, rect) in group
+                                .iter()
+                                .zip(self.products.frame_rects[sec_start..].iter())
+                            {
+                                seam_cards.push((s(prod, "id"), gfid.clone(), *rect));
+                                sec_bottom = sec_bottom.max(rect.bottom());
+                                if sec_top.is_none() {
+                                    sec_top = Some(rect.top());
+                                    sec_left = rect.left();
+                                    sec_right = rect.right();
+                                }
+                            }
+                            if let Some(top) = sec_top {
+                                seam_blocks.push((
+                                    gfid.clone(),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(sec_left, top),
+                                        egui::pos2(sec_right, sec_bottom),
+                                    ),
+                                ));
+                            }
                         }
-                        if blank_click_clear(ui, &self.products.frame_rects) {
+                        // The insertion-seam seat (S4
+                        // partitioned seat): gap click
+                        // locates, hover previews, empty
+                        // folders seat their append seam.
+                        // List identity for the paste
+                        // dispatch (S3): Other +
+                        // "product-wall:{folder_id}" (bare
+                        // prefix = 未分组; identity never
+                        // depends on a card).
+                        let seam_cfg = PartitionedSeamConfig {
+                            kind: crate::page_ref_state::WorkspaceKind::Other,
+                            key_prefix: "product-wall:".to_string(),
+                            fallback: None,
+                        };
+                        let seam_located = partitioned_seam_seat(
+                            ui,
+                            &seam_cards,
+                            &seam_blocks,
+                            &seam_empty,
+                            &seam_cfg,
+                            &mut self.page_ref.target,
+                        );
+                        if !seam_located
+                            && blank_click_clear(ui, &self.products.frame_rects)
+                        {
                             self.products.selected = None;
                             self.products.multi.clear();
                         }
@@ -1455,8 +1516,28 @@ impl App {
                 nodes.push(CardMenuNode::item(1, tr("缓存到本地")));
             }
         }
+        nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
         if let Some(signals) = &signals {
             match card_context_menu(&signals.response, 180.0, &nodes) {
+                Some(10) | Some(11) => {
+                    let fid = s(p, "folder_id");
+                    let group_ids: Vec<String> = self
+                        .products
+                        .items
+                        .iter()
+                        .filter(|x| s(x, "folder_id") == fid)
+                        .map(|x| s(x, "id"))
+                        .collect();
+                    locate_seam_before(
+                        &mut self.page_ref.target,
+                        crate::page_ref_state::ListId::new(
+                            crate::page_ref_state::WorkspaceKind::Other,
+                            format!("product-wall:{fid}"),
+                        ),
+                        &group_ids,
+                        &id,
+                    );
+                }
                 Some(0) => self.open_product_detail(&id),
                 Some(1) => self.pd_cache_product(&id, &name),
                 Some(2) => self.pd_uncache_product(&id, &name),
@@ -2408,8 +2489,17 @@ impl App {
             if matches!(scroll_target, Some(None)) {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));
             }
+            let mut mat_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
             for (fid, name, depth, rows) in &sections {
                 let hdr = group_header(ui, name, None, *depth, |_| {});
+                mat_blocks.push((
+                    if fid.is_empty() {
+                        None
+                    } else {
+                        Some(fid.clone())
+                    },
+                    hdr,
+                ));
                 if matches!(&scroll_target, Some(Some(want)) if want == fid) {
                     ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                 }
@@ -2438,6 +2528,74 @@ impl App {
                 }
                 ui.spacing_mut().item_spacing = prev_spacing;
                 ui.add_space(8.0);
+            }
+            // The materials insertion-seam seat (S4
+            // partitioned seat, edit face only): gap click
+            // locates, hover previews, empty folders seat
+            // their append seam. List identity for the
+            // paste dispatch (S3): Other +
+            // "product-materials:{product_id}:{folder_id}"
+            // (bare suffix = 未分组; identity never depends
+            // on a card, so paste into an empty folder
+            // files there). Card rects are this frame's
+            // mat_rects; block bottoms extend over them.
+            if editable && st.dragging_mat.is_none() {
+                let mat_cards: Vec<(String, Option<String>, egui::Rect)> = sections
+                    .iter()
+                    .flat_map(|(fid, _, _, rows)| {
+                        rows.iter().filter_map(move |m| {
+                            st.mat_rects.get(&s(m, "id")).map(|r| {
+                                (
+                                    s(m, "id"),
+                                    if fid.is_empty() {
+                                        None
+                                    } else {
+                                        Some(fid.clone())
+                                    },
+                                    *r,
+                                )
+                            })
+                        })
+                    })
+                    .collect();
+                for (folder, block) in mat_blocks.iter_mut() {
+                    for (_, f, r) in &mat_cards {
+                        if f == folder {
+                            block.max.y = block.max.y.max(r.bottom());
+                        }
+                    }
+                    if block.height() < 28.0 {
+                        block.max.y = block.min.y + 28.0;
+                    }
+                }
+                let fallback = if mat_blocks.is_empty() {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(wall_w, 28.0),
+                        egui::Sense::hover(),
+                    );
+                    Some((
+                        crate::page_ref_state::ListId::new(
+                            crate::page_ref_state::WorkspaceKind::Other,
+                            format!("product-materials:{pid}:"),
+                        ),
+                        rect,
+                    ))
+                } else {
+                    None
+                };
+                let mat_cfg = PartitionedSeamConfig {
+                    kind: crate::page_ref_state::WorkspaceKind::Other,
+                    key_prefix: format!("product-materials:{pid}:"),
+                    fallback,
+                };
+                partitioned_seam_seat(
+                    ui,
+                    &mat_cards,
+                    &mat_blocks,
+                    &[],
+                    &mat_cfg,
+                    &mut self.page_ref.target,
+                );
             }
 
             // ---- danger zone, weakened at the foot ----
@@ -3271,11 +3429,33 @@ impl App {
                 for (i, name) in folder_names.iter().enumerate() {
                     move_items.push(CardMenuNode::item(100 + i, name));
                 }
-                let nodes = vec![
+                let mut nodes = vec![
                     CardMenuNode::item(0, tr("打开")),
                     CardMenuNode::submenu(tr("移动到文件夹"), move_items),
                 ];
+                nodes.extend(seam_menu_nodes(900, !self.page_ref.clipboard.is_empty()));
                 match card_context_menu(&signals.response, 200.0, &nodes) {
+                    Some(900) | Some(901) => {
+                        let fid = s(m, "folder_id");
+                        let group_ids: Vec<String> = st.detail["materials"]
+                            .as_array()
+                            .map(|rows| {
+                                rows.iter()
+                                    .filter(|x| s(x, "folder_id") == fid)
+                                    .map(|x| s(x, "id"))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        locate_seam_before(
+                            &mut self.page_ref.target,
+                            crate::page_ref_state::ListId::new(
+                                crate::page_ref_state::WorkspaceKind::Other,
+                                format!("product-materials:{pid}:{fid}"),
+                            ),
+                            &group_ids,
+                            &mid,
+                        );
+                    }
                     Some(0) => want_open = true,
                     Some(99) => {
                         let _ = self.call_work(

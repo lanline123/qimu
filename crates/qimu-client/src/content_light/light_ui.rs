@@ -116,7 +116,7 @@ impl App {
                 ids: Vec<String>,
             },
             Move {
-                reference_id: String,
+                reference_ids: Vec<String>,
                 code: String,
                 before: Option<String>,
                 after: Option<String>,
@@ -1482,10 +1482,28 @@ impl App {
                                                         .response
                                                         .interact_pointer_pos()
                                                         .unwrap_or(card_rect.center());
+                                                    let drag_ids: Vec<String> = if light
+                                                        .rail_selected
+                                                        .iter()
+                                                        .any(|r| r == &page.reference_id)
+                                                    {
+                                                        rail_order
+                                                            .iter()
+                                                            .filter(|r| {
+                                                                light
+                                                                    .rail_selected
+                                                                    .contains(r)
+                                                            })
+                                                            .cloned()
+                                                            .collect()
+                                                    } else {
+                                                        vec![page.reference_id.clone()]
+                                                    };
                                                     light.rail_drag = Some(RailDrag {
                                                         reference_id: page
                                                             .reference_id
                                                             .clone(),
+                                                        ids: drag_ids,
                                                         from_code: module
                                                             .code
                                                             .clone(),
@@ -1724,57 +1742,53 @@ impl App {
                                             }
                                             if released {
                                                 if *code == drag.from_code {
-                                                    if let Some(from) = ids
+                                                    // Batch reseat (S5):
+                                                    // only this group's
+                                                    // dragged ids reseat
+                                                    // here, as one block.
+                                                    let here: Vec<String> = drag
+                                                        .ids
                                                         .iter()
-                                                        .position(|r| {
-                                                            r == &drag.reference_id
+                                                        .filter(|r| ids.contains(r))
+                                                        .cloned()
+                                                        .collect();
+                                                    let before_id = ids
+                                                        [seam.min(ids.len())..]
+                                                        .iter()
+                                                        .find(|r| {
+                                                            !here.iter().any(|d| d == *r)
                                                         })
+                                                        .cloned();
+                                                    if let Some(order) =
+                                                        batch_reseat_order(
+                                                            ids,
+                                                            &here,
+                                                            before_id.as_deref(),
+                                                        )
                                                     {
-                                                        let mut at = seam;
-                                                        if at > from {
-                                                            at -= 1;
-                                                        }
-                                                        if at != from {
-                                                            let mut order =
-                                                                ids.clone();
-                                                            let moved =
-                                                                order.remove(from);
-                                                            order.insert(
-                                                                at.min(order.len()),
-                                                                moved,
-                                                            );
-                                                            let group_id = light
-                                                                .canon_groups
-                                                                .iter()
-                                                                .find(|g| {
-                                                                    lang_code_of(
-                                                                        &g.language,
-                                                                    ) == *code
-                                                                })
-                                                                .and_then(|g| {
-                                                                    g.pages
-                                                                        .first()
-                                                                        .map(|pg| {
-                                                                            pg.group_id
-                                                                                .clone()
-                                                                        })
-                                                                })
-                                                                .unwrap_or_default();
-                                                            rail_act = Some(
-                                                                RailAct::Reorder {
-                                                                    code: code
-                                                                        .clone(),
-                                                                    group_id,
-                                                                    ids: order,
-                                                                },
-                                                            );
-                                                        }
+                                                        let group_id = light
+                                                            .canon_groups
+                                                            .iter()
+                                                            .find(|g| {
+                                                                lang_code_of(
+                                                                    &g.language,
+                                                                ) == *code
+                                                            })
+                                                            .map(|g| g.group_id.clone())
+                                                            .unwrap_or_default();
+                                                        rail_act = Some(
+                                                            RailAct::Reorder {
+                                                                code: code.clone(),
+                                                                group_id,
+                                                                ids: order,
+                                                            },
+                                                        );
                                                     }
                                                 } else {
                                                     rail_act =
                                                         Some(RailAct::Move {
-                                                            reference_id: drag
-                                                                .reference_id
+                                                            reference_ids: drag
+                                                                .ids
                                                                 .clone(),
                                                             code: code.clone(),
                                                             before: seam
@@ -1818,7 +1832,7 @@ impl App {
                                                 ),
                                                 ghost,
                                                 &drag.title,
-                                                1,
+                                                drag.ids.len(),
                                             );
                                         }
                                     }
@@ -1886,7 +1900,7 @@ impl App {
                         }
                     }
                     RailAct::Move {
-                        reference_id,
+                        reference_ids,
                         code,
                         before,
                         after,
@@ -1912,16 +1926,25 @@ impl App {
                             Ok(())
                         };
                         created.and_then(|_| {
-                            self.page_ref_move_to_language_at(
-                                &reference_id,
-                                &version_id,
-                                &code,
-                                before,
-                                after,
-                                false,
-                                &pages,
-                            )
-                            .map(Some)
+                            // Batch move-in (S5): each
+                            // reference lands after the
+                            // previous, so the batch keeps
+                            // its order at the seam.
+                            let mut prev = before;
+                            let mut last = None;
+                            for rid in &reference_ids {
+                                last = Some(self.page_ref_move_to_language_at(
+                                    rid,
+                                    &version_id,
+                                    &code,
+                                    prev.clone(),
+                                    after.clone(),
+                                    false,
+                                    &pages,
+                                )?);
+                                prev = Some(rid.clone());
+                            }
+                            Ok(last)
                         })
                     }
                 };

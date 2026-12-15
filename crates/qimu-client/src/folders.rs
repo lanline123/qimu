@@ -799,11 +799,7 @@ impl App {
                 if is_dragged {
                     // The lifted copy is painted after the loop;
                     // the row's own slot stays behind, dimmed.
-                    ui.painter().rect_filled(
-                        resp.rect,
-                        6.0,
-                        palette_color(APP_BG).gamma_multiply(0.55),
-                    );
+                    paint_armed_wash(ui, resp.rect);
                 }
                 row_rects.push((fid.clone(), fparent.clone(), resp.rect));
                 // A fresh primary press on this row starts the

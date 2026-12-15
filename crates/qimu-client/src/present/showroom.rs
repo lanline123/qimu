@@ -732,19 +732,7 @@ impl App {
                                 }
                             }
                         }
-                        let mut cancel = false;
-                        let mut arm = None;
-                        if let Some(press) = &mut st.page_press {
-                            match press.gate.update(ui.ctx()) {
-                                LongPressStep::Keep => {}
-                                LongPressStep::Cancel => cancel = true,
-                                LongPressStep::Arm => arm = Some(press.slot),
-                            }
-                        }
-                        if cancel {
-                            st.page_press = None;
-                        }
-                        if let Some(slot) = arm {
+                        if let Some(slot) = page_press_step(ui, &mut st.page_press) {
                             // An open note editor commits
                             // before the order moves under it
                             // (its row index is positional) —
@@ -758,20 +746,7 @@ impl App {
                     }
                     if let Some(from) = st.page_drag {
                         let target = seam_of(pos);
-                        let painter = ui.painter();
-                        if let Some((_, r)) = row_rects.get(target) {
-                            painter.hline(
-                                r.x_range(),
-                                r.top() - 4.0,
-                                egui::Stroke::new(2.5, ACCENT),
-                            );
-                        } else if let Some((_, r)) = row_rects.last() {
-                            painter.hline(
-                                r.x_range(),
-                                r.bottom() + 4.0,
-                                egui::Stroke::new(2.5, ACCENT),
-                            );
-                        }
+                        paint_column_drag_seam(ui, &row_rects, target);
                         if let Some(page) = st.pages.get(from) {
                             let (gvid, gslot, glang) = (
                                 page.version_id.clone(),
@@ -783,34 +758,14 @@ impl App {
                                 .find(|(i, _)| *i == from)
                                 .map(|(_, r)| r.width())
                                 .unwrap_or(200.0);
-                            let ghost = egui::Rect::from_min_size(
-                                pos - egui::vec2(gw / 2.0, 10.0),
-                                egui::vec2(gw, gw * 9.0 / 16.0),
-                            );
-                            if let Some(tex) = self.thumb_lang(
-                                &gvid,
-                                gslot,
-                                (!glang.is_empty()).then_some(glang.as_str()),
-                            ) {
-                                painter.image(
-                                    tex.id(),
-                                    ghost,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
-                                );
-                            } else {
-                                painter
-                                    .rect_filled(ghost, 0.0, palette_color(HOVER_BG));
-                            }
-                            painter.rect_stroke(
-                                ghost,
-                                0.0,
-                                egui::Stroke::new(1.5, ACCENT),
-                                egui::StrokeKind::Middle,
-                            );
+                            let tex = self
+                                .thumb_lang(
+                                    &gvid,
+                                    gslot,
+                                    (!glang.is_empty()).then_some(glang.as_str()),
+                                )
+                                .map(|t| t.id());
+                            paint_page_drag_ghost(ui, pos, gw, tex);
                         }
                     }
                     if primary_released {

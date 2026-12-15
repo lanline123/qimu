@@ -145,11 +145,7 @@ impl App {
             || (self.wall_order_mode()
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
         {
-            ui.painter().rect_filled(
-                cover_response,
-                6.0,
-                palette_color(APP_BG).gamma_multiply(0.55),
-            );
+            paint_armed_wash(ui, cover_response);
         }
         // Move-to-folder drag: a fresh primary press on the
         // cover starts the shared long-press watch;
@@ -182,13 +178,7 @@ impl App {
             };
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
-                self.showroom.inbox_press = Some(InboxPress {
-                    ids,
-                    title: title.clone(),
-                    gate: LongPressGate::start(now, origin),
-                    grab: origin - cover_response.min,
-                    size: cover_response.size(),
-                });
+                self.showroom.inbox_press = Some(InboxPress::new(ids, title.clone(), origin, cover_response, now));
             }
         }
         // Armed for this card — read off the press, or off
@@ -226,13 +216,7 @@ impl App {
             };
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
-                self.showroom.order_press = Some(DeckOrderPress {
-                    ids,
-                    title: title.clone(),
-                    gate: LongPressGate::start(now, origin),
-                    grab: origin - cover_response.min,
-                    size: cover_response.size(),
-                });
+                self.showroom.order_press = Some(DeckOrderPress::new(ids, title.clone(), origin, cover_response, now));
             }
         }
         // An armed order drag owns this card's gesture the

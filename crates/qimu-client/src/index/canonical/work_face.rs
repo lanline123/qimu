@@ -47,18 +47,11 @@ impl App {
         // the drag is armed it owns the cards' gestures:
         // the render below reads `entry_drag_armed` and
         // lets no card action fire.
-        enum EntryPressStep {
-            Keep,
-            Cancel,
-        }
-        let entry_step = match &mut self.index.canonical_entry_press {
-            None => EntryPressStep::Keep,
-            Some(press) => match press.gate.update(ui.ctx()) {
-                LongPressStep::Cancel => EntryPressStep::Cancel,
-                LongPressStep::Keep | LongPressStep::Arm => EntryPressStep::Keep,
-            },
-        };
-        if matches!(entry_step, EntryPressStep::Cancel) {
+        if gate_housekeep(
+            ui,
+            self.index.canonical_entry_press.as_mut().map(|p| &mut p.gate),
+        ) == DragSeatStep::Cancel
+        {
             self.index.canonical_entry_press = None;
         }
         if matches!(&self.index.canonical_entry_press, Some(p) if p.gate.armed)
@@ -245,11 +238,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|p| p.gate.armed && p.pos == i)
                     {
-                        ui.painter().rect_filled(
-                            card_rect,
-                            6.0,
-                            palette_color(APP_BG).gamma_multiply(0.55),
-                        );
+                        paint_armed_wash(ui, card_rect);
                     }
                     // The missing-translation frame (the
                     // original's missing-counterpart orange,
@@ -335,13 +324,7 @@ impl App {
                         }
                     });
                     let now = ui.input(|i| i.time);
-                    self.index.canonical_entry_press = Some(EntryPress {
-                        pos: at,
-                        title,
-                        gate: LongPressGate::start(now, pos),
-                        grab: pos - rect.min,
-                        size: rect.size(),
-                    });
+                    self.index.canonical_entry_press = Some(EntryPress::new(at, title, pos, rect, now));
                 }
             }
         }

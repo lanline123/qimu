@@ -122,6 +122,11 @@ impl App {
                 if matches!(library_scroll, Some(None)) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
+                // S4 seam geometry, collected beside the
+                // render (frame_rects order = card order).
+                let fav_start = self.showroom.frame_rects.len();
+                let mut local_cards: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
+                let mut local_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
                 if fav_nonempty {
                     // Source-group header (user ruling
                     // 2026-12-05: the library wall's
@@ -273,6 +278,8 @@ impl App {
                         }
                     },
                 );
+                let fav_rects: Vec<egui::Rect> =
+                    self.showroom.frame_rects[fav_start..].to_vec();
                 if fav_nonempty && local_nonempty {
                     ui.add_space(18.0);
                 }
@@ -299,11 +306,79 @@ impl App {
                     if matches!(&library_scroll, Some(Some(want)) if want == &sec.key) {
                         ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                     }
+                    let sec_start = self.showroom.frame_rects.len();
                     self.showroom_cards(ui, wall_w, &sec.rows, Self::showroom_local_card);
+                    let folder = if sec.key.is_empty() {
+                        None
+                    } else {
+                        Some(sec.key.clone())
+                    };
+                    let mut sec_bottom = hdr.bottom();
+                    for (row, rect) in sec
+                        .rows
+                        .iter()
+                        .zip(self.showroom.frame_rects[sec_start..].iter())
+                    {
+                        local_cards.push((s(row, "id"), folder.clone(), *rect));
+                        sec_bottom = sec_bottom.max(rect.bottom());
+                    }
+                    local_blocks.push((
+                        folder,
+                        egui::Rect::from_min_max(
+                            egui::pos2(hdr.left(), hdr.top()),
+                            egui::pos2(hdr.right(), sec_bottom),
+                        ),
+                    ));
+                }
+                // The insertion-seam seats (S4): 收藏 as one
+                // flat list, 本地演示 partitioned by library
+                // folder (empty folders seat their append
+                // seam). List identities for the paste
+                // dispatch (S3): Other +
+                // "showroom-library:favorites" and
+                // "showroom-library:{folder_id}" (bare
+                // prefix = 未分类). Never while a deck/order
+                // drag is armed.
+                let mut seam_located = false;
+                if !matches!(&self.showroom.deck_press, Some(p) if p.gate.armed)
+                    && !matches!(&self.showroom.order_press, Some(p) if p.gate.armed)
+                {
+                    if fav_nonempty {
+                        let slots: Vec<(usize, egui::Rect)> =
+                            fav_rects.iter().cloned().enumerate().collect();
+                        let fav_ids: Vec<String> =
+                            fav_items.iter().map(|e| s(e, "item_id")).collect();
+                        grid_seam_seat_cfg(
+                            ui,
+                            &slots,
+                            &fav_ids,
+                            &SeamSeatConfig::new(
+                                Some(crate::page_ref_state::ListId::new(
+                                    crate::page_ref_state::WorkspaceKind::Other,
+                                    "showroom-library:favorites",
+                                )),
+                                None,
+                            ),
+                            &mut self.page_ref.target,
+                        );
+                    }
+                    let cfg = PartitionedSeamConfig {
+                        kind: crate::page_ref_state::WorkspaceKind::Other,
+                        key_prefix: "showroom-library:".to_string(),
+                        fallback: None,
+                    };
+                    seam_located = partitioned_seam_seat(
+                        ui,
+                        &local_cards,
+                        &local_blocks,
+                        &[],
+                        &cfg,
+                        &mut self.page_ref.target,
+                    );
                 }
                 // Blank click clears the selection (the
                 // shared wall model).
-                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                if !seam_located && blank_click_clear(ui, &self.showroom.frame_rects) {
                     self.showroom.selected_card = None;
                     self.showroom.multi.clear();
                 }
@@ -402,11 +477,7 @@ impl App {
             || (self.showroom.zone == "all"
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid)))
         {
-            ui.painter().rect_filled(
-                cover_rect,
-                6.0,
-                palette_color(APP_BG).gamma_multiply(0.55),
-            );
+            paint_armed_wash(ui, cover_rect);
         }
         // Move-to-folder drag: a fresh primary press on the
         // cover starts the shared long-press watch;
@@ -440,14 +511,7 @@ impl App {
             };
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
-                self.showroom.deck_press = Some(DeckPress {
-                    ids,
-                    title: s(e, "title"),
-                    library: true,
-                    gate: LongPressGate::start(now, origin),
-                    grab: origin - cover_rect.min,
-                    size: cover_rect.size(),
-                });
+                self.showroom.deck_press = Some(DeckPress::new(ids, s(e, "title"), true, origin, cover_rect, now));
             }
         }
         // Armed for this card — read off the press, or off
@@ -485,13 +549,7 @@ impl App {
             };
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
-                self.showroom.order_press = Some(DeckOrderPress {
-                    ids,
-                    title: s(e, "title"),
-                    gate: LongPressGate::start(now, origin),
-                    grab: origin - cover_rect.min,
-                    size: cover_rect.size(),
-                });
+                self.showroom.order_press = Some(DeckOrderPress::new(ids, s(e, "title"), origin, cover_rect, now));
             }
         }
         // An armed order drag owns this card's gesture the
@@ -519,15 +577,33 @@ impl App {
             ui.scope_id().with(("library-local", &lid)),
             egui::Sense::click(),
         );
-        match card_context_menu(
-            &signals.response,
-            160.0,
-            &[
-                CardMenuNode::item(0, tr("打开详情")),
-                CardMenuNode::item(1, tr("开始演示")),
-                CardMenuNode::item(2, tr("删除")),
-            ],
-        ) {
+        let mut menu_nodes = vec![
+            CardMenuNode::item(0, tr("打开详情")),
+            CardMenuNode::item(1, tr("开始演示")),
+            CardMenuNode::item(2, tr("删除")),
+        ];
+        if self.showroom.zone == "library" {
+            menu_nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
+        }
+        match card_context_menu(&signals.response, 160.0, &menu_nodes) {
+            Some(10) | Some(11) => {
+                let folder = self.library_folder_of(&lid);
+                let group_ids: Vec<String> = self
+                    .local_showroom
+                    .iter()
+                    .filter(|x| self.library_folder_of(&s(x, "id")) == folder)
+                    .map(|x| s(x, "id"))
+                    .collect();
+                locate_seam_before(
+                    &mut self.page_ref.target,
+                    crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::Other,
+                        format!("showroom-library:{folder}"),
+                    ),
+                    &group_ids,
+                    &lid,
+                );
+            }
             Some(0) => self.open_showroom_deck(e),
             Some(1) => {
                 self.open_showroom_deck(e);

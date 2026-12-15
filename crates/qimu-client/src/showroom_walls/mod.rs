@@ -36,71 +36,6 @@ pub(crate) use inbox::*;
 pub(crate) use groups::*;
 pub(crate) use review::*;
 
-/// The folder-drag press housekeeping both showroom
-/// walls share (move-to-folder, user ruling 2026-12-02):
-/// run the long-press gate of a live press, set / keep
-/// warm the payload once armed, paint the ghost, and
-/// retire the press when the gesture ends without the
-/// folder tree consuming it — a release anywhere else is
-/// a cancel: these cards have no in-wall drop semantics.
-/// The folder tree renders before the wall and consumes
-/// sidebar drops itself, retiring the press there, so a
-/// release over a folder row never reaches this code
-/// with a live press.
-fn folder_drag_housekeep<P: FolderDragPress>(ui: &mut egui::Ui, press: &mut Option<P>) {
-    enum Step {
-        Keep,
-        Cancel,
-        Arm,
-    }
-    let step = match press {
-        None => Step::Keep,
-        Some(press) => match press.gate_mut().update(ui.ctx()) {
-            LongPressStep::Keep => Step::Keep,
-            LongPressStep::Cancel => Step::Cancel,
-            LongPressStep::Arm => Step::Arm,
-        },
-    };
-    match step {
-        Step::Cancel => *press = None,
-        Step::Arm => {
-            if let Some(press) = press {
-                egui::DragAndDrop::set_payload(ui.ctx(), press.payload());
-            }
-        }
-        Step::Keep => {}
-    }
-    if let Some(press) = press {
-        if press.armed() {
-            egui::DragAndDrop::set_payload(ui.ctx(), press.payload());
-            // The ghost: the content wall's drag ghost at
-            // the pointer, wearing the pressed card's grip.
-            if let Some(pos) =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
-            {
-                let (title, count, grab, size) = press.ghost();
-                let ghost = egui::Rect::from_min_size(pos - grab, size);
-                paint_drag_ghost(ui, ghost, title, count);
-            }
-        }
-    }
-    // Escape aborts a drag at the plugin level (the payload
-    // is cleared at pass start): mirror that in the press
-    // state so the ghost disappears too (content_wall's
-    // CardDrag discipline).
-    if matches!(press, Some(p) if p.armed())
-        && egui::DragAndDrop::payload::<P::Payload>(ui.ctx()).is_none()
-        && ui.input(|i| i.pointer.primary_down())
-    {
-        *press = None;
-    }
-    // The press watch ends with the gesture: a release the
-    // folder tree did not consume cancels the drag.
-    if !ui.input(|i| i.pointer.primary_down()) {
-        *press = None;
-    }
-}
-
 impl App {
     /// Sidebar zone header (user ruling 2026-11-24): the zone's
     /// label on the left, its create button at the row's right
@@ -1589,11 +1524,9 @@ impl App {
             self.showroom.order_press = None;
             return;
         }
-        let cancel = match &mut self.showroom.order_press {
-            Some(press) => matches!(press.gate.update(ui.ctx()), LongPressStep::Cancel),
-            None => false,
-        };
-        if cancel {
+        if gate_housekeep(ui, self.showroom.order_press.as_mut().map(|p| &mut p.gate))
+            == DragSeatStep::Cancel
+        {
             self.showroom.order_press = None;
         }
         if matches!(&self.showroom.order_press, Some(p) if p.gate.armed)

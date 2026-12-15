@@ -300,11 +300,7 @@ impl App {
             || (self.wall_order_mode()
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
         {
-            ui.painter().rect_filled(
-                cover_rect,
-                6.0,
-                palette_color(APP_BG).gamma_multiply(0.55),
-            );
+            paint_armed_wash(ui, cover_rect);
         }
         let response = ui
             .interact(
@@ -462,14 +458,7 @@ impl App {
             };
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
-                self.showroom.deck_press = Some(DeckPress {
-                    ids,
-                    title: title.clone(),
-                    library: false,
-                    gate: LongPressGate::start(now, origin),
-                    grab: origin - cover_rect.min,
-                    size: cover_rect.size(),
-                });
+                self.showroom.deck_press = Some(DeckPress::new(ids, title.clone(), false, origin, cover_rect, now));
             }
         }
         // Armed for this card — read off the press, or off
@@ -507,13 +496,7 @@ impl App {
             };
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
-                self.showroom.order_press = Some(DeckOrderPress {
-                    ids,
-                    title: title.clone(),
-                    gate: LongPressGate::start(now, origin),
-                    grab: origin - cover_rect.min,
-                    size: cover_rect.size(),
-                });
+                self.showroom.order_press = Some(DeckOrderPress::new(ids, title.clone(), origin, cover_rect, now));
             }
         }
         // An armed order drag owns this card's gesture the

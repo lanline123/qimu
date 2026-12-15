@@ -299,6 +299,11 @@ pub(crate) enum CanonicalAct {
 #[derive(Clone)]
 pub(crate) struct CanonCardDrag {
     pub id: String,
+    /// The whole dragged set in display order (S5 batch
+    /// drag): the selection when the pressed card stands
+    /// in it, else the pressed card alone. `id` stays the
+    /// pressed card (merge subject checks read it).
+    pub ids: Vec<String>,
     pub title: String,
     pub grab: egui::Vec2,
     pub size: egui::Vec2,
