@@ -503,8 +503,21 @@ impl App {
                         SixAbility::new(
                             Some(cu.page_list_id().is_some()),
                             Some(cu.page_list_id().is_some()),
-                            Some(self.clip_payload_kind() == Some("pages")),
+                            // Page-group face (batch-2
+                            // line A): versions do not
+                            // land on the page wall.
+                            Some(self.clip_paste_compatible(
+                                crate::page_ref_state::PasteFace::UnitPageGroup,
+                            )),
                             Some(true),
+                        ),
+                    ));
+                    // S4's seam segment (batch-2 line A
+                    // wiring), base 300.
+                    page_nodes.extend(seam_menu_nodes(
+                        300,
+                        self.clip_paste_compatible(
+                            crate::page_ref_state::PasteFace::UnitPageGroup,
                         ),
                     ));
                     match card_context_menu(&signals.response, 160.0, &page_nodes) {
@@ -614,6 +627,22 @@ impl App {
                             ref_acts.push(CanonicalRefAct::DeleteSelection {
                                 reference_ids,
                             });
+                        }
+                        Some(n @ (300 | 301)) => {
+                            if let Some(list) = cu.page_list_id() {
+                                locate_seam_before(
+                                    &mut self.page_ref.target,
+                                    list,
+                                    &refs,
+                                    &page.reference_id,
+                                );
+                                if seam_menu_pick(Some(n), 300)
+                                    == Some(SeamMenuPick::Paste)
+                                {
+                                    ref_acts
+                                        .push(CanonicalRefAct::PasteRefs);
+                                }
+                            }
                         }
                         Some(107) => {
                             // Save the selection as an
@@ -1130,9 +1159,8 @@ impl App {
                         // activation target, replacing any
                         // located page seam above.
                         self.page_ref.target.activate_card(
-                            crate::page_ref_state::ListId::new(
-                                crate::page_ref_state::WorkspaceKind::Other,
-                                format!("versions:{}", s(&cu.module, "id")),
+                            crate::page_ref_state::ListId::versions(
+                                &s(&cu.module, "id"),
                             ),
                             vid.clone(),
                         );
@@ -1359,8 +1387,10 @@ impl App {
                     SixAbility::new(
                         Some(true),
                         Some(true),
+                        // Version-zone face (batch-2 line
+                        // A): page refs do not land here.
                         Some(self.clip_paste_compatible(
-                            crate::page_ref_state::PasteFace::UnitDetail,
+                            crate::page_ref_state::PasteFace::UnitVersionZone,
                         )),
                         Some(true),
                     ),
@@ -1403,7 +1433,9 @@ impl App {
                 // six-ability segment's 600.
                 version_nodes.extend(seam_menu_nodes(
                     700,
-                    !self.page_ref.clipboard.is_empty(),
+                    self.clip_paste_compatible(
+                        crate::page_ref_state::PasteFace::UnitVersionZone,
+                    ),
                 ));
                 let picked = pre_signals.as_ref().and_then(|signals| {
                     card_context_menu(&signals.response, 160.0, &version_nodes)
@@ -1429,6 +1461,14 @@ impl App {
                         }
                     }
                     Some(n) if n == 600 + SIX_PASTE => {
+                        // Paste after this card: activate
+                        // it first (version-zone partition).
+                        self.page_ref.target.activate_card(
+                            crate::page_ref_state::ListId::versions(
+                                &s(&cu.module, "id"),
+                            ),
+                            vid.clone(),
+                        );
                         acts.push(CanonicalAct::ClipPaste);
                     }
                     Some(n) if n == 600 + SIX_DELETE => {
@@ -1514,16 +1554,23 @@ impl App {
                             },
                         );
                     }
-                    Some(700) | Some(701) => {
+                    Some(n @ (700 | 701)) => {
                         locate_seam_before(
                             &mut self.page_ref.target,
-                            crate::page_ref_state::ListId::new(
-                                crate::page_ref_state::WorkspaceKind::Other,
-                                format!("versions:{}", s(&cu.module, "id")),
+                            crate::page_ref_state::ListId::versions(
+                                &s(&cu.module, "id"),
                             ),
                             &order,
                             &vid,
                         );
+                        // 粘贴到此卡前真粘贴（第二批线 A）：
+                        // 走既有 ClipPaste act，落位读刚定位
+                        // 的版本区缝。
+                        if seam_menu_pick(Some(n), 700)
+                            == Some(SeamMenuPick::Paste)
+                        {
+                            acts.push(CanonicalAct::ClipPaste);
+                        }
                     }
                     Some(504) => {
                         acts.push(CanonicalAct::RemoveLanguage {
@@ -1569,9 +1616,8 @@ impl App {
                 &slots,
                 &order,
                 &SeamSeatConfig::new(
-                    Some(crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::Other,
-                        format!("versions:{}", s(&cu.module, "id")),
+                    Some(crate::page_ref_state::ListId::versions(
+                        &s(&cu.module, "id"),
                     )),
                     empty_area,
                 ),

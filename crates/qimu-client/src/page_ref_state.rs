@@ -69,6 +69,97 @@ impl ListId {
             key: key.into(),
         }
     }
+
+    // 全站列表身份的唯一构造处（第二批线 A 对账）：缝座位、
+    // 卡片激活、剪贴板来源、粘贴落点解析四处读同一身份，
+    // 各面不得再手写键字符串——S4 的缝身份与 S3 的分表落
+    // 点靠这里对齐，键形漂移在构造器一处改、全站跟随。
+    // 分区墙的身份是「墙＋文件夹分区」：空文件夹＝未分类
+    // 分区，身份不依赖任何卡片存在（空夹缝同此身份）。
+
+    /// #30 模块墙的一个文件夹分区（键＝文件夹 ID 本身，
+    /// 未分类为空串——#30 的既有身份，host 通道同读）。
+    pub(crate) fn module_wall(folder: &str) -> Self {
+        Self::new(WorkspaceKind::ContentWall, folder.to_string())
+    }
+
+    /// #30 墙整体（剪贴板来源在选择跨分区、无激活卡时
+    /// 的墙级身份；缝/卡目标永远是分区身份）。
+    pub(crate) fn module_wall_whole() -> Self {
+        Self::new(WorkspaceKind::ContentWall, "wall:30")
+    }
+
+    /// #31 的一个页面组（语言组）。
+    pub(crate) fn page_group(group_id: &str) -> Self {
+        Self::new(WorkspaceKind::UnitDetail, format!("group:{group_id}"))
+    }
+
+    /// #31 的版本区（某模块的版本墙）。
+    pub(crate) fn versions(module_id: &str) -> Self {
+        Self::new(WorkspaceKind::Other, format!("versions:{module_id}"))
+    }
+
+    /// #105 右栏的一个语言组（以版本＋语言命名组，
+    /// 组行重排后身份不变）。
+    pub(crate) fn light_rail(version_id: &str, code: &str) -> Self {
+        Self::new(
+            WorkspaceKind::Other,
+            format!("light:{version_id}:{code}"),
+        )
+    }
+
+    /// #20 索引墙的一个文件夹分区。
+    pub(crate) fn index_wall(folder: &str) -> Self {
+        Self::new(WorkspaceKind::Index, format!("index-wall:{folder}"))
+    }
+
+    /// #20 墙整体（来源身份的墙级形，同 module_wall_whole）。
+    pub(crate) fn index_wall_whole() -> Self {
+        Self::new(WorkspaceKind::Index, "wall:20")
+    }
+
+    /// #20.1.1 某索引某分支的条目表（来源解析按
+    /// `{index}#{branch}` 读回，pasteboard 的既有形）。
+    pub(crate) fn index_entries(index_id: &str, branch: &str) -> Self {
+        Self::new(WorkspaceKind::Index, format!("{index_id}#{branch}"))
+    }
+
+    /// 演示厅「我的」本地演示的一个文件夹分区。
+    pub(crate) fn showroom_library(folder: &str) -> Self {
+        Self::new(WorkspaceKind::Other, format!("showroom-library:{folder}"))
+    }
+
+    /// 演示厅「我的」的收藏分区（与本地分区同前缀、
+    /// 保留字后缀——粘贴执行据此分流收藏落点）。
+    pub(crate) fn showroom_favorites() -> Self {
+        Self::new(WorkspaceKind::Other, "showroom-library:favorites")
+    }
+
+    /// 演示厅一个区的整墙（全部/组织/分享/群组：无缝
+    /// 分区，卡片激活与剪贴板来源的墙级身份；键与调序
+    /// 座位的个人座位表键同形 showroom:{zone}）。
+    pub(crate) fn showroom_zone(zone: &str) -> Self {
+        Self::new(WorkspaceKind::Other, format!("showroom:{zone}"))
+    }
+
+    /// 演示详情的页墙（个人工作序；分发表登记为无内部
+    /// 落点，见 PasteFace::Registered("showroom-detail")）。
+    pub(crate) fn deck(item_id: &str) -> Self {
+        Self::new(WorkspaceKind::Other, format!("deck:{item_id}"))
+    }
+
+    /// #40 产品墙的一个文件夹分区。
+    pub(crate) fn product_wall(folder: &str) -> Self {
+        Self::new(WorkspaceKind::Other, format!("product-wall:{folder}"))
+    }
+
+    /// 产品详情材料墙的一个文件夹分区。
+    pub(crate) fn product_materials(product_id: &str, folder: &str) -> Self {
+        Self::new(
+            WorkspaceKind::Other,
+            format!("product-materials:{product_id}:{folder}"),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -524,21 +615,33 @@ impl ClipPayload {
 /// 粘贴落点面：每个面只登记自己是哪一面，载荷兼容与否全在
 /// `paste_route` 一张表里。已接线的最小面是 #30 / #31 / #20
 /// （墙与条目墙两面）/ 演示「我的」/ 产品（墙与详情两面）；
-/// 其余面以 `Registered` 点名登记（搜索、消息、最近、回收
+/// 分区面（UnitPageGroup/UnitVersionZone/ShowroomFavorites）
+/// 与缝的分区身份同粒度：菜单与缝段的粘贴可用性读分区面，
+/// 整面只供弦路由。其余面以 `Registered` 点名登记（搜索、消息、最近、回收
 /// 站、投稿、演示厅其余四区、媒体、设置……），表里一律不兼
 /// 容——接线时给它一个变体并在表里加行，不在面内另判载荷。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum PasteFace {
     /// #30 模块墙（缝/卡目标的 list key＝文件夹，邻居＝模块）。
     ModuleWall,
-    /// #31 模块详情（页墙＋版本区两落点，路由再分）。
+    /// #31 模块详情整面（页墙＋版本区两落点，弦路由
+    /// 按载荷再分；菜单/缝段的可用性读下面两个分区面，
+    /// 不读整面——页卡菜单粘版本落版本区、版本卡菜单
+    /// 粘页引用无落点，整面判定会把后者误亮）。
     UnitDetail,
+    /// #31 页墙 / #105 右栏（页面组落点，只收页引用）。
+    UnitPageGroup,
+    /// #31 版本区（只收版本载荷）。
+    UnitVersionZone,
     /// #20 索引墙（未打开索引时的卡墙）。
     IndexWall,
     /// #20.1.1 条目墙（已打开索引的条目列表）。
     IndexEntries,
-    /// 演示厅「我的」区。
+    /// 演示厅「我的」区（本地演示分区落点）。
     ShowroomMine,
+    /// 演示厅「我的」收藏分区（粘贴＝保存到我的库，
+    /// 与本地分区的复制落地是两条路）。
+    ShowroomFavorites,
     /// 演示厅其余区（全部/组织/分享/群组）：只登记，不接粘贴。
     ShowroomOther,
     /// #40 产品墙。
@@ -573,6 +676,9 @@ pub(crate) enum PasteRoute {
     IndexWallFromIndexes,
     /// 演示 → 「我的」：复制为新演示；组织演示剪切降级复制。
     ShowroomMineFromPresentations,
+    /// 演示 → 收藏分区：保存到我的库（收藏），不复制
+    /// 本体；剪切降级（来源不删、不消费剪切状态）。
+    ShowroomFavoritesFromPresentations,
     /// 产品卡 → 产品墙：深复制（材料行复制、被引不复制）；
     /// 剪切＝改夹移动，身份存续。
     ProductWallFromCards,
@@ -599,14 +705,19 @@ pub(crate) fn paste_route(kind: ClipPayloadKind, face: PasteFace) -> PasteRoute 
     use PasteRoute as R;
     match (kind, face) {
         (K::PageRefs, F::UnitDetail) => R::PageGroup,
+        (K::PageRefs, F::UnitPageGroup) => R::PageGroup,
         (K::PageRefs, F::ModuleWall) => R::ModuleWallFromPageRefs,
         (K::Versions, F::UnitDetail) => R::VersionZone,
+        (K::Versions, F::UnitVersionZone) => R::VersionZone,
         (K::Versions, F::IndexEntries) => R::IndexEntriesFromVersions,
         (K::Entries, F::IndexEntries) => R::IndexEntriesFromEntries,
         (K::Modules, F::IndexEntries) => R::IndexEntriesFromModules,
         (K::Modules, F::ModuleWall) => R::ModuleWallFromModules,
         (K::Indexes, F::IndexWall) => R::IndexWallFromIndexes,
         (K::Presentations, F::ShowroomMine) => R::ShowroomMineFromPresentations,
+        (K::Presentations, F::ShowroomFavorites) => {
+            R::ShowroomFavoritesFromPresentations
+        }
         (K::Cards(Product), F::ProductWall) => R::ProductWallFromCards,
         (K::Cards(Material), F::ProductDetail) => R::ProductDetailFromCards,
         _ => R::Incompatible,
@@ -1214,6 +1325,15 @@ mod tests {
         assert_eq!(paste_route(K::PageRefs, F::UnitDetail), R::PageGroup);
         assert_eq!(paste_route(K::PageRefs, F::ModuleWall), R::ModuleWallFromPageRefs);
         assert_eq!(paste_route(K::Versions, F::UnitDetail), R::VersionZone);
+        // 分区面粒度（第二批线 A）：页组只收页引用、版本
+        // 区只收版本、收藏只收演示——菜单/缝段可用性读
+        // 分区面，整面 UnitDetail 只供弦路由。
+        assert_eq!(paste_route(K::PageRefs, F::UnitPageGroup), R::PageGroup);
+        assert_eq!(paste_route(K::Versions, F::UnitVersionZone), R::VersionZone);
+        assert_eq!(
+            paste_route(K::Presentations, F::ShowroomFavorites),
+            R::ShowroomFavoritesFromPresentations
+        );
         assert_eq!(paste_route(K::Versions, F::IndexEntries), R::IndexEntriesFromVersions);
         assert_eq!(paste_route(K::Entries, F::IndexEntries), R::IndexEntriesFromEntries);
         assert_eq!(paste_route(K::Modules, F::IndexEntries), R::IndexEntriesFromModules);
@@ -1232,6 +1352,9 @@ mod tests {
         // 演示粘其余区、已登记未接线面。
         for (kind, face) in [
             (K::Versions, F::ModuleWall),
+            (K::Versions, F::UnitPageGroup),
+            (K::PageRefs, F::UnitVersionZone),
+            (K::Modules, F::ShowroomFavorites),
             (K::Modules, F::UnitDetail),
             (K::Indexes, F::IndexEntries),
             (K::Presentations, F::ShowroomOther),

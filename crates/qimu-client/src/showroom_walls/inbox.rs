@@ -297,8 +297,10 @@ impl App {
             nodes.extend(six_ability_nodes(
                 100,
                 SixAbility::new(
-                    Some(true),
-                    Some(true),
+                    // 非演示分享不登记演示载荷（见
+                    // clipboard_dispatch 的种类过滤）。
+                    Some(kind == "showroom"),
+                    Some(kind == "showroom"),
                     Some(false),
                     Some(if group_publication {
                         !can_takedown || self.org_online()
@@ -369,6 +371,13 @@ impl App {
         {
             self.open_shared_product(&id);
         } else if signals.select {
+            // Point-card tops seam, site-wide.
+            self.page_ref.target.activate_card(
+                crate::page_ref_state::ListId::showroom_zone(
+                    &self.showroom.zone.clone(),
+                ),
+                id.clone(),
+            );
             // The shared selection model: this card had no
             // click selection at all — a plain click now
             // selects like every other wall (the deck bar's

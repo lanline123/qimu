@@ -731,6 +731,22 @@ impl App {
                                                 actions
                                                     .push(CanonicalAction::SelectIndex(id.clone()));
                                             } else if card_signals.select {
+                                                // Point-card tops
+                                                // seam, site-wide:
+                                                // the clicked card
+                                                // is the paste
+                                                // target (its
+                                                // folder partition).
+                                                self.page_ref.target.activate_card(
+                                                    crate::page_ref_state::ListId::index_wall(
+                                                        if sec.key == "__root__" {
+                                                            ""
+                                                        } else {
+                                                            &sec.key
+                                                        },
+                                                    ),
+                                                    id.clone(),
+                                                );
                                                 // The modifiers at the
                                                 // click frame, read the
                                                 // way the product wall
@@ -796,7 +812,9 @@ impl App {
                                                 ));
                                                 nodes.extend(seam_menu_nodes(
                                                     10,
-                                                    !self.page_ref.clipboard.is_empty(),
+                                                    self.clip_paste_compatible(
+                                                        crate::page_ref_state::PasteFace::IndexWall,
+                                                    ),
                                                 ));
                                                 let pick = card_context_menu(
                                                     &card_signals.response,
@@ -823,16 +841,20 @@ impl App {
                                                         .collect();
                                                     locate_seam_before(
                                                         &mut self.page_ref.target,
-                                                        crate::page_ref_state::ListId::new(
-                                                            crate::page_ref_state::WorkspaceKind::Index,
-                                                            format!(
-                                                                "index-wall:{}",
-                                                                folder.clone().unwrap_or_default()
-                                                            ),
+                                                        crate::page_ref_state::ListId::index_wall(
+                                                            folder.as_deref().unwrap_or_default(),
                                                         ),
                                                         &group_ids,
                                                         &id,
                                                     );
+                                                    // 粘贴到此卡前真粘贴
+                                                    // （第二批线 A：此前
+                                                    // 只定位不粘贴）。
+                                                    if seam_menu_pick(pick, 10)
+                                                        == Some(SeamMenuPick::Paste)
+                                                    {
+                                                        self.clip_paste_internal();
+                                                    }
                                                 }
                                                 let kind = match pick {
                                                     Some(0) => {

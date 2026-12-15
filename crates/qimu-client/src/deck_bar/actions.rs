@@ -516,10 +516,7 @@ impl App {
                                 module_id: module_id.clone(),
                                 version_id,
                             }],
-                            crate::page_ref_state::ListId::new(
-                                crate::page_ref_state::WorkspaceKind::UnitDetail,
-                                format!("module:{module_id}"),
-                            ),
+                            crate::page_ref_state::ListId::versions(&module_id),
                         ))
                     }
                     }
@@ -553,9 +550,8 @@ impl App {
                                             }
                                         })
                                         .collect(),
-                                    crate::page_ref_state::ListId::new(
-                                        crate::page_ref_state::WorkspaceKind::UnitDetail,
-                                        format!("module:{}", st.unit_id),
+                                    crate::page_ref_state::ListId::versions(
+                                        &st.unit_id,
                                     ),
                                 )
                             }),

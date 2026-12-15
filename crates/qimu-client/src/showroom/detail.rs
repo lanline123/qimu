@@ -357,6 +357,58 @@ impl App {
                                     presentation,
                                 );
                                 rects.push((index, response.rect));
+                                // 六能力段（第二批线 A）：详情
+                                // 页卡只有 version:slot 身份、
+                                // 无页面引用 id，复制/剪切/
+                                // 粘贴无载荷与落点置灰登记
+                                // 留尾；删除走既有工作序移除
+                                // 座位（deck_remove_page，底
+                                // 栏/Del 同源）；缝段定位。
+                                let mut deck_nodes = six_ability_nodes(
+                                    0,
+                                    SixAbility::new(
+                                        Some(false),
+                                        Some(false),
+                                        Some(false),
+                                        Some(st.view_lang.is_none()),
+                                    ),
+                                );
+                                deck_nodes.extend(seam_menu_nodes(10, false));
+                                if let Some(n) = card_context_menu(
+                                    &response,
+                                    140.0,
+                                    &deck_nodes,
+                                ) {
+                                    if n == SIX_DELETE {
+                                        st.selected_page = Some(index);
+                                        deck_remove_page(st, index);
+                                    } else if seam_menu_pick(Some(n), 10)
+                                        .is_some()
+                                    {
+                                        let page_ids: Vec<String> = pages
+                                            .iter()
+                                            .map(|pg| {
+                                                format!(
+                                                    "{}:{}",
+                                                    pg.version_id, pg.slot
+                                                )
+                                            })
+                                            .collect();
+                                        locate_seam_before(
+                                            &mut self.page_ref.target,
+                                            crate::page_ref_state::ListId::deck(
+                                                item["id"]
+                                                    .as_str()
+                                                    .unwrap_or_default(),
+                                            ),
+                                            &page_ids,
+                                            &format!(
+                                                "{}:{}",
+                                                page.version_id, page.slot
+                                            ),
+                                        );
+                                    }
+                                }
                                 if response.clicked() && st.page_drag.is_none() {
                                     st.selected_page = Some(index);
                                     open = response.double_clicked();
@@ -364,12 +416,8 @@ impl App {
                                     // site-wide (user ruling
                                     // 2026-12-15).
                                     self.page_ref.target.activate_card(
-                                        crate::page_ref_state::ListId::new(
-                                            crate::page_ref_state::WorkspaceKind::Other,
-                                            format!(
-                                                "deck:{}",
-                                                item["id"].as_str().unwrap_or_default()
-                                            ),
+                                        crate::page_ref_state::ListId::deck(
+                                            item["id"].as_str().unwrap_or_default(),
                                         ),
                                         format!("{}:{}", page.version_id, page.slot),
                                     );
@@ -515,9 +563,8 @@ impl App {
                         .iter()
                         .map(|pg| format!("{}:{}", pg.version_id, pg.slot))
                         .collect();
-                    let list = crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::Other,
-                        format!("deck:{}", item["id"].as_str().unwrap_or_default()),
+                    let list = crate::page_ref_state::ListId::deck(
+                        item["id"].as_str().unwrap_or_default(),
                     );
                     grid_seam_seat(
                         ui,

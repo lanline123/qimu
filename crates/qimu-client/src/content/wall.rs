@@ -1028,9 +1028,8 @@ impl App {
                         .find(|(cid, _, _)| cid == &id)
                         .and_then(|(_, f, _)| f.clone());
                     self.page_ref.target.activate_card(
-                        crate::page_ref_state::ListId::new(
-                            crate::page_ref_state::WorkspaceKind::ContentWall,
-                            folder.unwrap_or_default(),
+                        crate::page_ref_state::ListId::module_wall(
+                            folder.as_deref().unwrap_or_default(),
                         ),
                         id.clone(),
                     );
@@ -2813,6 +2812,15 @@ impl App {
                                                         Some(true),
                                                     ),
                                                 ));
+                                                // S4's seam segment
+                                                // (batch-2 line A
+                                                // wiring), base 500.
+                                                wall_nodes.extend(seam_menu_nodes(
+                                                    500,
+                                                    self.clip_paste_compatible(
+                                                        crate::page_ref_state::PasteFace::ModuleWall,
+                                                    ),
+                                                ));
                                                 match if in_session {
                                                     // The session suspends
                                                     // the card menu's
@@ -2895,6 +2903,58 @@ impl App {
                                                         ctx.acts.push(ModuleWallAct::DeleteModules(
                                                             id.clone(),
                                                         ));
+                                                    }
+                                                    Some(n @ (500 | 501)) => {
+                                                        // Locate the seam
+                                                        // before this card
+                                                        // in its folder
+                                                        // partition; the
+                                                        // paste pick then
+                                                        // lands there
+                                                        // through the
+                                                        // standing act.
+                                                        let folder =
+                                                            s(module, "folder_id");
+                                                        let group_ids: Vec<String> =
+                                                            ctx.sections
+                                                                .iter()
+                                                                .find(|sec| {
+                                                                    sec.rows
+                                                                        .iter()
+                                                                        .any(|row| {
+                                                                            s(row, "id")
+                                                                                == *id
+                                                                        })
+                                                                })
+                                                                .map(|sec| {
+                                                                    sec.rows
+                                                                        .iter()
+                                                                        .map(|row| {
+                                                                            s(row, "id")
+                                                                        })
+                                                                        .collect()
+                                                                })
+                                                                .unwrap_or_default();
+                                                        locate_seam_before(
+                                                            &mut self.page_ref.target,
+                                                            crate::page_ref_state::ListId::module_wall(
+                                                                &folder,
+                                                            ),
+                                                            &group_ids,
+                                                            id,
+                                                        );
+                                                        if seam_menu_pick(
+                                                            Some(n),
+                                                            500,
+                                                        ) == Some(
+                                                            SeamMenuPick::Paste,
+                                                        ) {
+                                                            ctx.acts.push(
+                                                                ModuleWallAct::PasteModule(
+                                                                    id.clone(),
+                                                                ),
+                                                            );
+                                                        }
                                                     }
                                                     _ => {}
                                                 }

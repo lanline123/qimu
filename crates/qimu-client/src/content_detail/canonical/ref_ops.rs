@@ -41,10 +41,7 @@ impl App {
         // card target points at clears that target (the
         // Target Manager decides which targets qualify).
         for (group_id, reference_id) in removed {
-            let list = ListId::new(
-                WorkspaceKind::UnitDetail,
-                format!("group:{group_id}"),
-            );
+            let list = ListId::page_group(group_id);
             self.page_ref
                 .target
                 .reference_deleted(&list, &reference_id);
@@ -665,7 +662,15 @@ impl App {
         if versions.is_empty() {
             return Err("剪贴板中没有版本".to_string());
         }
+        // 落点读激活缝/卡的版本区身份（versions:{module}，
+        // 第二批线 A）：落定的草稿逐个 reseat 到缝位——
+        // 草稿调序无号副作用（reorder_versions 的草稿形）；
+        // 无激活目标落版本区尾，既有口径。
+        let landing = self
+            .clip_landing(&format!("versions:{unit_id}"))
+            .filter(|landing| landing.suffix.is_empty());
         let mut landed = 0usize;
+        let mut landed_ids: Vec<String> = Vec::new();
         for version in &versions {
             let result = match clip.op {
                 ClipOp::Copy => self.call_work(
@@ -680,7 +685,16 @@ impl App {
                 ),
             };
             match result {
-                Ok(_) => landed += 1,
+                Ok(v) => {
+                    landed += 1;
+                    let id = v
+                        .get("version")
+                        .map(|version| s(version, "id"))
+                        .unwrap_or_default();
+                    if !id.is_empty() {
+                        landed_ids.push(id);
+                    }
+                }
                 Err(e) => {
                     self.page_ref.on_paste_outcome(PasteOutcome::Failed);
                     return Err(if landed == 0 {
@@ -688,6 +702,48 @@ impl App {
                     } else {
                         format!("已落 {landed} 个版本，其余失败：{e}（剪贴板保留）")
                     });
+                }
+            }
+        }
+        if let Some(landing) = &landing {
+            // 缝位 reseat：当前版本序读回，落批逐个移到缝
+            // 后邻居之前（卡目标落其后一位）——每步是单卡
+            // 移动形（reorder_versions 只收单卡移动的排列）。
+            if let Ok(detail) =
+                self.call_work("GET", &format!("/v1/modules/{unit_id}"), None)
+            {
+                let mut order: Vec<String> = detail
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .map(|rows| rows.iter().map(|row| s(row, "id")).collect())
+                    .unwrap_or_default();
+                let before = match (&landing.after, &landing.card) {
+                    (Some(after), _) => Some(after.clone()),
+                    (None, Some(card)) => order
+                        .iter()
+                        .position(|id| id == card)
+                        .and_then(|pos| order.get(pos + 1).cloned()),
+                    (None, None) => None,
+                };
+                for id in &landed_ids {
+                    let Some(from) = order.iter().position(|v| v == id) else {
+                        continue;
+                    };
+                    order.remove(from);
+                    let at = before
+                        .as_ref()
+                        .and_then(|b| order.iter().position(|v| v == b))
+                        .unwrap_or(order.len());
+                    order.insert(at, id.clone());
+                    let _ = self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/versions/reorder"),
+                        Some(json!({
+                            "moved_version_id": id,
+                            "ordered_version_ids": order,
+                            "increment": Value::Null,
+                        })),
+                    );
                 }
             }
         }

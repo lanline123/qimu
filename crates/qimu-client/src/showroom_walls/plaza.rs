@@ -540,6 +540,13 @@ impl App {
         {
             self.open_showroom_deck(item);
         } else if signals.select {
+            // Point-card tops seam, site-wide.
+            self.page_ref.target.activate_card(
+                crate::page_ref_state::ListId::showroom_zone(
+                    &self.showroom.zone.clone(),
+                ),
+                id.clone(),
+            );
             // The shared selection model (the content
             // wall's semantics): plain = fresh single,
             // Ctrl/⌘ toggles, Shift ranges.

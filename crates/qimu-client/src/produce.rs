@@ -130,7 +130,14 @@ pub(super) enum ProduceCtx {
     /// wording （落地 / 复制）; the landed deck itself already
     /// stands in the local library when this runs — the
     /// finish only speaks and refreshes.
-    CanonLand { title: String, copy: bool },
+    CanonLand {
+        title: String,
+        copy: bool,
+        /// Library folder the landed deck files into (the
+        /// paste seam's folder); None = unfiled, the
+        /// standing landing.
+        folder: Option<String>,
+    },
     ExtOpen { door: ExtDoor },
 }
 
@@ -325,7 +332,11 @@ impl App {
             ProduceCtx::ExtOpen { door } => {
                 self.finish_ext_open(door, &report);
             }
-            ProduceCtx::CanonLand { title, copy } => {
+            ProduceCtx::CanonLand {
+                title,
+                copy,
+                folder,
+            } => {
                 // The landing already committed in the
                 // worker (or failed there): the finish only
                 // speaks and refreshes the local faces.
@@ -336,6 +347,12 @@ impl App {
                         format!("落地失败：{e}")
                     };
                     return;
+                }
+                if let Some(folder) = &folder {
+                    let landed_id = s(&report, "item_id");
+                    if !landed_id.is_empty() {
+                        self.set_library_item_folder(&landed_id, folder);
+                    }
                 }
                 self.refresh_local();
                 self.changed(Change::ShowroomLive);

@@ -295,18 +295,29 @@ impl App {
                                 entry_id.clone(),
                             ));
                         }
-                        let nodes = six_ability_nodes(
+                        let mut nodes = six_ability_nodes(
                             0,
                             SixAbility::new(
                                 Some(true),
                                 Some(true),
-                                Some(matches!(
-                                    self.clip_payload_kind(),
-                                    Some("entries") | Some("versions") | Some("modules")
+                                // The dispatch table's
+                                // IndexEntries cell
+                                // (batch-2 line A), not a
+                                // hand-listed kind set.
+                                Some(self.clip_paste_compatible(
+                                    crate::page_ref_state::PasteFace::IndexEntries,
                                 )),
                                 Some(true),
                             ),
                         );
+                        // S4's seam segment (batch-2 line
+                        // A wiring), base 10.
+                        nodes.extend(seam_menu_nodes(
+                            10,
+                            self.clip_paste_compatible(
+                                crate::page_ref_state::PasteFace::IndexEntries,
+                            ),
+                        ));
                         match card_context_menu(&resp, 140.0, &nodes) {
                             Some(n) if n == SIX_COPY => {
                                 actions.push(CanonicalAction::CopyEntry(
@@ -326,6 +337,23 @@ impl App {
                             }
                             Some(n) if n == SIX_DELETE => {
                                 actions.push(CanonicalAction::DeleteEntry(i));
+                            }
+                            Some(n @ (10 | 11)) => {
+                                let group_ids: Vec<String> = cards
+                                    .iter()
+                                    .map(|c| canonical_entry_id(&c.stored))
+                                    .collect();
+                                locate_seam_before(
+                                    &mut self.page_ref.target,
+                                    list_id.clone(),
+                                    &group_ids,
+                                    &entry_id,
+                                );
+                                if seam_menu_pick(Some(n), 10)
+                                    == Some(SeamMenuPick::Paste)
+                                {
+                                    actions.push(CanonicalAction::Paste);
+                                }
                             }
                             _ => {}
                         }

@@ -327,6 +327,7 @@ impl App {
             ProduceCtx::CanonLand {
                 title,
                 copy: false,
+                folder: None,
             },
         ) {
             Ok(()) => {}
@@ -347,6 +348,20 @@ impl App {
     /// with the copy's name. The detail face's 复制为新演示
     /// seat calls this.
     pub(super) fn copy_presentation(&mut self, item: &Value) {
+        self.copy_presentation_to_folder(item, None);
+    }
+
+    /// Copy a presentation landing filed into a library
+    /// folder (the paste seam's folder, line A of batch 2):
+    /// a local copy files synchronously and returns the new
+    /// deck's id; an organization copy files at the landing
+    /// finish (ProduceCtx carries the folder) and returns
+    /// None — the deck does not exist until the flight lands.
+    pub(super) fn copy_presentation_to_folder(
+        &mut self,
+        item: &Value,
+        folder: Option<&str>,
+    ) -> Option<String> {
         let item_id = s(item, "id");
         let title = s(item, "title");
         let title = if title.is_empty() {
@@ -357,19 +372,24 @@ impl App {
         if self.showroom_is_local(&item_id) {
             let Some(local) = self.local.clone() else {
                 self.msg = "复制失败：本地库未打开".into();
-                return;
+                return None;
             };
             match local.copy_canonical_presentation(&item_id) {
                 Ok(copy) => {
+                    let new_id = s(&copy, "id");
+                    if let Some(folder) = folder {
+                        self.set_library_item_folder(&new_id, folder);
+                    }
                     self.refresh_local();
                     self.msg = format!(
                         "已复制为新演示「{}」，在演示厅「我的」· 本地演示",
                         s(&copy, "title")
                     );
+                    return Some(new_id);
                 }
                 Err(e) => self.msg = format!("复制失败：{e}"),
             }
-            return;
+            return None;
         }
         let copy_title = format!("{title} 副本");
         match self.submit_produce(
@@ -382,11 +402,13 @@ impl App {
             ProduceCtx::CanonLand {
                 title: copy_title,
                 copy: true,
+                folder: folder.map(str::to_string),
             },
         ) {
             Ok(()) => {}
             Err(f) => self.msg = format!("复制失败：{}", f.into_string()),
         }
+        None
     }
 
     /// Relay-model role split (user ruling 2026-12-04;

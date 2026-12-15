@@ -8,6 +8,13 @@
 //! 在它们自己的面里（ref_ops / pasteboard），本文件只把路
 //! 由交过去。
 //!
+//! 落点对账（第二批线 A）：粘贴执行读激活缝/卡的 ListId
+//! 分区身份（S4 缝座位登记的同一身份，构造器在
+//! page_ref_state）——文件夹与缝邻居决定落夹与落位，
+//! 不再以选择卡/筛选为锚（S3 留尾的换锚在此落地）；
+//! 无激活目标时各面保留既有回退（选择卡/筛选/组尾），
+//! #30 与 #31/#20.1.1 仍无目标即失败（规范 §五）。
+//!
 //! 内部优先（S3 修两处）：内部载荷与当前面兼容时 Ctrl+V 必
 //! 走内部（修 #30 内部载荷被忽略、直落外部通道）；不兼容
 //! 时回退外部通道（修 #31 Versions 载荷报错不回退——现在
@@ -21,7 +28,64 @@ use crate::page_ref_state::{
     ClipPayload, ClipPresentation, ListId, PasteFace, PasteOutcome, PasteRoute, WorkspaceKind,
 };
 
+/// 一次粘贴的分区落点（见 `App::clip_landing`）。
+pub(crate) struct ClipLanding {
+    /// 分区后缀：文件夹 ID（空串＝未分类），收藏分区为
+    /// 保留字 "favorites"。
+    pub suffix: String,
+    /// 缝的前置邻居；卡目标时为卡本身。
+    pub before: Option<String>,
+    /// 缝的后置邻居（落点在其前）；卡目标为 None，
+    /// 执行面按行序算卡的下一张。
+    pub after: Option<String>,
+    /// 卡目标的卡 ID（缝目标为 None）。
+    pub card: Option<String>,
+}
+
 impl App {
+    /// 选择会话纯选择（用户 2026-12-15 裁定）：插入/更换/
+    /// 重选/换版会话进行中，复制/剪切/粘贴座位一律站下
+    /// ——会话的卡片只作选择，会话底下的墙不被剪贴板改
+    /// 动。弦与菜单共用此门（菜单在会话中本就不开，弦
+    /// 此前漏过）。
+    pub(crate) fn clip_session_active(&self) -> bool {
+        self.build_index.is_some()
+            || self.insert_pick.is_some()
+            || self.change_version.is_some()
+            || self.index.canonical_pick_open
+    }
+
+    /// 激活缝/卡在某分区前缀下的落点（第二批线 A 的共享
+    /// 解析）：缝给出分区后缀（文件夹）与前后邻居，卡给
+    /// 出分区后缀与卡本身（落其后一位，邻居由执行面按
+    /// 当前行序算）。身份不属该前缀返回 None，执行面走
+    /// 自己的回退锚。
+    pub(crate) fn clip_landing(&self, prefix: &str) -> Option<ClipLanding> {
+        match self.page_ref.target.current() {
+            ActivationTarget::Seam(anchor) => anchor
+                .list
+                .key
+                .strip_prefix(prefix)
+                .map(|suffix| ClipLanding {
+                    suffix: suffix.to_string(),
+                    before: anchor.before.clone(),
+                    after: anchor.after.clone(),
+                    card: None,
+                }),
+            ActivationTarget::Card(card) => {
+                card.list.key.strip_prefix(prefix).map(|suffix| {
+                    ClipLanding {
+                        suffix: suffix.to_string(),
+                        before: Some(card.reference_id.clone()),
+                        after: None,
+                        card: Some(card.reference_id.clone()),
+                    }
+                })
+            }
+            ActivationTarget::None => None,
+        }
+    }
+
     /// 当前面登记为哪个落点面。只登记、不判载荷——兼容与否
     /// 是分发表的事。未接线的面点名登记（Registered），表里
     /// 一律不兼容，Ctrl+V 回退外部通道。
@@ -74,13 +138,24 @@ impl App {
                 if ids.is_empty() {
                     return None;
                 }
+                // 来源身份与缝同形：激活卡的分区（点卡顶缝
+                // 后激活卡即选择所在分区），无激活卡时墙级。
+                let source = match self.page_ref.target.current() {
+                    ActivationTarget::Card(card)
+                        if card.list.kind == WorkspaceKind::ContentWall
+                            && card.list.key != "wall:30" =>
+                    {
+                        card.list.clone()
+                    }
+                    _ => ListId::module_wall_whole(),
+                };
                 Some((
                     ClipPayload::Modules(
                         ids.into_iter()
                             .map(|module_id| ClipModule { module_id })
                             .collect(),
                     ),
-                    ListId::new(WorkspaceKind::ContentWall, "wall:30"),
+                    source,
                     "个模块",
                 ))
             }
@@ -107,12 +182,31 @@ impl App {
                             })
                             .collect(),
                     ),
-                    ListId::new(WorkspaceKind::Index, "wall:20"),
+                    match self.clip_landing("index-wall:") {
+                        Some(landing) => ListId::index_wall(&landing.suffix),
+                        None => ListId::index_wall_whole(),
+                    },
                     "个索引",
                 ))
             }
             PasteFace::ShowroomMine | PasteFace::ShowroomOther => {
-                let ids = self.showroom.targets();
+                // 分享墙混有非演示分享（module_index /
+                // module_version / product / lan…）：其
+                // item_id 不是演示 id，登记成演示载荷会
+                // 在粘贴时错位。只登记演示类；其余种类的
+                // 载荷组装待 item_id 语义核实（第二批线 A
+                // 登记留尾），菜单侧同步置灰。
+                let ids: Vec<String> = self
+                    .showroom
+                    .targets()
+                    .into_iter()
+                    .filter(|id| {
+                        !self.inbox.iter().any(|rec| {
+                            s(rec, "item_id") == *id
+                                && s(rec, "item_kind") != "showroom"
+                        })
+                    })
+                    .collect();
                 if ids.is_empty() {
                     return None;
                 }
@@ -133,14 +227,23 @@ impl App {
                         }
                     })
                     .collect();
-                Some((
-                    ClipPayload::Presentations(items),
-                    ListId::new(
-                        WorkspaceKind::Other,
-                        format!("showroom:{}", self.showroom.zone),
-                    ),
-                    "份演示",
-                ))
+                // 来源身份：我的区读激活分区的缝身份（收藏/
+                // 本地文件夹），其余区读整墙身份（与调序座
+                // 位的个人座位键同形）。
+                let source = if self.showroom.zone == "library" {
+                    match self.clip_landing("showroom-library:") {
+                        Some(landing) if landing.suffix == "favorites" => {
+                            ListId::showroom_favorites()
+                        }
+                        Some(landing) => {
+                            ListId::showroom_library(&landing.suffix)
+                        }
+                        None => ListId::showroom_zone("library"),
+                    }
+                } else {
+                    ListId::showroom_zone(&self.showroom.zone)
+                };
+                Some((ClipPayload::Presentations(items), source, "份演示"))
             }
             PasteFace::ProductWall => {
                 let ids = if !self.products.multi.is_empty() {
@@ -162,7 +265,23 @@ impl App {
                             })
                             .collect(),
                     },
-                    ListId::new(WorkspaceKind::Other, "products:wall"),
+                    match self.clip_landing("product-wall:") {
+                        Some(landing) => ListId::product_wall(&landing.suffix),
+                        None => {
+                            // 无激活目标：首选产品所在分区。
+                            let folder = ids
+                                .first()
+                                .and_then(|first| {
+                                    self.products
+                                        .items
+                                        .iter()
+                                        .find(|row| s(row, "id") == *first)
+                                        .map(|row| s(row, "folder_id"))
+                                })
+                                .unwrap_or_default();
+                            ListId::product_wall(&folder)
+                        }
+                    },
                     "个产品",
                 ))
             }
@@ -170,19 +289,33 @@ impl App {
                 let ProductsFrame::Detail(st) = self.products.stack.top() else {
                     return None;
                 };
-                let material_id = st.mat_selected.clone()?;
+                // 材料多选整批登记（S2 选择模型已并入材料，
+                // S3 的单选载荷在此对齐）：有效选择全集，
+                // 来源分区读首选材料的文件夹。
+                let ids = effective_selection(&st.mat_selected, &st.mat_multi);
+                if ids.is_empty() {
+                    return None;
+                }
+                let folder = st.detail["materials"]
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter()
+                            .find(|row| s(row, "id") == ids[0])
+                            .map(|row| s(row, "folder_id"))
+                    })
+                    .unwrap_or_default();
                 Some((
                     ClipPayload::Cards {
                         domain: ClipCardDomain::Material,
-                        items: vec![ClipCard {
-                            id: material_id,
-                            product_id: st.product_id.clone(),
-                        }],
+                        items: ids
+                            .into_iter()
+                            .map(|id| ClipCard {
+                                id,
+                                product_id: st.product_id.clone(),
+                            })
+                            .collect(),
                     },
-                    ListId::new(
-                        WorkspaceKind::Other,
-                        format!("products:{}", st.product_id),
-                    ),
+                    ListId::product_materials(&st.product_id, &folder),
                     "个材料",
                 ))
             }
@@ -190,9 +323,99 @@ impl App {
         }
     }
 
+    /// 材料选择的复制/剪切登记（详情面菜单入口，理由见
+    /// clip_paste_materials_into）：载荷与来源分区与弦
+    /// 路径的 clip_selection_payload 同形。
+    pub(crate) fn clip_register_materials(
+        &mut self,
+        product_id: &str,
+        ids: Vec<String>,
+        folder: &str,
+        cut: bool,
+    ) {
+        if ids.is_empty() || self.clip_session_active() {
+            return;
+        }
+        let count = ids.len();
+        self.page_ref.clipboard.set_payload(
+            if cut { ClipOp::Cut } else { ClipOp::Copy },
+            ClipPayload::Cards {
+                domain: ClipCardDomain::Material,
+                items: ids
+                    .into_iter()
+                    .map(|id| ClipCard {
+                        id,
+                        product_id: product_id.to_string(),
+                    })
+                    .collect(),
+            },
+            ListId::product_materials(product_id, folder),
+        );
+        self.msg = if cut {
+            format!("已剪切 {count} 个材料：到目标位置粘贴即完成移动")
+        } else {
+            format!("已复制 {count} 个材料")
+        };
+    }
+
+    /// 单对象登记（搜索命中/最近行，第二批线 A）：种类
+    /// 决定载荷类，来源读整墙身份（无分区上下文）。
+    /// kind: "unit" | "index" | "showroom"。
+    pub(crate) fn clip_register_typed(
+        &mut self,
+        kind: &str,
+        id: &str,
+        title: &str,
+        cut: bool,
+    ) {
+        if self.clip_session_active() {
+            return;
+        }
+        let (payload, source, label) = match kind {
+            "unit" => (
+                ClipPayload::Modules(vec![ClipModule {
+                    module_id: id.to_string(),
+                }]),
+                ListId::module_wall_whole(),
+                "模块",
+            ),
+            "index" => (
+                ClipPayload::Indexes(vec![ClipIndex {
+                    index_id: id.to_string(),
+                    branch: self.index.canonical_branch.clone(),
+                }]),
+                ListId::index_wall_whole(),
+                "索引",
+            ),
+            "showroom" => (
+                ClipPayload::Presentations(vec![ClipPresentation {
+                    item_id: id.to_string(),
+                    title: title.to_string(),
+                    local: self.showroom_is_local(id),
+                }]),
+                ListId::showroom_zone("library"),
+                "演示",
+            ),
+            _ => return,
+        };
+        self.page_ref.clipboard.set_payload(
+            if cut { ClipOp::Cut } else { ClipOp::Copy },
+            payload,
+            source,
+        );
+        self.msg = if cut {
+            format!("已剪切{label}「{title}」：到目标位置粘贴即完成移动")
+        } else {
+            format!("已复制{label}「{title}」")
+        };
+    }
+
     /// Ctrl+C / Ctrl+X 在 S3 面上的登记（底栏座位走同一组
     /// 装）：有选择才登记并返回 true，弦才被消费。
     pub(crate) fn clip_register_selection(&mut self, cut: bool) -> bool {
+        if self.clip_session_active() {
+            return false;
+        }
         let Some((payload, source, noun)) = self.clip_selection_payload() else {
             return false;
         };
@@ -214,6 +437,9 @@ impl App {
     /// 不兼容时返回 false，调用方回退外部/文件通道；兼容时
     /// 执行并返回 true——成功失败都在内部回报，不再落外部。
     pub(crate) fn clip_paste_internal(&mut self) -> bool {
+        if self.clip_session_active() {
+            return false;
+        }
         let Some(clip) = self.page_ref.clipboard.current().cloned() else {
             return false;
         };
@@ -247,7 +473,8 @@ impl App {
                 self.clip_paste_indexes_to_wall(&clip);
                 true
             }
-            PasteRoute::ShowroomMineFromPresentations => {
+            PasteRoute::ShowroomMineFromPresentations
+            | PasteRoute::ShowroomFavoritesFromPresentations => {
                 self.clip_paste_presentations_to_mine(&clip);
                 true
             }
@@ -449,10 +676,11 @@ impl App {
     }
 
     /// 索引 → #20 墙（分发表 IndexWallFromIndexes）：复制＝
-    /// 结构副本落缝；剪切＝改夹＋reseat，身份存续。落点取墙
-    /// 选择卡的文件夹与其后一位，无选择时落当前文件夹筛选
-    /// （或未分类）组尾——索引墙的缝座位由 S2 线登记，本线
-    /// 先以选择卡为落点锚。
+    /// 结构副本落缝；剪切＝改夹＋reseat，身份存续。落点读
+    /// 激活缝/卡的分区身份（index-wall:{folder}，S4 缝座
+    /// 位）：缝落其后邻居之前、卡落其后一位；无激活目标
+    /// 时回退选择卡/文件夹筛选组尾（S3 的锚，第二批线 A
+    /// 换锚完成）。
     fn clip_paste_indexes_to_wall(
         &mut self,
         clip: &crate::page_ref_state::ClipboardState,
@@ -463,18 +691,22 @@ impl App {
             .ok()
             .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
             .unwrap_or_default();
+        let landing = self.clip_landing("index-wall:");
         let anchor = self
             .index
             .canonical_wall_selected_id
             .clone()
             .filter(|id| rows.iter().any(|r| s(r, "id") == *id));
-        let folder = match &anchor {
-            Some(id) => rows
-                .iter()
-                .find(|r| s(r, "id") == *id)
-                .map(|r| s(r, "folder_id"))
-                .unwrap_or_default(),
-            None => self.index.canonical_filter.clone().unwrap_or_default(),
+        let folder = match &landing {
+            Some(landing) => landing.suffix.clone(),
+            None => match &anchor {
+                Some(id) => rows
+                    .iter()
+                    .find(|r| s(r, "id") == *id)
+                    .map(|r| s(r, "folder_id"))
+                    .unwrap_or_default(),
+                None => self.index.canonical_filter.clone().unwrap_or_default(),
+            },
         };
         let mut landed: Vec<String> = Vec::new();
         let mut failure: Option<String> = None;
@@ -531,11 +763,27 @@ impl App {
                 .map(|r| s(r, "id"))
                 .filter(|id| !landed.contains(id))
                 .collect();
-            let at = anchor
-                .as_ref()
-                .and_then(|id| group.iter().position(|g| g == id))
-                .map(|pos| pos + 1)
-                .unwrap_or(group.len());
+            // 落位：缝的后邻居之前 / 卡的后一位 / 回退锚
+            // 卡后一位 / 组尾。
+            let at = match &landing {
+                Some(landing) => match (&landing.after, &landing.card) {
+                    (Some(after), _) => group
+                        .iter()
+                        .position(|g| g == after)
+                        .unwrap_or(group.len()),
+                    (None, Some(card)) => group
+                        .iter()
+                        .position(|g| g == card)
+                        .map(|pos| pos + 1)
+                        .unwrap_or(group.len()),
+                    (None, None) => group.len(),
+                },
+                None => anchor
+                    .as_ref()
+                    .and_then(|id| group.iter().position(|g| g == id))
+                    .map(|pos| pos + 1)
+                    .unwrap_or(group.len()),
+            };
             for (k, id) in landed.iter().enumerate() {
                 group.insert(at + k, id.clone());
             }
@@ -571,26 +819,122 @@ impl App {
     /// 地为本地副本）；组织演示剪切降级为复制（不消费剪切
     /// 状态）；本地演示剪切粘回「我的」＝真移动（已在本库，
     /// 身份存续，消费剪切状态）。
+    ///
+    /// 落点读激活缝/卡的分区身份（第二批线 A）：收藏分区
+    /// 粘贴＝保存到我的库（分发表 ShowroomFavorites 格，
+    /// 不复制本体，剪切降级）；本地文件夹分区粘贴落夹该
+    /// 文件夹（本地剪切真移动＝改夹），缝位以个人座位表
+    /// （showroom:library）定序；无激活目标落未分类组尾，
+    /// 既有口径。
     fn clip_paste_presentations_to_mine(
         &mut self,
         clip: &crate::page_ref_state::ClipboardState,
     ) {
         let items = clip.presentations().to_vec();
+        let landing = self.clip_landing("showroom-library:");
+        // 收藏分区：保存到我的库，不复制本体。
+        if landing
+            .as_ref()
+            .is_some_and(|landing| landing.suffix == "favorites")
+        {
+            let landing = landing.expect("checked above");
+            let mut saved = 0usize;
+            for item in &items {
+                if item.local {
+                    continue;
+                }
+                self.save_showroom_to_library(&json!({
+                    "id": item.item_id,
+                    "title": item.title,
+                }));
+                saved += 1;
+            }
+            // 缝位预座：收藏行异步到达，个人座位表先记位
+            // （行未到时座位惰性，apply_personal_seats 口径）。
+            let fav_order: Vec<String> = self
+                .library_refs
+                .iter()
+                .map(|e| s(e, "item_id"))
+                .collect();
+            let ids: Vec<String> =
+                items.iter().map(|i| i.item_id.clone()).collect();
+            let before = match (&landing.after, &landing.card) {
+                (Some(after), _) => Some(after.clone()),
+                (None, Some(card)) => fav_order
+                    .iter()
+                    .position(|id| id == card)
+                    .and_then(|pos| fav_order.get(pos + 1).cloned()),
+                (None, None) => None,
+            };
+            self.reorder("favorites", &fav_order, &ids, before.as_deref());
+            if clip.op == ClipOp::Cut {
+                self.page_ref
+                    .on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+                self.msg =
+                    "已保存到我的库（收藏）；来源保留，剪切状态未消费".to_string();
+            } else {
+                self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                self.msg = if saved > 0 {
+                    format!("已保存 {saved} 份演示到我的库（收藏）")
+                } else {
+                    "所粘演示已在我的库".to_string()
+                };
+            }
+            return;
+        }
+        let folder = landing.as_ref().map(|landing| landing.suffix.clone());
         let mut copied = 0usize;
         let mut downgraded = false;
+        let mut landed_ids: Vec<String> = Vec::new();
         for item in &items {
             if clip.op == ClipOp::Cut && item.local {
-                // 本地演示已在「我的」：真移动落定，身份不变。
+                // 本地演示真移动：改夹到落点文件夹（无落点
+                // 分区时原地落定），身份不变。
+                if let Some(folder) = &folder {
+                    self.set_library_item_folder(&item.item_id, folder);
+                }
+                landed_ids.push(item.item_id.clone());
                 continue;
             }
             if clip.op == ClipOp::Cut && !item.local {
                 downgraded = true;
             }
-            self.copy_presentation(&json!({
-                "id": item.item_id,
-                "title": item.title,
-            }));
+            if let Some(new_id) = self.copy_presentation_to_folder(
+                &json!({
+                    "id": item.item_id,
+                    "title": item.title,
+                }),
+                folder.as_deref(),
+            ) {
+                landed_ids.push(new_id);
+            }
             copied += 1;
+        }
+        // 缝位定序：本地落定的新演示/真移动演示按个人座
+        // 位表插到缝邻居之前（组织落地异步者到站后组尾，
+        // 其落夹已随飞行携带）。
+        if let Some(landing) = &landing {
+            if !landed_ids.is_empty() {
+                let order: Vec<String> = self
+                    .local_showroom
+                    .iter()
+                    .map(|e| s(e, "id"))
+                    .collect();
+                let before = match (&landing.after, &landing.card) {
+                    (Some(after), _) => Some(after.clone()),
+                    (None, Some(card)) => order
+                        .iter()
+                        .position(|id| id == card)
+                        .and_then(|pos| order.get(pos + 1).cloned()),
+                    (None, None) => None,
+                };
+                self.reorder(
+                    "showroom:library",
+                    &order,
+                    &landed_ids,
+                    before.as_deref(),
+                );
+            }
         }
         if clip.op == ClipOp::Cut && !downgraded {
             self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
@@ -610,8 +954,11 @@ impl App {
 
     /// 产品卡 → 产品墙（分发表 ProductWallFromCards）：复制
     /// ＝深复制（材料行复制、被引不复制）；剪切＝改夹移动，
-    /// 身份存续。落夹取墙的文件夹筛选/选择，无则与来源同夹
-    /// （复制）或原地落定（剪切）。
+    /// 身份存续。落点读激活缝/卡的分区身份
+    /// （product-wall:{folder}，第二批线 A）：落夹该文件
+    /// 夹、落位缝邻居之前（调序座位 reorder "products"）；
+    /// 无激活目标回退文件夹筛选/选择，无则与来源同夹
+    /// （复制）或原地落定（剪切），既有口径。
     fn clip_paste_products_to_wall(
         &mut self,
         clip: &crate::page_ref_state::ClipboardState,
@@ -620,20 +967,28 @@ impl App {
             return;
         };
         let cards = cards.to_vec();
-        let folder: Option<Option<String>> = match (
-            &self.products.folder_filter,
-            &self.products.folder_sel,
-        ) {
-            (Some(f), _) | (_, Some(f)) => {
-                if f.is_empty() {
-                    Some(None)
-                } else {
-                    Some(Some(f.clone()))
+        let landing = self.clip_landing("product-wall:");
+        let folder: Option<Option<String>> = match &landing {
+            Some(landing) => Some(if landing.suffix.is_empty() {
+                None
+            } else {
+                Some(landing.suffix.clone())
+            }),
+            None => match (
+                &self.products.folder_filter,
+                &self.products.folder_sel,
+            ) {
+                (Some(f), _) | (_, Some(f)) => {
+                    if f.is_empty() {
+                        Some(None)
+                    } else {
+                        Some(Some(f.clone()))
+                    }
                 }
-            }
-            _ => None,
+                _ => None,
+            },
         };
-        let mut landed = 0usize;
+        let mut landed_ids: Vec<String> = Vec::new();
         let mut failure: Option<String> = None;
         for card in &cards {
             let result = match clip.op {
@@ -650,11 +1005,15 @@ impl App {
                         &format!("/v1/products/{}/duplicate", card.id),
                         Some(body),
                     )
-                    .map(|_| ())
+                    .map(|v| {
+                        v.get("product")
+                            .map(|product| s(product, "id"))
+                            .unwrap_or_default()
+                    })
                 }
                 ClipOp::Cut => match &folder {
                     // 无落夹指定：已在墙上，真移动原地落定。
-                    None => Ok(()),
+                    None => Ok(card.id.clone()),
                     Some(folder) => self
                         .call_work(
                             "PATCH",
@@ -666,17 +1025,51 @@ impl App {
                                 }
                             })),
                         )
-                        .map(|_| ()),
+                        .map(|_| card.id.clone()),
                 },
             };
             match result {
-                Ok(()) => landed += 1,
+                Ok(id) if !id.is_empty() => landed_ids.push(id),
+                Ok(_) => {
+                    failure = Some("副本没有返回产品身份".to_string());
+                    break;
+                }
                 Err(e) => {
                     failure = Some(e);
                     break;
                 }
             }
         }
+        // 缝位定序：落批插到缝后邻居之前（卡目标落其后
+        // 一位），调序座位统一接口。
+        if let Some(landing) = &landing {
+            if !landed_ids.is_empty() {
+                // 只传本地持有产品：墙上混有 admin 下发行
+                // 时 core reorder 整单拒收（第二批线 A）。
+                let mut order: Vec<String> = self
+                    .products
+                    .items
+                    .iter()
+                    .filter(|row| s(row, "origin") != "admin")
+                    .map(|row| s(row, "id"))
+                    .collect();
+                for id in &landed_ids {
+                    if !order.contains(id) {
+                        order.push(id.clone());
+                    }
+                }
+                let before = match (&landing.after, &landing.card) {
+                    (Some(after), _) => Some(after.clone()),
+                    (None, Some(card)) => order
+                        .iter()
+                        .position(|id| id == card)
+                        .and_then(|pos| order.get(pos + 1).cloned()),
+                    (None, None) => None,
+                };
+                self.reorder("products", &order, &landed_ids, before.as_deref());
+            }
+        }
+        let landed = landed_ids.len();
         self.products.stale = true;
         match (failure, clip.op) {
             (None, ClipOp::Copy) => {
@@ -700,44 +1093,127 @@ impl App {
 
     /// 材料卡 → 产品详情（分发表 ProductDetailFromCards）：
     /// 复制＝材料行全字段复制进当前产品；剪切＝过户移动，
-    /// 身份存续。详情面随后重读（stale 标记走墙的口径，详情
-    /// 本体由面内重读座位刷新）。
+    /// 身份存续。落点读激活缝/卡的分区身份
+    /// （product-materials:{product}:{folder}，第二批线
+    /// A）：落夹该文件夹、落位缝邻居之前；粘贴后详情面
+    /// 重读（此前只标墙 stale，详情不见新材料）。
     fn clip_paste_materials_to_detail(
         &mut self,
         clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let ProductsFrame::Detail(st) = self.products.stack.top() else {
+            return;
+        };
+        let target_product = st.product_id.clone();
+        self.clip_paste_materials_into(clip, &target_product);
+    }
+
+    /// 材料粘贴执行本体（目标产品显式传入）：详情面渲染
+    /// 中栈顶是占位墙帧（帧取出纪律），材料卡菜单的粘贴
+    /// 必须走此入口并在返回后重读自己的 st——此前菜单
+    /// 复制/剪切/粘贴读栈顶详情帧，渲染中恒为占位墙，
+    /// 三座全死（第二批线 A 查实）。
+    pub(crate) fn clip_paste_materials_into(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+        target_product: &str,
     ) {
         let Some((_, cards)) = clip.cards() else {
             return;
         };
         let cards = cards.to_vec();
-        let ProductsFrame::Detail(st) = self.products.stack.top() else {
-            return;
-        };
-        let target_product = st.product_id.clone();
-        let mut landed = 0usize;
+        let target_product = target_product.to_string();
+        let landing =
+            self.clip_landing(&format!("product-materials:{target_product}:"));
+        let mut landed_ids: Vec<String> = Vec::new();
         let mut failure: Option<String> = None;
         for card in &cards {
             let verb = match clip.op {
                 ClipOp::Copy => "duplicate",
                 ClipOp::Cut => "transfer",
             };
-            let result = self.call_work(
-                "POST",
-                &format!(
-                    "/v1/products/{}/materials/{}/{verb}",
-                    card.product_id, card.id
-                ),
-                Some(json!({ "target_product_id": target_product })),
-            );
+            let result = self
+                .call_work(
+                    "POST",
+                    &format!(
+                        "/v1/products/{}/materials/{}/{verb}",
+                        card.product_id, card.id
+                    ),
+                    Some(json!({ "target_product_id": target_product })),
+                )
+                .map(|v| s(&v, "id"));
             match result {
-                Ok(_) => landed += 1,
+                Ok(id) if !id.is_empty() => {
+                    // 落夹：缝分区的文件夹（跨产品复制/过户
+                    // 本体落未分组，缝指定时在此归夹）。
+                    if let Some(landing) = &landing {
+                        let _ = self.call_work(
+                            "PATCH",
+                            &format!(
+                                "/v1/products/{target_product}/materials/{id}"
+                            ),
+                            Some(json!({ "folder_id": landing.suffix })),
+                        );
+                    }
+                    landed_ids.push(id);
+                }
+                Ok(_) => {
+                    failure = Some("材料副本没有返回身份".to_string());
+                    break;
+                }
                 Err(e) => {
                     failure = Some(e);
                     break;
                 }
             }
         }
+        if let Some(landing) = &landing {
+            if !landed_ids.is_empty() {
+                // 当前材料序读回（不读栈帧：菜单路径渲染
+                // 中栈顶是占位墙）＋落批，缝位定序。
+                let mut order: Vec<String> = self
+                    .call_work("GET", &format!("/v1/products/{target_product}"), None)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("materials")
+                            .and_then(Value::as_array)
+                            .map(|rows| {
+                                rows.iter().map(|row| s(row, "id")).collect()
+                            })
+                    })
+                    .unwrap_or_default();
+                for id in &landed_ids {
+                    if !order.contains(id) {
+                        order.push(id.clone());
+                    }
+                }
+                let before = match (&landing.after, &landing.card) {
+                    (Some(after), _) => Some(after.clone()),
+                    (None, Some(card)) => order
+                        .iter()
+                        .position(|id| id == card)
+                        .and_then(|pos| order.get(pos + 1).cloned()),
+                    (None, None) => None,
+                };
+                self.reorder(
+                    &format!("product-materials:{target_product}"),
+                    &order,
+                    &landed_ids,
+                    before.as_deref(),
+                );
+            }
+        }
+        let landed = landed_ids.len();
         self.products.stale = true;
+        // 详情面重读：新材料即刻可见（帧取出—重读—放回，
+        // pd_main_body 的栈纪律）。
+        if landed > 0 {
+            let frame = self.products.stack.replace_top(ProductsFrame::Wall);
+            if let ProductsFrame::Detail(mut st) = frame {
+                self.pd_reload_detail(&mut st);
+                self.products.stack.replace_top(ProductsFrame::Detail(st));
+            }
+        }
         match (failure, clip.op) {
             (None, ClipOp::Copy) => {
                 self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);

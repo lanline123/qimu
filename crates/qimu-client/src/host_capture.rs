@@ -573,7 +573,7 @@ pub(crate) fn captured_clip_items(
         .collect();
     (
         items,
-        ListId::new(WorkspaceKind::UnitDetail, format!("group:{group_id}")),
+        ListId::page_group(group_id),
     )
 }
 

@@ -171,10 +171,8 @@ impl App {
                             version_id: vid.clone(),
                         })
                         .collect();
-                    let source = crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::UnitDetail,
-                        format!("module:{unit_id}"),
-                    );
+                    // 来源身份与版本区缝同形（第二批线 A）。
+                    let source = crate::page_ref_state::ListId::versions(unit_id);
                     self.page_ref.clipboard.set_copy_versions(versions, source);
                     Ok(Some(format!("已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目")))
                 }
@@ -187,10 +185,8 @@ impl App {
                             version_id: vid.clone(),
                         })
                         .collect();
-                    let source = crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::UnitDetail,
-                        format!("module:{unit_id}"),
-                    );
+                    // 来源身份与版本区缝同形（第二批线 A）。
+                    let source = crate::page_ref_state::ListId::versions(unit_id);
                     self.page_ref.clipboard.set_cut_versions(versions, source);
                     Ok(Some(format!(
                         "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"

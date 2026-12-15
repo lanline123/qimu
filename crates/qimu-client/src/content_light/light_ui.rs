@@ -1585,19 +1585,41 @@ impl App {
                                                             .reference_id
                                                             .clone()];
                                                 }
-                                                let rail_nodes =
+                                                let mut rail_nodes =
                                                     six_ability_nodes(
                                                         0,
                                                         SixAbility::new(
                                                             Some(true),
                                                             Some(true),
+                                                            // Page-group
+                                                            // face
+                                                            // (batch-2
+                                                            // line A).
                                                             Some(
-                                                                self.clip_payload_kind()
-                                                                    == Some("pages"),
+                                                                self.clip_paste_compatible(
+                                                                    crate::page_ref_state::PasteFace::UnitPageGroup,
+                                                                ),
                                                             ),
                                                             Some(true),
                                                         ),
                                                     );
+                                                // S4's seam segment
+                                                // (batch-2 line A
+                                                // wiring), base 10:
+                                                // locate rides the
+                                                // render, the paste
+                                                // pick defers as a
+                                                // Six kind the
+                                                // epilogue reads as
+                                                // seam-paste.
+                                                rail_nodes.extend(
+                                                    seam_menu_nodes(
+                                                        10,
+                                                        self.clip_paste_compatible(
+                                                            crate::page_ref_state::PasteFace::UnitPageGroup,
+                                                        ),
+                                                    ),
+                                                );
                                                 if let Some(kind) =
                                                     card_context_menu(
                                                         &signals.response,
@@ -1605,16 +1627,36 @@ impl App {
                                                         &rail_nodes,
                                                     )
                                                 {
-                                                    rail_act =
-                                                        Some(RailAct::Six {
-                                                            kind,
-                                                            reference_id: page
-                                                                .reference_id
-                                                                .clone(),
-                                                            code: module
-                                                                .code
-                                                                .clone(),
-                                                        });
+                                                    if seam_menu_pick(
+                                                        Some(kind),
+                                                        10,
+                                                    )
+                                                    .is_some()
+                                                    {
+                                                        locate_seam_before(
+                                                            &mut self
+                                                                .page_ref
+                                                                .target,
+                                                            Self::light_rail_list_id(
+                                                                &target_id,
+                                                                &module.code,
+                                                            ),
+                                                            &rail_order,
+                                                            &page.reference_id,
+                                                        );
+                                                    }
+                                                    if kind != 10 {
+                                                        rail_act =
+                                                            Some(RailAct::Six {
+                                                                kind,
+                                                                reference_id: page
+                                                                    .reference_id
+                                                                    .clone(),
+                                                                code: module
+                                                                    .code
+                                                                    .clone(),
+                                                            });
+                                                    }
                                                 }
                                             }
                                             // The module's insertion-
@@ -2106,7 +2148,11 @@ impl App {
                                     "已剪切 {count} 页：粘贴成功后来源引用才会移除"
                                 )))
                             }
-                        } else if kind == SIX_PASTE {
+                        } else if kind == SIX_PASTE || kind == 11 {
+                            // kind 11 is the seam segment's
+                            // paste pick: the seam is already
+                            // located, so the card activation
+                            // below stands down for it.
                             let group = light
                                 .canon_groups
                                 .iter()
@@ -2130,13 +2176,17 @@ impl App {
                                         Err("目标语言组不存在，无法粘贴"
                                             .to_string())
                                     } else {
-                                        self.page_ref.target.activate_card(
-                                            Self::light_rail_list_id(
-                                                &version_id,
-                                                &code,
-                                            ),
-                                            reference_id.clone(),
-                                        );
+                                        if kind == SIX_PASTE {
+                                            self.page_ref
+                                                .target
+                                                .activate_card(
+                                                    Self::light_rail_list_id(
+                                                        &version_id,
+                                                        &code,
+                                                    ),
+                                                    reference_id.clone(),
+                                                );
+                                        }
                                         self.page_ref_paste(
                                             &group_id,
                                             &group.pages,

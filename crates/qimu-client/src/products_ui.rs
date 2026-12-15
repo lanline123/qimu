@@ -1692,6 +1692,10 @@ impl App {
             } else if signals.open {
                 self.open_product_detail(&id);
             } else if signals.select {
+                self.page_ref.target.activate_card(
+                    crate::page_ref_state::ListId::product_wall(&s(p, "folder_id")),
+                    id.clone(),
+                );
                 let mods = ui.input(|inp| inp.modifiers);
                 apply_wall_select(
                     &mut self.products.selected,
@@ -1779,10 +1783,16 @@ impl App {
                     egui::Modifiers::NONE,
                 );
             }
-        }        nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
+        }
+        nodes.extend(seam_menu_nodes(
+            10,
+            self.clip_paste_compatible(
+                crate::page_ref_state::PasteFace::ProductWall,
+            ),
+        ));
         if let Some(signals) = &signals {
             match card_context_menu(&signals.response, 180.0, &nodes) {
-                Some(10) | Some(11) => {
+                Some(n @ (10 | 11)) => {
                     let fid = s(p, "folder_id");
                     let group_ids: Vec<String> = self
                         .products
@@ -1793,13 +1803,13 @@ impl App {
                         .collect();
                     locate_seam_before(
                         &mut self.page_ref.target,
-                        crate::page_ref_state::ListId::new(
-                            crate::page_ref_state::WorkspaceKind::Other,
-                            format!("product-wall:{fid}"),
-                        ),
+                        crate::page_ref_state::ListId::product_wall(&fid),
                         &group_ids,
                         &id,
                     );
+                    if seam_menu_pick(Some(n), 10) == Some(SeamMenuPick::Paste) {
+                        self.clip_paste_internal();
+                    }
                 }
                 Some(0) => self.open_product_detail(&id),
                 Some(1) => self.pd_cache_product(&id, &name),
@@ -1848,7 +1858,7 @@ impl App {
         st.detail["local"] == true || s(&st.detail["product"], "owner_id") == self.my_id
     }
 
-    fn pd_reload_detail(&mut self, st: &mut ProductDetailState) {
+    pub(super) fn pd_reload_detail(&mut self, st: &mut ProductDetailState) {
         if let Ok(v) = self.call_work("GET", &format!("/v1/products/{}", st.product_id), None) {
             st.detail = v;
         }
@@ -3807,6 +3817,13 @@ impl App {
             } else if signals.open {
                 want_open = true;
             } else if signals.select {
+                self.page_ref.target.activate_card(
+                    crate::page_ref_state::ListId::product_materials(
+                        &pid,
+                        &s(m, "folder_id"),
+                    ),
+                    mid.clone(),
+                );
                 let mods = ui.input(|i| i.modifiers);
                 apply_wall_select(
                     &mut st.mat_selected,
@@ -3822,6 +3839,7 @@ impl App {
             // landing (line S8: own data, sort rewrite).
             if !selected && signals.response.secondary_clicked() {
                 st.mat_selected = Some(mid.clone());
+                st.mat_multi.clear();
             }
             // (The reorder drop resolves after the wall
             // render in pd_detail -- line B; the per-card
@@ -3863,9 +3881,15 @@ impl App {
                         )),
                         Some(editable),
                     ),
-                ));                nodes.extend(seam_menu_nodes(900, !self.page_ref.clipboard.is_empty()));
+                ));
+                nodes.extend(seam_menu_nodes(
+                    900,
+                    self.clip_paste_compatible(
+                        crate::page_ref_state::PasteFace::ProductDetail,
+                    ),
+                ));
                 match card_context_menu(&signals.response, 200.0, &nodes) {
-                    Some(900) | Some(901) => {
+                    Some(n @ (900 | 901)) => {
                         let fid = s(m, "folder_id");
                         let group_ids: Vec<String> = st.detail["materials"]
                             .as_array()
@@ -3878,13 +3902,22 @@ impl App {
                             .unwrap_or_default();
                         locate_seam_before(
                             &mut self.page_ref.target,
-                            crate::page_ref_state::ListId::new(
-                                crate::page_ref_state::WorkspaceKind::Other,
-                                format!("product-materials:{pid}:{fid}"),
+                            crate::page_ref_state::ListId::product_materials(
+                                &pid, &fid,
                             ),
                             &group_ids,
                             &mid,
                         );
+                        if seam_menu_pick(Some(n), 900)
+                            == Some(SeamMenuPick::Paste)
+                        {
+                            if let Some(clip) =
+                                self.page_ref.clipboard.current().cloned()
+                            {
+                                self.clip_paste_materials_into(&clip, &pid);
+                                self.pd_reload_detail(st);
+                            }
+                        }
                     }
                     Some(0) => want_open = true,
                     Some(99) => {
@@ -3895,14 +3928,32 @@ impl App {
                         );
                         self.pd_reload_detail(st);
                     }
-                    Some(n) if n == 200 + SIX_COPY => {
-                        self.clip_register_selection(false);
-                    }
-                    Some(n) if n == 200 + SIX_CUT => {
-                        self.clip_register_selection(true);
+                    Some(n) if n == 200 + SIX_COPY || n == 200 + SIX_CUT => {
+                        // 详情渲染中栈顶是占位墙：登记走显式
+                        // 入口（有效选择整批）。
+                        let ids = if selection_contains(
+                            &st.mat_selected,
+                            &st.mat_multi,
+                            &mid,
+                        ) {
+                            effective_selection(&st.mat_selected, &st.mat_multi)
+                        } else {
+                            vec![mid.clone()]
+                        };
+                        self.clip_register_materials(
+                            &pid,
+                            ids,
+                            &s(m, "folder_id"),
+                            n == 200 + SIX_CUT,
+                        );
                     }
                     Some(n) if n == 200 + SIX_PASTE => {
-                        self.clip_paste_internal();
+                        if let Some(clip) =
+                            self.page_ref.clipboard.current().cloned()
+                        {
+                            self.clip_paste_materials_into(&clip, &pid);
+                            self.pd_reload_detail(st);
+                        }
                     }
                     Some(n) if n == 200 + SIX_DELETE => {
                         want_delete = true;

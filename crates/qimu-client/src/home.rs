@@ -151,7 +151,42 @@ impl App {
             let time = fmt_time(i(&r, "ms"));
             let response = home_recent_row(ui, [&title, &time, "—", kind], true);
             if !version.is_empty() {
-                response.clone().on_hover_text(version);
+                response.clone().on_hover_text(version.clone());
+            }
+            // 六能力（第二批线 A；最近豁免缝/拖）：复制/
+            // 剪切按种类登记载荷，删除只删最近记录（不
+            // 动对象），粘贴无落点置灰。
+            let recent_nodes = six_ability_nodes(
+                0,
+                SixAbility::new(
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                )
+                .delete_label(tr("从最近使用移除")),
+            );
+            if let Some(n) =
+                card_context_menu(&response, 160.0, &recent_nodes)
+            {
+                let rkind = s(&r, "kind");
+                let rid = s(&r, "id");
+                if n == SIX_COPY || n == SIX_CUT {
+                    self.clip_register_typed(
+                        &rkind,
+                        &rid,
+                        &title,
+                        n == SIX_CUT,
+                    );
+                } else if n == SIX_DELETE {
+                    let mut items = recent_items();
+                    items.retain(|x| {
+                        !(s(x, "kind") == rkind && s(x, "id") == rid)
+                    });
+                    save_client_settings(json!({
+                        "recent_items": items
+                    }));
+                }
             }
             if response.clicked() {
                 open = Some(r);

@@ -293,13 +293,18 @@ impl App {
                         );
                         signals.response.clone().on_hover_text(hover);
                         // The favorites card's menu (line
-                        // S6): the six-ability segment —
-                        // delete is 从列表移除 (the library
-                        // bookmark delete the bottom bar
-                        // runs; the deck and any cached
-                        // copy are untouched), copy/cut/
-                        // paste grey. Right-click selects
-                        // first.
+                        // S6, batch-2 line A wiring): the
+                        // six-ability segment — delete is
+                        // 从列表移除 (the library bookmark
+                        // delete the bottom bar runs; the
+                        // deck and any cached copy are
+                        // untouched), copy/cut register the
+                        // presentation, paste lands as
+                        // 保存到我的库 at the favorites
+                        // seam (the dispatch table's
+                        // ShowroomFavorites cell). The seam
+                        // segment rides at base 10.
+                        // Right-click selects first.
                         if !selected && signals.response.secondary_clicked() {
                             app.showroom.select_click(
                                 &[],
@@ -307,25 +312,63 @@ impl App {
                                 egui::Modifiers::NONE,
                             );
                         }
-                        let fav_nodes = six_ability_nodes(
+                        let mut fav_nodes = six_ability_nodes(
                             0,
                             SixAbility::new(
-                                Some(false),
-                                Some(false),
-                                Some(false),
+                                Some(true),
+                                Some(true),
+                                Some(app.clip_paste_compatible(
+                                    crate::page_ref_state::PasteFace::ShowroomFavorites,
+                                )),
                                 Some(true),
                             )
                             .delete_label(tr("从列表移除")),
                         );
+                        fav_nodes.extend(seam_menu_nodes(
+                            10,
+                            app.clip_paste_compatible(
+                                crate::page_ref_state::PasteFace::ShowroomFavorites,
+                            ),
+                        ));
                         if let Some(n) =
                             card_context_menu(&signals.response, 160.0, &fav_nodes)
                         {
-                            if n == SIX_DELETE {
-                                // The one resolver (S7): a
-                                // library bookmark
-                                // un-bookmarks, multi-set
-                                // included.
-                                app.delete_showroom_card(&item_id);
+                            match n {
+                                n if n == SIX_COPY => {
+                                    app.clip_register_selection(false);
+                                }
+                                n if n == SIX_CUT => {
+                                    app.clip_register_selection(true);
+                                }
+                                n if n == SIX_PASTE => {
+                                    app.page_ref.target.activate_card(
+                                        crate::page_ref_state::ListId::showroom_favorites(),
+                                        item_id.clone(),
+                                    );
+                                    app.clip_paste_internal();
+                                }
+                                n if n == SIX_DELETE => {
+                                    app.delete_showroom_card(&item_id);
+                                }
+                                10 | 11 => {
+                                    let group_ids: Vec<String> = app
+                                        .library_refs
+                                        .iter()
+                                        .map(|x| s(x, "item_id"))
+                                        .collect();
+                                    locate_seam_before(
+                                        &mut app.page_ref.target,
+                                        crate::page_ref_state::ListId::showroom_favorites(),
+                                        &group_ids,
+                                        &item_id,
+                                    );
+                                    if seam_menu_pick(Some(n), 10)
+                                        == Some(SeamMenuPick::Paste)
+                                    {
+                                        app.clip_paste_internal();
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         if matches!(&app.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &item_id))
@@ -339,6 +382,11 @@ impl App {
                             let title = s(&e, "title");
                             app.open_shared_ref(&kind, &item_id, &title);
                         } else if signals.select {
+                            // Point-card tops seam, site-wide.
+                            app.page_ref.target.activate_card(
+                                crate::page_ref_state::ListId::showroom_favorites(),
+                                item_id.clone(),
+                            );
                             // The shared selection
                             // model over this group's
                             // own order (the refs list) —
@@ -436,10 +484,9 @@ impl App {
                             &slots,
                             &fav_ids,
                             &SeamSeatConfig::new(
-                                Some(crate::page_ref_state::ListId::new(
-                                    crate::page_ref_state::WorkspaceKind::Other,
-                                    "showroom-library:favorites",
-                                )),
+                                Some(
+                                    crate::page_ref_state::ListId::showroom_favorites(),
+                                ),
                                 None,
                             ),
                             &mut self.page_ref.target,
@@ -699,20 +746,31 @@ impl App {
             SixAbility::new(
                 Some(true),
                 Some(true),
-                Some(self.clip_paste_compatible(
-                    crate::page_ref_state::PasteFace::ShowroomMine,
-                )),
+                // Paste lands only in 我的： in the 全部
+                // zone this same card's paste seat greys
+                // (the dispatch face there is ShowroomOther).
+                Some(
+                    self.showroom.zone == "library"
+                        && self.clip_paste_compatible(
+                            crate::page_ref_state::PasteFace::ShowroomMine,
+                        ),
+                ),
                 Some(true),
             ),
         ));
         if self.showroom.zone == "library" {
-            nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
+            nodes.extend(seam_menu_nodes(
+                10,
+                self.clip_paste_compatible(
+                    crate::page_ref_state::PasteFace::ShowroomMine,
+                ),
+            ));
         }
         if self.org_online() {
             nodes.push(CardMenuNode::item(3, tr("撤回分享")));
         }
         match card_context_menu(&signals.response, 160.0, &nodes) {
-            Some(10) | Some(11) => {
+            Some(n @ (10 | 11)) => {
                 let folder = self.library_folder_of(&lid);
                 let group_ids: Vec<String> = self
                     .local_showroom
@@ -722,13 +780,13 @@ impl App {
                     .collect();
                 locate_seam_before(
                     &mut self.page_ref.target,
-                    crate::page_ref_state::ListId::new(
-                        crate::page_ref_state::WorkspaceKind::Other,
-                        format!("showroom-library:{folder}"),
-                    ),
+                    crate::page_ref_state::ListId::showroom_library(&folder),
                     &group_ids,
                     &lid,
                 );
+                if seam_menu_pick(Some(n), 10) == Some(SeamMenuPick::Paste) {
+                    self.clip_paste_internal();
+                }
             }
             Some(0) => self.open_showroom_deck(e),
             Some(1) => {
@@ -762,6 +820,21 @@ impl App {
         } else if signals.open {
             self.open_showroom_deck(e);
         } else if signals.select {
+            // Point-card tops seam, site-wide: library
+            // cards activate their folder partition, the
+            // 全部 wall its whole-wall identity.
+            self.page_ref.target.activate_card(
+                if self.showroom.zone == "library" {
+                    crate::page_ref_state::ListId::showroom_library(
+                        &self.library_folder_of(&lid),
+                    )
+                } else {
+                    crate::page_ref_state::ListId::showroom_zone(
+                        &self.showroom.zone.clone(),
+                    )
+                },
+                lid.clone(),
+            );
             // The shared selection model: in the 全部
             // zone the range reads the merged wall order;
             // in the library zone this group's own order —

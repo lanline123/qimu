@@ -695,10 +695,7 @@ impl App {
         version_id: &str,
         code: &str,
     ) -> crate::page_ref_state::ListId {
-        crate::page_ref_state::ListId::new(
-            crate::page_ref_state::WorkspaceKind::Other,
-            format!("light:{version_id}:{code}"),
-        )
+        crate::page_ref_state::ListId::light_rail(version_id, code)
     }
 
     /// The rail selection as a clipboard payload (the

@@ -9,10 +9,7 @@ use super::*;
 /// This face's list identity in the shared state layer: the
 /// index workspace's entry list for one branch.
 pub(in crate::index) fn canonical_list_id_for(index_id: &str, branch: &str) -> crate::page_ref_state::ListId {
-    crate::page_ref_state::ListId::new(
-        crate::page_ref_state::WorkspaceKind::Index,
-        format!("{index_id}#{branch}"),
-    )
+    crate::page_ref_state::ListId::index_entries(index_id, branch)
 }
 
 /// Where a paste into this list would land, composed from the
