@@ -144,6 +144,11 @@ impl ListId {
 
     /// 演示详情的页墙（个人工作序；分发表登记为无内部
     /// 落点，见 PasteFace::Registered("showroom-detail")）。
+    /// 搜索结果页（命中载荷的来源身份；无缝/卡目标）。
+    pub(crate) fn search() -> Self {
+        Self::new(WorkspaceKind::Other, "search")
+    }
+
     pub(crate) fn deck(item_id: &str) -> Self {
         Self::new(WorkspaceKind::Other, format!("deck:{item_id}"))
     }
@@ -644,6 +649,15 @@ pub(crate) enum PasteFace {
     ShowroomFavorites,
     /// 演示厅其余区（全部/组织/分享/群组）：只登记，不接粘贴。
     ShowroomOther,
+    /// 演示详情页墙（尾巴线 B）：页卡复制/剪切登记页面
+    /// 引用载荷（clipboard_dispatch 解析 version:slot →
+    /// 引用身份）；详情是个人工作序、无粘贴落点，分发表
+    /// 一律不兼容，粘贴回退外部通道。
+    ShowroomDetail,
+    /// 搜索结果页（尾巴线 B）：命中复制/剪切登记对应载荷
+    /// （模块/索引/页面引用），删除走统一解析器；搜索豁免
+    /// 缝/拖且无粘贴落点，分发表一律不兼容。
+    Search,
     /// #40 产品墙。
     ProductWall,
     /// 产品详情（材料墙）。
@@ -1358,9 +1372,11 @@ mod tests {
             (K::Modules, F::UnitDetail),
             (K::Indexes, F::IndexEntries),
             (K::Presentations, F::ShowroomOther),
+            (K::PageRefs, F::ShowroomDetail),
+            (K::PageRefs, F::Search),
             (K::Cards(Product), F::ProductDetail),
             (K::Cards(Material), F::ProductWall),
-            (K::Modules, F::Registered("search")),
+            (K::Modules, F::Search),
             (K::PageRefs, F::Registered("trash")),
         ] {
             assert_eq!(paste_route(kind, face), R::Incompatible, "{kind:?} x {face:?}");

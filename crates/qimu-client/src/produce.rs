@@ -145,6 +145,10 @@ pub(super) enum ProduceCtx {
         /// paste seam's folder); None = unfiled, the
         /// standing landing.
         folder: Option<String>,
+        /// The paste seam's seat (tail line B): an
+        /// organization copy pasted at a seam seats when
+        /// it lands, through reorder's batch record.
+        seat: Option<crate::reorder::CanonLandSeat>,
     },
     ExtOpen { door: ExtDoor },
 }
@@ -347,11 +351,15 @@ impl App {
                 title,
                 copy,
                 folder,
+                seat,
             } => {
                 // The landing already committed in the
                 // worker (or failed there): the finish only
                 // speaks and refreshes the local faces.
                 if let Some(e) = err {
+                    if let Some(seat) = &seat {
+                        self.canon_land_seat_record(seat, None);
+                    }
                     self.msg = if copy {
                         format!("复制失败：{e}")
                     } else {
@@ -366,6 +374,13 @@ impl App {
                     }
                 }
                 self.refresh_local();
+                if let Some(seat) = &seat {
+                    let landed_id = s(&report, "item_id");
+                    self.canon_land_seat_record(
+                        seat,
+                        (!landed_id.is_empty()).then_some(landed_id),
+                    );
+                }
                 self.changed(Change::ShowroomLive);
                 self.msg = if copy {
                     format!(

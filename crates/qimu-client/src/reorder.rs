@@ -101,7 +101,72 @@ pub(super) fn load_personal_seats(
     out
 }
 
+/// One paste batch's seam seat for decks that land
+/// asynchronously (tail line B: an organization copy's
+/// deck does not exist until its CanonLand flight lands,
+/// so the seam cannot seat at paste time). The batch
+/// identity + member index ride the flight; each landing
+/// records through `canon_land_seat_record`, which
+/// re-seats the landed subset in batch order before the
+/// seam neighbour — completion order never scrambles the
+/// batch. Local members record at paste time through the
+/// same door, so a mixed batch keeps one order.
+#[derive(Clone)]
+pub(super) struct CanonLandSeat {
+    pub(super) batch: String,
+    pub(super) index: usize,
+    pub(super) total: usize,
+    pub(super) before: Option<String>,
+}
+
 impl App {
+    /// Record one batch member's landing (Some(id)) or
+    /// failure (None) and re-seat the landed subset at
+    /// the batch's seam in batch order. The current order
+    /// reads through the personal seats (the display
+    /// order), never the raw list — seating must not wash
+    /// away the standing personal order.
+    pub(super) fn canon_land_seat_record(
+        &mut self,
+        seat: &CanonLandSeat,
+        landed: Option<String>,
+    ) {
+        let entry = self
+            .canon_land_seat_batches
+            .entry(seat.batch.clone())
+            .or_default();
+        if !entry.iter().any(|(index, _)| *index == seat.index) {
+            entry.push((seat.index, landed));
+        }
+        let mut members: Vec<(usize, String)> = entry
+            .iter()
+            .filter_map(|(index, id)| id.clone().map(|id| (*index, id)))
+            .collect();
+        members.sort_by_key(|(index, _)| *index);
+        let done = entry.len() >= seat.total;
+        let ids: Vec<String> = members.into_iter().map(|(_, id)| id).collect();
+        if done {
+            self.canon_land_seat_batches.remove(&seat.batch);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let order = self.apply_personal_seats(
+            "showroom:library",
+            self.local_showroom
+                .iter()
+                .map(|e| s(e, "id"))
+                .collect::<Vec<String>>(),
+            |id| id.clone(),
+        );
+        self.reorder(
+            "showroom:library",
+            &order,
+            &ids,
+            seat.before.as_deref(),
+        );
+    }
+
     /// The one reorder landing (see the module doc).
     /// `current` is the list's full display order as the
     /// face renders it; returns true when a landing

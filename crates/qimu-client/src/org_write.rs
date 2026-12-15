@@ -285,6 +285,10 @@ impl App {
     /// failure, worded exactly as a synchronous failure of
     /// the call would have been (P2-B's submission-point
     /// rule, applied to the org face).
+    /// Returns true when the write queued/flies; false on
+    /// a submission-point refusal (the failure landing has
+    /// already spoken — callers must not report success
+    /// over it, tail line B).
     pub(super) fn org_write_submit(
         &mut self,
         channel: OrgChannel,
@@ -292,7 +296,7 @@ impl App {
         path: String,
         body: Option<Value>,
         ctx: OrgWriteCtx,
-    ) {
+    ) -> bool {
         let lane = ctx.lane.clone();
         // The coalescing key of an audited full-overwrite
         // save (write coalescing line); every other org
@@ -329,6 +333,7 @@ impl App {
         match submitted {
             SubmitResult::Flight(token) => {
                 self.org_write_ctx.insert(token, ctx);
+                true
             }
             SubmitResult::Gated(f) | SubmitResult::Refused(f) => {
                 let kind = match channel {
@@ -336,6 +341,7 @@ impl App {
                     OrgChannel::Work | OrgChannel::WorkAny => RemoteKind::OrgWorkWrite,
                 };
                 self.on_org_write_landed(kind, Err(f), Some(ctx));
+                false
             }
         }
     }

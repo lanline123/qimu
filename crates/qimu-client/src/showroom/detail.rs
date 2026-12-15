@@ -357,18 +357,20 @@ impl App {
                                     presentation,
                                 );
                                 rects.push((index, response.rect));
-                                // 六能力段（第二批线 A）：详情
-                                // 页卡只有 version:slot 身份、
-                                // 无页面引用 id，复制/剪切/
-                                // 粘贴无载荷与落点置灰登记
-                                // 留尾；删除走既有工作序移除
-                                // 座位（deck_remove_page，底
-                                // 栏/Del 同源）；缝段定位。
+                                // 六能力段（第二批线 A，尾巴线
+                                // B 补载荷）：页卡 version:slot
+                                // 经共享解析登记页面引用载荷
+                                // （复制/剪切，弦/底栏同源）；
+                                // 粘贴无落点（个人工作序）置
+                                // 灰；删除走既有工作序移除座
+                                // 位（deck_remove_page，底栏/
+                                // Del 同源）；缝段定位。切换
+                                // 语言视图只读：剪切置灰。
                                 let mut deck_nodes = six_ability_nodes(
                                     0,
                                     SixAbility::new(
-                                        Some(false),
-                                        Some(false),
+                                        Some(true),
+                                        Some(st.view_lang.is_none()),
                                         Some(false),
                                         Some(st.view_lang.is_none()),
                                     ),
@@ -379,7 +381,17 @@ impl App {
                                     140.0,
                                     &deck_nodes,
                                 ) {
-                                    if n == SIX_DELETE {
+                                    if n == SIX_COPY || n == SIX_CUT {
+                                        st.selected_page = Some(index);
+                                        self.clip_register_deck_page(
+                                            item["id"]
+                                                .as_str()
+                                                .unwrap_or_default(),
+                                            page,
+                                            n == SIX_CUT,
+                                            st.view_lang.is_none(),
+                                        );
+                                    } else if n == SIX_DELETE {
                                         st.selected_page = Some(index);
                                         deck_remove_page(st, index);
                                     } else if seam_menu_pick(Some(n), 10)

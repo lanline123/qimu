@@ -382,9 +382,14 @@ impl App {
     /// space) the library endpoint creates the same entry under
     /// the showroom access gate. Either way the result is the
     /// library entry the header's saved state reads.
-    pub(crate) fn save_showroom_to_library(&mut self, item: &Value) {
+    /// Returns true when the save submitted (its success
+    /// line speaks at the landing); false when it refused
+    /// on the spot and the failure line already stands —
+    /// a paste caller must not count or report it saved
+    /// (tail line B).
+    pub(crate) fn save_showroom_to_library(&mut self, item: &Value) -> bool {
         if !self.require_org_online("保存到我的库") {
-            return;
+            return false;
         }
         let item_id = s(item, "id");
         if let Some(share) = self
@@ -394,7 +399,7 @@ impl App {
             .cloned()
         {
             let sid = s(&share, "id");
-            self.org_write_submit(
+            return self.org_write_submit(
                 OrgChannel::Rest,
                 "POST",
                 format!("/v1/shares/{sid}/accept"),
@@ -404,7 +409,6 @@ impl App {
                     .refresh(OrgRefresh::All)
                     .err_prefix("保存失败："),
             );
-            return;
         }
         self.org_write_submit(
             OrgChannel::Rest,
@@ -415,6 +419,6 @@ impl App {
                 .plain("已保存到我的库")
                 .refresh(OrgRefresh::All)
                 .err_prefix("保存失败："),
-        );
+        )
     }
 }

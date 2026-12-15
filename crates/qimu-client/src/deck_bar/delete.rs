@@ -721,6 +721,40 @@ impl App {
                     })
                     .collect()
             }
+            Page::Search => {
+                // Search page hits (tail line B): the
+                // selected hits delete as their anchor
+                // references (kind "page", the unified
+                // page-ref delete) — only when the whole
+                // effective selection is page hits; a mixed
+                // selection names nothing (module/index hit
+                // delete is not this seat's), so the bar
+                // greys instead of deleting a subset.
+                let hits = self.clip_search_selection();
+                if hits.is_empty()
+                    || !hits.iter().all(|hit| {
+                        matches!(
+                            hit.target,
+                            crate::workspace_controls::SearchTarget::Page { .. }
+                        )
+                    })
+                {
+                    return Vec::new();
+                }
+                hits.into_iter()
+                    .filter_map(|hit| match hit.target {
+                        crate::workspace_controls::SearchTarget::Page {
+                            reference_id,
+                            ..
+                        } if !reference_id.is_empty() => Some(DelTarget {
+                            kind: "page",
+                            id: reference_id,
+                            label: hit.title.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -825,7 +859,34 @@ impl App {
         let (page_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
             targets.into_iter().partition(|t| t.kind == "page");
         if !page_targets.is_empty() {
-            self.deckbar_delete_canonical_refs();
+            if self.page == Page::Search {
+                // Search page hits: delete the named anchor
+                // references through the unified service
+                // (the face ctx the canonical road reads
+                // does not stand here), then drop the dead
+                // hits and clear the selection.
+                let ids: Vec<String> =
+                    page_targets.iter().map(|t| t.id.clone()).collect();
+                match self.page_ref_delete(&[], &ids) {
+                    Ok(count) => {
+                        self.workspace_controls.search_hits.retain(|hit| {
+                            !matches!(
+                                &hit.target,
+                                crate::workspace_controls::SearchTarget::Page {
+                                    reference_id,
+                                    ..
+                                } if ids.contains(reference_id)
+                            )
+                        });
+                        self.workspace_controls.search_anchor = None;
+                        self.workspace_controls.search_multi.clear();
+                        self.say(format!("已删除 {count} 条页面引用"));
+                    }
+                    Err(e) => self.say(format!("操作失败：{e}")),
+                }
+            } else {
+                self.deckbar_delete_canonical_refs();
+            }
         }
         // Index-entry targets: the face's entry delete.
         let (entry_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =

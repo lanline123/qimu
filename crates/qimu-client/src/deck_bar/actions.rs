@@ -108,6 +108,15 @@ enum BarClipSeat {
         crate::page_ref_state::ListId,
     ),
     Entry,
+    /// The showroom detail's selected page (tail line B):
+    /// the cheap address (deck id + page + cut gate); the
+    /// reference identity resolves at click time through
+    /// clipboard_dispatch, never per frame.
+    DeckPage {
+        item_id: String,
+        page: ShowroomPage,
+        allow_cut: bool,
+    },
 }
 
 impl App {
@@ -565,6 +574,26 @@ impl App {
                         Some(BarClipSeat::Entry)
                     } else {
                         None
+                    }
+                })
+                .or_else(|| {
+                    // Tail line B: the showroom detail seats
+                    // its selected page as a page-reference
+                    // payload (resolved at click).
+                    if self.page != Page::Showroom {
+                        return None;
+                    }
+                    match self.showroom.stack.top() {
+                        SrFrame::Deck(st) => st.selected_page.and_then(|at| {
+                            deck_display_pages(st).get(at).cloned().map(|page| {
+                                BarClipSeat::DeckPage {
+                                    item_id: s(&st.item, "id"),
+                                    page,
+                                    allow_cut: st.view_lang.is_none(),
+                                }
+                            })
+                        }),
+                        SrFrame::Wall => None,
                     }
                 })
                 .or_else(|| {
@@ -2530,6 +2559,13 @@ impl App {
                 } else {
                     self.canonical_service_copy();
                 }
+            }
+            BarClipSeat::DeckPage {
+                item_id,
+                page,
+                allow_cut,
+            } => {
+                self.clip_register_deck_page(item_id, page, cut, *allow_cut);
             }
             BarClipSeat::Payload(payload, source, noun) => {
                 let count = payload.item_ids().len();

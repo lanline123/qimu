@@ -307,10 +307,11 @@ impl App {
             nodes.extend(six_ability_nodes(
                 100,
                 SixAbility::new(
-                    // 非演示分享不登记演示载荷（见
-                    // clipboard_dispatch 的种类过滤）。
-                    Some(kind == "showroom"),
-                    Some(kind == "showroom"),
+                    // 非演示分享按种类登记载荷（尾巴线 B：
+                    // module_index→索引、product→产品卡，
+                    // 见 clipboard_dispatch 共享分类）。
+                    Some(Self::clip_share_kind_mappable(&kind)),
+                    Some(Self::clip_share_kind_mappable(&kind)),
                     Some(false),
                     Some(if group_publication {
                         !can_takedown || self.org_online()

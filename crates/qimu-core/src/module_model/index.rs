@@ -587,6 +587,11 @@ pub struct ModuleSearchHit {
     /// Page hits only: the version the chosen reference
     /// stands in. Empty otherwise.
     pub version_id: String,
+    /// Page hits only: the chosen live reference's own id
+    /// (the clipboard / delete identity of the hit page —
+    /// tail line B: a page hit copies and deletes as that
+    /// reference, never as the bare entity). Empty otherwise.
+    pub reference_id: String,
     /// The language the hit presents in: for a module, the
     /// language its cover version was resolved in; for a
     /// page, the language of the group the chosen
@@ -684,6 +689,7 @@ pub fn search_module_model(
             detail: module.description.clone(),
             module_id: String::new(),
             version_id: String::new(),
+            reference_id: String::new(),
             language,
             cover_version_id,
         });
@@ -705,6 +711,7 @@ pub fn search_module_model(
             detail: index.note.clone(),
             module_id: String::new(),
             version_id: String::new(),
+            reference_id: String::new(),
             language: String::new(),
             cover_version_id: String::new(),
         });
@@ -742,7 +749,7 @@ pub fn search_module_model(
             break;
         }
         let anchor = conn.query_row(
-            "SELECT m.id, m.name, v.id, v.kind, v.number, lc.language
+            "SELECT m.id, m.name, v.id, v.kind, v.number, lc.language, r.id
              FROM module_page_references r
              JOIN module_page_groups g ON g.id = r.group_id
              JOIN module_language_contents lc ON lc.id = g.language_content_id
@@ -764,10 +771,11 @@ pub fn search_module_model(
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         );
-        let (module_id, module_name, version_id, kind, number, language) = match anchor {
+        let (module_id, module_name, version_id, kind, number, language, reference_id) = match anchor {
             Ok(row) => row,
             Err(rusqlite::Error::QueryReturnedNoRows) => continue,
             Err(e) => return Err(e),
@@ -784,6 +792,7 @@ pub fn search_module_model(
             detail: format!("{module_name} · {version_label}"),
             module_id: module_id.clone(),
             version_id: version_id.clone(),
+            reference_id,
             language,
             cover_version_id: version_id,
         });

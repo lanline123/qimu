@@ -312,11 +312,14 @@ impl App {
                                 egui::Modifiers::NONE,
                             );
                         }
+                        let fav_mappable = Self::clip_share_kind_mappable(
+                            &s(&e, "item_kind"),
+                        );
                         let mut fav_nodes = six_ability_nodes(
                             0,
                             SixAbility::new(
-                                Some(true),
-                                Some(true),
+                                Some(fav_mappable),
+                                Some(fav_mappable),
                                 Some(app.clip_paste_compatible(
                                     crate::page_ref_state::PasteFace::ShowroomFavorites,
                                 )),

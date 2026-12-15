@@ -25,7 +25,8 @@
 use super::*;
 use crate::page_ref_state::{
     paste_route, ActivationTarget, ClipCard, ClipCardDomain, ClipIndex, ClipModule, ClipOp,
-    ClipPayload, ClipPresentation, ListId, PasteFace, PasteOutcome, PasteRoute, WorkspaceKind,
+    ClipItem, ClipPayload, ClipPresentation, ListId, PasteFace, PasteOutcome, PasteRoute,
+    WorkspaceKind,
 };
 
 /// 一次粘贴的分区落点（见 `App::clip_landing`）。
@@ -105,7 +106,7 @@ impl App {
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Wall if self.showroom.zone == "library" => PasteFace::ShowroomMine,
                 SrFrame::Wall => PasteFace::ShowroomOther,
-                SrFrame::Deck(_) => PasteFace::Registered("showroom-detail"),
+                SrFrame::Deck(_) => PasteFace::ShowroomDetail,
             },
             Page::Products => match self.products.stack.top() {
                 ProductsFrame::Wall => PasteFace::ProductWall,
@@ -116,7 +117,7 @@ impl App {
             Page::Settings => PasteFace::Registered("settings"),
             Page::Messages => PasteFace::Registered("messages"),
             Page::Media => PasteFace::Registered("media"),
-            Page::Search => PasteFace::Registered("search"),
+            Page::Search => PasteFace::Search,
         }
     }
 
@@ -126,6 +127,26 @@ impl App {
     /// 位（页引用/条目载荷），不在这里重复组装。返回值带量
     /// 词供回报文案（「已复制 N 个模块」）。
     pub(crate) fn clip_selection_payload(
+        &self,
+    ) -> Option<(ClipPayload, ListId, &'static str)> {
+        self.clip_selection_payload_checked().ok().flatten()
+    }
+
+    /// 组装的拒绝口径（尾巴线 B）：选择含不可登记种类或
+    /// 跨载荷类时整单拒绝并说明——剪贴板只有一类载荷，
+    /// 静默丢掉非演示分享只登记其余（旧过滤）会让回报
+    /// 计数与选择不符。底栏座位读上面的 Option 形（拒绝
+    /// 即置灰），弦/菜单读这里的拒绝文案。
+    fn clip_selection_payload_checked(
+        &self,
+    ) -> Result<Option<(ClipPayload, ListId, &'static str)>, String> {
+        if let Some(refusal) = self.clip_selection_refusal() {
+            return Err(refusal);
+        }
+        Ok(self.clip_selection_payload_inner())
+    }
+
+    fn clip_selection_payload_inner(
         &self,
     ) -> Option<(ClipPayload, ListId, &'static str)> {
         match self.clip_face() {
@@ -190,43 +211,16 @@ impl App {
                 ))
             }
             PasteFace::ShowroomMine | PasteFace::ShowroomOther => {
-                // 分享墙混有非演示分享（module_index /
-                // module_version / product / lan…）：其
-                // item_id 不是演示 id，登记成演示载荷会
-                // 在粘贴时错位。只登记演示类；其余种类的
-                // 载荷组装待 item_id 语义核实（第二批线 A
-                // 登记留尾），菜单侧同步置灰。
-                let ids: Vec<String> = self
-                    .showroom
-                    .targets()
-                    .into_iter()
-                    .filter(|id| {
-                        !self.inbox.iter().any(|rec| {
-                            s(rec, "item_id") == *id
-                                && s(rec, "item_kind") != "showroom"
-                        })
-                    })
-                    .collect();
-                if ids.is_empty() {
+                // 非演示分享载荷组装（尾巴线 B，item_id 语义
+                // 已核实）：showroom→演示、module_index→
+                // 索引（item_id 即索引 id）、product→产品卡
+                // （item_id 即产品 id）；其余种类与跨类选择
+                // 由 clip_selection_refusal 整单拒绝，这里
+                // 只组装同类全集，不再静默过滤。
+                let selection = self.clip_showroom_selection();
+                if selection.is_empty() {
                     return None;
                 }
-                let items = ids
-                    .into_iter()
-                    .map(|item_id| {
-                        let title = self
-                            .local_showroom
-                            .iter()
-                            .chain(self.showroom_live.iter())
-                            .find(|it| s(it, "id") == item_id)
-                            .map(|it| s(it, "title"))
-                            .unwrap_or_default();
-                        ClipPresentation {
-                            local: self.showroom_is_local(&item_id),
-                            item_id,
-                            title,
-                        }
-                    })
-                    .collect();
                 // 来源身份：我的区读激活分区的缝身份（收藏/
                 // 本地文件夹），其余区读整墙身份（与调序座
                 // 位的个人座位键同形）。
@@ -243,7 +237,116 @@ impl App {
                 } else {
                     ListId::showroom_zone(&self.showroom.zone)
                 };
-                Some((ClipPayload::Presentations(items), source, "份演示"))
+                match selection[0].1.as_str() {
+                    "module_index" => Some((
+                        ClipPayload::Indexes(
+                            selection
+                                .into_iter()
+                                .map(|(index_id, _, _)| ClipIndex {
+                                    index_id,
+                                    branch: "main".to_string(),
+                                })
+                                .collect(),
+                        ),
+                        source,
+                        "个索引",
+                    )),
+                    "product" => Some((
+                        ClipPayload::Cards {
+                            domain: ClipCardDomain::Product,
+                            items: selection
+                                .into_iter()
+                                .map(|(id, _, _)| ClipCard {
+                                    id,
+                                    product_id: String::new(),
+                                })
+                                .collect(),
+                        },
+                        source,
+                        "个产品",
+                    )),
+                    _ => Some((
+                        ClipPayload::Presentations(
+                            selection
+                                .into_iter()
+                                .map(|(item_id, _, title)| ClipPresentation {
+                                    local: self.showroom_is_local(&item_id),
+                                    item_id,
+                                    title,
+                                })
+                                .collect(),
+                        ),
+                        source,
+                        "份演示",
+                    )),
+                }
+            }
+            PasteFace::Search => {
+                // 搜索命中载荷（尾巴线 B）：同类全集登记，
+                // 页面命中登记其引用身份（core 锚引用），
+                // 跨类由 refusal 整单拒绝。
+                let hits = self.clip_search_selection();
+                if hits.is_empty() {
+                    return None;
+                }
+                use crate::workspace_controls::SearchTarget as T;
+                let source = ListId::search();
+                match &hits[0].target {
+                    T::Module(_) => Some((
+                        ClipPayload::Modules(
+                            hits.iter()
+                                .filter_map(|hit| match &hit.target {
+                                    T::Module(id) => Some(ClipModule {
+                                        module_id: id.clone(),
+                                    }),
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                        source,
+                        "个模块",
+                    )),
+                    T::Index(_) => Some((
+                        ClipPayload::Indexes(
+                            hits.iter()
+                                .filter_map(|hit| match &hit.target {
+                                    T::Index(id) => Some(ClipIndex {
+                                        index_id: id.clone(),
+                                        branch: self
+                                            .index
+                                            .canonical_branch
+                                            .clone(),
+                                    }),
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                        source,
+                        "个索引",
+                    )),
+                    T::Page { .. } => Some((
+                        ClipPayload::PageRefs(
+                            hits.iter()
+                                .filter_map(|hit| match &hit.target {
+                                    T::Page {
+                                        page_id,
+                                        reference_id,
+                                        ..
+                                    } if !reference_id.is_empty() => {
+                                        Some(ClipItem {
+                                            reference_id: reference_id
+                                                .clone(),
+                                            page_id: page_id.clone(),
+                                        })
+                                    }
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                        source,
+                        "页",
+                    )),
+                }
             }
             PasteFace::ProductWall => {
                 let ids = if !self.products.multi.is_empty() {
@@ -322,6 +425,200 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// 演示墙选择的种类分类（尾巴线 B 共享组装）：每张
+    /// 选中卡的 (item_id, item_kind, title)——种类读分享
+    /// 记录/收藏引用（两处同形 item_kind+item_id），无记录
+    /// 者是演示本体（组织/群组/本地墙）。组装、拒绝判定与
+    /// 菜单置灰读同一分类，不各判一份。
+    pub(crate) fn clip_showroom_selection(
+        &self,
+    ) -> Vec<(String, String, String)> {
+        self.showroom
+            .targets()
+            .into_iter()
+            .map(|id| {
+                let record = self
+                    .inbox
+                    .iter()
+                    .chain(self.library_refs.iter())
+                    .find(|rec| s(rec, "item_id") == id);
+                let kind = record
+                    .map(|rec| s(rec, "item_kind"))
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or_else(|| "showroom".to_string());
+                let title = record
+                    .map(|rec| s(rec, "title"))
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| {
+                        self.local_showroom
+                            .iter()
+                            .chain(self.showroom_live.iter())
+                            .find(|it| s(it, "id") == id)
+                            .map(|it| s(it, "title"))
+                    })
+                    .unwrap_or_default();
+                (id, kind, title)
+            })
+            .collect()
+    }
+
+    /// 分享种类是否有剪贴板载荷类（菜单置灰与组装同判）。
+    pub(crate) fn clip_share_kind_mappable(kind: &str) -> bool {
+        matches!(kind, "showroom" | "module_index" | "product")
+    }
+
+    /// 搜索页的选中命中（选择序，位置身份解析回命中行）。
+    pub(crate) fn clip_search_selection(
+        &self,
+    ) -> Vec<crate::workspace_controls::SearchHit> {
+        effective_selection(
+            &self.workspace_controls.search_anchor,
+            &self.workspace_controls.search_multi,
+        )
+        .iter()
+        .filter_map(|pos| pos.parse::<usize>().ok())
+        .filter_map(|pos| self.workspace_controls.search_hits.get(pos).cloned())
+        .collect()
+    }
+
+    /// 选择组装的拒绝文案（见 clip_selection_payload_checked）。
+    fn clip_selection_refusal(&self) -> Option<String> {
+        match self.clip_face() {
+            PasteFace::ShowroomMine | PasteFace::ShowroomOther => {
+                let selection = self.clip_showroom_selection();
+                if let Some((_, kind, _)) = selection
+                    .iter()
+                    .find(|(_, kind, _)| !Self::clip_share_kind_mappable(kind))
+                {
+                    return Some(format!(
+                        "所选含暂不支持复制的分享种类（{kind}），未登记剪贴板"
+                    ));
+                }
+                let mut kinds: Vec<&str> =
+                    selection.iter().map(|(_, kind, _)| kind.as_str()).collect();
+                kinds.sort_unstable();
+                kinds.dedup();
+                (kinds.len() > 1).then(|| {
+                    "所选种类不同（演示/索引/产品），剪贴板一次只能登记一类，请同类选择后复制"
+                        .to_string()
+                })
+            }
+            PasteFace::Search => {
+                use crate::workspace_controls::SearchTarget as T;
+                let hits = self.clip_search_selection();
+                if hits.iter().any(|hit| {
+                    matches!(&hit.target, T::Page { reference_id, .. } if reference_id.is_empty())
+                }) {
+                    return Some(
+                        "所选页面命中没有引用身份，未登记剪贴板".to_string(),
+                    );
+                }
+                let mut kinds: Vec<&str> = hits
+                    .iter()
+                    .map(|hit| match hit.target {
+                        T::Module(_) => "module",
+                        T::Index(_) => "index",
+                        T::Page { .. } => "page",
+                    })
+                    .collect();
+                kinds.sort_unstable();
+                kinds.dedup();
+                (kinds.len() > 1).then(|| {
+                    "所选命中种类不同（模块/索引/页面），剪贴板一次只能登记一类，请同类选择后复制"
+                        .to_string()
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// 页地址（version:slot+语言组）解析为页面引用载荷条目
+    /// （尾巴线 B 共享解析）：读该版本该语言组的页面行，
+    /// 按 position 取槽位行（行序即 position 序，缺 position
+    /// 时按下标），引用身份与实体身份分开带回。演示详情
+    /// 页卡只有 version:slot 身份，复制/剪切经此登记真引用，
+    /// 粘到 #31/#30 走既有分发表。
+    pub(crate) fn clip_page_ref_item(
+        &self,
+        version_id: &str,
+        slot: usize,
+        lang: &str,
+    ) -> Result<ClipItem, String> {
+        let language = if lang.is_empty() {
+            self.pref_lang()
+        } else {
+            lang.to_string()
+        };
+        let resp = self.call_work(
+            "GET",
+            &format!(
+                "/v1/module-versions/{version_id}/pages?language={}",
+                query_component(&language)
+            ),
+            None,
+        )?;
+        let rows = resp
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let row = rows
+            .iter()
+            .find(|row| i(row, "position") == slot as i64)
+            .or_else(|| rows.get(slot))
+            .ok_or_else(|| "该页不在本地库，无法登记页面引用".to_string())?;
+        let reference_id = s(row, "reference_id");
+        let page_id = s(row, "id");
+        if reference_id.is_empty() || page_id.is_empty() {
+            return Err("该页不在本地库，无法登记页面引用".to_string());
+        }
+        Ok(ClipItem {
+            reference_id,
+            page_id,
+        })
+    }
+
+    /// 演示详情页卡的复制/剪切登记（尾巴线 B）：菜单、弦与
+    /// 底栏座位共用——解析引用身份后登记 PageRefs 载荷，
+    /// 来源是演示详情页墙。切换语言视图只读：复制可登记
+    /// 所呈语言组的引用，剪切站下（allow_cut 由面判定）。
+    pub(crate) fn clip_register_deck_page(
+        &mut self,
+        item_id: &str,
+        page: &ShowroomPage,
+        cut: bool,
+        allow_cut: bool,
+    ) -> bool {
+        if self.clip_session_active() {
+            return false;
+        }
+        if cut && !allow_cut {
+            self.msg = "切换语言视图只读，不能剪切页面".to_string();
+            return true;
+        }
+        match self.clip_page_ref_item(&page.version_id, page.slot, &page.lang) {
+            Ok(item) => {
+                self.page_ref.clipboard.set_payload(
+                    if cut { ClipOp::Cut } else { ClipOp::Copy },
+                    ClipPayload::PageRefs(vec![item]),
+                    ListId::deck(item_id),
+                );
+                self.msg = if cut {
+                    "已剪切 1 页：粘贴成功后来源引用才会移除".to_string()
+                } else {
+                    "已复制 1 页".to_string()
+                };
+            }
+            Err(e) => {
+                self.msg = format!(
+                    "{}失败：{e}",
+                    if cut { "剪切" } else { "复制" }
+                );
+            }
+        }
+        true
     }
 
     /// 材料选择的复制/剪切登记（详情面菜单入口，理由见
@@ -417,8 +714,31 @@ impl App {
         if self.clip_session_active() {
             return false;
         }
-        let Some((payload, source, noun)) = self.clip_selection_payload() else {
-            return false;
+        // 演示详情：选中页卡登记引用载荷（解析在登记时做，
+        // 不进每帧组装——底栏座位另有廉价形，见 deck_bar）。
+        if self.clip_face() == PasteFace::ShowroomDetail {
+            let deck = match self.showroom.stack.top() {
+                SrFrame::Deck(st) => st.selected_page.and_then(|at| {
+                    deck_display_pages(st).get(at).cloned().map(|page| {
+                        (s(&st.item, "id"), page, st.view_lang.is_none())
+                    })
+                }),
+                SrFrame::Wall => None,
+            };
+            return match deck {
+                Some((item_id, page, allow_cut)) => {
+                    self.clip_register_deck_page(&item_id, &page, cut, allow_cut)
+                }
+                None => false,
+            };
+        }
+        let (payload, source, noun) = match self.clip_selection_payload_checked() {
+            Ok(Some(assembled)) => assembled,
+            Ok(None) => return false,
+            Err(refusal) => {
+                self.msg = refusal;
+                return true;
+            }
         };
         let count = payload.item_ids().len();
         self.page_ref.clipboard.set_payload(
@@ -833,109 +1153,187 @@ impl App {
     ) {
         let items = clip.presentations().to_vec();
         let landing = self.clip_landing("showroom-library:");
-        // 收藏分区：保存到我的库，不复制本体。
+        // 收藏分区：保存到我的库，不复制本体。保存是异步
+        // 写（尾巴线 B）：提交成功只报「已提交保存」，真
+        // 成功由落地文案说；提交点拒绝（离线/门控）失败
+        // 文案已站立，绝不覆盖成成功，粘贴按失败回报、
+        // 剪贴板与激活目标保留。
         if landing
             .as_ref()
             .is_some_and(|landing| landing.suffix == "favorites")
         {
             let landing = landing.expect("checked above");
-            let mut saved = 0usize;
+            let mut submitted_ids: Vec<String> = Vec::new();
+            let mut already = 0usize;
+            let mut refused = 0usize;
             for item in &items {
                 if item.local {
+                    already += 1;
                     continue;
                 }
-                self.save_showroom_to_library(&json!({
+                if self.save_showroom_to_library(&json!({
                     "id": item.item_id,
                     "title": item.title,
-                }));
-                saved += 1;
+                })) {
+                    submitted_ids.push(item.item_id.clone());
+                } else {
+                    refused += 1;
+                }
             }
-            // 缝位预座：收藏行异步到达，个人座位表先记位
-            // （行未到时座位惰性，apply_personal_seats 口径）。
-            let fav_order: Vec<String> = self
-                .library_refs
-                .iter()
-                .map(|e| s(e, "item_id"))
-                .collect();
-            let ids: Vec<String> =
-                items.iter().map(|i| i.item_id.clone()).collect();
-            let before = match (&landing.after, &landing.card) {
-                (Some(after), _) => Some(after.clone()),
-                (None, Some(card)) => fav_order
-                    .iter()
-                    .position(|id| id == card)
-                    .and_then(|pos| fav_order.get(pos + 1).cloned()),
-                (None, None) => None,
-            };
-            self.reorder("favorites", &fav_order, &ids, before.as_deref());
+            // 缝位预座只给已提交者：收藏行异步到达，个人座
+            // 位表先记位（行未到时座位惰性）；当前序读个人
+            // 座位后的显示序，不洗掉既有收藏序。
+            if !submitted_ids.is_empty() {
+                let fav_order = self.apply_personal_seats(
+                    "favorites",
+                    self.library_refs
+                        .iter()
+                        .map(|e| s(e, "item_id"))
+                        .collect::<Vec<String>>(),
+                    |id| id.clone(),
+                );
+                let before = match (&landing.after, &landing.card) {
+                    (Some(after), _) => Some(after.clone()),
+                    (None, Some(card)) => fav_order
+                        .iter()
+                        .position(|id| id == card)
+                        .and_then(|pos| fav_order.get(pos + 1).cloned()),
+                    (None, None) => None,
+                };
+                self.reorder(
+                    "favorites",
+                    &fav_order,
+                    &submitted_ids,
+                    before.as_deref(),
+                );
+            }
+            if submitted_ids.is_empty() && refused > 0 {
+                // 失败文案已由保存座位站立，不覆盖。
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                return;
+            }
+            let submitted = submitted_ids.len();
             if clip.op == ClipOp::Cut {
                 self.page_ref
                     .on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
-                self.msg =
-                    "已保存到我的库（收藏）；来源保留，剪切状态未消费".to_string();
+                self.msg = if submitted > 0 {
+                    format!(
+                        "已提交保存 {submitted} 份演示到我的库（收藏）；来源保留，剪切状态未消费"
+                    )
+                } else {
+                    "所粘演示已在我的库；来源保留，剪切状态未消费".to_string()
+                };
             } else {
                 self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
-                self.msg = if saved > 0 {
-                    format!("已保存 {saved} 份演示到我的库（收藏）")
+                self.msg = if submitted > 0 && refused > 0 {
+                    format!(
+                        "已提交保存 {submitted} 份演示到我的库（收藏），{refused} 份提交失败"
+                    )
+                } else if submitted > 0 {
+                    format!("已提交保存 {submitted} 份演示到我的库（收藏）")
                 } else {
+                    let _ = already;
                     "所粘演示已在我的库".to_string()
                 };
             }
             return;
         }
         let folder = landing.as_ref().map(|landing| landing.suffix.clone());
+        // 缝位（尾巴线 B）：有激活缝/卡时整批一个座位批次
+        // ——本地成员粘贴时登记、组织成员随飞行携带、落
+        // 地时登记，批次序由 reorder 的批次记录保（完成
+        // 序不乱批序）；无激活目标无座位（组尾既有口径）。
+        let seat_before = landing.as_ref().map(|landing| {
+            let order = self.apply_personal_seats(
+                "showroom:library",
+                self.local_showroom
+                    .iter()
+                    .map(|e| s(e, "id"))
+                    .collect::<Vec<String>>(),
+                |id| id.clone(),
+            );
+            match (&landing.after, &landing.card) {
+                (Some(after), _) => Some(after.clone()),
+                (None, Some(card)) => order
+                    .iter()
+                    .position(|id| id == card)
+                    .and_then(|pos| order.get(pos + 1).cloned()),
+                (None, None) => None,
+            }
+        });
+        let batch = seat_before.as_ref().map(|_| {
+            format!(
+                "paste:{}:{}",
+                items
+                    .first()
+                    .map(|item| item.item_id.as_str())
+                    .unwrap_or_default(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default()
+            )
+        });
+        let make_seat = |index: usize| {
+            batch.as_ref().map(|batch| crate::reorder::CanonLandSeat {
+                batch: batch.clone(),
+                index,
+                total: items.len(),
+                before: seat_before.clone().flatten(),
+            })
+        };
         let mut copied = 0usize;
+        let mut submitted = 0usize;
+        let mut failed = 0usize;
         let mut downgraded = false;
-        let mut landed_ids: Vec<String> = Vec::new();
-        for item in &items {
+        for (index, item) in items.iter().enumerate() {
             if clip.op == ClipOp::Cut && item.local {
                 // 本地演示真移动：改夹到落点文件夹（无落点
                 // 分区时原地落定），身份不变。
                 if let Some(folder) = &folder {
                     self.set_library_item_folder(&item.item_id, folder);
                 }
-                landed_ids.push(item.item_id.clone());
+                if let Some(seat) = make_seat(index) {
+                    self.canon_land_seat_record(
+                        &seat,
+                        Some(item.item_id.clone()),
+                    );
+                }
+                copied += 1;
                 continue;
             }
             if clip.op == ClipOp::Cut && !item.local {
                 downgraded = true;
             }
-            if let Some(new_id) = self.copy_presentation_to_folder(
+            match self.copy_presentation_to_folder(
                 &json!({
                     "id": item.item_id,
                     "title": item.title,
                 }),
                 folder.as_deref(),
+                make_seat(index),
             ) {
-                landed_ids.push(new_id);
+                crate::org_copy::CopyPresentationOutcome::Landed(new_id) => {
+                    if let Some(seat) = make_seat(index) {
+                        self.canon_land_seat_record(&seat, Some(new_id));
+                    }
+                    copied += 1;
+                }
+                crate::org_copy::CopyPresentationOutcome::Submitted => {
+                    submitted += 1;
+                }
+                crate::org_copy::CopyPresentationOutcome::Failed => {
+                    if let Some(seat) = make_seat(index) {
+                        self.canon_land_seat_record(&seat, None);
+                    }
+                    failed += 1;
+                }
             }
-            copied += 1;
         }
-        // 缝位定序：本地落定的新演示/真移动演示按个人座
-        // 位表插到缝邻居之前（组织落地异步者到站后组尾，
-        // 其落夹已随飞行携带）。
-        if let Some(landing) = &landing {
-            if !landed_ids.is_empty() {
-                let order: Vec<String> = self
-                    .local_showroom
-                    .iter()
-                    .map(|e| s(e, "id"))
-                    .collect();
-                let before = match (&landing.after, &landing.card) {
-                    (Some(after), _) => Some(after.clone()),
-                    (None, Some(card)) => order
-                        .iter()
-                        .position(|id| id == card)
-                        .and_then(|pos| order.get(pos + 1).cloned()),
-                    (None, None) => None,
-                };
-                self.reorder(
-                    "showroom:library",
-                    &order,
-                    &landed_ids,
-                    before.as_deref(),
-                );
-            }
+        if copied == 0 && submitted == 0 && failed > 0 {
+            // 失败文案已由复制座位站立，不覆盖成成功。
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            return;
         }
         if clip.op == ClipOp::Cut && !downgraded {
             self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
@@ -944,12 +1342,22 @@ impl App {
             self.page_ref
                 .on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
             self.msg =
-                "组织演示不能剪走：已按复制落地为新演示，剪切状态保留".to_string();
+                if submitted > 0 {
+                    "组织演示不能剪走：已按复制提交落地为新演示，剪切状态保留".to_string()
+                } else {
+                    "组织演示不能剪走：已按复制落地为新演示，剪切状态保留".to_string()
+                };
         } else {
             self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
-            if copied > 0 {
-                self.msg = format!("已复制 {copied} 份演示为新演示，在「我的」");
-            }
+            self.msg = if submitted > 0 && copied > 0 {
+                format!(
+                    "已复制 {copied} 份演示为新演示，{submitted} 份组织演示落地中，在「我的」"
+                )
+            } else if submitted > 0 {
+                format!("{submitted} 份组织演示落地为新演示中，在「我的」")
+            } else {
+                format!("已复制 {copied} 份演示为新演示，在「我的」")
+            };
         }
     }
 

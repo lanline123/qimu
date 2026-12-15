@@ -81,6 +81,7 @@
         let p = hits.iter().find(|h| h.kind == "page").expect("page hit");
         assert_eq!(p.module_id, module.id);
         assert_eq!(p.version_id, formal.id);
+        assert!(!p.reference_id.is_empty(), "page hit carries its reference identity");
         assert!(p.detail.starts_with("Alpha Deck · v"));
 
         // Page by speaker notes.

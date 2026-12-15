@@ -106,7 +106,7 @@ pub(super) fn wall_search_hit(query: &str, texts: &[&str]) -> bool {
 /// from this search with the old-format retirement: the
 /// old store's objects no longer surface here.
 #[derive(Clone)]
-enum SearchTarget {
+pub(super) enum SearchTarget {
     /// A canonical module: drills into #31.
     Module(String),
     /// A canonical index: opens the #20 workspace on it.
@@ -117,6 +117,12 @@ enum SearchTarget {
     Page {
         module_id: String,
         version_id: String,
+        /// The page entity and the chosen live reference
+        /// (tail line B): the hit copies / cuts / deletes
+        /// as that reference, through the one clipboard
+        /// and the one delete resolver.
+        page_id: String,
+        reference_id: String,
     },
 }
 
@@ -136,12 +142,12 @@ impl SearchTarget {
 /// its cover (empty = the placeholder ground), and the
 /// language it presents in.
 #[derive(Clone)]
-struct SearchHit {
-    title: String,
-    detail: String,
-    cover_version_id: String,
-    language: String,
-    target: SearchTarget,
+pub(super) struct SearchHit {
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) cover_version_id: String,
+    pub(super) language: String,
+    pub(super) target: SearchTarget,
 }
 
 struct WorkspaceMessage {
@@ -160,12 +166,12 @@ pub(super) struct WorkspaceControls {
     /// re-run from the results page itself keeps the first
     /// origin.
     pub(super) search_from: Option<Page>,
-    search_hits: Vec<SearchHit>,
+    pub(super) search_hits: Vec<SearchHit>,
     /// The search wall's selection: the shared model's
     /// (anchor, multi) pair over hit positions (as ids),
     /// display order = the grouped sections' order.
-    search_anchor: Option<String>,
-    search_multi: Vec<String>,
+    pub(super) search_anchor: Option<String>,
+    pub(super) search_multi: Vec<String>,
     /// The message wall's selection, same pair over
     /// message ids (S2: search/message single-select
     /// hand-rolling retired).
@@ -830,6 +836,8 @@ impl App {
                             "page" => SearchTarget::Page {
                                 module_id: s(hit, "module_id"),
                                 version_id: s(hit, "version_id"),
+                                page_id: s(hit, "id"),
+                                reference_id: s(hit, "reference_id"),
                             },
                             _ => continue,
                         };
@@ -1119,29 +1127,38 @@ impl App {
                                             egui::Sense::click(),
                                         );
                                         // 六能力段（第二批线 A；
-                                        // 搜索豁免缝/拖）：模块/
-                                        // 索引命中复制/剪切登记
-                                        // 对应载荷；页面命中无
-                                        // 页面引用身份、粘贴无
-                                        // 落点、删除无现成座位
-                                        // （解析器无搜索面），
-                                        // 三座置灰登记留尾。
-                                        let typed = match &hit.target {
-                                            SearchTarget::Module(id) => {
-                                                Some(("unit", id.clone()))
-                                            }
-                                            SearchTarget::Index(id) => {
-                                                Some(("index", id.clone()))
-                                            }
-                                            SearchTarget::Page { .. } => None,
-                                        };
+                                        // 搜索豁免缝/拖，尾巴线 B
+                                        // 补页面命中）：模块/索引/
+                                        // 页面命中复制/剪切登记
+                                        // 对应载荷（页面登记引用
+                                        // 身份，core 锚引用）；页面
+                                        // 命中删除走统一解析器
+                                        // （kind page，删该引用）；
+                                        // 模块/索引删除仍置灰（不
+                                        // 在本线），粘贴无落点置灰。
+                                        // 右键先选中本卡，菜单读
+                                        // 选择全集（同类整批登记）。
+                                        let is_page = matches!(
+                                            hit.target,
+                                            SearchTarget::Page { .. }
+                                        );
+                                        if !selection_contains(
+                                            &anchor,
+                                            &multi,
+                                            &position.to_string(),
+                                        ) && signals.response.secondary_clicked()
+                                        {
+                                            anchor =
+                                                Some(position.to_string());
+                                            multi.clear();
+                                        }
                                         let search_nodes = six_ability_nodes(
                                             0,
                                             SixAbility::new(
-                                                Some(typed.is_some()),
-                                                Some(typed.is_some()),
+                                                Some(true),
+                                                Some(true),
                                                 Some(false),
-                                                Some(false),
+                                                Some(is_page),
                                             ),
                                         );
                                         if let Some(n) = card_context_menu(
@@ -1149,22 +1166,40 @@ impl App {
                                             140.0,
                                             &search_nodes,
                                         ) {
-                                            if let Some((kind, id)) = &typed {
-                                                if n == SIX_COPY {
-                                                    self.clip_register_typed(
-                                                        kind,
-                                                        id,
-                                                        &hit.title,
-                                                        false,
-                                                    );
-                                                } else if n == SIX_CUT {
-                                                    self.clip_register_typed(
-                                                        kind,
-                                                        id,
-                                                        &hit.title,
-                                                        true,
-                                                    );
-                                                }
+                                            // 选择先写回，登记/解析
+                                            // 读同一选择（渲染后写
+                                            // 回会覆盖这里的改动，
+                                            // 故先同步本地对）。
+                                            self.workspace_controls
+                                                .search_anchor =
+                                                anchor.clone();
+                                            self.workspace_controls
+                                                .search_multi =
+                                                multi.clone();
+                                            if n == SIX_COPY {
+                                                self.clip_register_selection(
+                                                    false,
+                                                );
+                                            } else if n == SIX_CUT {
+                                                self.clip_register_selection(
+                                                    true,
+                                                );
+                                            } else if n == SIX_DELETE
+                                                && is_page
+                                            {
+                                                let targets = self
+                                                    .deckbar_delete_targets();
+                                                self.deckbar_delete_selection(
+                                                    targets,
+                                                );
+                                                anchor = self
+                                                    .workspace_controls
+                                                    .search_anchor
+                                                    .clone();
+                                                multi = self
+                                                    .workspace_controls
+                                                    .search_multi
+                                                    .clone();
                                             }
                                         }
                                         if signals.open {
@@ -1223,6 +1258,7 @@ impl App {
             SearchTarget::Page {
                 module_id,
                 version_id,
+                ..
             } => {
                 self.navigate_to(Page::Content);
                 self.close_unit_detail();

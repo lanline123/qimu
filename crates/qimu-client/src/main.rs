@@ -772,6 +772,11 @@ struct App {
     /// `personal_seats` (see reorder.rs). The favorites
     /// order lives here too.
     personal_seats: std::collections::HashMap<String, Vec<String>>,
+    /// In-flight paste-batch seam seats (tail line B, see
+    /// reorder::CanonLandSeat): batch token -> landed
+    /// members (batch index, deck id; None = failed).
+    canon_land_seat_batches:
+        std::collections::HashMap<String, Vec<(usize, Option<String>)>>,
     /// P3 submission chain (design §6.3): pending real-byte
     /// submissions feeding the super approval queue, and the
     /// signed-in user's own submissions for 「我的提交」.
@@ -1531,6 +1536,7 @@ impl App {
             all_wall_seats: load_all_wall_seats(),
             uni_seats: load_uni_wall_seats(),
             personal_seats: load_personal_seats(),
+            canon_land_seat_batches: std::collections::HashMap::new(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
             login_open: false,

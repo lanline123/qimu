@@ -31,6 +31,16 @@
 
 use super::*;
 
+/// A presentation copy's synchronous verdict (tail line
+/// B): landed now (local), submitted (organization flight
+/// in the air — success speaks at the landing), or failed
+/// on the spot (the failure line already stands).
+pub(super) enum CopyPresentationOutcome {
+    Landed(String),
+    Submitted,
+    Failed,
+}
+
 impl App {
     /// Drop the locally shadowed server items from a freshly
     /// read live list (the refresh paths' assignment filter):
@@ -328,6 +338,7 @@ impl App {
                 title,
                 copy: false,
                 folder: None,
+                seat: None,
             },
         ) {
             Ok(()) => {}
@@ -348,20 +359,24 @@ impl App {
     /// with the copy's name. The detail face's 复制为新演示
     /// seat calls this.
     pub(super) fn copy_presentation(&mut self, item: &Value) {
-        self.copy_presentation_to_folder(item, None);
+        self.copy_presentation_to_folder(item, None, None);
     }
 
     /// Copy a presentation landing filed into a library
     /// folder (the paste seam's folder, line A of batch 2):
     /// a local copy files synchronously and returns the new
     /// deck's id; an organization copy files at the landing
-    /// finish (ProduceCtx carries the folder) and returns
-    /// None — the deck does not exist until the flight lands.
+    /// finish (ProduceCtx carries the folder and, tail line
+    /// B, the paste seam's seat) and returns Submitted —
+    /// the deck does not exist until the flight lands, and
+    /// a submission refusal is Failed, never a silent
+    /// success the caller counts.
     pub(super) fn copy_presentation_to_folder(
         &mut self,
         item: &Value,
         folder: Option<&str>,
-    ) -> Option<String> {
+        seat: Option<crate::reorder::CanonLandSeat>,
+    ) -> CopyPresentationOutcome {
         let item_id = s(item, "id");
         let title = s(item, "title");
         let title = if title.is_empty() {
@@ -372,7 +387,7 @@ impl App {
         if self.showroom_is_local(&item_id) {
             let Some(local) = self.local.clone() else {
                 self.msg = "复制失败：本地库未打开".into();
-                return None;
+                return CopyPresentationOutcome::Failed;
             };
             match local.copy_canonical_presentation(&item_id) {
                 Ok(copy) => {
@@ -385,11 +400,11 @@ impl App {
                         "已复制为新演示「{}」，在演示厅「我的」· 本地演示",
                         s(&copy, "title")
                     );
-                    return Some(new_id);
+                    return CopyPresentationOutcome::Landed(new_id);
                 }
                 Err(e) => self.msg = format!("复制失败：{e}"),
             }
-            return None;
+            return CopyPresentationOutcome::Failed;
         }
         let copy_title = format!("{title} 副本");
         match self.submit_produce(
@@ -403,12 +418,15 @@ impl App {
                 title: copy_title,
                 copy: true,
                 folder: folder.map(str::to_string),
+                seat,
             },
         ) {
-            Ok(()) => {}
-            Err(f) => self.msg = format!("复制失败：{}", f.into_string()),
+            Ok(()) => CopyPresentationOutcome::Submitted,
+            Err(f) => {
+                self.msg = format!("复制失败：{}", f.into_string());
+                CopyPresentationOutcome::Failed
+            }
         }
-        None
     }
 
     /// Relay-model role split (user ruling 2026-12-04;
