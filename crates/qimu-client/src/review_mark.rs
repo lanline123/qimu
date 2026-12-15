@@ -207,7 +207,7 @@ impl App {
                             } else {
                                 Vec::new()
                             };
-                        for (_, vid, _) in
+                        for (_, vid, _, _) in
                             self.canonical_wall_seat_targets(&ids)
                         {
                             ask.direct.push(vid);

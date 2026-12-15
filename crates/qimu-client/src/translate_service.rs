@@ -47,6 +47,19 @@ use super::*;
 // presented language group is translated page by page and
 // lands as a new draft version in the same module, born
 // with the machine review mark.
+//
+// Source-group caliber (user ruling 2026-12-15): a job
+// carries its SOURCE language group — the group of the
+// card / entry / container face the selection stood on —
+// and classification, the menu filter and the worker all
+// read that group, never a preference re-resolution at
+// run time. Selecting a card translates its whole page
+// set (the bottom rung); container expansion stands.
+// While the #105 light stands open, the seat acts on
+// the rail selection alone: selected cards name their
+// (version, language group) page sets, and with no card
+// selected the seat is greyed, never falling back to
+// the face underneath.
 // ------------------------------------------------------------
 
 /// One per-version translation job: the unit, the ONE
@@ -61,6 +74,14 @@ pub(crate) struct TranslateJob {
     pub version_id: String,
     pub unit_name: String,
     pub target_name: String,
+    /// The source language group this job translates FROM
+    /// (user ruling 2026-12-15): the group of the selected
+    /// card / entry / presented container face, carried
+    /// from collection through classification to the
+    /// worker. Empty only when a face could not name its
+    /// group — the worker then resolves the presented
+    /// group as before.
+    pub source_lang: String,
 }
 
 /// The classification of one toolbar pick, computed by the
@@ -87,11 +108,13 @@ pub(crate) struct TranslatePlan {
 /// same assemblies the faces themselves read.
 #[derive(Default)]
 struct TranslateAsk {
-    /// (unit id, version id, display name)
-    direct: Vec<(String, String, String)>,
-    /// (version id, unit display name) out of deck payloads
-    /// the client already holds (an open deck, wall items).
-    version_refs: Vec<(String, String)>,
+    /// (unit id, version id, display name, source language)
+    direct: Vec<(String, String, String, String)>,
+    /// (version id, unit display name, source language)
+    /// out of deck payloads the client already holds (an
+    /// open deck, wall items); the language is the entry's
+    /// own resolved group.
+    version_refs: Vec<(String, String, String)>,
     products: Vec<String>,
 }
 
@@ -255,14 +278,20 @@ impl App {
             collect_translate_candidates(&local, self.collect_translate_ask());
         let store = local.store.lock().unwrap();
         let mut codes: Vec<String> = Vec::new();
-        for (_, vid, _) in &cands {
-            // Canonical candidates only (batch 5): the
-            // source language is the group the version
-            // presents — the same resolution the prep
+        for (_, vid, _, source_lang) in &cands {
+            // The candidate's own source group (user ruling
+            // 2026-12-15) — the same group the prep
             // classifies by, so menu and prep agree. A
-            // legacy version id resolves nothing here; the
-            // prep refuses it.
-            if let Some(code) = canonical_source_language(&store, vid) {
+            // candidate that could not name its group falls
+            // back to the presented resolution; a legacy
+            // version id resolves nothing here and the prep
+            // refuses it.
+            let code = if source_lang.is_empty() {
+                canonical_source_language(&store, vid)
+            } else {
+                Some(source_lang.clone())
+            };
+            if let Some(code) = code {
                 if !codes.contains(&code) {
                     codes.push(code);
                 }
@@ -296,6 +325,18 @@ impl App {
         };
         if switched {
             return (false, "语言切换查看中，请先切回原文");
+        }
+        // #105 standing open (user ruling 2026-12-15):
+        // translation acts on the rail's selected cards'
+        // page sets alone; with no rail selection the
+        // seat is greyed and never falls back to the face
+        // underneath.
+        match self.light_rail_translate_targets() {
+            Some(targets) if targets.is_empty() => {
+                return (false, "先在右侧选中要翻译的页面卡片");
+            }
+            Some(_) => return (true, ""),
+            None => {}
         }
         if !self.translate_selection_present() {
             return (false, "先选择要翻译的对象");
@@ -342,6 +383,40 @@ impl App {
         }
     }
 
+    /// The #105 rail selection as translate targets
+    /// (user ruling 2026-12-15): Some while a Canon light
+    /// stands — one (unit, version, name, source group)
+    /// per language group holding a selected card, the
+    /// whole page set that card belongs to; empty when
+    /// nothing is selected (the seat greys, no fallback).
+    /// None when no Canon light stands.
+    fn light_rail_translate_targets(
+        &self,
+    ) -> Option<Vec<(String, String, String, String)>> {
+        let light = self.overlays.iter().rev().find_map(|o| match o {
+            Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon) => Some(l),
+            _ => None,
+        })?;
+        let version_id = s(&light.version, "id");
+        let name = s(&light.version, "module_name");
+        let mut out = Vec::new();
+        for group in &light.canon_groups {
+            if group
+                .pages
+                .iter()
+                .any(|page| light.rail_selected.contains(&page.reference_id))
+            {
+                out.push((
+                    light.unit_id.clone(),
+                    version_id.clone(),
+                    name.clone(),
+                    lang_code_of(&group.language),
+                ));
+            }
+        }
+        Some(out)
+    }
+
     /// Collect the current selection as a TranslateAsk.
     /// Direct module versions resolve HERE — the #31
     /// frame's shown version, and for wall cards the
@@ -353,6 +428,13 @@ impl App {
     /// already carry; the prep worker resolves the rest.
     fn collect_translate_ask(&self) -> TranslateAsk {
         let mut ask = TranslateAsk::default();
+        // #105 first (user ruling 2026-12-15): while the
+        // light stands, the rail selection is the whole
+        // object — never the face underneath.
+        if let Some(targets) = self.light_rail_translate_targets() {
+            ask.direct.extend(targets);
+            return ask;
+        }
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
@@ -362,10 +444,17 @@ impl App {
                         // the version the face has on show —
                         // the frame's own selected version.
                         if let Some(vid) = &cu.selected_version {
+                            // The source group is the one the
+                            // face presents (pages_language) —
+                            // selected page cards stand in
+                            // that same group, so the whole
+                            // page set they belong to is the
+                            // object (user ruling 2026-12-15).
                             ask.direct.push((
                                 st.unit_id.clone(),
                                 vid.clone(),
                                 s(&cu.module, "name"),
+                                cu.pages_language.clone(),
                             ));
                         }
                     }
@@ -624,12 +713,20 @@ impl App {
         let unit_id = job.unit_id.clone();
         let version_id = job.version_id.clone();
         let target = job.target_name.clone();
+        let source_lang = job.source_lang.clone();
         let tx = self.translate_tx.clone();
         let gen = self.translate_gen;
         self.translating = Some((unit_id.clone(), 0, 0));
         std::thread::spawn(move || {
-            let res =
-                run_local_translate_canonical(&local, &unit_id, &version_id, &target, &tx, gen);
+            let res = run_local_translate_canonical(
+                &local,
+                &unit_id,
+                &version_id,
+                &source_lang,
+                &target,
+                &tx,
+                gen,
+            );
             let _ = tx.send(TranslateEvent::Done(gen, res));
         });
     }
@@ -823,12 +920,14 @@ impl App {
 /// canonical entries instead (line UB, gap G-U1): each
 /// entry's resolved version id, the version its reference
 /// resolves to — the same target the deck face presents.
-fn push_entry_refs(refs: &mut Vec<(String, String)>, payload: &Value) {
+fn push_entry_refs(refs: &mut Vec<(String, String, String)>, payload: &Value) {
     if let Some(rows) = payload["canon_entries"].as_array() {
         for row in rows {
             let vid = s(row, "version_id");
             if !vid.is_empty() {
-                refs.push((vid, String::new()));
+                // The entry's own resolved language is the
+                // source group (user ruling 2026-12-15).
+                refs.push((vid, String::new(), s(row, "language")));
             }
         }
     }
@@ -848,38 +947,64 @@ fn push_entry_refs(refs: &mut Vec<(String, String)>, payload: &Value) {
 fn collect_translate_candidates(
     local: &crate::local_store::LocalStore,
     ask: TranslateAsk,
-) -> (Vec<(String, String, String)>, usize) {
-    let mut cands: Vec<(String, String, String)> = Vec::new();
+) -> (Vec<(String, String, String, String)>, usize) {
+    let mut cands: Vec<(String, String, String, String)> = Vec::new();
     let mut refused = 0usize;
-    for (uid, vid, name) in &ask.direct {
-        cands.push((uid.clone(), vid.clone(), name.clone()));
+    for (uid, vid, name, source_lang) in &ask.direct {
+        cands.push((uid.clone(), vid.clone(), name.clone(), source_lang.clone()));
     }
-    for (vid, name) in &ask.version_refs {
-        cands.push((String::new(), vid.clone(), name.clone()));
+    for (vid, name, source_lang) in &ask.version_refs {
+        cands.push((String::new(), vid.clone(), name.clone(), source_lang.clone()));
     }
-    // Products contribute no candidates: their legacy
-    // deck / index materials' translation targets are
-    // retired (line R7b), and canonical materials are
-    // translated from their own faces (the module /
-    // index selections above), never through the
-    // product container. A product this library does
-    // not hold still counts as refused.
+    // Products expand to their canonical materials'
+    // resolved entries (connected 2026-12-15; the seat
+    // used to light over products yet collect nothing —
+    // a false entry). Each material's entries resolve in
+    // the presented language and carry their own group as
+    // the source; non-canonical materials (files, links,
+    // legacy forms) contribute nothing. A product this
+    // library does not hold counts as refused.
     for pid in &ask.products {
-        let held = {
-            let store = local.store.lock().unwrap();
-            store.get_product(pid).is_ok()
-        };
-        if !held {
+        let store = local.store.lock().unwrap();
+        if store.get_product(pid).is_err() {
             refused += 1;
+            continue;
+        }
+        let presented = store.content_language();
+        let materials = store.list_product_materials(pid).unwrap_or_default();
+        for material in &materials {
+            let Ok(Some(entries)) =
+                store.product_material_canon_entries(material, Some(&presented))
+            else {
+                continue;
+            };
+            for entry in entries {
+                // A module-version material names its pinned
+                // id; resolve the consumption chain so the
+                // job names the version that actually stands.
+                let vid = store
+                    .get_resolved_module_version(&entry.version_id)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.id)
+                    .unwrap_or_else(|| entry.version_id.clone());
+                if !vid.is_empty() {
+                    cands.push((String::new(), vid, String::new(), entry.language));
+                }
+            }
         }
     }
-    // One job per version, however many containers named it.
-    let mut seen: Vec<String> = Vec::new();
-    cands.retain(|(_, vid, _)| {
-        if seen.iter().any(|x| x == vid) {
+    // One job per (version, source group), however many
+    // containers named it (user ruling 2026-12-15: the
+    // same version selected in two language groups is
+    // two page sets, hence two jobs).
+    let mut seen: Vec<(String, String)> = Vec::new();
+    cands.retain(|(_, vid, _, source_lang)| {
+        let key = (vid.clone(), source_lang.clone());
+        if seen.contains(&key) {
             false
         } else {
-            seen.push(vid.clone());
+            seen.push(key);
             true
         }
     });
@@ -914,7 +1039,7 @@ fn run_translate_prep(
         target_name: target_name.clone(),
     };
     let store = local.store.lock().unwrap();
-    for (_hint, vid, name) in cands {
+    for (_hint, vid, name, source_lang) in cands {
         // Canonical classification only (batch 5): a
         // legacy version id is held by neither the
         // canonical model nor this channel any more, so
@@ -925,6 +1050,7 @@ fn run_translate_prep(
             &store,
             &vid,
             &name,
+            &source_lang,
             target_code,
             &target_name,
         ) {
@@ -976,6 +1102,7 @@ fn classify_canonical_candidate(
     store: &qimu_core::store::Store,
     version_id: &str,
     name_hint: &str,
+    source_lang: &str,
     target_code: &str,
     target_name: &str,
 ) -> CanonicalClass {
@@ -1000,6 +1127,7 @@ fn classify_canonical_candidate(
         version_id: version_id.to_string(),
         unit_name: name,
         target_name: target_name.to_string(),
+        source_lang: source_lang.trim().to_ascii_lowercase(),
     };
     if langs.is_empty() {
         // Nothing to translate FROM: the job still runs,
@@ -1008,7 +1136,16 @@ fn classify_canonical_candidate(
         return CanonicalClass::Missing(job);
     }
     let target_code = target_code.trim().to_ascii_lowercase();
-    if canonical_source_language(store, version_id).as_deref() == Some(target_code.as_str()) {
+    // Same-language is judged against the job's own
+    // source group (user ruling 2026-12-15); only a
+    // candidate that named no group falls back to the
+    // presented resolution.
+    let source = if job.source_lang.is_empty() {
+        canonical_source_language(store, version_id)
+    } else {
+        Some(job.source_lang.clone())
+    };
+    if source.as_deref() == Some(target_code.as_str()) {
         return CanonicalClass::SameLang;
     }
     if langs.iter().any(|lc| lc.language == target_code) {
@@ -1061,6 +1198,7 @@ fn run_local_translate_canonical(
     local: &crate::local_store::LocalStore,
     unit_id: &str,
     version_id: &str,
+    source_raw: &str,
     target_raw: &str,
     tx: &std::sync::mpsc::Sender<TranslateEvent>,
     gen: u64,
@@ -1081,8 +1219,28 @@ fn run_local_translate_canonical(
         if !unit_id.is_empty() && mv.module_id != unit_id {
             return Err(tr("版本不属于该模块").into());
         }
-        let src_lang = canonical_source_language(&store, version_id)
-            .ok_or_else(|| tr("源版本没有可翻译的语言内容").to_string())?;
+        // The job's named source group is the page set
+        // translated (user ruling 2026-12-15); only an
+        // unnamed group resolves the presented one. A
+        // named group the version no longer holds fails
+        // the job by name instead of silently translating
+        // another group.
+        let named_source = source_raw.trim().to_ascii_lowercase();
+        let src_lang = if named_source.is_empty() {
+            canonical_source_language(&store, version_id)
+                .ok_or_else(|| tr("源版本没有可翻译的语言内容").to_string())?
+        } else if store
+            .list_module_languages(version_id)
+            .map(|langs| langs.iter().any(|lc| lc.language == named_source))
+            .unwrap_or(false)
+        {
+            named_source
+        } else {
+            return Err(craft_i18n::fmt(
+                tr("所选页面集的语言组（{lang}）已不存在，未翻译"),
+                &[("lang", &named_source)],
+            ));
+        };
         let page_rows = store
             .list_module_pages(version_id, &src_lang)
             .map_err(|e| e.to_string())?;

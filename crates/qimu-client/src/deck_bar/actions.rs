@@ -12,7 +12,7 @@ use super::*;
 /// caliber. No seats, no subject: a wall shares only
 /// what it has selected (user ruling 2026-11-30).
 fn canonical_wall_share_subject(
-    seats: &[(String, String, String)],
+    seats: &[(String, String, String, String)],
 ) -> Option<crate::share_dialogs::ShareSubject> {
     use crate::share_dialogs::ShareSubject;
     match seats {
@@ -25,7 +25,7 @@ fn canonical_wall_share_subject(
         _ => Some(ShareSubject::ModuleVersions {
             title: format!("所选 {} 个模块", seats.len()),
             meta: "各自的当前版本".to_string(),
-            version_ids: seats.iter().map(|(_, vid, _)| vid.clone()).collect(),
+            version_ids: seats.iter().map(|(_, vid, _, _)| vid.clone()).collect(),
         }),
     }
 }
@@ -275,7 +275,7 @@ impl App {
         // the legacy wall state, which the canonical wall
         // never writes — without these seats the group
         // stood dark on this face.
-        let wall_seats: Vec<(String, String, String)> = if !wall_sel.is_empty() {
+        let wall_seats: Vec<(String, String, String, String)> = if !wall_sel.is_empty() {
             self.canonical_wall_seat_targets(&wall_sel)
         } else {
             Vec::new()
@@ -574,7 +574,7 @@ impl App {
                         Some(BarClipSeat::Versions(
                             wall_seats
                                 .iter()
-                                .map(|(module_id, version_id, _)| {
+                                .map(|(module_id, version_id, _, _)| {
                                     crate::page_ref_state::ClipVersion {
                                         module_id: module_id.clone(),
                                         version_id: version_id.clone(),
@@ -2096,11 +2096,11 @@ impl App {
     /// per-frame cost).
     fn wall_view_target(
         &mut self,
-        seats: &[(String, String, String)],
+        seats: &[(String, String, String, String)],
     ) -> Option<BarViewTarget> {
         let mut pages: Vec<ShowroomPage> = Vec::new();
         let mut single_title = String::new();
-        for (module_id, version_id, _) in seats {
+        for (module_id, version_id, _, _) in seats {
             let Some(cu) = self.canonical_snapshot_for_seat(module_id, version_id)
             else {
                 continue;
@@ -2131,7 +2131,7 @@ impl App {
             host: Some(CanonViewHost::Modules(
                 seats
                     .iter()
-                    .map(|(m, v, _)| (m.clone(), v.clone()))
+                    .map(|(m, v, _, _)| (m.clone(), v.clone()))
                     .collect(),
             )),
         })
@@ -2148,11 +2148,11 @@ impl App {
     /// assembly itself performs per version.
     fn open_canonical_wall_show(
         &mut self,
-        seats: &[(String, String, String)],
+        seats: &[(String, String, String, String)],
         mode: DcMode,
     ) {
         let ids: Vec<String> =
-            seats.iter().map(|(_, vid, _)| vid.clone()).collect();
+            seats.iter().map(|(_, vid, _, _)| vid.clone()).collect();
         match self.canon_versions_deck_bytes(&ids) {
             Ok(bytes) => {
                 let count = qimu_core::pptx::Package::load(&bytes)
@@ -2184,7 +2184,7 @@ impl App {
     /// resolves drops out; no parts at all, no slot.
     fn open_canonical_wall_notes(
         &mut self,
-        seats: &[(String, String, String)],
+        seats: &[(String, String, String, String)],
     ) {
         let mut pages: Vec<ShowroomPage> = Vec::new();
         let mut titles: Vec<String> = Vec::new();
@@ -2192,7 +2192,7 @@ impl App {
             (String, usize),
             crate::CanonNoteRef,
         > = std::collections::HashMap::new();
-        for (module_id, version_id, _) in seats {
+        for (module_id, version_id, _, _) in seats {
             let Some(cu) =
                 self.canonical_snapshot_for_seat(module_id, version_id)
             else {
@@ -2219,7 +2219,7 @@ impl App {
             Some(CanonViewHost::Modules(
                 seats
                     .iter()
-                    .map(|(m, v, _)| (m.clone(), v.clone()))
+                    .map(|(m, v, _, _)| (m.clone(), v.clone()))
                     .collect(),
             )),
         );
@@ -2350,7 +2350,7 @@ impl App {
         light: &Option<(String, String)>,
         unit: &Option<(String, String)>,
         unit_refs: &Option<(String, String, Vec<usize>)>,
-        wall: &[(String, String, String)],
+        wall: &[(String, String, String, String)],
         index: &Option<String>,
         trash: &Option<(String, String)>,
     ) -> bool {
@@ -2386,14 +2386,14 @@ impl App {
                         .map(|bytes| (bytes, title.clone())),
                 )
             } else if wall.len() == 1 {
-                let (_, version_id, name) = &wall[0];
+                let (_, version_id, name, _) = &wall[0];
                 Some(
                     self.canon_version_deck_bytes(version_id)
                         .map(|bytes| (bytes, name.clone())),
                 )
             } else if wall.len() > 1 {
                 let ids: Vec<String> =
-                    wall.iter().map(|(_, vid, _)| vid.clone()).collect();
+                    wall.iter().map(|(_, vid, _, _)| vid.clone()).collect();
                 Some(self.canon_versions_deck_bytes(&ids).map(|bytes| {
                     (bytes, format!("所选 {} 个模块", wall.len()))
                 }))

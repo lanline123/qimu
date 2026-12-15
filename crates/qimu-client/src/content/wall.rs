@@ -314,11 +314,13 @@ impl App {
     /// that version presents at least one page. One list
     /// read serves the whole selection, the same read the
     /// single-module seat target spends. Returns
-    /// (module_id, version_id, display name) triples.
+    /// (module_id, version_id, display name, presented
+    /// language) quadruples — the language is the cover
+    /// group's own, the group the card face shows.
     pub(crate) fn canonical_wall_seat_targets(
         &self,
         ids: &[String],
-    ) -> Vec<(String, String, String)> {
+    ) -> Vec<(String, String, String, String)> {
         if ids.is_empty() {
             return Vec::new();
         }
@@ -355,7 +357,12 @@ impl App {
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             if pages >= 1 {
-                out.push((id.clone(), s(cover, "version_id"), s(row, "name")));
+                out.push((
+                    id.clone(),
+                    s(cover, "version_id"),
+                    s(row, "name"),
+                    s(cover, "language"),
+                ));
             }
         }
         out

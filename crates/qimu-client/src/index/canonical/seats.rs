@@ -361,7 +361,7 @@ impl App {
         };
         if self.canonical_active_entry_id().is_some() {
             let targets = self.canonical_seat_targets();
-            if let Some((_, vid, _)) = targets.first() {
+            if let Some((_, vid, _, _)) = targets.first() {
                 return Some((true, vid.clone()));
             }
             return None;
@@ -371,7 +371,8 @@ impl App {
 
     /// The toolbar seats' targets on this face (line UB,
     /// gap G-U1): the (module id, resolved version id,
-    /// module name) triples the 翻译 / 人工复核 seats act
+    /// module name, resolved language) quadruples the
+    /// 翻译 / 人工复核 seats act
     /// on, resolved through this face's own head read — the
     /// resolved half answers in the presentation language,
     /// so the seats act on the very versions the user sees
@@ -381,7 +382,7 @@ impl App {
     /// (an open detail is its own object — the seats'
     /// standing rule). The history face and the pins face
     /// are other objects: no targets while either stands.
-    pub(crate) fn canonical_seat_targets(&self) -> Vec<(String, String, String)> {
+    pub(crate) fn canonical_seat_targets(&self) -> Vec<(String, String, String, String)> {
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return Vec::new();
         };
@@ -415,7 +416,7 @@ impl App {
                 .find(|m| s(m, "id") == module_id)
                 .map(|m| s(m, "name"))
                 .unwrap_or_default();
-            out.push((module_id, version_id, name));
+            out.push((module_id, version_id, name, s(&resolved_entry, "language")));
             if active.is_some() {
                 break;
             }
