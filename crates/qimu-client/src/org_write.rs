@@ -141,7 +141,7 @@ pub(super) enum OrgShape {
     /// Share creation: the response's code decides between
     /// the plain sent line and the code dialog (the landing
     /// itself lives in share_dialogs.rs).
-    ShareCreate { valid_days: i64, group: bool },
+    ShareCreate { valid_days: i64 },
     /// Pull-into-library save: the success line names the
     /// chosen folder.
     PullSave { folder: String },
@@ -433,8 +433,8 @@ impl App {
                     }
                 }
             }
-            OrgShape::ShareCreate { valid_days, group } => match outcome {
-                Ok(v) => self.share_created_landed(&v, valid_days, group),
+            OrgShape::ShareCreate { valid_days } => match outcome {
+                Ok(v) => self.share_created_landed(&v, valid_days),
                 Err(e) => self.org_write_speak_err(&ctx, e),
             },
             _ => match outcome {

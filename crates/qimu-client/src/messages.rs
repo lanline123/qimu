@@ -173,6 +173,17 @@ impl App {
                     if max_ms > self.msg_pull_since {
                         self.msg_pull_since = max_ms;
                     }
+                    // Follow-latest push (share architecture,
+                    // 2026-12-15): a share_update notification
+                    // means a followed share's server snapshot
+                    // advanced — re-read the inbox and library
+                    // seats at once instead of waiting for a
+                    // manual refresh.
+                    if arr.iter().any(|m| s(m, "kind") == "share_update") {
+                        self.reread_inbox();
+                        self.reread_library();
+                        self.msg = "分享已更新，已跟随最新同步".into();
+                    }
                 }
                 let _ = self.remote_submit_work(
                     RemoteKind::MessagesMerge,

@@ -973,6 +973,7 @@ async fn main() {
         .route("/v1/link-shares/resolve", post(resolve_link_share))
         .route("/v1/link-shares/claim", post(claim_link_share))
         .route("/v1/shares/:id/accept", post(accept_share))
+        .route("/v1/shares/:id/snapshot", post(claim_share_snapshot))
         .route("/v1/shares/:id/dismiss", post(dismiss_share))
         .route("/v1/shares/:id/withdraw", post(withdraw_share))
         .route("/v1/shares/withdraw-item", post(withdraw_my_shares))

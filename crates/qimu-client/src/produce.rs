@@ -59,11 +59,26 @@ pub(super) enum ProduceJob {
         upload: bool,
         named: bool,
         title: String,
+        /// Link-share options (share architecture,
+        /// 2026-12-15): lifetime days (0 = never), the
+        /// optional acquisition password, the note, and
+        /// the source identity the server package
+        /// follows to the latest (empty = no source).
+        valid_days: i64,
+        password: String,
+        note: String,
+        source_kind: String,
+        source_id: String,
     },
     /// claim_link_and_import's remote half: the claim POST +
     /// the artifact write in the share cache; the import
     /// itself is the fill-in's.
-    LinkClaim { token: String },
+    LinkClaim { token: String, password: String },
+    /// Claim a share's server snapshot package
+    /// (share architecture, 2026-12-15): the snapshot
+    /// POST + artifact write, landed through the
+    /// import pipeline like a link claim.
+    ShareSnapshotClaim { share_id: String },
     /// The canonical presentation landing (line VZ, VG
     /// items 11/12): the member-side fetch GET for one
     /// organization presentation, the wire decode, core's
@@ -107,6 +122,9 @@ pub(super) enum ProduceCtx {
         /// (their success lines differ; everything else is
         /// shared).
         open: bool,
+    },
+    SnapshotClaim {
+        title: String,
     },
     /// The CanonLand production's finish: `copy` selects the
     /// wording （落地 / 复制）; the landed deck itself already
@@ -300,6 +318,9 @@ impl App {
             }
             ProduceCtx::LinkClaim { state, open } => {
                 self.finish_link_claim(*state, open, &report);
+            }
+            ProduceCtx::SnapshotClaim { title } => {
+                self.finish_snapshot_claim(&title, &report);
             }
             ProduceCtx::ExtOpen { door } => {
                 self.finish_ext_open(door, &report);
@@ -566,6 +587,11 @@ pub(super) async fn exec_produce(
             upload,
             named,
             title,
+            valid_days,
+            password,
+            note,
+            source_kind,
+            source_id,
         } => {
             match acquire_subject(&client, &snap, &subject, &mut knocked).await {
                 Ok((bytes, subj_title)) => {
@@ -606,8 +632,13 @@ pub(super) async fn exec_produce(
                                 Some(json!({
                                     "title": title,
                                     "kind": kind,
+                                    "note": note,
                                     "file_name": file_name,
                                     "data_base64": b64e(&bytes),
+                                    "valid_days": valid_days,
+                                    "password": password,
+                                    "source_kind": source_kind,
+                                    "source_id": source_id,
                                 })),
                             )
                             .await;
@@ -627,14 +658,14 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::LinkClaim { token } => {
+        ProduceJob::LinkClaim { token, password } => {
             let r = client
                 .call(
                     &snap.server,
                     snap.token.as_deref(),
                     "POST",
                     "/v1/link-shares/claim",
-                    Some(json!({ "token": token })),
+                    Some(json!({ "token": token, "password": password })),
                 )
                 .await;
             knocked = true;
@@ -654,6 +685,56 @@ pub(super) async fn exec_produce(
                                     format!("{}.pptx", sanitize_file_stem(&title))
                                 } else {
                                     name
+                                };
+                                let dir = cache_dir().join("share");
+                                let path = dir.join(&file_name);
+                                match std::fs::create_dir_all(&dir)
+                                    .and_then(|_| std::fs::write(&path, &bytes))
+                                {
+                                    Ok(()) => json!({
+                                        "title": title,
+                                        "path": path.display().to_string(),
+                                    }),
+                                    Err(e) => {
+                                        json!({ "error": format!("写入失败：{e}") })
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+                Err(f) => json!({ "error": f.into_string() }),
+            }
+        }
+        ProduceJob::ShareSnapshotClaim { share_id } => {
+            let r = client
+                .call(
+                    &snap.server,
+                    snap.token.as_deref(),
+                    "POST",
+                    &format!("/v1/shares/{share_id}/snapshot"),
+                    Some(json!({})),
+                )
+                .await;
+            knocked = true;
+            match r {
+                Ok(response) => {
+                    let title = s(&response, "title");
+                    match response
+                        .get("data_base64")
+                        .and_then(|x| x.as_str())
+                    {
+                        None => json!({ "error": "服务端未返回分享快照" }),
+                        Some(data) => match b64d(data) {
+                            Err(_) => json!({ "error": "分享快照数据损坏" }),
+                            Ok(bytes) => {
+                                let name = s(&response, "file_name");
+                                let file_name = if name.is_empty() {
+                                    format!("{}.pptx", sanitize_file_stem(&title))
+                                } else {
+                                    sanitize_file_stem(
+                                        name.strip_suffix(".pptx").unwrap_or(&name),
+                                    ) + ".pptx"
                                 };
                                 let dir = cache_dir().join("share");
                                 let path = dir.join(&file_name);

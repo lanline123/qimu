@@ -53,6 +53,14 @@ pub(super) struct LanOffer {
     pub path: std::path::PathBuf,
     pub size: u64,
     pub created_ms: i64,
+    /// Share architecture (2026-12-15): the offer's
+    /// expiry (0 = never; process lifetime still bounds
+    /// it) and the optional acquisition password's
+    /// Argon2 hash (empty = open). The password itself
+    /// is only ever presented on the direct TCP
+    /// connection, never broadcast.
+    pub expires_ms: i64,
+    pub password_hash: String,
 }
 
 #[derive(Clone)]
@@ -233,6 +241,8 @@ fn offer_packet(shared: &LanShared, offer: &LanOffer) -> Vec<u8> {
         "note": offer.note,
         "size": offer.size,
         "created_ms": offer.created_ms,
+        "expires_ms": offer.expires_ms,
+        "has_password": !offer.password_hash.is_empty(),
     })
     .to_string()
     .into_bytes()
@@ -367,7 +377,9 @@ fn lan_udp_thread(shared: Arc<LanShared>) {
                 }
                 let code = normalize_lan_code(&s(&pkt, "code"));
                 if let Some(offer) = offer_by_code(&shared, &code) {
-                    let _ = sock.send_to(&offer_packet(&shared, &offer), src);
+                    if offer.expires_ms <= 0 || offer.expires_ms > client_now_ms() {
+                        let _ = sock.send_to(&offer_packet(&shared, &offer), src);
+                    }
                 }
             }
             "resolve_link" => {
@@ -380,7 +392,9 @@ fn lan_udp_thread(shared: Arc<LanShared>) {
                 }
                 let locator = s(&pkt, "locator").to_uppercase();
                 if let Some(offer) = offer_by_locator(&shared, &locator) {
-                    let _ = sock.send_to(&offer_packet(&shared, &offer), src);
+                    if offer.expires_ms <= 0 || offer.expires_ms > client_now_ms() {
+                        let _ = sock.send_to(&offer_packet(&shared, &offer), src);
+                    }
                 }
             }
             _ => {}
@@ -443,6 +457,16 @@ fn lan_handle_conn(stream: TcpStream, shared: Arc<LanShared>) {
         reply_line(&mut writer, &json!({ "ok": false, "err": "not_found" }));
         return;
     };
+    if offer.expires_ms > 0 && offer.expires_ms <= client_now_ms() {
+        reply_line(&mut writer, &json!({ "ok": false, "err": "expired" }));
+        return;
+    }
+    if !offer.password_hash.is_empty()
+        && !qimu_core::auth::verify_password(&s(&req, "password"), &offer.password_hash)
+    {
+        reply_line(&mut writer, &json!({ "ok": false, "err": "password" }));
+        return;
+    }
     match s(&req, "op").as_str() {
         "check" => {
             reply_line(
@@ -584,6 +608,7 @@ fn lan_tcp_request(addr: SocketAddr, req: &Value) -> Result<(Value, TcpStream), 
 fn lan_save_worker(
     key: String,
     token: String,
+    password: String,
     tx: std::sync::mpsc::Sender<LanEvent>,
     wake: Option<egui::Context>,
 ) {
@@ -598,9 +623,9 @@ fn lan_save_worker(
             .parse()
             .map_err(|_| LAN_NOT_FOUND_MSG.to_string())?;
         let cred = if token.is_empty() {
-            json!({ "code": key.clone() })
+            json!({ "code": key.clone(), "password": password.clone() })
         } else {
-            json!({ "token": token.clone() })
+            json!({ "token": token.clone(), "password": password.clone() })
         };
         let mut check = cred.clone();
         check["op"] = json!("check");
@@ -775,10 +800,16 @@ impl App {
             .find(|p| normalize_lan_code(&s(p, "lan_code")) == code)
             .map(|p| s(p, "lan_token"))
             .unwrap_or_default();
+        let password = self
+            .lan_pending
+            .iter()
+            .find(|p| normalize_lan_code(&s(p, "lan_code")) == code)
+            .map(|p| s(p, "share_password"))
+            .unwrap_or_default();
         self.msg = "正在连接分享方…".into();
         let tx = self.lan_tx.clone();
         let wake = self.egui_ctx.clone();
-        std::thread::spawn(move || lan_save_worker(code, token, tx, wake));
+        std::thread::spawn(move || lan_save_worker(code, token, password, tx, wake));
     }
 
     /// The pending LAN shares at the top of the inbox
@@ -819,6 +850,28 @@ impl App {
                                 .size(11.5)
                                 .color(palette_color(TEXT_WEAK)),
                             );
+                            if i(item, "expires_ms") > 0 || item["has_password"] == true {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}{}",
+                                        if i(item, "expires_ms") > 0 {
+                                            format!(
+                                                "有效期至 {}",
+                                                fmt_time(i(item, "expires_ms"))
+                                            )
+                                        } else {
+                                            String::new()
+                                        },
+                                        if item["has_password"] == true {
+                                            " · 需分享密码"
+                                        } else {
+                                            ""
+                                        },
+                                    ))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
                             let note = s(item, "note");
                             if !note.is_empty() {
                                 ui.label(

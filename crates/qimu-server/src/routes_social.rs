@@ -874,10 +874,15 @@ pub(crate) struct ShareReq {
     target_kind: String, // user | dept | group
     target_id: String,
     note: Option<String>,
-    // Group-share lifetime in days (share-code ruling
-    // 2026-11-30): absent or non-positive = never expires.
-    // Only group shares carry an expiry in this phase.
+    // Share lifetime in days (share architecture,
+    // 2026-12-15): every target kind may carry one —
+    // absent or non-positive = never expires.
     valid_days: Option<i64>,
+    // Optional acquisition password: gates the
+    // code/link channel (identity-addressed inbox
+    // delivery does not re-ask it). Stored as an
+    // Argon2 hash only.
+    password: Option<String>,
 }
 
 pub(crate) fn validate_share_target(
@@ -976,18 +981,14 @@ pub(crate) async fn create_share(
         _ => return Err(bad("item_kind 只能是 showroom、module_index 或 product")),
     };
     validate_share_target(&store, &user, &req.target_kind, &req.target_id)?;
-    // Share expiry (share-code ruling 2026-11-30): only group
-    // shares carry one — the client's presets are 1 / 5 / 7 /
-    // 30 days, absent or non-positive keeps the share open.
-    // Person / dept shares never expire in this phase, and
-    // the link form has no server record at all.
-    let expires_ms = if req.target_kind == "group" {
-        match req.valid_days {
-            Some(d) if d > 0 => qimu_core::auth::now_ms() + d.min(3650) * 86_400_000,
-            _ => 0,
-        }
-    } else {
-        0
+    // Share expiry (share architecture, 2026-12-15):
+    // every form may carry one — person, department,
+    // group and link alike; the client's presets are
+    // 长期 / 1 / 5 / 7 / 30 days, absent or
+    // non-positive keeps the share open.
+    let expires_ms = match req.valid_days {
+        Some(d) if d > 0 => qimu_core::auth::now_ms() + d.min(3650) * 86_400_000,
+        _ => 0,
     };
     let (id, code) = store
         .create_share_coded(
@@ -1001,7 +1002,99 @@ pub(crate) async fn create_share(
             expires_ms,
         )
         .map_err(bad)?;
-    Ok(Json(json!({ "share_id": id, "code": code, "expires_ms": expires_ms })))
+    if let Some(pw) = req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let hash = qimu_core::auth::hash_password(pw).map_err(bad)?;
+        store.set_share_password(&id, &hash).map_err(bad)?;
+    }
+    // Server snapshot (share architecture, 2026-12-15):
+    // the corresponding version's deck package lands in
+    // the server's content-addressed store at share
+    // time — group members (and every other recipient)
+    // can open/save it while the sharer is offline, and
+    // it stands even after the source itself is gone,
+    // until withdraw/expiry closes the share. One seat
+    // for every target kind; a source that presents no
+    // pages simply leaves the share reference-only.
+    let mut has_snapshot = false;
+    if let Ok(Some(bytes)) = store.share_snapshot_bytes(&req.item_kind, &req.item_id) {
+        if let Ok(file_hash) = store.file_put(&bytes) {
+            let fingerprint = store.share_source_fingerprint(&req.item_kind, &req.item_id);
+            let _ = store.set_share_snapshot(
+                &id,
+                &file_hash,
+                &format!("{title}.pptx"),
+                &fingerprint,
+            );
+            has_snapshot = true;
+        }
+    }
+    Ok(Json(json!({
+        "share_id": id,
+        "code": code,
+        "expires_ms": expires_ms,
+        "has_snapshot": has_snapshot,
+    })))
+}
+
+/// Follow-latest refresh of one share's server snapshot
+/// (share architecture, 2026-12-15): when the source's
+/// fingerprint moved since the snapshot was assembled,
+/// re-assemble the package from the latest, advance
+/// the library entries saved from this share, and push
+/// a `share_update` notification to every current
+/// recipient — the update arrives through the message
+/// channel, no manual refresh. Runs at the read seats
+/// (inbox / resolve / accept / snapshot claim), one
+/// seat for all of them; an unchanged fingerprint, a
+/// vanished source, or an expired share leaves the
+/// standing snapshot untouched. Returns the share row
+/// as it now stands.
+pub(crate) fn refresh_share_snapshot(store: &Store, share: &Value) -> Value {
+    let share_id = share["id"].as_str().unwrap_or("");
+    if share_id.is_empty() || share_expired(share) {
+        return share.clone();
+    }
+    let item_kind = share["item_kind"].as_str().unwrap_or("");
+    let item_id = share["item_id"].as_str().unwrap_or("");
+    let fingerprint = store.share_source_fingerprint(item_kind, item_id);
+    if fingerprint.is_empty() {
+        return share.clone();
+    }
+    let stored = store
+        .share_snapshot(share_id)
+        .ok()
+        .flatten()
+        .map(|(_, _, fp)| fp)
+        .unwrap_or_default();
+    if stored == fingerprint {
+        return share.clone();
+    }
+    let Ok(Some(bytes)) = store.share_snapshot_bytes(item_kind, item_id) else {
+        return share.clone();
+    };
+    let Ok(file_hash) = store.file_put(&bytes) else {
+        return share.clone();
+    };
+    let title = share["title"].as_str().unwrap_or("");
+    match store.set_share_snapshot(
+        share_id,
+        &file_hash,
+        &format!("{title}.pptx"),
+        &fingerprint,
+    ) {
+        Ok(changed) => {
+            let fresh = store
+                .list_shares()
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|s| s["id"] == share_id))
+                .unwrap_or_else(|| share.clone());
+            if changed {
+                store.notify_share_update(&fresh);
+            }
+            fresh
+        }
+        Err(_) => share.clone(),
+    }
 }
 
 /// Revalidate a share's payload at read / accept time: the share
@@ -1016,6 +1109,19 @@ pub(crate) async fn create_share(
 /// leave the inbox and refuse accept/resolve instead of
 /// resolving through a fallthrough.
 pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
+    // A share carrying its server snapshot stands on the
+    // snapshot (share architecture, 2026-12-15): the
+    // sharer offline, the source delisted or deleted —
+    // recipients still see and save the snapshot until
+    // withdraw/expiry. Legacy kinds never carry one.
+    if share["has_snapshot"] == true
+        && matches!(
+            share["item_kind"].as_str(),
+            Some("showroom" | "module_index" | "product")
+        )
+    {
+        return Ok(true);
+    }
     let item_id = share["item_id"].as_str().unwrap_or("");
     match share["item_kind"].as_str() {
         Some("product") => {
@@ -1084,7 +1190,14 @@ pub(crate) async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<
                 .any(|m| m == &user.id),
             _ => false,
         };
-        if visible && !share_expired(&s) && share_item_still_valid(&store, &user, &s).map_err(bad)? {
+        if visible && !share_expired(&s) {
+            // Follow-latest: the snapshot advances to the
+            // source's latest here, and a real change
+            // pushes share_update to every recipient.
+            let s = refresh_share_snapshot(&store, &s);
+            if !share_item_still_valid(&store, &user, &s).map_err(bad)? {
+                continue;
+            }
             let mut s = s;
             s["in_library"] = json!(library.iter().any(|e| e["item_id"] == s["item_id"]));
             out.push(s);
@@ -1119,6 +1232,7 @@ pub(crate) async fn accept_share(
     if share_expired(&share) {
         return Err(bad("分享已过期"));
     }
+    let share = refresh_share_snapshot(&store, &share);
     // must be a legitimate recipient (same rules as inbox / group space)
     let my_depts = store.user_dept_ids(&user.id).map_err(bad)?;
     let recipient = match share["target_kind"].as_str() {
@@ -1151,6 +1265,8 @@ pub(crate) async fn accept_share(
     }
     // The share record alone is not proof: revalidate the payload
     // the way save_to_library does — gone is 404, unreachable is 403.
+    // A snapshot-carrying share stands on its snapshot.
+    if share["has_snapshot"] != true {
     match share["item_kind"].as_str() {
         Some("module_index" | "product") => {
             if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
@@ -1170,6 +1286,7 @@ pub(crate) async fn accept_share(
         // refused, never accepted through the showroom arm.
         _ => return Err(not_found()),
     }
+    }
     let lib_id = store
         .add_library_entry(
             &user.id,
@@ -1179,7 +1296,69 @@ pub(crate) async fn accept_share(
             req.folder.as_deref().unwrap_or(""),
         )
         .map_err(bad)?;
+    // Follow-latest seat: the saved entry remembers the
+    // share it came from and the snapshot it last saw;
+    // updates advance it and push to its owner, while
+    // either side's own library edits never write into
+    // the other.
+    let snapshot_hash = store
+        .share_snapshot(&id)
+        .ok()
+        .flatten()
+        .map(|(h, _, _)| h)
+        .unwrap_or_default();
+    let _ = store.link_library_entry_to_share(&lib_id, &id, &snapshot_hash);
     Ok(Json(json!({ "library_id": lib_id })))
+}
+
+/// POST /v1/shares/:id/snapshot — claim the share's
+/// server snapshot package (share architecture,
+/// 2026-12-15): the recipient (or the sender, or a
+/// super admin managing it) downloads the corresponding
+/// version's deck as it stands on the server — sharer
+/// offline or source gone makes no difference. The
+/// client lands it through its import pipeline into
+/// the recipient's own library, an own copy from then
+/// on. Follow-latest refresh runs first, so the
+/// package is the latest the source presents.
+pub(crate) async fn claim_share_snapshot(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let share = store
+        .list_shares()
+        .map_err(bad)?
+        .into_iter()
+        .find(|s| s["id"] == id)
+        .ok_or_else(|| not_found())?;
+    if share_expired(&share) {
+        return Err(bad("分享已过期"));
+    }
+    let share = refresh_share_snapshot(&store, &share);
+    let allowed = share["from_user"] == user.id.as_str()
+        || user.role == "super"
+        || store
+            .share_recipients(&share)
+            .map_err(bad)?
+            .iter()
+            .any(|uid| uid == &user.id);
+    if !allowed {
+        return Err(forbidden());
+    }
+    let (file_hash, file_name, _) = store
+        .share_snapshot(&id)
+        .map_err(bad)?
+        .filter(|(h, _, _)| !h.is_empty())
+        .ok_or_else(|| bad("这份分享没有服务器快照"))?;
+    let bytes = store.file_get(&file_hash).map_err(bad)?;
+    Ok(Json(json!({
+        "title": share["title"],
+        "file_name": file_name,
+        "data_base64": b64e(&bytes),
+    })))
 }
 
 /// POST /v1/shares/:id/dismiss — the recipient deletes
@@ -1248,6 +1427,7 @@ pub(crate) async fn withdraw_my_shares(
 #[derive(Deserialize)]
 pub(crate) struct ResolveShareReq {
     code: String,
+    password: Option<String>,
 }
 
 /// Normalize a typed share code: case-insensitive, with
@@ -1288,11 +1468,26 @@ pub(crate) async fn resolve_share(
     if share_expired(&share) {
         return Err(bad("分享已过期"));
     }
+    // Optional acquisition password (share architecture,
+    // 2026-12-15): the code alone no longer opens a
+    // password-carrying share.
+    let presented = req.password.as_deref().unwrap_or("");
+    if !store
+        .share_password_ok(share["id"].as_str().unwrap_or(""), presented)
+        .map_err(bad)?
+    {
+        return Err(bad(if presented.is_empty() {
+            "该分享需要密码，请输入分享密码"
+        } else {
+            "分享密码不正确"
+        }));
+    }
+    let share = refresh_share_snapshot(&store, &share);
     // The payload must still exist. Existence only — access
     // is what the code itself grants, so the recipient-based
     // funnels do not apply here.
     let item_id = share["item_id"].as_str().unwrap_or("");
-    let exists = match share["item_kind"].as_str() {
+    let exists = share["has_snapshot"] == true || match share["item_kind"].as_str() {
         Some("module_index") => store
             .get_module_index(item_id)
             .map_err(bad)?
@@ -1356,6 +1551,15 @@ pub(crate) struct CreateLinkShareReq {
     note: Option<String>,
     file_name: Option<String>,
     data_base64: String,
+    // Share architecture (2026-12-15): optional
+    // lifetime in days (absent = the standing 30 days,
+    // non-positive = never expires), optional
+    // acquisition password, and the source identity
+    // the server package follows to the latest.
+    valid_days: Option<i64>,
+    password: Option<String>,
+    source_kind: Option<String>,
+    source_id: Option<String>,
 }
 
 pub(crate) async fn create_link_share(
@@ -1409,7 +1613,11 @@ pub(crate) async fn create_link_share(
     let file_hash = store.file_put(&bytes).map_err(bad)?;
     let token = qimu_core::auth::new_link_token();
     let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
-    let expires_ms = qimu_core::auth::now_ms() + LINK_SHARE_TTL_MS;
+    let expires_ms = match req.valid_days {
+        Some(d) if d > 0 => qimu_core::auth::now_ms() + d.min(3650) * 86_400_000,
+        Some(_) => 0,
+        None => qimu_core::auth::now_ms() + LINK_SHARE_TTL_MS,
+    };
     let file_name = req
         .file_name
         .as_deref()
@@ -1430,6 +1638,39 @@ pub(crate) async fn create_link_share(
             expires_ms,
         )
         .map_err(bad)?;
+    // Password + follow source (share architecture,
+    // 2026-12-15). Only a source the server can present
+    // (showroom / module_index / product) is recorded;
+    // anything else leaves the package standing as
+    // uploaded.
+    let source_kind = req.source_kind.as_deref().unwrap_or("").trim();
+    let source_id = req.source_id.as_deref().unwrap_or("").trim();
+    let (source_kind, source_id) =
+        if matches!(source_kind, "showroom" | "module_index" | "product")
+            && !source_id.is_empty()
+        {
+            (source_kind, source_id)
+        } else {
+            ("", "")
+        };
+    let password_hash = match req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pw) => qimu_core::auth::hash_password(pw).map_err(bad)?,
+        None => String::new(),
+    };
+    let fingerprint = if source_kind.is_empty() {
+        String::new()
+    } else {
+        store.share_source_fingerprint(source_kind, source_id)
+    };
+    store
+        .set_link_share_options(
+            &token_hash,
+            &password_hash,
+            source_kind,
+            source_id,
+            &fingerprint,
+        )
+        .map_err(bad)?;
     // Lazy expiry sweep (DESIGN §3): creation keeps the
     // table clean without a background job.
     let _ = store.sweep_expired_link_shares();
@@ -1437,19 +1678,25 @@ pub(crate) async fn create_link_share(
         "link": format!("qimu://s/{token}"),
         "token": token,
         "expires_ms": expires_ms,
+        "has_password": !password_hash.is_empty(),
     })))
 }
 
 #[derive(Deserialize)]
 pub(crate) struct LinkTokenReq {
     token: String,
+    password: Option<String>,
 }
 
 /// Shared lookup for resolve / claim: extract the token,
 /// hash it, load the row, and enforce expiry (an expired
 /// link is deleted on first touch and answers as expired,
 /// DESIGN §3).
-pub(crate) fn live_link_share(store: &Store, raw: &str) -> Result<(String, Value), (StatusCode, Json<Value>)> {
+pub(crate) fn live_link_share(
+    store: &Store,
+    raw: &str,
+    password: &str,
+) -> Result<(String, Value), (StatusCode, Json<Value>)> {
     let token = link_token_of(raw).ok_or_else(|| bad("链接无效"))?;
     let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
     let share = store
@@ -1461,6 +1708,47 @@ pub(crate) fn live_link_share(store: &Store, raw: &str) -> Result<(String, Value
     {
         let _ = store.delete_link_share(&token_hash);
         return Err(bad("分享已过期"));
+    }
+    // Optional acquisition password (share architecture,
+    // 2026-12-15): the token alone no longer opens a
+    // password-carrying link.
+    if !store
+        .link_share_password_ok(&token_hash, password)
+        .map_err(bad)?
+    {
+        return Err(bad(if password.is_empty() {
+            "该分享需要密码，请输入分享密码"
+        } else {
+            "分享密码不正确"
+        }));
+    }
+    // Follow-latest (share architecture, 2026-12-15):
+    // a link recorded against a server-presentable
+    // source advances its server package to the
+    // source's latest at acquisition, and recorded
+    // claimers get the share_update push. A vanished
+    // source leaves the standing package.
+    let source_kind = share["source_kind"].as_str().unwrap_or("");
+    let source_id = share["source_id"].as_str().unwrap_or("");
+    if !source_kind.is_empty() && !source_id.is_empty() {
+        let fingerprint = store.share_source_fingerprint(source_kind, source_id);
+        if !fingerprint.is_empty()
+            && fingerprint != share["source_fingerprint"].as_str().unwrap_or("")
+        {
+            if let Ok(Some(bytes)) = store.share_snapshot_bytes(source_kind, source_id) {
+                if let Ok(file_hash) = store.file_put(&bytes) {
+                    let _ = store.update_link_share_package(
+                        &token_hash,
+                        &file_hash,
+                        bytes.len() as i64,
+                        &fingerprint,
+                    );
+                    if let Ok(Some(fresh)) = store.get_link_share(&token_hash) {
+                        return Ok((token, fresh));
+                    }
+                }
+            }
+        }
     }
     Ok((token, share))
 }
@@ -1476,7 +1764,8 @@ pub(crate) async fn resolve_link_share(
 ) -> Api<Value> {
     let _user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    let (_token, share) = live_link_share(&store, &req.token)?;
+    let (_token, share) =
+        live_link_share(&store, &req.token, req.password.as_deref().unwrap_or(""))?;
     Ok(Json(json!({
         "share": {
             "title": share["title"],
@@ -1486,6 +1775,8 @@ pub(crate) async fn resolve_link_share(
             "size": share["size"],
             "created_ms": share["created_ms"],
             "expires_ms": share["expires_ms"],
+            "has_password": share["has_password"],
+            "updated_ms": share["updated_ms"],
         }
     })))
 }
@@ -1498,9 +1789,13 @@ pub(crate) async fn claim_link_share(
     headers: HeaderMap,
     Json(req): Json<LinkTokenReq>,
 ) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    let (_token, share) = live_link_share(&store, &req.token)?;
+    let (token, share) =
+        live_link_share(&store, &req.token, req.password.as_deref().unwrap_or(""))?;
+    // Record the claimer for the follow-latest push.
+    let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+    let _ = store.claim_link_share_record(&token_hash, &user.id);
     let bytes = store
         .file_get(share["file_hash"].as_str().unwrap_or(""))
         .map_err(bad)?;
@@ -2040,6 +2335,7 @@ mod share_route_tests {
                 target_id: target_id.to_string(),
                 note: None,
                 valid_days: None,
+                password: None,
             }),
         )
         .await?;
@@ -2100,7 +2396,7 @@ mod share_route_tests {
         let Json(resolved) = resolve_share(
             State(st.clone()),
             headers(&bob_token),
-            Json(ResolveShareReq { code: index_code }),
+            Json(ResolveShareReq { code: index_code, password: None }),
         )
         .await
         .unwrap();
@@ -2109,7 +2405,7 @@ mod share_route_tests {
         let Json(resolved) = resolve_share(
             State(st.clone()),
             headers(&bob_token),
-            Json(ResolveShareReq { code: deck_code }),
+            Json(ResolveShareReq { code: deck_code, password: None }),
         )
         .await
         .unwrap();
@@ -2176,5 +2472,116 @@ mod share_route_tests {
             "bob's library must reference the canonical deck: {library:?}"
         );
         assert!(store.get_module_index(&index_id).unwrap().is_some());
+    }
+
+    /// Share architecture (2026-12-15): a group share
+    /// lands its server snapshot at creation, carries
+    /// its chosen lifetime and acquisition password on
+    /// every form, the snapshot claims for a group
+    /// member (not a bystander), and accepting ties the
+    /// library entry to the share it follows.
+    #[tokio::test]
+    async fn group_share_snapshot_password_and_follow_seat() {
+        let (st, _group, root_token, bob_token, carol_token, bob_id, index_id, _item_id) =
+            fixture("arch");
+        let team_id = {
+            let store = st.store.lock().unwrap();
+            let root_id = store
+                .list_users()
+                .unwrap()
+                .iter()
+                .find(|u| u.username == "root")
+                .unwrap()
+                .id
+                .clone();
+            let team = store.create_custom_group(&root_id, "项目组").unwrap();
+            store.add_custom_group_member(&team, &bob_id).unwrap();
+            team
+        };
+        let Json(created) = create_share(
+            State(st.clone()),
+            headers(&root_token),
+            Json(ShareReq {
+                item_kind: "module_index".to_string(),
+                item_id: index_id.clone(),
+                target_kind: "group".to_string(),
+                target_id: team_id,
+                note: None,
+                valid_days: Some(7),
+                password: Some("open-sesame".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["has_snapshot"], true, "group share must snapshot: {created}");
+        assert!(created["expires_ms"].as_i64().unwrap() > 0);
+        let code = created["code"].as_str().unwrap().to_string();
+        let share_id = created["share_id"].as_str().unwrap().to_string();
+
+        // The code alone no longer opens it.
+        assert!(resolve_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(ResolveShareReq { code: code.clone(), password: None }),
+        )
+        .await
+        .is_err());
+        assert!(resolve_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(ResolveShareReq {
+                code: code.clone(),
+                password: Some("wrong".to_string()),
+            }),
+        )
+        .await
+        .is_err());
+        let Json(resolved) = resolve_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(ResolveShareReq {
+                code,
+                password: Some("open-sesame".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["share"]["has_snapshot"], true);
+        assert_eq!(resolved["share"]["has_password"], true);
+
+        // The snapshot package claims for the group
+        // member, never for the bystander.
+        let Json(snap) = claim_share_snapshot(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(!snap["data_base64"].as_str().unwrap().is_empty());
+        assert!(claim_share_snapshot(
+            State(st.clone()),
+            headers(&carol_token),
+            Path(share_id.clone()),
+        )
+        .await
+        .is_err());
+
+        // Accepting ties the library entry to the share.
+        accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .unwrap();
+        let store = st.store.lock().unwrap();
+        let library = store.list_library(&bob_id).unwrap();
+        assert!(
+            library.iter().any(|e| e["share_id"] == share_id.as_str()
+                && !e["snapshot_hash"].as_str().unwrap_or("").is_empty()),
+            "library entry must follow the share: {library:?}"
+        );
     }
 }

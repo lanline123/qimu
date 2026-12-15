@@ -405,6 +405,11 @@ impl App {
                 upload: false,
                 named: false,
                 title: String::new(),
+                valid_days: 0,
+                password: String::new(),
+                note: String::new(),
+                source_kind: String::new(),
+                source_id: String::new(),
             },
         ) {
             SubmitResult::Flight(tok) => {

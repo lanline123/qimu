@@ -79,6 +79,508 @@ impl Store {
         Ok((id, code))
     }
 
+    // ---------------- share architecture (2026-12-15) ----------------
+    //
+    // One seat for the share model's moving parts: the
+    // optional acquisition password (Argon2 hash only,
+    // never listed), the server-held snapshot package of
+    // a group share (the corresponding version's deck
+    // bytes in the content-addressed file store, so group
+    // members can open/save it while the sharer is
+    // offline and after the source itself is gone; its
+    // management — withdraw — sits with the sender, the
+    // group owner, or the corresponding-level-or-above
+    // admin, see `withdraw_share`), the source
+    // fingerprint that detects a follow-latest change,
+    // and the recipient set an update notification fans
+    // out to. The server routes assemble/refresh through
+    // these; no second copy of the rules lives there.
+
+    /// Set (or clear, with an empty hash) a share's
+    /// acquisition password. The password gates the
+    /// code/link acquisition channel; identity-addressed
+    /// delivery (the inbox) is already addressed to its
+    /// recipients and does not re-ask it.
+    pub fn set_share_password(&self, share_id: &str, password_hash: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE shares SET password_hash=?2 WHERE id=?1",
+                params![share_id, password_hash],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Whether `password` opens this share: true when the
+    /// share carries no password, or the presented one
+    /// verifies against the stored hash.
+    pub fn share_password_ok(&self, share_id: &str, password: &str) -> SResult<bool> {
+        let hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT password_hash FROM shares WHERE id=?1",
+                params![share_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(match hash {
+            None => false,
+            Some(h) if h.is_empty() => true,
+            Some(h) => crate::auth::verify_password(password, &h),
+        })
+    }
+
+    /// The snapshot seat of one share: (file hash, file
+    /// name, fingerprint it was assembled from).
+    pub fn share_snapshot(&self, share_id: &str) -> SResult<Option<(String, String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT snapshot_hash, snapshot_name, snapshot_fingerprint FROM shares WHERE id=?1",
+                params![share_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Land a (re)assembled snapshot package on a share.
+    /// Returns true when the package actually changed —
+    /// the follow-latest signal: library entries saved
+    /// from this share advance to the new snapshot hash
+    /// (their own copies are never written back over;
+    /// each side edits its own library) and the caller
+    /// fans the update notification out. The first
+    /// landing (creation) is not an update.
+    pub fn set_share_snapshot(
+        &self,
+        share_id: &str,
+        file_hash: &str,
+        file_name: &str,
+        fingerprint: &str,
+    ) -> SResult<bool> {
+        let old = self.share_snapshot(share_id)?;
+        let Some((old_hash, _, _)) = old else {
+            return Ok(false);
+        };
+        let now = now_ms();
+        self.conn
+            .execute(
+                "UPDATE shares SET snapshot_hash=?2, snapshot_name=?3, snapshot_ms=?4, snapshot_fingerprint=?5, updated_ms=?4 WHERE id=?1",
+                params![share_id, file_hash, file_name, now, fingerprint],
+            )
+            .map_err(db_err)?;
+        let changed = !old_hash.is_empty() && old_hash != file_hash;
+        if changed {
+            self.conn
+                .execute(
+                    "UPDATE library_entries SET snapshot_hash=?2 WHERE share_id=?1",
+                    params![share_id, file_hash],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(changed)
+    }
+
+    /// The deck bytes a share's snapshot holds for
+    /// (item_kind, item_id), assembled server-side from
+    /// the same canonical export material every export
+    /// seat consumes — one byte source. A showroom deck
+    /// presents its anchored index's resolved entries, a
+    /// canonical index its own, a product its canonical
+    /// PPT materials concatenated in material order
+    /// (non-PPT materials do not enter a deck package,
+    /// the link form's standing caliber). None when the
+    /// source presents no pages (gone, legacy, empty) —
+    /// the share then stands on its reference alone.
+    pub fn share_snapshot_bytes(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+    ) -> SResult<Option<Vec<u8>>> {
+        fn finish(
+            materialized: (
+                Vec<crate::pptx::Package>,
+                Vec<crate::manifest::Binding>,
+                Vec<Vec<String>>,
+            ),
+        ) -> SResult<Option<Vec<u8>>> {
+            let (pkgs, _bindings, binding_scripts) = materialized;
+            if pkgs.is_empty() {
+                return Ok(None);
+            }
+            let mut assembled = crate::assemble::assemble(&pkgs)?;
+            let mut cursor = 0usize;
+            for scripts in &binding_scripts {
+                for script in scripts {
+                    if !script.is_empty() {
+                        crate::pptx::set_notes_text(&mut assembled, cursor, script);
+                    }
+                    cursor += 1;
+                }
+            }
+            Ok(Some(assembled.to_bytes()?))
+        }
+        match item_kind {
+            "module_index" => {
+                let material = crate::store::ProductMaterialRec {
+                    id: String::new(),
+                    product_id: String::new(),
+                    kind: "ppt".to_string(),
+                    title: String::new(),
+                    ref_kind: "module_index".to_string(),
+                    ref_id: item_id.to_string(),
+                    path: String::new(),
+                    url: String::new(),
+                    body: String::new(),
+                    folder_id: String::new(),
+                    sort: 0,
+                    created_ms: 0,
+                };
+                match self.product_material_export(&material, None)? {
+                    Some(m) => finish(m),
+                    None => Ok(None),
+                }
+            }
+            "showroom" => {
+                let Some(item) = self.get_showroom(item_id)? else {
+                    return Ok(None);
+                };
+                let Some(index_id) = &item.canon_index_id else {
+                    return Ok(None);
+                };
+                let entries = self.read_showroom_canon_entries(
+                    index_id,
+                    item.canon_commit_id.as_deref(),
+                    None,
+                )?;
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                finish(self.canon_export_material(&entries)?)
+            }
+            "product" => {
+                let mut singles: Vec<crate::pptx::Package> = Vec::new();
+                let mut scripts_all: Vec<Vec<String>> = Vec::new();
+                for m in self.list_product_materials(item_id)? {
+                    if m.kind != "ppt" {
+                        continue;
+                    }
+                    if let Some((pkgs, _b, scripts)) =
+                        self.product_material_export(&m, None)?
+                    {
+                        singles.extend(pkgs);
+                        scripts_all.extend(scripts);
+                    }
+                }
+                finish((singles, Vec::new(), scripts_all))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The follow-latest change detector: a hash of the
+    /// source facts a snapshot presents — resolved
+    /// version ids, presented languages and page entity
+    /// ids — cheap next to re-assembling the deck, so a
+    /// read seat can tell "the latest moved" before it
+    /// pays for assembly. Empty when the source no
+    /// longer presents anything (the standing snapshot
+    /// then simply stands).
+    pub fn share_source_fingerprint(&self, item_kind: &str, item_id: &str) -> String {
+        let mut facts = String::new();
+        match item_kind {
+            "showroom" => {
+                if let Ok(Some(item)) = self.get_showroom(item_id) {
+                    for (version, language, pages) in self.canon_presented_versions(&item) {
+                        facts.push_str(&version.id);
+                        facts.push('|');
+                        facts.push_str(&language);
+                        facts.push('|');
+                        facts.push_str(&pages.join(","));
+                        facts.push(';');
+                    }
+                }
+            }
+            "module_index" => {
+                if let Ok(Some(head)) = self.get_module_index_branch_head(item_id, "main") {
+                    if let Ok(entries) =
+                        self.read_module_index_entries_resolved_for_language(&head, None)
+                    {
+                        for e in &entries {
+                            facts.push_str(&e.version_id);
+                            facts.push('|');
+                            facts.push_str(&e.language);
+                            facts.push(';');
+                        }
+                    }
+                }
+            }
+            "product" => {
+                if let Ok(materials) = self.list_product_materials(item_id) {
+                    for m in &materials {
+                        facts.push_str(&m.id);
+                        facts.push('|');
+                        facts.push_str(&m.kind);
+                        facts.push('|');
+                        facts.push_str(&m.ref_kind);
+                        facts.push('|');
+                        facts.push_str(&m.ref_id);
+                        facts.push(';');
+                        if m.kind == "ppt" {
+                            if let Ok(Some(entries)) =
+                                self.product_material_canon_entries(m, None)
+                            {
+                                for e in &entries {
+                                    facts.push_str(&e.version_id);
+                                    facts.push('|');
+                                    facts.push_str(&e.language);
+                                    facts.push(';');
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if facts.is_empty() {
+            String::new()
+        } else {
+            crate::store::sha256_hex(facts.as_bytes())
+        }
+    }
+
+    /// Every user a share currently reaches — targeted
+    /// user, department subtree members, group members,
+    /// code claimers — minus the sender and minus anyone
+    /// who deleted their record (a dismissed share
+    /// delivers no updates). The update-notification
+    /// fan-out set, and the snapshot claim's recipient
+    /// test beside it.
+    pub fn share_recipients(&self, share: &serde_json::Value) -> SResult<Vec<String>> {
+        let share_id = share["id"].as_str().unwrap_or("");
+        let from_user = share["from_user"].as_str().unwrap_or("");
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |uid: &str, out: &mut Vec<String>| {
+            if !uid.is_empty() && uid != from_user && !out.iter().any(|u| u == uid) {
+                out.push(uid.to_string());
+            }
+        };
+        match share["target_kind"].as_str() {
+            Some("user") => push(share["target_id"].as_str().unwrap_or(""), &mut out),
+            Some("group") => {
+                for m in self.custom_group_members(share["target_id"].as_str().unwrap_or(""))? {
+                    push(&m, &mut out);
+                }
+            }
+            Some("dept") => {
+                let target = share["target_id"].as_str().unwrap_or("");
+                for u in self.list_users()? {
+                    if u.disabled {
+                        continue;
+                    }
+                    for d in self.user_dept_ids(&u.id)? {
+                        if self.dept_within(&d, target)? {
+                            push(&u.id, &mut out);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT user_id FROM share_claims WHERE share_id=?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![share_id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for uid in rows {
+                push(&uid, &mut out);
+            }
+        }
+        // Library savers follow the share even when the
+        // targeting no longer names them.
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT user_id FROM library_entries WHERE share_id=?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![share_id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for uid in rows {
+                push(&uid, &mut out);
+            }
+        }
+        let mut kept = Vec::new();
+        for uid in out {
+            if !self.dismissed_share_ids(&uid)?.contains(share_id) {
+                kept.push(uid);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Push one follow-latest update to every current
+    /// recipient (share architecture, 2026-12-15): a
+    /// `share_update` notification through the standing
+    /// message channel — the client's notification pull
+    /// re-reads the inbox/library on it, so the update
+    /// arrives without a manual refresh. Best-effort per
+    /// recipient, like every notification fan-out.
+    pub fn notify_share_update(&self, share: &serde_json::Value) {
+        let title = share["title"].as_str().unwrap_or("");
+        if let Ok(recipients) = self.share_recipients(share) {
+            for uid in recipients {
+                let _ = self.notify_user(
+                    &uid,
+                    "share_update",
+                    &format!("分享已更新：{title}"),
+                    "分享方更新了内容，已跟随最新同步到服务器快照；你库里的副本不受影响。",
+                    "share",
+                    share["id"].as_str().unwrap_or(""),
+                );
+            }
+        }
+    }
+
+    /// Link-share options (share architecture,
+    /// 2026-12-15): the acquisition password hash and
+    /// the source identity the server package follows,
+    /// with the fingerprint it was assembled from.
+    pub fn set_link_share_options(
+        &self,
+        token_hash: &str,
+        password_hash: &str,
+        source_kind: &str,
+        source_id: &str,
+        source_fingerprint: &str,
+    ) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE link_shares SET password_hash=?2, source_kind=?3, source_id=?4, source_fingerprint=?5 WHERE token_hash=?1",
+                params![token_hash, password_hash, source_kind, source_id, source_fingerprint],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Whether `password` opens this link share (no
+    /// password set = open to every token holder).
+    pub fn link_share_password_ok(&self, token_hash: &str, password: &str) -> SResult<bool> {
+        let hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT password_hash FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(match hash {
+            None => false,
+            Some(h) if h.is_empty() => true,
+            Some(h) => crate::auth::verify_password(password, &h),
+        })
+    }
+
+    /// Advance a link share's server package to the
+    /// source's latest (follow-latest): returns true
+    /// when the package changed, and the recorded
+    /// claimers are notified — their saved copies stand
+    /// untouched (each side edits its own library), the
+    /// push tells them a newer package waits behind the
+    /// same link.
+    pub fn update_link_share_package(
+        &self,
+        token_hash: &str,
+        file_hash: &str,
+        size: i64,
+        fingerprint: &str,
+    ) -> SResult<bool> {
+        let old: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT file_hash, title FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((old_hash, title)) = old else {
+            return Ok(false);
+        };
+        self.conn
+            .execute(
+                "UPDATE link_shares SET file_hash=?2, size=?3, source_fingerprint=?4, updated_ms=?5 WHERE token_hash=?1",
+                params![token_hash, file_hash, size, fingerprint, now_ms()],
+            )
+            .map_err(db_err)?;
+        let changed = old_hash != file_hash;
+        if changed {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT user_id FROM link_share_claims WHERE token_hash=?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![token_hash], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for uid in rows {
+                let _ = self.notify_user(
+                    &uid,
+                    "share_update",
+                    &format!("分享已更新：{title}"),
+                    "分享方更新了内容，链接背后的服务器包已跟随最新；你库里的副本不受影响，重新获取链接即可拿到新版。",
+                    "link_share",
+                    "",
+                );
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Record a link-share claimer, so a follow-latest
+    /// package update can push to them.
+    pub fn claim_link_share_record(&self, token_hash: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO link_share_claims(token_hash, user_id, claimed_ms) VALUES(?1,?2,?3)",
+                params![token_hash, user_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Tie a library entry to the share it was saved
+    /// from (follow-latest): the entry advances with the
+    /// share's snapshot and its owner joins the update
+    /// fan-out; editing either library never writes into
+    /// the other.
+    pub fn link_library_entry_to_share(
+        &self,
+        entry_id: &str,
+        share_id: &str,
+        snapshot_hash: &str,
+    ) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE library_entries SET share_id=?2, snapshot_hash=?3 WHERE id=?1",
+                params![entry_id, share_id, snapshot_hash],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Record that `user_id` resolved this share by its code.
     /// A claim makes the share reach the claimer exactly as
     /// if it had been targeted at them — the code is the
@@ -294,7 +796,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT title, kind, note, from_user, file_hash, file_name, size, created_ms, expires_ms FROM link_shares WHERE token_hash=?1",
+                "SELECT title, kind, note, from_user, file_hash, file_name, size, created_ms, expires_ms, password_hash, source_kind, source_id, source_fingerprint, updated_ms FROM link_shares WHERE token_hash=?1",
                 params![token_hash],
                 |r| {
                     Ok((
@@ -307,6 +809,11 @@ impl Store {
                         r.get::<_, i64>(6)?,
                         r.get::<_, i64>(7)?,
                         r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, i64>(13)?,
                     ))
                 },
             )
@@ -326,6 +833,11 @@ impl Store {
             size,
             created_ms,
             expires_ms,
+            password_hash,
+            source_kind,
+            source_id,
+            source_fingerprint,
+            updated_ms,
         )) = row
         else {
             return Ok(None);
@@ -347,6 +859,11 @@ impl Store {
             "size": size,
             "created_ms": created_ms,
             "expires_ms": expires_ms,
+            "has_password": !password_hash.is_empty(),
+            "source_kind": source_kind,
+            "source_id": source_id,
+            "source_fingerprint": source_fingerprint,
+            "updated_ms": updated_ms,
         })))
     }
 
@@ -358,6 +875,12 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM link_share_claims WHERE token_hash=?1",
                 params![token_hash],
             )
             .map_err(db_err)?;
@@ -389,7 +912,7 @@ impl Store {
         };
         let mut stmt = self
             .conn
-            .prepare("SELECT id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms, code, expires_ms FROM shares ORDER BY created_ms DESC")
+            .prepare("SELECT id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms, code, expires_ms, password_hash, snapshot_hash, snapshot_ms, updated_ms FROM shares ORDER BY created_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -406,6 +929,10 @@ impl Store {
                     "created_ms": r.get::<_, i64>(8)?,
                     "code": r.get::<_, String>(9)?,
                     "expires_ms": r.get::<_, i64>(10)?,
+                    "has_password": !r.get::<_, String>(11)?.is_empty(),
+                    "has_snapshot": !r.get::<_, String>(12)?.is_empty(),
+                    "snapshot_ms": r.get::<_, i64>(13)?,
+                    "updated_ms": r.get::<_, i64>(14)?,
                 }))
             })
             .map_err(db_err)?
@@ -446,7 +973,7 @@ impl Store {
     pub fn list_library(&self, user_id: &str) -> SResult<Vec<serde_json::Value>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, item_kind, item_id, title, folder, added_ms FROM library_entries WHERE user_id=?1 ORDER BY added_ms DESC")
+            .prepare("SELECT id, item_kind, item_id, title, folder, added_ms, share_id, snapshot_hash FROM library_entries WHERE user_id=?1 ORDER BY added_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![user_id], |r| {
@@ -457,6 +984,8 @@ impl Store {
                     "title": r.get::<_, String>(3)?,
                     "folder": r.get::<_, String>(4)?,
                     "added_ms": r.get::<_, i64>(5)?,
+                    "share_id": r.get::<_, String>(6)?,
+                    "snapshot_hash": r.get::<_, String>(7)?,
                 }))
             })
             .map_err(db_err)?

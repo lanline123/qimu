@@ -257,6 +257,14 @@ impl App {
             if !saved && self.org_online() {
                 nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
             }
+            // Server snapshot (share architecture,
+            // 2026-12-15): the corresponding version's
+            // package as it stands on the server — saves
+            // into my own library even while the sharer
+            // is offline or the source is gone.
+            if item["has_snapshot"] == true && self.org_online() {
+                nodes.push(CardMenuNode::item(3, tr("保存快照到我的库")));
+            }
             // The six-ability segment (line S6, base
             // 100). Two record shapes share this card:
             // a group PUBLICATION row (scope `group:<id>`,
@@ -327,6 +335,10 @@ impl App {
                 Some(2) => {
                     let sid = s(item, "id");
                     self.open_pull_dialog(item, Some(sid));
+                }
+                Some(3) => {
+                    let sid = s(item, "id");
+                    self.claim_share_snapshot(&sid, &title);
                 }
                 Some(n) if n == 100 + SIX_COPY => {
                     self.clip_register_selection(false);

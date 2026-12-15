@@ -1164,11 +1164,12 @@ CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT 
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
 CREATE TABLE IF NOT EXISTS custom_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS custom_group_members(group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id));
-CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, code TEXT NOT NULL DEFAULT '', expires_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, code TEXT NOT NULL DEFAULT '', expires_ms INTEGER NOT NULL DEFAULT 0, password_hash TEXT NOT NULL DEFAULT '', snapshot_hash TEXT NOT NULL DEFAULT '', snapshot_name TEXT NOT NULL DEFAULT '', snapshot_ms INTEGER NOT NULL DEFAULT 0, snapshot_fingerprint TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS share_claims(share_id TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
 CREATE TABLE IF NOT EXISTS share_dismissals(share_id TEXT NOT NULL, user_id TEXT NOT NULL, dismissed_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
-CREATE TABLE IF NOT EXISTS link_shares(token_hash TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'deck', note TEXT NOT NULL DEFAULT '', from_user TEXT NOT NULL, file_hash TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS link_shares(token_hash TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'deck', note TEXT NOT NULL DEFAULT '', from_user TEXT NOT NULL, file_hash TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0, password_hash TEXT NOT NULL DEFAULT '', source_kind TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS link_share_claims(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, PRIMARY KEY(token_hash, user_id));
+CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL, share_id TEXT NOT NULL DEFAULT '', snapshot_hash TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -1355,6 +1356,31 @@ impl Store {
             ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
             ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
             ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
+            // Share architecture (user ruling 2026-12-15):
+            // optional acquisition password (hash only),
+            // the server-held snapshot package of a group
+            // share (content-addressed file hash + the
+            // source fingerprint it was assembled from,
+            // the follow-latest change detector), and the
+            // last follow-update stamp. Link shares carry
+            // the same password seat plus their source
+            // identity, so their server package can follow
+            // the source's latest; a library entry saved
+            // from a share remembers which share it follows
+            // and the snapshot hash it last saw.
+            ("shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("shares", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("shares", "snapshot_name", "TEXT NOT NULL DEFAULT ''"),
+            ("shares", "snapshot_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("shares", "snapshot_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+            ("shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("link_shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("link_shares", "source_kind", "TEXT NOT NULL DEFAULT ''"),
+            ("link_shares", "source_id", "TEXT NOT NULL DEFAULT ''"),
+            ("link_shares", "source_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+            ("link_shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("library_entries", "share_id", "TEXT NOT NULL DEFAULT ''"),
+            ("library_entries", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
             ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
             ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
             // Product intro material text (2026-12-13):

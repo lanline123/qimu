@@ -6,12 +6,15 @@ enum ShareMode {
     Person,
     Department,
     Group,
+    /// The link form auto-routes (share architecture,
+    /// 2026-12-15): same organization — the package
+    /// lands on the organization server and recipients
+    /// fetch it while the sharer is offline; not in
+    /// the same organization — this machine is the
+    /// server on the LAN (lan_share.rs) and recipients
+    /// are told the sharer is offline when it is down.
+    /// No manual tab chooses between them.
     Link,
-    /// LAN direct share (user ruling 2026-11-30): no
-    /// server — the offer lives on this machine and a
-    /// same-subnet peer saves it while this client runs
-    /// with the feature on (see lan_share.rs).
-    Lan,
 }
 
 /// What the share dialog is sharing (user ruling
@@ -135,6 +138,9 @@ pub(super) struct ShareDialogState {
     target: String,
     note: String,
     valid_days: i64,
+    /// Optional acquisition password (share
+    /// architecture, 2026-12-15), every form.
+    password: String,
     search: String,
     contacts: Vec<Value>,
     reload_contacts: bool,
@@ -154,6 +160,9 @@ pub(super) struct ShareDialogState {
 
 pub(super) struct ShareCodeState {
     input: String,
+    /// The share password the recipient presents when
+    /// the share carries one (empty otherwise).
+    password: String,
     resolved: Option<Value>,
     error: String,
     /// A resolved true-link summary (token channel), kept
@@ -167,7 +176,6 @@ pub(super) struct ShareCodeState {
 pub(super) struct ShareSentState {
     code: String,
     valid_days: i64,
-    group: bool,
 }
 
 /// Display form of a share code: two groups of four.
@@ -385,7 +393,8 @@ fn lan_resolved_item(offer: &Value, key: &str, token: &str) -> Value {
         "title": s(offer, "title"),
         "from_name": s(offer, "name"),
         "note": s(offer, "note"),
-        "expires_ms": 0,
+        "expires_ms": i(offer, "expires_ms"),
+        "has_password": offer["has_password"] == true,
         "created_ms": i(offer, "created_ms"),
         "lan_code": key,
         "lan_token": token,
@@ -427,6 +436,38 @@ pub(super) fn sanitize_file_stem(title: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// The share options row every form carries (share
+/// architecture, 2026-12-15): optional lifetime and
+/// optional acquisition password, one seat for
+/// person / department / group / link alike.
+fn share_options_ui(ui: &mut egui::Ui, valid_days: &mut i64, password: &mut String) {
+    ui.add_space(10.0);
+    super::modal_kit::section_label(ui, tr("有效期"));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for (label, days) in [
+            ("长期", 0i64),
+            ("1 天", 1),
+            ("5 天", 5),
+            ("7 天", 7),
+            ("30 天", 30),
+        ] {
+            if ui.selectable_label(*valid_days == days, tr(label)).clicked() {
+                *valid_days = days;
+            }
+        }
+    });
+    ui.add_space(8.0);
+    super::modal_kit::section_label(ui, tr("分享密码（可选）"));
+    ui.add_space(6.0);
+    ui.add_sized(
+        [ui.available_width(), 30.0],
+        egui::TextEdit::singleline(password)
+            .password(true)
+            .hint_text(tr("设置后，对方通过链接 / 分享码获取时需输入")),
+    );
 }
 
 fn department_depth(departments: &[Value], id: &str) -> usize {
@@ -508,6 +549,7 @@ impl App {
             target: String::new(),
             note: String::new(),
             valid_days: 0,
+            password: String::new(),
             search: String::new(),
             contacts: Vec::new(),
             reload_contacts: server_ready && server_subject,
@@ -544,8 +586,6 @@ impl App {
         let mut submit = false;
         let mut copy_link = false;
         let mut copy_lan_code = false;
-        let mut copy_lan_link = false;
-        let mut want_link_gen = false;
         let subtitle = format!("「{}」 · {}", state.title, state.meta);
         let dialog = super::modal_kit::show(
             ctx,
@@ -564,21 +604,19 @@ impl App {
                 let previous_mode = state.mode;
                 if let Some(view) = segmented(
                     ui,
-                    &["个人", "部门", "群组", "链接", "局域网"],
+                    &["个人", "部门", "群组", "链接"],
                     match state.mode {
                         ShareMode::Person => 0,
                         ShareMode::Department => 1,
                         ShareMode::Group => 2,
                         ShareMode::Link => 3,
-                        ShareMode::Lan => 4,
                     },
                 ) {
                     state.mode = match view {
                         0 => ShareMode::Person,
                         1 => ShareMode::Department,
                         2 => ShareMode::Group,
-                        3 => ShareMode::Link,
-                        _ => ShareMode::Lan,
+                        _ => ShareMode::Link,
                     };
                 }
                 if state.mode != previous_mode {
@@ -586,14 +624,12 @@ impl App {
                     state.search.clear();
                     state.reload_contacts = state.mode == ShareMode::Person;
                 }
-                // The 链接 form generates its artifact after the
-                // modal, in the same deferred slot as the contacts
-                // reload: generation may assemble the deck and call
-                // the server fallback, neither of which belongs in
-                // the modal closure.
-                want_link_gen = state.mode == ShareMode::Link
-                    && state.link.is_empty()
-                    && state.link_error.is_empty();
+                // The 链接 form generates on its footer
+                // gesture (share architecture, 2026-12-15):
+                // lifetime and password are chosen first,
+                // then one 生成链接 routes automatically —
+                // organization server when signed in to
+                // one, this machine on the LAN otherwise.
                 // Fixed body height (user ruling 2026-12-12):
                 // the dialog height never changes across tabs;
                 // it is set by the tallest tab （群组： 220 list
@@ -609,7 +645,6 @@ impl App {
                     |ui| {
                 if state.subject.server_share_kind().is_none()
                     && state.mode != ShareMode::Link
-                    && state.mode != ShareMode::Lan
                 {
                     ui.label(
                         egui::RichText::new(tr(
@@ -666,7 +701,7 @@ impl App {
                         }
                         egui::ScrollArea::vertical()
                             .id_salt("share-contacts")
-                            .max_height(210.0)
+                            .max_height(150.0)
                             .show(ui, |ui| {
                                 if state.contacts.is_empty() {
                                     if self.role() == "member" {
@@ -707,7 +742,7 @@ impl App {
                             .unwrap_or_default();
                         egui::ScrollArea::vertical()
                             .id_salt("share-departments")
-                            .max_height(220.0)
+                            .max_height(160.0)
                             .show(ui, |ui| {
                                 for dept in departments {
                                     let id = s(&dept, "id");
@@ -738,7 +773,7 @@ impl App {
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical()
                             .id_salt("share-groups")
-                            .max_height(220.0)
+                            .max_height(160.0)
                             .show(ui, |ui| {
                                 if self.my_teams.is_empty() {
                                     // The "no groups" line is only
@@ -781,32 +816,26 @@ impl App {
                                     ui.add_space(4.0);
                                 }
                             });
-                        ui.add_space(10.0);
-                        super::modal_kit::section_label(ui, tr("有效期"));
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, days) in [
-                                ("长期", 0i64),
-                                ("1 天", 1),
-                                ("5 天", 5),
-                                ("7 天", 7),
-                                ("30 天", 30),
-                            ] {
-                                if ui
-                                    .selectable_label(state.valid_days == days, tr(label))
-                                    .clicked()
-                                {
-                                    state.valid_days = days;
-                                }
-                            }
-                        });
                         ui.label(
-                            egui::RichText::new(tr("到期后，群组成员将看不到这份分享。"))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
+                            egui::RichText::new(tr(
+                                "分享的对应版本会在服务器存一份快照，分享者不在线群组成员也能看；管理权归对应层级及之上管理员。",
+                            ))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
                         );
                     }
                     ShareMode::Link => {
+                        // Auto-route (share architecture,
+                        // 2026-12-15): signed in to an
+                        // organization — the package lands
+                        // on the organization server, the
+                        // sharer need not stay online; not
+                        // in the same organization — this
+                        // machine is the server on the LAN,
+                        // and recipients are told the
+                        // sharer is offline when it is down.
+                        let org_route =
+                            self.org_online() && self.named_session_active();
                         egui::Frame::new()
                             .fill(palette_color(FIELD_BG))
                             .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
@@ -832,26 +861,21 @@ impl App {
                                     );
                                     ui.add_space(10.0);
                                     ui.vertical(|ui| {
-                                        // The header follows the
-                                        // channel the generated
-                                        // link actually rides
-                                        // (true-link ruling
-                                        // 2026-11-30): a token
-                                        // link when a named
-                                        // session produced one,
-                                        // the local file
-                                        // otherwise.
-                                        let token_link = state.link.starts_with("qimu://");
-                                        ui.label(mini_title_text(tr(if token_link {
-                                            "分享链接"
+                                        let lan_route = !state.lan_code.is_empty();
+                                        ui.label(mini_title_text(tr(if lan_route {
+                                            "局域网链接 · 本机为服务器"
+                                        } else if org_route {
+                                            "组织服务器链接"
                                         } else {
-                                            "本地分享文件"
+                                            "局域网链接 · 本机为服务器"
                                         })));
                                         ui.label(
-                                            egui::RichText::new(tr(if token_link {
-                                                "把链接发给同事，对方在演示厅「粘贴链接 / 分享码」获取即可保存或打开，30 天内有效。"
+                                            egui::RichText::new(tr(if lan_route {
+                                                "与对方在同一局域网时可获取保存；你下线或关闭局域网分享后，对方会提示分享者不在线。"
+                                            } else if org_route {
+                                                "同组织同事凭链接获取保存到我的库，你不在线也能打开；内容更新后链接跟随最新。"
                                             } else {
-                                                "无需登录，把文件发给同事后导入即可打开。"
+                                                "当前未连接组织服务器：将以本机为服务器走局域网，对方需与你在同一局域网，你下线后对方会提示分享者不在线。"
                                             }))
                                             .size(11.5)
                                             .color(palette_color(TEXT_WEAK)),
@@ -860,6 +884,26 @@ impl App {
                                 });
                                 ui.add_space(12.0);
                                 if !state.link.is_empty() {
+                                    if !state.lan_code.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            super::modal_kit::section_label(
+                                                ui,
+                                                tr("分享码"),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format_share_code(
+                                                    &state.lan_code,
+                                                ))
+                                                .strong()
+                                                .size(18.0)
+                                                .color(palette_color(TEXT_MAIN)),
+                                            );
+                                            if ui.button(tr("复制分享码")).clicked() {
+                                                copy_lan_code = true;
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                    }
                                     ui.horizontal(|ui| {
                                         let mut shown = state.link.clone();
                                         ui.add_sized(
@@ -878,105 +922,44 @@ impl App {
                                                 .color(palette_color(TEXT_WEAK)),
                                         );
                                     }
+                                    if !self.lan_share_on && !state.lan_code.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "你已在设置中关闭局域网分享：对方现在无法保存；开启后即可保存。",
+                                            ))
+                                            .size(11.5)
+                                            .color(palette_color(CHIP_ORANGE_FG)),
+                                        );
+                                    }
                                 } else if !state.link_error.is_empty() {
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "分享文件生成失败：{}",
+                                            "分享链接生成失败：{}",
                                             state.link_error
                                         ))
                                         .size(12.0)
                                         .color(palette_color(ROSE)),
                                     );
-                                    if ui.button(tr("重新生成")).clicked() {
-                                        state.link_error.clear();
-                                    }
                                 } else {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(tr("正在生成分享链接…"));
-                                    });
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "选好有效期与密码（可选）后点「生成链接」，统一可存进对方的库。",
+                                        ))
+                                        .size(11.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                    );
                                 }
                             });
-                    }
-                    ShareMode::Lan => {
-                        // LAN direct share (user ruling
-                        // 2026-11-30): generation is never
-                        // gated — the offer registers on this
-                        // machine either way; the gate sits
-                        // at the receiver's save, which needs
-                        // this client running with the
-                        // feature on (lan_share.rs).
-                        if state.lan_code.is_empty() {
-                            ui.label(
-                                egui::RichText::new(tr(
-                                    "同一局域网内、没有服务器也能分享。生成后把分享码或链接告诉同事，对方在演示厅「输入分享码」里输入即可加入待保存。",
-                                ))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
-                            );
-                            if !self.lan_share_on {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(tr(
-                                        "你已在设置中关闭局域网分享：仍可生成，但对方现在无法保存；你在设置里开启后，对方即可保存。",
-                                    ))
-                                    .size(11.5)
-                                    .color(palette_color(CHIP_ORANGE_FG)),
-                                );
-                            }
-                            if !state.lan_error.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(state.lan_error.clone())
-                                        .size(12.0)
-                                        .color(palette_color(ROSE)),
-                                );
-                            }
-                        } else {
-                            super::modal_kit::section_label(ui, tr("分享码"));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format_share_code(&state.lan_code))
-                                        .strong()
-                                        .size(22.0)
-                                        .color(palette_color(TEXT_MAIN)),
-                                );
-                                ui.add_space(10.0);
-                                if ui.button(tr("复制分享码")).clicked() {
-                                    copy_lan_code = true;
-                                }
-                            });
-                            ui.add_space(10.0);
-                            super::modal_kit::section_label(ui, tr("分享链接"));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let mut shown = state.lan_link.clone();
-                                ui.add_sized(
-                                    [ui.available_width() - 92.0, 30.0],
-                                    egui::TextEdit::singleline(&mut shown),
-                                );
-                                if ui.button(tr("复制链接")).clicked() {
-                                    copy_lan_link = true;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(tr(
-                                    "对方保存前，请保持启幕运行且局域网分享开启。",
-                                ))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
                     }
                 }
-                if state.mode != ShareMode::Link {
+                share_options_ui(ui, &mut state.valid_days, &mut state.password);
+                {
                     ui.add_space(14.0);
                     super::modal_kit::section_label(ui, tr("附言（可选）"));
                     ui.add_space(6.0);
                     ui.add_sized(
-                        [ui.available_width(), 74.0],
+                        [ui.available_width(), 54.0],
                         egui::TextEdit::multiline(&mut state.note)
                             .hint_text(tr("给收件人补充说明"))
                             .margin(egui::vec2(10.0, 8.0)),
@@ -985,11 +968,11 @@ impl App {
                     },
                 );
                 let can_send = if state.mode == ShareMode::Link {
-                    !state.link.is_empty()
-                } else if state.mode == ShareMode::Lan {
-                    // Generation is never gated (user
-                    // ruling 2026-11-30); the gate sits at
-                    // the receiver's save.
+                    // Generation is never gated; the
+                    // route is chosen automatically at
+                    // generation (organization server or
+                    // LAN), and the receiver-side gates
+                    // sit at acquisition.
                     true
                 } else {
                     // The server forms share a subject by
@@ -1001,12 +984,10 @@ impl App {
                 submit = super::modal_kit::footer(
                     ui,
                     if state.mode == ShareMode::Link {
-                        tr("复制链接")
-                    } else if state.mode == ShareMode::Lan {
-                        if state.lan_code.is_empty() {
-                            tr("生成局域网分享")
+                        if state.link.is_empty() {
+                            tr("生成链接")
                         } else {
-                            tr("完成")
+                            tr("复制链接")
                         }
                     } else {
                         tr("发送分享")
@@ -1022,10 +1003,6 @@ impl App {
         if copy_lan_code {
             ctx.copy_text(state.lan_code.clone());
             self.msg = "分享码已复制".into();
-        }
-        if copy_lan_link {
-            ctx.copy_text(state.lan_link.clone());
-            self.msg = "链接已复制".into();
         }
         if state.reload_contacts {
             // Async P3: the re-read rides a GET flight; the
@@ -1044,34 +1021,39 @@ impl App {
         if dialog.should_close() {
             return;
         }
-        if want_link_gen {
-            // Async P3: generation may park the state on a
-            // production flight — the dialog then closes and
-            // the landing restores it with the link filled.
-            match self.generate_share_link(state) {
-                Some(s) => state = s,
-                None => return,
-            }
-        }
         if submit {
-            // The 链接 form's send button copies the link and
-            // closes (prototype shareDlg: shareOk in link mode
-            // is doShareLink). No server round-trip and no gate:
-            // the artifact was generated locally.
+            // The 链接 form (share architecture,
+            // 2026-12-15): the first submit generates,
+            // routing automatically — organization
+            // server when a named org session stands
+            // (the package then waits on the server,
+            // sharer offline or not), this machine on
+            // the LAN otherwise (the offer registers
+            // locally; recipients are told the sharer
+            // is offline when it goes down). The second
+            // submit copies the link and closes.
             if state.mode == ShareMode::Link {
-                ctx.copy_text(state.link.clone());
-                self.msg = "链接已复制".into();
-                return;
-            }
-            // The 局域网 form: the first submit generates
-            // and registers the offer, then re-opens the
-            // dialog on the generated code/link; the
-            // second (完成） just closes. No server, no
-            // identity gate — the offer lives on this
-            // machine (lan_share.rs).
-            if state.mode == ShareMode::Lan {
-                if state.lan_code.is_empty() {
+                if !state.link.is_empty() {
+                    ctx.copy_text(state.link.clone());
+                    self.msg = "链接已复制".into();
+                    return;
+                }
+                state.link_error.clear();
+                if self.org_online() && self.named_session_active() {
+                    match self.generate_share_link(state) {
+                        Some(s) => self.share_dialog = Some(s),
+                        None => {}
+                    }
+                } else {
                     self.generate_lan_share(&mut state);
+                    if state.lan_error.is_empty() {
+                        state.link = state.lan_link.clone();
+                        state.link_note =
+                            "已走局域网：对方需与你在同一局域网获取，你下线后对方会提示分享者不在线。"
+                                .into();
+                    } else {
+                        state.link_error = state.lan_error.clone();
+                    }
                     self.share_dialog = Some(state);
                 }
                 return;
@@ -1103,11 +1085,6 @@ impl App {
                 ShareMode::Department => "dept",
                 ShareMode::Group => "group",
                 ShareMode::Link => unreachable!(),
-                // Same as Link: the 局域网 form returned in
-                // its own submit branch above — its offer is
-                // registered locally (lan_share.rs) and never
-                // reaches this server POST.
-                ShareMode::Lan => unreachable!(),
             };
             // Async P2-C: the POST rides the TM; the dialog
             // closes on the gesture exactly as it closed on
@@ -1125,12 +1102,12 @@ impl App {
                     "target_id": state.target,
                     "note": state.note.trim(),
                     "valid_days": state.valid_days,
+                    "password": state.password.trim(),
                 })),
                 OrgWriteCtx::new("share:create")
                     .err_prefix("分享失败：")
                     .shape(OrgShape::ShareCreate {
                         valid_days: state.valid_days,
-                        group: state.mode == ShareMode::Group,
                     }),
             );
             return;
@@ -1143,7 +1120,7 @@ impl App {
     /// 2026-11-30) — show it in its own dialog so the sender
     /// can hand it over. An older server answers without
     /// one — fall back to the plain toast.
-    pub(super) fn share_created_landed(&mut self, response: &Value, valid_days: i64, group: bool) {
+    pub(super) fn share_created_landed(&mut self, response: &Value, valid_days: i64) {
         let code = s(response, "code");
         if code.is_empty() {
             self.msg = "分享已发送".into();
@@ -1151,7 +1128,6 @@ impl App {
             self.share_sent_dialog = Some(ShareSentState {
                 code,
                 valid_days,
-                group,
             });
         }
     }
@@ -1169,6 +1145,7 @@ impl App {
     pub(super) fn open_share_fetch_dialog(&mut self) {
         self.share_code_dialog = Some(ShareCodeState {
             input: String::new(),
+            password: String::new(),
             resolved: None,
             error: String::new(),
             link_resolved: None,
@@ -1211,6 +1188,13 @@ impl App {
                         want_fetch = true;
                     }
                 });
+                ui.add_space(8.0);
+                ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut state.password)
+                        .password(true)
+                        .hint_text(tr("分享密码（如对方设置了）")),
+                );
                 if !state.error.is_empty() {
                     ui.add_space(8.0);
                     ui.label(
@@ -1239,7 +1223,15 @@ impl App {
                                     share_kind_label(&s(item, "item_kind")),
                                     s(item, "from_name"),
                                     if s(item, "item_kind") == "lan" {
-                                        tr("对方在线时可保存").to_string()
+                                        format!(
+                                            "对方在线时可保存 · {}{}",
+                                            share_expiry_text(i(item, "expires_ms")),
+                                            if item["has_password"] == true {
+                                                " · 需分享密码"
+                                            } else {
+                                                ""
+                                            },
+                                        )
                                     } else {
                                         share_expiry_text(i(item, "expires_ms"))
                                     },
@@ -1414,8 +1406,9 @@ Err(error) => {
             return;
         }
         if do_save {
-            if let Some(item) = state.resolved.clone() {
+            if let Some(mut item) = state.resolved.clone() {
                 if s(&item, "item_kind") == "lan" {
+                    item["share_password"] = json!(state.password.trim());
                     self.lan_add_pending(&item);
                     return;
                 }
@@ -1445,11 +1438,12 @@ Err(error) => {
                 self.submit_link_claim(state, true);
                 return;
             }
-            if let Some(item) = state.resolved.clone() {
+            if let Some(mut item) = state.resolved.clone() {
                 if s(&item, "item_kind") == "lan" {
                     // The footer's 加入待保存 for a LAN
                     // share: metadata lands in 待保存；
                     // the content moves at save time.
+                    item["share_password"] = json!(state.password.trim());
                     self.lan_add_pending(&item);
                     return;
                 }
@@ -1532,11 +1526,11 @@ Err(error) => {
                         copy_code = true;
                     }
                 });
-                if state.group && state.valid_days > 0 {
+                if state.valid_days > 0 {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "有效期 {} 天，到期后群组成员将看不到这份分享。",
+                            "有效期 {} 天，到期后收件人将看不到这份分享。",
                             state.valid_days
                         ))
                         .size(11.5)
@@ -1625,6 +1619,11 @@ Err(error) => {
             | ShareSubject::ModulePages { .. } => "模块",
             ShareSubject::Product { .. } => "产品",
         };
+        let password_hash = if state.password.trim().is_empty() {
+            String::new()
+        } else {
+            qimu_core::auth::hash_password(state.password.trim()).unwrap_or_default()
+        };
         self.lan_service.register_offer(super::lan_share::LanOffer {
             code: code.clone(),
             locator,
@@ -1635,6 +1634,12 @@ Err(error) => {
             path,
             size: bytes.len() as u64,
             created_ms: client_now_ms(),
+            expires_ms: if state.valid_days > 0 {
+                client_now_ms() + state.valid_days.min(3650) * 86_400_000
+            } else {
+                0
+            },
+            password_hash,
         });
         state.lan_code = code;
         state.lan_link = super::lan_share::lan_link_for(&token);
@@ -1661,11 +1666,29 @@ Err(error) => {
             return Some(state);
         }
         let named = self.named_session_active();
+        // The source identity the server package follows
+        // to the latest (share architecture, 2026-12-15):
+        // only subjects with a server referent have one.
+        let (source_kind, source_id) = match &state.subject {
+            ShareSubject::Item(_) => ("showroom".to_string(), state.item_id.clone()),
+            ShareSubject::ModuleIndex { index_id, .. } => {
+                ("module_index".to_string(), index_id.clone())
+            }
+            ShareSubject::Product { product_id, .. } => {
+                ("product".to_string(), product_id.clone())
+            }
+            _ => (String::new(), String::new()),
+        };
         let job = ProduceJob::ShareAcquire {
             subject: state.subject.clone(),
             upload: true,
             named,
             title: state.title.clone(),
+            valid_days: state.valid_days,
+            password: state.password.trim().to_string(),
+            note: state.note.trim().to_string(),
+            source_kind,
+            source_id,
         };
         match self.remote_submit_produce(RemoteKind::ShareLinkGen, "share-link-gen", job) {
             SubmitResult::Flight(tok) => {
@@ -1724,8 +1747,22 @@ Err(error) => {
         };
         state.link_error.clear();
         if let Some(error) = report.get("upload_error").and_then(|v| v.as_str()) {
-            state.link = file_link;
-            state.link_note = format!("上传服务器失败（{error}），已生成本地文件链接。");
+            // Auto-route fallback (share architecture,
+            // 2026-12-15): the organization server did
+            // not take the package, so this machine
+            // serves it on the LAN instead — the link
+            // stays a qimu:// link, recipients on the
+            // same LAN fetch it while the sharer runs.
+            self.generate_lan_share(&mut state);
+            if state.lan_error.is_empty() {
+                state.link = state.lan_link.clone();
+                state.link_note = format!(
+                    "上传组织服务器失败（{error}），已自动改走局域网：对方需与你在同一局域网获取，你下线后对方会提示分享者不在线。"
+                );
+            } else {
+                state.link = file_link;
+                state.link_note = format!("上传服务器失败（{error}），已生成本地文件链接。");
+            }
         } else if let Some(link) = report.get("link").and_then(|v| v.as_str()) {
             if link.is_empty() {
                 state.link = file_link;
@@ -1757,10 +1794,11 @@ Err(error) => {
     /// like the sync claim's failure.
     fn submit_link_claim(&mut self, state: ShareCodeState, open: bool) {
         let token = state.link_token.clone();
+        let password = state.password.trim().to_string();
         match self.remote_submit_produce(
             RemoteKind::LinkClaim,
             "link-claim",
-            ProduceJob::LinkClaim { token },
+            ProduceJob::LinkClaim { token, password },
         ) {
             SubmitResult::Flight(tok) => {
                 self.produce_ctx.insert(
@@ -1807,6 +1845,51 @@ Err(error) => {
     }
 
 
+
+    /// Claim a share's server snapshot into my library
+    /// (share architecture, 2026-12-15): the package as
+    /// it stands on the server, sharer offline or source
+    /// gone makes no difference; it lands through the
+    /// import pipeline as an own copy.
+    pub(super) fn claim_share_snapshot(&mut self, share_id: &str, title: &str) {
+        if !self.require_org_online("保存快照到我的库") {
+            return;
+        }
+        if self.importing.is_some() {
+            self.msg = "正在导入，请稍候…".into();
+            return;
+        }
+        match self.remote_submit_produce(
+            RemoteKind::LinkClaim,
+            "share-snapshot-claim",
+            ProduceJob::ShareSnapshotClaim {
+                share_id: share_id.to_string(),
+            },
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.produce_ctx.insert(
+                    tok,
+                    ProduceCtx::SnapshotClaim {
+                        title: title.to_string(),
+                    },
+                );
+            }
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                self.msg = format!("保存快照失败：{}", f.into_string());
+            }
+        }
+    }
+
+    pub(super) fn finish_snapshot_claim(&mut self, title: &str, report: &Value) {
+        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
+            self.msg = format!("保存快照失败：{e}");
+            return;
+        }
+        let path = std::path::PathBuf::from(s(report, "path"));
+        let folder_id = self.content.folder_filter.clone();
+        self.import_ppt_path(path, folder_id, None);
+        self.msg = format!("「{title}」快照已保存到我的库");
+    }
 
     /// The PPTX bytes behind the 链接 share form: local
     /// assembly first (a deck in the local library), the
@@ -2180,10 +2263,17 @@ impl App {
         token_arm: bool,
         key: String,
     ) {
+        let password = state.password.trim().to_string();
         let (path, body) = if token_arm {
-            ("/v1/link-shares/resolve", json!({ "token": key }))
+            (
+                "/v1/link-shares/resolve",
+                json!({ "token": key, "password": password }),
+            )
         } else {
-            ("/v1/shares/resolve", json!({ "code": key }))
+            (
+                "/v1/shares/resolve",
+                json!({ "code": key, "password": password }),
+            )
         };
         match self.remote_submit_chain(
             RemoteKind::ShareResolve,
