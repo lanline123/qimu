@@ -1890,6 +1890,7 @@ impl App {
             // slot's).
             if self.page == Page::Index {
                 self.index.canonical_wall_selected_id = None;
+                self.index.canonical_wall_multi.clear();
             }
             // The recycle bin's batch selection (line WC):
             // the bin's own batch bar spends the same set;
