@@ -41,7 +41,7 @@ impl App {
         // card target points at clears that target (the
         // Target Manager decides which targets qualify).
         for (group_id, reference_id) in removed {
-            let list = ListId::page_group(group_id);
+            let list = ListId::page_group(&group_id);
             self.page_ref
                 .target
                 .reference_deleted(&list, &reference_id);

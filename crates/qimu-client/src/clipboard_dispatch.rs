@@ -254,6 +254,23 @@ impl App {
                 if ids.is_empty() {
                     return None;
                 }
+                let source = match self.clip_landing("product-wall:") {
+                    Some(landing) => ListId::product_wall(&landing.suffix),
+                    None => {
+                        // 无激活目标：首选产品所在分区。
+                        let folder = ids
+                            .first()
+                            .and_then(|first| {
+                                self.products
+                                    .items
+                                    .iter()
+                                    .find(|row| s(row, "id") == *first)
+                                    .map(|row| s(row, "folder_id"))
+                            })
+                            .unwrap_or_default();
+                        ListId::product_wall(&folder)
+                    }
+                };
                 Some((
                     ClipPayload::Cards {
                         domain: ClipCardDomain::Product,
@@ -265,23 +282,7 @@ impl App {
                             })
                             .collect(),
                     },
-                    match self.clip_landing("product-wall:") {
-                        Some(landing) => ListId::product_wall(&landing.suffix),
-                        None => {
-                            // 无激活目标：首选产品所在分区。
-                            let folder = ids
-                                .first()
-                                .and_then(|first| {
-                                    self.products
-                                        .items
-                                        .iter()
-                                        .find(|row| s(row, "id") == *first)
-                                        .map(|row| s(row, "folder_id"))
-                                })
-                                .unwrap_or_default();
-                            ListId::product_wall(&folder)
-                        }
-                    },
+                    source,
                     "个产品",
                 ))
             }

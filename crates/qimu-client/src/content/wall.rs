@@ -2941,7 +2941,7 @@ impl App {
                                                                 &folder,
                                                             ),
                                                             &group_ids,
-                                                            id,
+                                                            id.as_str(),
                                                         );
                                                         if seam_menu_pick(
                                                             Some(n),

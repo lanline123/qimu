@@ -598,7 +598,7 @@ impl CanonicalUnit {
     /// (§6.2): workspace kind + the group id as the key.
     pub(crate) fn page_list_id(&self) -> Option<ListId> {
         self.current_group_id().map(|g| {
-            ListId::page_group(g)
+            ListId::page_group(&g)
         })
     }
 
