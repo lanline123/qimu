@@ -323,6 +323,12 @@ impl App {
                         )),
                         egui::Sense::click_and_drag(),
                     );
+                    // Right-click selects first (line S6):
+                    // an unselected page card becomes the
+                    // selection before its menu renders.
+                    if !is_selected && signals.response.secondary_clicked() {
+                        cu.selected_refs = vec![page.reference_id.clone()];
+                    }
                     if signals.open {
                         // Double click drills (site-wide
                         // card gesture): into the #105
@@ -441,7 +447,7 @@ impl App {
                         }
                         ids
                     };
-                    let page_nodes: Vec<CardMenuNode> = vec![
+                    let mut page_nodes: Vec<CardMenuNode> = vec![
                         CardMenuNode::submenu(tr("标记语言"), lang_nodes),
                         CardMenuNode::Separator,
                         CardMenuNode::item_enabled(100, tr("上移"), slot > 0),
@@ -468,6 +474,20 @@ impl App {
                             !distinct_sel.is_empty(),
                         ),
                     ];
+                    // The six-ability segment (line S6,
+                    // base 200): copy/cut/delete act on
+                    // the effective selection through the
+                    // standing ref acts; paste greys
+                    // unless the clipboard holds pages.
+                    page_nodes.extend(six_ability_nodes(
+                        200,
+                        SixAbility::new(
+                            Some(cu.page_list_id().is_some()),
+                            Some(cu.page_list_id().is_some()),
+                            Some(self.clip_payload_kind() == Some("pages")),
+                            Some(true),
+                        ),
+                    ));
                     match card_context_menu(&signals.response, 160.0, &page_nodes) {
                         Some(n) if n < 100 => {
                             let lang = &mark_languages[n];
@@ -523,6 +543,58 @@ impl App {
                         Some(106) => {
                             cu.group_input =
                                 Some(CanonicalGroupInput::ReferencePage);
+                        }
+                        Some(n) if n == 200 + SIX_COPY || n == 200 + SIX_CUT => {
+                            if let Some(source) = cu.page_list_id() {
+                                let items: Vec<ClipItem> = if is_selected {
+                                    cu.selected_in_shown_order()
+                                        .into_iter()
+                                        .map(|p| ClipItem {
+                                            reference_id: p.reference_id.clone(),
+                                            page_id: p.id.clone(),
+                                        })
+                                        .collect()
+                                } else {
+                                    vec![ClipItem {
+                                        reference_id: page.reference_id.clone(),
+                                        page_id: page.id.clone(),
+                                    }]
+                                };
+                                if n == 200 + SIX_COPY {
+                                    ref_acts.push(
+                                        CanonicalRefAct::CopySelection { items, source },
+                                    );
+                                } else {
+                                    ref_acts.push(
+                                        CanonicalRefAct::CutSelection { items, source },
+                                    );
+                                }
+                            }
+                        }
+                        Some(n) if n == 200 + SIX_PASTE => {
+                            // Paste lands after this card:
+                            // activate it as the target
+                            // first (spec SS5), then the
+                            // standing paste act.
+                            if let Some(list) = cu.page_list_id() {
+                                self.page_ref
+                                    .target
+                                    .activate_card(list, page.reference_id.clone());
+                            }
+                            ref_acts.push(CanonicalRefAct::PasteRefs);
+                        }
+                        Some(n) if n == 200 + SIX_DELETE => {
+                            let reference_ids: Vec<String> = if is_selected {
+                                cu.selected_in_shown_order()
+                                    .into_iter()
+                                    .map(|p| p.reference_id.clone())
+                                    .collect()
+                            } else {
+                                vec![page.reference_id.clone()]
+                            };
+                            ref_acts.push(CanonicalRefAct::DeleteSelection {
+                                reference_ids,
+                            });
                         }
                         Some(107) => {
                             // Save the selection as an
@@ -1158,24 +1230,6 @@ impl App {
                         tr("标记")
                     },
                 ));
-                // The §4.5 clipboard registration (line
-                // XR-2, user ruling 2026-12-07 08:51):
-                // copy/cut the marked set, in mark order.
-                // The pair rode the section header's
-                // extra slot until this line; the acts
-                // fired and the payload are the header
-                // seats' own, and the gating is theirs
-                // too — grey while nothing is marked.
-                version_nodes.push(CardMenuNode::item_enabled(
-                    505,
-                    tr("复制版本"),
-                    !cu.clip_version_selection.is_empty(),
-                ));
-                version_nodes.push(CardMenuNode::item_enabled(
-                    506,
-                    tr("剪切版本"),
-                    !cu.clip_version_selection.is_empty(),
-                ));
                 if !v.is_formal() {
                     // The three-tier increment pick
                     // rides the item as a submenu (line
@@ -1270,7 +1324,24 @@ impl App {
                 // operations, seeded with the current name.
                 version_nodes.push(CardMenuNode::item(507, tr("重命名")));
                 version_nodes.push(CardMenuNode::item(501, tr("全屏编辑")));
-                version_nodes.push(CardMenuNode::item(502, tr("删除")));
+                // The six-ability segment (line S6, base
+                // 600) replaces the hand-written copy/cut
+                // pair and delete row: copy/cut register
+                // the marked set (this card alone when it
+                // stands unmarked), paste greys — a
+                // version payload has no landing on this
+                // wall yet — delete trashes this version.
+                version_nodes.extend(six_ability_nodes(
+                    600,
+                    SixAbility::new(
+                        Some(true),
+                        Some(true),
+                        Some(self.clip_paste_compatible(
+                            crate::page_ref_state::PasteFace::UnitDetail,
+                        )),
+                        Some(true),
+                    ),
+                ));
                 version_nodes.push(CardMenuNode::Separator);
                 // Language-group seats (line WV —
                 // the thumbnail section's retired
@@ -1297,8 +1368,18 @@ impl App {
                 // The menu hangs on the pre-allocated
                 // read's response (line YA); a card in its
                 // first frame offers no menu yet.
+                // Right-click selects first (line S6).
+                if !is_selected
+                    && pre_signals
+                        .as_ref()
+                        .is_some_and(|s| s.response.secondary_clicked())
+                {
+                    acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                }
+                // S4's seam segment, base 700 clear of the
+                // six-ability segment's 600.
                 version_nodes.extend(seam_menu_nodes(
-                    600,
+                    700,
                     !self.page_ref.clipboard.is_empty(),
                 ));
                 let picked = pre_signals.as_ref().and_then(|signals| {
@@ -1312,15 +1393,23 @@ impl App {
                             cu.clip_version_selection.push(vid.clone());
                         }
                     }
-                    Some(505) => {
-                        acts.push(CanonicalAct::ClipCopyVersions {
-                            version_ids: cu.clip_version_selection.clone(),
-                        });
+                    Some(n) if n == 600 + SIX_COPY || n == 600 + SIX_CUT => {
+                        let version_ids: Vec<String> = if mark_pos.is_some() {
+                            cu.clip_version_selection.clone()
+                        } else {
+                            vec![vid.clone()]
+                        };
+                        if n == 600 + SIX_COPY {
+                            acts.push(CanonicalAct::ClipCopyVersions { version_ids });
+                        } else {
+                            acts.push(CanonicalAct::ClipCutVersions { version_ids });
+                        }
                     }
-                    Some(506) => {
-                        acts.push(CanonicalAct::ClipCutVersions {
-                            version_ids: cu.clip_version_selection.clone(),
-                        });
+                    Some(n) if n == 600 + SIX_PASTE => {
+                        acts.push(CanonicalAct::ClipPaste);
+                    }
+                    Some(n) if n == 600 + SIX_DELETE => {
+                        acts.push(CanonicalAct::TrashVersion(vid.clone()));
                     }
                     Some(n) if (100..103).contains(&n) => {
                         acts.push(CanonicalAct::Formalize {
@@ -1395,9 +1484,6 @@ impl App {
                             version_id: vid.clone(),
                         });
                     }
-                    Some(502) => {
-                        acts.push(CanonicalAct::TrashVersion(vid.clone()));
-                    }
                     Some(503) => {
                         cu.group_input = Some(
                             CanonicalGroupInput::AddLanguage {
@@ -1405,7 +1491,7 @@ impl App {
                             },
                         );
                     }
-                    Some(600) | Some(601) => {
+                    Some(700) | Some(701) => {
                         locate_seam_before(
                             &mut self.page_ref.target,
                             crate::page_ref_state::ListId::new(

@@ -1582,11 +1582,16 @@ impl App {
         // 全部 wall the drop lands on that wall's own
         // seat list, through its own move.
         if target_known && ui.input(|i| i.pointer.any_released()) {
-            if self.showroom.zone == "all" {
-                self.uni_order_move(press.ids.clone(), before);
+            // The unified reorder landing (line S8): the
+            // merged walls route to their own seat moves
+            // inside reorder(); the current order is
+            // theirs to read, so none is passed.
+            let list_id = if self.showroom.zone == "all" {
+                "showroom:all"
             } else {
-                self.deck_order_move(press.ids.clone(), before);
-            }
+                "showroom:org"
+            };
+            self.reorder(list_id, &[], &press.ids, before.as_deref());
         }
     }
 

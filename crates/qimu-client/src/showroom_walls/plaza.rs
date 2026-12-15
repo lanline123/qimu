@@ -326,6 +326,10 @@ impl App {
         // (style convergence, user ruling 2026-12-07
         // 00:08 — the actions move, the button row does
         // not stay).
+        // Right-click selects first (line S6).
+        if !selected && response.secondary_clicked() {
+            self.showroom.select_click(&[], &id, egui::Modifiers::NONE);
+        }
         let mut menu_action: Option<&'static str> = None;
         let mut move_pick: Option<String> = None;
         // The menu as data (line WS): the same gated item
@@ -350,15 +354,34 @@ impl App {
             };
             nodes.push(CardMenuNode::item(3, label));
         }
-        if self.org_online()
-            && (self.role() == "super"
-                || self
-                    .user
-                    .as_ref()
-                    .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
-        {
-            nodes.push(CardMenuNode::item(4, tr("删除")));
-        }
+        // The six-ability segment (line S6, base 200).
+        // Delete splits on permission (fifth item,
+        // 2026-12-15, refined): an organisation
+        // publication, once approved, belongs to the
+        // admins of its level and above — only an
+        // admin deletes as 下架 (grey offline, the
+        // takedown needs the server; employees' cached
+        // copies are unaffected). The publisher has no
+        // takedown right over the approved copy, and
+        // every non-admin deletes as 从列表移除 (local
+        // shadow only, a cached copy unaffected). Both
+        // land through the standing trash funnel today.
+        let can_takedown =
+            matches!(self.role().as_str(), "super" | "dept_admin");
+        nodes.extend(six_ability_nodes(
+            200,
+            SixAbility::new(
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(!can_takedown || self.org_online()),
+            )
+            .delete_label(if can_takedown {
+                tr("下架")
+            } else {
+                tr("从列表移除")
+            }),
+        ));
         nodes.push(CardMenuNode::Separator);
         let cur = self.plaza_folder_of(&id);
         let options = self.plaza_folder_options();
@@ -389,7 +412,13 @@ impl App {
             Some(1) => menu_action = Some("present"),
             Some(2) => menu_action = Some("pull"),
             Some(3) => menu_action = Some("land"),
-            Some(4) => menu_action = Some("trash"),
+            Some(n) if n == 200 + SIX_COPY => {
+                self.clip_register_selection(false);
+            }
+            Some(n) if n == 200 + SIX_CUT => {
+                self.clip_register_selection(true);
+            }
+            Some(n) if n == 200 + SIX_DELETE => menu_action = Some("trash"),
             Some(n) if n >= 100 => {
                 move_pick = Some(folder_targets[n - 100].clone());
             }

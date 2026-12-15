@@ -947,6 +947,147 @@ fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut O
     }
 }
 
+/// The six-ability menu segment (line S6, user ruling
+/// 2026-12-15: 有卡片处六能力全支持 — 插入缝 / 拖拽排序
+/// ride the card's own seam and drag seats; 删除 / 复制 /
+/// 剪切 / 粘贴 ride this ONE segment, inserted verbatim
+/// into every card face's context menu so no face
+/// hand-writes the four rows again). A face declares only
+/// the enablement, computed from its selection and the
+/// app clipboard's payload kind: `Some(true)` live,
+/// `Some(false)` greyed (the capability stands on the
+/// card but its gate is shut — nothing selected, or the
+/// clipboard payload has no landing on this face),
+/// `None` omitted (the row does not exist on this card:
+/// another member's content whose delete is not this
+/// face's to offer, a read-only card's delete). The
+/// delete label is the face's permission verdict (user
+/// ruling 2026-12-15, fifth item): own content 删除,
+/// an own share or an admin-managed organisation item
+/// 下架, another member's item 从列表移除 — the segment
+/// only wears the word; the pick's landing stays the
+/// face's standing handler. Pick ids are `base` +
+/// SIX_*; faces pick a base clear of their own ids.
+/// Right-clicking an unselected card selects it first
+/// (the face's own plain-click selection, applied on
+/// `response.secondary_clicked()` before the menu
+/// renders) — the segment's enablement then reads the
+/// selection the pick will act on.
+pub(super) const SIX_COPY: usize = 0;
+pub(super) const SIX_CUT: usize = 1;
+pub(super) const SIX_PASTE: usize = 2;
+pub(super) const SIX_DELETE: usize = 3;
+
+#[derive(Clone, Copy)]
+pub(super) struct SixAbility {
+    pub copy: Option<bool>,
+    pub cut: Option<bool>,
+    pub paste: Option<bool>,
+    pub delete: Option<bool>,
+    /// The delete row's word (see above); 删除 unless the
+    /// face's permission split names 下架 / 从列表移除.
+    pub delete_label: &'static str,
+}
+
+impl SixAbility {
+    pub(super) fn new(
+        copy: Option<bool>,
+        cut: Option<bool>,
+        paste: Option<bool>,
+        delete: Option<bool>,
+    ) -> Self {
+        SixAbility {
+            copy,
+            cut,
+            paste,
+            delete,
+            delete_label: tr("删除"),
+        }
+    }
+
+    pub(super) fn delete_label(mut self, label: &'static str) -> Self {
+        self.delete_label = label;
+        self
+    }
+}
+
+/// Build the segment as menu nodes: a separator, then
+/// 复制 / 剪切 / 粘贴 / 删除 in the standing order,
+/// omitting `None` rows. Faces extend their node list
+/// with this; a face whose menu already ends in a
+/// separator still takes the segment whole (the double
+/// rule reads as one block boundary, never two menus).
+pub(super) fn six_ability_nodes(
+    base: usize,
+    ability: SixAbility,
+) -> Vec<CardMenuNode<'static>> {
+    let mut nodes = vec![CardMenuNode::Separator];
+    if let Some(enabled) = ability.copy {
+        nodes.push(CardMenuNode::item_enabled(
+            base + SIX_COPY,
+            tr("复制"),
+            enabled,
+        ));
+    }
+    if let Some(enabled) = ability.cut {
+        nodes.push(CardMenuNode::item_enabled(
+            base + SIX_CUT,
+            tr("剪切"),
+            enabled,
+        ));
+    }
+    if let Some(enabled) = ability.paste {
+        nodes.push(CardMenuNode::item_enabled(
+            base + SIX_PASTE,
+            tr("粘贴"),
+            enabled,
+        ));
+    }
+    if let Some(enabled) = ability.delete {
+        nodes.push(CardMenuNode::item_enabled(
+            base + SIX_DELETE,
+            ability.delete_label,
+            enabled,
+        ));
+    }
+    nodes
+}
+
+impl App {
+    /// The app clipboard's payload kind for the segment's
+    /// paste enablement (line S6): a face greys 粘贴
+    /// unless the standing payload has a landing on it —
+    /// page references land on page lists, entries and
+    /// versions on the index face. Read-only; the paste
+    /// itself stays each face's standing service.
+    pub(super) fn clip_payload_kind(&self) -> Option<&'static str> {
+        use crate::page_ref_state::ClipPayload;
+        self.page_ref.clipboard.current().map(|clip| match clip.payload {
+            ClipPayload::PageRefs(_) => "pages",
+            ClipPayload::Entries(_) => "entries",
+            ClipPayload::Versions(_) => "versions",
+            ClipPayload::Modules(_) => "modules",
+            ClipPayload::Indexes(_) => "indexes",
+            ClipPayload::Presentations(_) => "presentations",
+            ClipPayload::Cards { .. } => "cards",
+        })
+    }
+
+    /// Whether the clipboard payload lands on `face` —
+    /// S3's paste table is the one judge; the six-ability
+    /// segment's paste enablement reads it, never a
+    /// per-face payload guess (line S6).
+    pub(super) fn clip_paste_compatible(
+        &self,
+        face: crate::page_ref_state::PasteFace,
+    ) -> bool {
+        self.page_ref.clipboard.current().is_some_and(|clip| {
+            crate::page_ref_state::paste_route(clip.payload.kind(), face)
+                .is_compatible()
+        })
+    }
+}
+
 /// ============================================================
 /// 标准标题（std_title）：以普通视图（104）标题行为基准的
 /// 全站共用标题行（用户 2026-12-01 定名，与标准卡 std_card

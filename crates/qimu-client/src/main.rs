@@ -50,6 +50,7 @@ mod products_ui;
 mod share_bytes;
 mod share_dialogs;
 mod refresh;
+mod reorder;
 mod remote;
 mod review;
 mod review_mark;
@@ -133,6 +134,7 @@ use menu_bar::*;
 use palette::*;
 use qimu_core::store::{FolderDeleteSnapshot, FolderPosition, TrashRec};
 use refresh::*;
+use reorder::*;
 use review::*;
 use select::*;
 use seq_thumbs::*;
@@ -752,6 +754,13 @@ struct App {
     /// without each wall's drops silently reordering the
     /// other.
     uni_seats: Vec<String>,
+    /// Personal seat lists keyed by list_id (line S8):
+    /// the reorder landing for another member's or a
+    /// read-only list — this client's view state only,
+    /// persisted in client-settings under
+    /// `personal_seats` (see reorder.rs). The favorites
+    /// order lives here too.
+    personal_seats: std::collections::HashMap<String, Vec<String>>,
     /// P3 submission chain (design §6.3): pending real-byte
     /// submissions feeding the super approval queue, and the
     /// signed-in user's own submissions for 「我的提交」.
@@ -1497,6 +1506,7 @@ impl App {
             inbox_item_folders: load_inbox_item_folders(),
             all_wall_seats: load_all_wall_seats(),
             uni_seats: load_uni_wall_seats(),
+            personal_seats: load_personal_seats(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
             login_open: false,

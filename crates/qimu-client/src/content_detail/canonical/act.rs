@@ -196,6 +196,10 @@ impl App {
                         "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
                     )))
                 }
+                CanonicalAct::ClipPaste => {
+                    self.clip_paste_internal();
+                    Ok(None)
+                }
                 CanonicalAct::TrashVersion(version_id) => {
                     self.call_work(
                         "DELETE",

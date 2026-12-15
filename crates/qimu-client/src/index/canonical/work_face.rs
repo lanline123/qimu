@@ -281,6 +281,54 @@ impl App {
                         if resp.clicked() {
                             actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
                         }
+                        // The entry card's context menu
+                        // (line S6): the six-ability
+                        // segment alone — copy/cut live
+                        // the CopyEntry/CutEntry action
+                        // chain (dead until this seat),
+                        // paste lands after this card,
+                        // delete is the card cluster's
+                        // DeleteEntry. Right-click
+                        // activates the card first.
+                        if resp.secondary_clicked() && !is_active_card {
+                            actions.push(CanonicalAction::ActivateCard(
+                                entry_id.clone(),
+                            ));
+                        }
+                        let nodes = six_ability_nodes(
+                            0,
+                            SixAbility::new(
+                                Some(true),
+                                Some(true),
+                                Some(matches!(
+                                    self.clip_payload_kind(),
+                                    Some("entries") | Some("versions") | Some("modules")
+                                )),
+                                Some(true),
+                            ),
+                        );
+                        match card_context_menu(&resp, 140.0, &nodes) {
+                            Some(n) if n == SIX_COPY => {
+                                actions.push(CanonicalAction::CopyEntry(
+                                    entry_id.clone(),
+                                ));
+                            }
+                            Some(n) if n == SIX_CUT => {
+                                actions.push(CanonicalAction::CutEntry(
+                                    entry_id.clone(),
+                                ));
+                            }
+                            Some(n) if n == SIX_PASTE => {
+                                actions.push(CanonicalAction::ActivateCard(
+                                    entry_id.clone(),
+                                ));
+                                actions.push(CanonicalAction::Paste);
+                            }
+                            Some(n) if n == SIX_DELETE => {
+                                actions.push(CanonicalAction::DeleteEntry(i));
+                            }
+                            _ => {}
+                        }
                     }
                     ui.add_space(4.0);
                     let seam_rect = self.canonical_seam_ui(
@@ -465,7 +513,17 @@ impl App {
                 actions.push(CanonicalAction::ImportPptAtSeam);
                 ui.close();
             }
-            if ui.button("粘贴到此位").clicked() {
+            // Paste enablement reads the clipboard
+            // payload (line S6): entries/versions land
+            // here, pages never enter #20.
+            let paste_ready = matches!(
+                self.clip_payload_kind(),
+                Some("entries") | Some("versions") | Some("modules")
+            );
+            if ui
+                .add_enabled(paste_ready, egui::Button::new("粘贴到此位"))
+                .clicked()
+            {
                 actions.push(CanonicalAction::ActivateSeam {
                     before: before.clone(),
                     after: after.clone(),

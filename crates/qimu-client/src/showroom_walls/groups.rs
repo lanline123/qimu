@@ -90,12 +90,14 @@ impl App {
                     egui::pos2(clip.max.x, ui.cursor().min.y),
                 ));
                 ui.add_space(12.0);
-                let items = self.showroom_wall_search_filter(
+                let items = self.showroom_wall_search_filter(self.apply_personal_seats(
+                    "showroom:groups",
                     space["items"]
                         .as_array()
                         .map(|items| items.to_vec())
                         .unwrap_or_default(),
-                );
+                    |item| s(item, "item_id"),
+                ));
                 self.showroom_cards(ui, wall_w, &items, Self::showroom_shared_card);
                 // Blank click clears the selection (the
                 // shared wall model).

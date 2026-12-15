@@ -741,21 +741,65 @@ impl App {
                                                     order: wall_order.clone(),
                                                 });
                                             }
+                                            // Right-click selects first
+                                            // (line S6): an unselected
+                                            // index takes the plain
+                                            // wall selection before
+                                            // its menu renders.
+                                            if !card_drag_armed
+                                                && card_signals
+                                                    .response
+                                                    .secondary_clicked()
+                                                && wall_selected_id.as_deref()
+                                                    != Some(id.as_str())
+                                                && !wall_multi.contains(&id)
+                                            {
+                                                actions.push(
+                                                    CanonicalAction::WallSelectIndex {
+                                                        id: id.clone(),
+                                                        mods: egui::Modifiers::NONE,
+                                                        order: wall_order.clone(),
+                                                    },
+                                                );
+                                            }
                                             if !card_drag_armed {
-                                                let mut menu_nodes = vec![
+                                                // The six-ability
+                                                // segment (line S6,
+                                                // base 100) carries
+                                                // the delete; copy/
+                                                // cut/paste grey —
+                                                // an index payload
+                                                // has no clipboard
+                                                // landing yet. S4's
+                                                // seam segment rides
+                                                // at base 10.
+                                                let mut nodes = vec![
                                                     CardMenuNode::item(0, "重命名"),
                                                     CardMenuNode::item(1, "编辑备注"),
                                                     CardMenuNode::item(2, "移动到文件夹"),
-                                                    CardMenuNode::item(3, "删除索引"),
                                                 ];
-                                                menu_nodes.extend(seam_menu_nodes(
+                                                nodes.extend(six_ability_nodes(
+                                                    100,
+                                                    SixAbility::new(
+                                                        Some(true),
+                                                        Some(true),
+                                                        Some(
+                                                            self.clip_paste_compatible(
+                                                                crate::page_ref_state::PasteFace::IndexWall,
+                                                            ),
+                                                        ),
+                                                        Some(true),
+                                                    )
+                                                    .delete_label(tr("删除索引")),
+                                                ));
+                                                nodes.extend(seam_menu_nodes(
                                                     10,
                                                     !self.page_ref.clipboard.is_empty(),
                                                 ));
                                                 let pick = card_context_menu(
                                                     &card_signals.response,
                                                     140.0,
-                                                    &menu_nodes,
+                                                    &nodes,
                                                 );
                                                 if seam_menu_pick(pick, 10).is_some() {
                                                     // S4 seam segment:
@@ -798,11 +842,29 @@ impl App {
                                                     Some(2) => Some(
                                                         CanonicalIndexManageKind::MoveFolder,
                                                     ),
-                                                    Some(3) => {
+                                                    Some(n) if n == 100 + SIX_DELETE => {
                                                         Some(CanonicalIndexManageKind::Delete)
                                                     }
                                                     _ => None,
                                                 };
+                                                // Copy/cut register
+                                                // the selection as
+                                                // an Indexes payload
+                                                // and paste runs
+                                                // S3's dispatch
+                                                // (line S6 wiring).
+                                                match pick {
+                                                    Some(n) if n == 100 + SIX_COPY => {
+                                                        self.clip_register_selection(false);
+                                                    }
+                                                    Some(n) if n == 100 + SIX_CUT => {
+                                                        self.clip_register_selection(true);
+                                                    }
+                                                    Some(n) if n == 100 + SIX_PASTE => {
+                                                        self.clip_paste_internal();
+                                                    }
+                                                    _ => {}
+                                                }
                                                 if let Some(kind) = kind {
                                                     actions.push(
                                                         CanonicalAction::OpenIndexManage {

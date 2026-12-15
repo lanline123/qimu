@@ -1187,6 +1187,62 @@ impl App {
                     };
                     self.act_import_ppt_into(Some(folder));
                 }
+                ModuleWallAct::ClipModules { id, cut } => {
+                    // S3's shared seat (line S6 wiring):
+                    // the effective selection registers as
+                    // a Modules payload — copy is the whole
+                    // module, cut moves it (user ruling
+                    // 2026-12-15).
+                    if !self.content.module_multi.contains(&id)
+                        && self.content.module_selected_id.as_deref()
+                            != Some(id.as_str())
+                    {
+                        self.content.module_selected_id = Some(id.clone());
+                        self.content.module_multi.clear();
+                    }
+                    self.clip_register_selection(cut);
+                }
+                ModuleWallAct::PasteModule(_id) => {
+                    // S3's dispatch: page payloads build
+                    // one new module, module payloads copy
+                    // whole / move, at the activated card
+                    // (right-click selected it first).
+                    if !self.clip_paste_internal() {
+                        self.msg = "剪贴板内容不能粘贴到模块墙".to_string();
+                    }
+                }
+                ModuleWallAct::DeleteModules(id) => {
+                    // Arm the face's whole-module delete
+                    // confirm over the effective selection
+                    // — the bottom bar's arming, verbatim
+                    // (name + version count per module).
+                    let sel: Vec<String> =
+                        if self.content.module_multi.contains(&id) {
+                            self.content.module_multi.clone()
+                        } else {
+                            vec![id.clone()]
+                        };
+                    let armed: Vec<(String, String, usize)> = sel
+                        .iter()
+                        .map(|mid| {
+                            let count = self
+                                .call_work(
+                                    "GET",
+                                    &format!("/v1/modules/{mid}"),
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("versions")
+                                        .and_then(Value::as_array)
+                                        .map(|a| a.len())
+                                })
+                                .unwrap_or(0);
+                            (mid.clone(), name_of(mid), count)
+                        })
+                        .collect();
+                    self.content.module_delete_confirm = Some(armed);
+                }
             }
         }
 
@@ -2398,6 +2454,25 @@ impl App {
                                                 },
                                             );
                                             let card_resp = &card_signals.response;
+                                            // Right-click selects first
+                                            // (line S6): an unselected
+                                            // card takes the plain-click
+                                            // selection before its menu
+                                            // renders, so the segment
+                                            // acts on this card; a card
+                                            // inside the multi set keeps
+                                            // the set.
+                                            if !in_session
+                                                && self.insert_pick.is_none()
+                                                && !selected
+                                                && card_resp.secondary_clicked()
+                                            {
+                                                ctx.acts.push(ModuleWallAct::Select {
+                                                    id: id.clone(),
+                                                    ctrl: false,
+                                                    shift: false,
+                                                });
+                                            }
                                             if !in_session && card_resp.drag_started() {
                                                 // The drag's press
                                                 // record (line WK,
@@ -2687,6 +2762,32 @@ impl App {
                                                 } else if ctx.modules_len > 1 {
                                                     wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
                                                 }
+                                                // The six-ability segment
+                                                // (line S6, base 400):
+                                                // copy/cut register the
+                                                // selection's seat
+                                                // versions (the bottom
+                                                // bar's payload), paste
+                                                // lands a page payload
+                                                // as one new module
+                                                // (whole group, user
+                                                // ruling 2026-12-15),
+                                                // delete arms the same
+                                                // confirm the bottom
+                                                // bar arms.
+                                                wall_nodes.extend(six_ability_nodes(
+                                                    400,
+                                                    SixAbility::new(
+                                                        Some(true),
+                                                        Some(true),
+                                                        Some(
+                                                            self.clip_paste_compatible(
+                                                                crate::page_ref_state::PasteFace::ModuleWall,
+                                                            ),
+                                                        ),
+                                                        Some(true),
+                                                    ),
+                                                ));
                                                 match if in_session {
                                                     // The session suspends
                                                     // the card menu's
@@ -2747,6 +2848,28 @@ impl App {
                                                     }
                                                     Some(302) => {
                                                         ctx.acts.push(ModuleWallAct::MergeSource(id.clone()));
+                                                    }
+                                                    Some(n) if n == 400 + SIX_COPY => {
+                                                        ctx.acts.push(ModuleWallAct::ClipModules {
+                                                            id: id.clone(),
+                                                            cut: false,
+                                                        });
+                                                    }
+                                                    Some(n) if n == 400 + SIX_CUT => {
+                                                        ctx.acts.push(ModuleWallAct::ClipModules {
+                                                            id: id.clone(),
+                                                            cut: true,
+                                                        });
+                                                    }
+                                                    Some(n) if n == 400 + SIX_PASTE => {
+                                                        ctx.acts.push(ModuleWallAct::PasteModule(
+                                                            id.clone(),
+                                                        ));
+                                                    }
+                                                    Some(n) if n == 400 + SIX_DELETE => {
+                                                        ctx.acts.push(ModuleWallAct::DeleteModules(
+                                                            id.clone(),
+                                                        ));
                                                     }
                                                     _ => {}
                                                 }
@@ -2973,6 +3096,16 @@ enum ModuleWallAct {
     DropSeat(Vec<String>, Option<String>, Option<String>),
     EmptyNew(String),
     EmptyImport(String),
+    /// The six-ability segment's copy/cut (line S6):
+    /// register the effective selection's seat versions
+    /// in the app clipboard — the bottom bar's payload.
+    ClipModules { id: String, cut: bool },
+    /// The segment's paste: a page payload lands as one
+    /// new module (whole group) at this card's folder.
+    PasteModule(String),
+    /// The segment's delete: arm the whole-module
+    /// delete confirm over the effective selection.
+    DeleteModules(String),
 }
 
 /// Render the simple-bind probe's block reason for the drop

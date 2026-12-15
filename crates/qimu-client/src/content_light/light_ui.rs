@@ -122,6 +122,14 @@ impl App {
                 after: Option<String>,
                 create_group: bool,
             },
+            /// The six-ability segment's pick (line S6):
+            /// kind is the SIX_* offset, on this rail
+            /// card of this language module.
+            Six {
+                kind: usize,
+                reference_id: String,
+                code: String,
+            },
         }
         let mut rail_act: Option<RailAct> = None;
         // The module whose switch button was clicked this
@@ -1513,6 +1521,64 @@ impl App {
                                                         size: card_rect.size(),
                                                     });
                                                 }
+                                                // Right-click selects
+                                                // first (line S6) and
+                                                // the six-ability
+                                                // segment rides the
+                                                // card menu: copy/
+                                                // cut/delete act on
+                                                // the rail selection
+                                                // through the
+                                                // standing page-ref
+                                                // service, paste
+                                                // greys unless the
+                                                // clipboard holds
+                                                // pages.
+                                                if !card_selected
+                                                    && signals
+                                                        .response
+                                                        .secondary_clicked()
+                                                {
+                                                    light.rail_anchor = Some(
+                                                        page.reference_id
+                                                            .clone(),
+                                                    );
+                                                    light.rail_selected =
+                                                        vec![page
+                                                            .reference_id
+                                                            .clone()];
+                                                }
+                                                let rail_nodes =
+                                                    six_ability_nodes(
+                                                        0,
+                                                        SixAbility::new(
+                                                            Some(true),
+                                                            Some(true),
+                                                            Some(
+                                                                self.clip_payload_kind()
+                                                                    == Some("pages"),
+                                                            ),
+                                                            Some(true),
+                                                        ),
+                                                    );
+                                                if let Some(kind) =
+                                                    card_context_menu(
+                                                        &signals.response,
+                                                        140.0,
+                                                        &rail_nodes,
+                                                    )
+                                                {
+                                                    rail_act =
+                                                        Some(RailAct::Six {
+                                                            kind,
+                                                            reference_id: page
+                                                                .reference_id
+                                                                .clone(),
+                                                            code: module
+                                                                .code
+                                                                .clone(),
+                                                        });
+                                                }
                                             }
                                             // The module's insertion-
                                             // seam seat: clicking the
@@ -1946,6 +2012,116 @@ impl App {
                             }
                             Ok(last)
                         })
+                    }
+                    RailAct::Six {
+                        kind,
+                        reference_id,
+                        code,
+                    } => {
+                        // The effective rail selection, or
+                        // this card alone (right-click
+                        // selected it first).
+                        let selected =
+                            Self::light_rail_effective_selection(&light);
+                        let ids: Vec<String> =
+                            if selected.contains(&reference_id) {
+                                selected
+                            } else {
+                                vec![reference_id.clone()]
+                            };
+                        let pages: Vec<crate::content_detail::CanonicalPage> =
+                            light
+                                .canon_groups
+                                .iter()
+                                .flat_map(|g| g.pages.iter().cloned())
+                                .collect();
+                        if kind == SIX_COPY || kind == SIX_CUT {
+                            let items: Vec<crate::page_ref_state::ClipItem> =
+                                pages
+                                    .iter()
+                                    .filter(|p| ids.contains(&p.reference_id))
+                                    .map(|p| {
+                                        crate::page_ref_state::ClipItem {
+                                            reference_id: p
+                                                .reference_id
+                                                .clone(),
+                                            page_id: p.id.clone(),
+                                        }
+                                    })
+                                    .collect();
+                            let count = items.len();
+                            let source = Self::light_rail_list_id(
+                                &version_id,
+                                &code,
+                            );
+                            if kind == SIX_COPY {
+                                self.page_ref
+                                    .clipboard
+                                    .set_copy(items, source);
+                                Ok(Some(format!("已复制 {count} 页")))
+                            } else {
+                                self.page_ref
+                                    .clipboard
+                                    .set_cut(items, source);
+                                Ok(Some(format!(
+                                    "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+                                )))
+                            }
+                        } else if kind == SIX_PASTE {
+                            let group = light
+                                .canon_groups
+                                .iter()
+                                .find(|g| {
+                                    lang_code_of(&g.language) == code
+                                })
+                                .cloned();
+                            match group {
+                                Some(group) => {
+                                    let group_id =
+                                        if group.group_id.is_empty() {
+                                            group
+                                                .pages
+                                                .first()
+                                                .map(|p| p.group_id.clone())
+                                                .unwrap_or_default()
+                                        } else {
+                                            group.group_id.clone()
+                                        };
+                                    if group_id.is_empty() {
+                                        Err("目标语言组不存在，无法粘贴"
+                                            .to_string())
+                                    } else {
+                                        self.page_ref.target.activate_card(
+                                            Self::light_rail_list_id(
+                                                &version_id,
+                                                &code,
+                                            ),
+                                            reference_id.clone(),
+                                        );
+                                        self.page_ref_paste(
+                                            &group_id,
+                                            &group.pages,
+                                            &version_id,
+                                            &group.language,
+                                        )
+                                        .map(Some)
+                                    }
+                                }
+                                None => Err(
+                                    "激活的插入位置不属于当前页面组"
+                                        .to_string(),
+                                ),
+                            }
+                        } else if kind == SIX_DELETE {
+                            self.page_ref_delete(&pages, &ids)
+                                .map(|count| {
+                                    Some(format!(
+                                        "已删除 {count} 条页面引用"
+                                    ))
+                                })
+                        } else {
+                            Ok(None)
+                        }
                     }
                 };
                 match result {

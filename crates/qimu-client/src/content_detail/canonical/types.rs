@@ -201,6 +201,11 @@ pub(crate) enum CanonicalAct {
     ClipCutVersions {
         version_ids: Vec<String>,
     },
+    /// Paste the clipboard into this module (line S6
+    /// menu wiring): S3's dispatch decides the landing
+    /// (version payload → version zone, page payload →
+    /// page group).
+    ClipPaste,
     TrashVersion(String),
     RestoreVersion(String),
     PurgeVersion(String),

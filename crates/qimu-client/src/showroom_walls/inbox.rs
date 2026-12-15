@@ -257,12 +257,80 @@ impl App {
             if !saved && self.org_online() {
                 nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
             }
+            // The six-ability segment (line S6, base
+            // 100). Delete splits on permission (fifth
+            // item): group content follows the
+            // organisation model — the group owner /
+            // an admin / the submitter deletes as 下架,
+            // everyone else as 从列表移除 (the share
+            // record leaves this list and no further
+            // updates arrive; a cached copy is
+            // unaffected). Copy/cut/paste grey.
+            // An own share deletes as a takedown for
+            // the whole organisation; group content
+            // follows the organisation model (group
+            // owner / admin takedown — the submitter of
+            // an approved group publication has none).
+            // Share model (final, 2026-12-15): the
+            // sender withdraws their own share, a group
+            // owner/admin withdraws a group share —
+            // 撤回分享; the receiver deletes the record
+            // — 删除记录, no further updates.
+            let can_withdraw = matches!(self.role().as_str(), "super" | "dept_admin")
+                || self.user.as_ref().is_some_and(|u| {
+                    s(u, "id") == s(item, "from_id")
+                });
+            nodes.extend(six_ability_nodes(
+                100,
+                SixAbility::new(
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                )
+                .delete_label(if can_withdraw {
+                    tr("撤回分享")
+                } else {
+                    tr("删除记录")
+                }),
+            ));
+            // Right-click selects first (line S6).
+            let is_selected = if self.showroom.multi.is_empty() {
+                self.showroom.selected_card.as_deref() == Some(id.as_str())
+            } else {
+                self.showroom.multi.contains(&id)
+            };
+            if !is_selected && signals.response.secondary_clicked() {
+                self.showroom
+                    .select_click(&[], &id, egui::Modifiers::NONE);
+            }
             match card_context_menu(&signals.response, 160.0, &nodes) {
                 Some(0) => self.open_shared_ref(&kind, &id, &title),
                 Some(1) => self.open_shared_product(&id),
                 Some(2) => {
                     let sid = s(item, "id");
                     self.open_pull_dialog(item, Some(sid));
+                }
+                Some(n) if n == 100 + SIX_COPY => {
+                    self.clip_register_selection(false);
+                }
+                Some(n) if n == 100 + SIX_CUT => {
+                    self.clip_register_selection(true);
+                }
+                Some(n) if n == 100 + SIX_DELETE => {
+                    // List removal through the shadow set
+                    // (the org wall's mechanism): the
+                    // record stays removed across
+                    // refreshes, no cache bundle is
+                    // dropped. The takedown word rides
+                    // the same funnel until the server
+                    // channel lands (semantics line).
+                    let record_id = s(item, "id");
+                    if !record_id.is_empty() {
+                        self.org_shadow_add(&record_id);
+                        self.inbox.retain(|x| s(x, "id") != record_id);
+                        self.say(tr("已从列表移除"));
+                    }
                 }
                 _ => {}
             }
@@ -349,8 +417,18 @@ impl App {
             .inbox_anchor
             .as_ref()
             .map(|a| self.folder_subtree_set("inbox", a));
-        self.inbox
+        // The share wall's personal seat order (line
+        // S8) and the list-removal shadow (fifth item:
+        // a share removed from this list stays removed
+        // across refreshes; a cached copy is untouched).
+        let seated = self.apply_personal_seats(
+            "showroom:inbox",
+            self.inbox.clone(),
+            |item| s(item, "item_id"),
+        );
+        seated
             .iter()
+            .filter(|item| !self.org_shadowed.contains(&s(item, "id")))
             .filter(|item| self.share_is_canon(item))
             .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
             .filter(|item| !self.showroom.inbox_unsaved_only || !self.share_in_library(item))

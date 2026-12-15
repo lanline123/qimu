@@ -981,6 +981,26 @@ impl LocalStore {
                     v["materials"] = json!([]);
                     Ok(v)
                 }
+                // The reorder landing for own products
+                // (line S8): the full new order rewrites
+                // the core sort column. A product list
+                // this library does not hold never reaches
+                // here — another member's products reorder
+                // on personal seats client-side.
+                ("POST", ["v1", "products", "reorder"]) => {
+                    let store = self.store.lock().unwrap();
+                    let ids: Vec<String> = body
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    store.reorder_products(&ids)?;
+                    Ok(json!({ "ok": true }))
+                }
                 ("GET", ["v1", "products", id]) => {
                     let store = self.store.lock().unwrap();
                     let p = match store.get_product(id) {
@@ -1285,6 +1305,26 @@ impl LocalStore {
                         return Err(NOT_FOUND.to_string());
                     }
                     store.delete_product_material(mid)?;
+                    Ok(json!({ "ok": true }))
+                }
+                // The reorder landing for one product's
+                // materials (line S8): reorder_products'
+                // twin on the material sort column.
+                ("POST", ["v1", "products", id, "materials", "reorder"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let ids: Vec<String> = body
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    store.reorder_product_materials(id, &ids)?;
                     Ok(json!({ "ok": true }))
                 }
                 ("GET", ["v1", "product-folders"]) => {

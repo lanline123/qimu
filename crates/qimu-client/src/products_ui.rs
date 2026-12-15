@@ -1516,7 +1516,51 @@ impl App {
                 nodes.push(CardMenuNode::item(1, tr("缓存到本地")));
             }
         }
-        nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
+        // The six-ability segment (line S6, base 100).
+        // Delete splits on permission (fifth item):
+        // own product 删除 (the wall confirm the bottom
+        // bar arms); an admin product follows the
+        // organisation model — an admin deletes as
+        // 下架, an employee only removes it from their
+        // own list (uncache). Copy/cut/paste grey.
+        let (del_enabled, del_label) = if origin == "admin" {
+            if self.role() == "super" {
+                (self.org_online(), tr("下架"))
+            } else {
+                (cached, tr("从列表移除"))
+            }
+        } else {
+            (cover_editable, tr("删除"))
+        };
+        nodes.extend(six_ability_nodes(
+            100,
+            SixAbility::new(
+                Some(true),
+                Some(true),
+                Some(self.clip_paste_compatible(
+                    crate::page_ref_state::PasteFace::ProductWall,
+                )),
+                Some(del_enabled),
+            )
+            .delete_label(del_label),
+        ));
+        // Right-click selects first (line S6).
+        if let Some(signals) = &signals {
+            let is_selected = if self.products.multi.is_empty() {
+                self.products.selected.as_deref() == Some(id.as_str())
+            } else {
+                self.products.multi.contains(&id)
+            };
+            if !is_selected && signals.response.secondary_clicked() {
+                apply_wall_select(
+                    &mut self.products.selected,
+                    &mut self.products.multi,
+                    order,
+                    &id,
+                    egui::Modifiers::NONE,
+                );
+            }
+        }        nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
         if let Some(signals) = &signals {
             match card_context_menu(&signals.response, 180.0, &nodes) {
                 Some(10) | Some(11) => {
@@ -1554,6 +1598,41 @@ impl App {
                     }
                 }
                 Some(5) => self.open_product_detail_edit(&id),
+                Some(n) if n == 100 + SIX_COPY => {
+                    self.clip_register_selection(false);
+                }
+                Some(n) if n == 100 + SIX_CUT => {
+                    self.clip_register_selection(true);
+                }
+                Some(n) if n == 100 + SIX_PASTE => {
+                    self.clip_paste_internal();
+                }
+                Some(n) if n == 100 + SIX_DELETE => {
+                    if origin == "admin" && self.role() != "super" {
+                        self.pd_uncache_product(&id, &name);
+                    } else {
+                        let sel: Vec<String> =
+                            if self.products.multi.contains(&id) {
+                                self.products.multi.clone()
+                            } else {
+                                vec![id.clone()]
+                            };
+                        let armed: Vec<(String, String)> = sel
+                            .iter()
+                            .map(|pid| {
+                                let pname = self
+                                    .products
+                                    .items
+                                    .iter()
+                                    .find(|x| s(x, "id") == *pid)
+                                    .map(|x| s(x, "name"))
+                                    .unwrap_or_else(|| name.clone());
+                                (pid.clone(), pname)
+                            })
+                            .collect();
+                        self.products.wall_delete_confirm = Some(armed);
+                    }
+                }
                 _ => {}
             }
         }
@@ -3415,7 +3494,38 @@ impl App {
             } else if signals.select {
                 st.mat_selected = Some(mid.clone());
             }
+            // Right-click selects first (line S6), and a
+            // dragged material released over this card
+            // reorders in front of it through the unified
+            // landing (line S8: own data, sort rewrite).
+            if !selected && signals.response.secondary_clicked() {
+                st.mat_selected = Some(mid.clone());
+            }
             if editable {
+                if let Some(dragged) = st.dragging_mat.clone() {
+                    let released = ui.input(|i| i.pointer.any_released());
+                    let over = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .is_some_and(|pos| resp.response.rect.contains(pos));
+                    if released && over && dragged != mid {
+                        st.dragging_mat = None;
+                        let current: Vec<String> = st.detail["materials"]
+                            .as_array()
+                            .map(|arr| arr.iter().map(|m| s(m, "id")).collect())
+                            .unwrap_or_default();
+                        if self.reorder(
+                            &format!("product-materials:{pid}"),
+                            &current,
+                            &[dragged],
+                            Some(&mid),
+                        ) {
+                            self.pd_reload_detail(st);
+                        }
+                    }
+                }
+            }
+            {
+                let editable = editable;
                 let folders = st.detail["material_folders"]
                     .as_array()
                     .cloned()
@@ -3427,11 +3537,28 @@ impl App {
                 for (i, name) in folder_names.iter().enumerate() {
                     move_items.push(CardMenuNode::item(100 + i, name));
                 }
-                let mut nodes = vec![
-                    CardMenuNode::item(0, tr("打开")),
-                    CardMenuNode::submenu(tr("移动到文件夹"), move_items),
-                ];
-                nodes.extend(seam_menu_nodes(900, !self.page_ref.clipboard.is_empty()));
+                let mut nodes = vec![CardMenuNode::item(0, tr("打开"))];
+                if editable {
+                    nodes.push(CardMenuNode::submenu(
+                        tr("移动到文件夹"),
+                        move_items,
+                    ));
+                }
+                // The six-ability segment (line S6, base
+                // 200): delete is the card body's own
+                // confirm seat; a read-only material
+                // greys it. Copy/cut/paste grey.
+                nodes.extend(six_ability_nodes(
+                    200,
+                    SixAbility::new(
+                        Some(true),
+                        Some(true),
+                        Some(self.clip_paste_compatible(
+                            crate::page_ref_state::PasteFace::ProductDetail,
+                        )),
+                        Some(editable),
+                    ),
+                ));                nodes.extend(seam_menu_nodes(900, !self.page_ref.clipboard.is_empty()));
                 match card_context_menu(&signals.response, 200.0, &nodes) {
                     Some(900) | Some(901) => {
                         let fid = s(m, "folder_id");
@@ -3463,7 +3590,19 @@ impl App {
                         );
                         self.pd_reload_detail(st);
                     }
-                    Some(n) if n >= 100 => {
+                    Some(n) if n == 200 + SIX_COPY => {
+                        self.clip_register_selection(false);
+                    }
+                    Some(n) if n == 200 + SIX_CUT => {
+                        self.clip_register_selection(true);
+                    }
+                    Some(n) if n == 200 + SIX_PASTE => {
+                        self.clip_paste_internal();
+                    }
+                    Some(n) if n == 200 + SIX_DELETE => {
+                        want_delete = true;
+                    }
+                    Some(n) if (100..200).contains(&n) => {
                         if let Some(f) = folders.get(n - 100) {
                             let fid = s(f, "id");
                             match self.call_work(

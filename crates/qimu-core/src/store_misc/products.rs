@@ -1060,6 +1060,76 @@ impl Store {
         Ok(())
     }
 
+    /// Rewrite the products' sort column to `ids` order
+    /// (line S8: the column stood ready, this is its
+    /// write channel — the reorder landing for own
+    /// data). Every id must name a held product and the
+    /// list must not repeat one: a partial or stale
+    /// order fails whole rather than half-seating the
+    /// wall. Rows the list does not name keep their
+    /// sort behind the named ones (their sort is
+    /// rewritten past the named block, relative order
+    /// kept), so a filtered wall's drop never scrambles
+    /// the hidden rows.
+    pub fn reorder_products(&self, ids: &[String]) -> SResult<()> {
+        let held: Vec<String> = self
+            .list_products()?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !held.contains(id) || !seen.insert(id.clone()) {
+                return Err(format!("调序的产品不存在或重复：{id}"));
+            }
+        }
+        let mut sort = 0i64;
+        for id in ids.iter().chain(held.iter().filter(|id| !seen.contains(*id))) {
+            sort += 1;
+            self.conn
+                .execute(
+                    "UPDATE products SET sort=?2 WHERE id=?1",
+                    params![id, sort],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Rewrite one product's materials' sort column to
+    /// `ids` order (line S8, reorder_products' twin on
+    /// the material list): every id must name a material
+    /// of THIS product, no repeats, unnamed rows keep
+    /// their relative order behind the named block.
+    pub fn reorder_product_materials(
+        &self,
+        product_id: &str,
+        ids: &[String],
+    ) -> SResult<()> {
+        let held: Vec<String> = self
+            .list_product_materials(product_id)?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !held.contains(id) || !seen.insert(id.clone()) {
+                return Err(format!("调序的材料不存在或重复：{id}"));
+            }
+        }
+        let mut sort = 0i64;
+        for id in ids.iter().chain(held.iter().filter(|id| !seen.contains(*id))) {
+            sort += 1;
+            self.conn
+                .execute(
+                    "UPDATE product_materials SET sort=?2 WHERE id=?1",
+                    params![id, sort],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     /// Can this user access a product: they own it, it is a
     /// server-dispatched (admin) catalog product, or a product
     /// share reaches them (the share itself is the grant — the

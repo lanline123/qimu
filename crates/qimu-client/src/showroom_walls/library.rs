@@ -27,7 +27,14 @@ impl App {
         // emptiness follows its filtered list — a group
         // with no match draws nothing, header and
         // separator alike.
-        let fav_items = self.showroom_wall_search_filter(self.library_refs.clone());
+        // The favorites' personal seat order (line S8):
+        // stored locally per list, applied over the
+        // refs before the search narrowing.
+        let fav_items = self.showroom_wall_search_filter(self.apply_personal_seats(
+            "favorites",
+            self.library_refs.clone(),
+            |e| s(e, "item_id"),
+        ));
         let fav_nonempty = !fav_items.is_empty();
         // Local decks are the library tree's filing species
         // (move-to-folder, user ruling 2026-12-02). Under
@@ -64,7 +71,11 @@ impl App {
             })
             .cloned()
             .collect();
-        let local_items = self.showroom_wall_search_filter(local_items);
+        let local_items = self.showroom_wall_search_filter(self.apply_personal_seats(
+            "showroom:library",
+            local_items,
+            |e| s(e, "id"),
+        ));
         // The local decks section by library folder (user
         // ruling 2026-12-13: the 我的 wall shows its
         // folders like the index wall — the 2026-12-05
@@ -249,6 +260,55 @@ impl App {
                             egui::Sense::click(),
                         );
                         signals.response.clone().on_hover_text(hover);
+                        // The favorites card's menu (line
+                        // S6): the six-ability segment —
+                        // delete is 从列表移除 (the library
+                        // bookmark delete the bottom bar
+                        // runs; the deck and any cached
+                        // copy are untouched), copy/cut/
+                        // paste grey. Right-click selects
+                        // first.
+                        if !selected && signals.response.secondary_clicked() {
+                            app.showroom.select_click(
+                                &[],
+                                &item_id,
+                                egui::Modifiers::NONE,
+                            );
+                        }
+                        let fav_nodes = six_ability_nodes(
+                            0,
+                            SixAbility::new(
+                                Some(false),
+                                Some(false),
+                                Some(false),
+                                Some(true),
+                            )
+                            .delete_label(tr("从列表移除")),
+                        );
+                        if let Some(n) =
+                            card_context_menu(&signals.response, 160.0, &fav_nodes)
+                        {
+                            if n == SIX_DELETE {
+                                let lid = app
+                                    .library_refs
+                                    .iter()
+                                    .find(|x| s(x, "item_id") == item_id)
+                                    .map(|x| s(x, "id"))
+                                    .unwrap_or_default();
+                                if !lid.is_empty()
+                                    && app
+                                        .call(
+                                            "POST",
+                                            &format!("/v1/library/{lid}/delete"),
+                                            Some(json!({})),
+                                        )
+                                        .is_ok()
+                                {
+                                    app.reread_library();
+                                    app.say(tr("已从列表移除"));
+                                }
+                            }
+                        }
                         if signals.open
                             && app.share_ref_openable(e, &item_id)
                         {
@@ -577,15 +637,37 @@ impl App {
             ui.scope_id().with(("library-local", &lid)),
             egui::Sense::click(),
         );
-        let mut menu_nodes = vec![
+        // Right-click selects first (line S6).
+        if !selected && signals.response.secondary_clicked() {
+            self.showroom
+                .select_click(&[], &lid, egui::Modifiers::NONE);
+        }
+        // The six-ability segment (line S6, base 100):
+        // delete is the standing trash funnel (own local
+        // deck — a cached copy in 我的库 deletes into
+        // the recycle bin, fifth item); copy/cut/paste
+        // grey, a deck payload has no clipboard landing.
+        // S4's seam segment rides at base 10 in the
+        // library zone.
+        let mut nodes = vec![
             CardMenuNode::item(0, tr("打开详情")),
             CardMenuNode::item(1, tr("开始演示")),
-            CardMenuNode::item(2, tr("删除")),
         ];
+        nodes.extend(six_ability_nodes(
+            100,
+            SixAbility::new(
+                Some(true),
+                Some(true),
+                Some(self.clip_paste_compatible(
+                    crate::page_ref_state::PasteFace::ShowroomMine,
+                )),
+                Some(true),
+            ),
+        ));
         if self.showroom.zone == "library" {
-            menu_nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
+            nodes.extend(seam_menu_nodes(10, !self.page_ref.clipboard.is_empty()));
         }
-        match card_context_menu(&signals.response, 160.0, &menu_nodes) {
+        match card_context_menu(&signals.response, 160.0, &nodes) {
             Some(10) | Some(11) => {
                 let folder = self.library_folder_of(&lid);
                 let group_ids: Vec<String> = self
@@ -616,7 +698,16 @@ impl App {
                     self.start_present_from_deck(ui);
                 }
             }
-            Some(2) => { self.trash_add("showroom", &s(e, "id")); }
+            Some(n) if n == 100 + SIX_COPY => {
+                self.clip_register_selection(false);
+            }
+            Some(n) if n == 100 + SIX_CUT => {
+                self.clip_register_selection(true);
+            }
+            Some(n) if n == 100 + SIX_PASTE => {
+                self.clip_paste_internal();
+            }
+            Some(n) if n == 100 + SIX_DELETE => { self.trash_add("showroom", &s(e, "id")); }
             _ => {}
         }
         if deck_armed {
