@@ -750,10 +750,17 @@ fn post_module_versions_by_version_id_transfer(local: &LocalStore, body: &Value,
 
 // Index structure duplicate (line S3): every branch head's
 // entries verbatim into a fresh index; folder_id absent
-// files the copy with its source.
+// files the copy with its source. An index this library
+// does not hold is an organization/server object: fall
+// through to the server duplicate route (tail line C)
+// instead of answering a local not-found; a locally held
+// index is duplicated here and never reaches REST.
 fn post_module_indexes_by_index_id_duplicate(local: &LocalStore, body: &Value, index_id: &str) -> Result<Value, String> {
     let folder = body.get("folder_id").and_then(Value::as_str);
     let mut store = local.store.lock().unwrap();
+    if store.get_module_index(index_id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
     let index = store.duplicate_module_index(index_id, folder, &local.owner.display_name)?;
     Ok(json!({ "index": index }))
 }
@@ -1028,6 +1035,27 @@ fn post_module_indexes_reorder(local: &LocalStore, body: &Value) -> Result<Value
         return Err("重排名单为空".into());
     }
     let mut store = local.store.lock().unwrap();
+    // The paste landing seam (tail line C, the line-E
+    // reseat caliber): a batch this library holds none of
+    // is an organization batch and reseats on the server
+    // route; a mixed batch can reseat on neither side
+    // whole and is refused here; a locally held batch
+    // stays local.
+    let held = ids
+        .iter()
+        .filter(|id| {
+            store
+                .get_module_index(id)
+                .map(|index| index.is_some())
+                .unwrap_or(false)
+        })
+        .count();
+    if held == 0 {
+        return Err(UNHANDLED.to_string());
+    }
+    if held != ids.len() {
+        return Err("要重排的索引不在同一库中".into());
+    }
     store.reseat_module_indexes(&ids)?;
     Ok(json!({ "ok": true }))
 }

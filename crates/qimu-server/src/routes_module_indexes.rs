@@ -473,3 +473,73 @@ pub(crate) async fn export_module_index_h(
         "page_count": page_count,
     })))
 }
+
+/// Index duplicate body (tail line C): `folder_id` absent
+/// files the copy with its source, present (empty included)
+/// files it there — the local dispatch's exact reading.
+#[derive(Deserialize)]
+pub(crate) struct ModuleIndexDuplicateReq {
+    #[serde(default)]
+    pub(crate) folder_id: Option<String>,
+}
+
+/// Index reorder body (tail line C): one folder group's
+/// full new order, the local dispatch's exact shape.
+#[derive(Deserialize)]
+pub(crate) struct ModuleIndexReorderReq {
+    #[serde(default)]
+    pub(crate) index_ids: Vec<String>,
+}
+
+/// Duplicate an index's structure (tail line C, user ruling
+/// 2026-12-15: 索引复制＝结构副本；the local dispatch's
+/// POST /v1/module-indexes/:index_id/duplicate twin): every
+/// branch head's entries verbatim into a fresh index in the
+/// source's group — entry ids re-minted, referenced modules
+/// and versions never copied, pin board / export ledger /
+/// lineage stay behind (core `duplicate_index`, one
+/// transaction). The copy is born in the source's group,
+/// so publish on that group gates the write, mirroring the
+/// module duplicate. Seat unseated; the caller reseats the
+/// copy at the paste seam through the reorder route below.
+pub(crate) async fn duplicate_module_index_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Json(req): Json<ModuleIndexDuplicateReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    let mut store = st.store.lock().unwrap();
+    let index = store
+        .duplicate_module_index(&index_id, req.folder_id.as_deref(), &user.display_name)
+        .map_err(bad)?;
+    Ok(Json(json!({ "index": index })))
+}
+
+/// Reseat one folder group's indexes in the submitted
+/// order (tail line C, the local dispatch's POST
+/// /v1/module-indexes/reorder twin): the duplicate/cut
+/// paste's landing seam on the organization wall — without
+/// it a server-side copy seats at the group end instead of
+/// the seam it was pasted at. The body carries the group's
+/// FULL new order and core numbers the seats by position
+/// in one transaction; an empty order is refused in the
+/// local face's words. Publish on every named index gates
+/// the write.
+pub(crate) async fn reorder_module_indexes_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModuleIndexReorderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if req.index_ids.is_empty() {
+        return Err(bad("重排名单为空"));
+    }
+    for index_id in &req.index_ids {
+        module_index_for_access(&st, &user, index_id, "publish")?;
+    }
+    let mut store = st.store.lock().unwrap();
+    store.reseat_module_indexes(&req.index_ids).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}

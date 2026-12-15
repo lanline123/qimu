@@ -123,6 +123,38 @@ pub(crate) async fn get_product_h(
     })))
 }
 
+/// A product the caller may read whole (tail line C): the
+/// detail read's posture — the dispatched-catalog gate for
+/// admin rows, then `product_access` (own, super, admin
+/// on-shelf, or a live share); anything else reads as not
+/// found. The duplicate route gates its source here: what
+/// the caller may open whole, they may deep-copy into a
+/// personal product of their own.
+fn product_for_read(
+    store: &Store,
+    user: &UserRec,
+    id: &str,
+) -> Result<ProductRec, (StatusCode, Json<Value>)> {
+    let p = match store.get_product(id) {
+        Ok(p) => p,
+        Err(_) => return Err(not_found()),
+    };
+    if p.origin == "admin" && user.role != "super" {
+        let (_subscribed, effective) = enterprise_effective(store);
+        let dispatched_on = effective
+            .get("products")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !dispatched_on {
+            return Err(not_found());
+        }
+    }
+    if !store.product_access(user, &p).map_err(bad)? {
+        return Err(not_found());
+    }
+    Ok(p)
+}
+
 /// One product material under the caller's access (the
 /// detail read's posture: someone else's product reads
 /// as not found).
@@ -723,3 +755,123 @@ pub(crate) async fn peer_ip_layer(
     next.run(req).await
 }
 
+
+/// Product duplicate body (tail line C): `folder_id`
+/// absent files the copy with its source, null/"" unfiles
+/// it, a string files it there — the local dispatch's
+/// exact reading.
+#[derive(Deserialize)]
+pub(crate) struct ProductDuplicateReq {
+    #[serde(default)]
+    pub(crate) folder_id: Option<Value>,
+}
+
+/// Material copy/transfer body (tail line C): the product
+/// the row lands in; absent/empty is its own product, the
+/// local dispatch's exact reading.
+#[derive(Deserialize)]
+pub(crate) struct ProductMaterialMoveReq {
+    #[serde(default)]
+    pub(crate) target_product_id: Option<String>,
+}
+
+/// Deep-copy a product (tail line C, user ruling
+/// 2026-12-15: 产品复制＝深复制，材料行复制、被引不复制；
+/// the local dispatch's POST /v1/products/:id/duplicate
+/// twin): header, whole material file tree (folders
+/// re-minted, parents remapped) and every material row
+/// with all its fields — what the rows reference never
+/// copies (core `duplicate_product`). The source gates on
+/// read access (own, shared, or the dispatched catalog);
+/// the copy is the copier's own personal product, owner
+/// the caller, even off an admin or shared source.
+pub(crate) async fn duplicate_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductDuplicateReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    product_for_read(&store, &user, &id)?;
+    let folder_id = match &req.folder_id {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.as_str())),
+        Some(_) => return Err(bad("folder_id 必须为字符串或 null")),
+    };
+    let p = store
+        .duplicate_product(&id, folder_id, &user.id)
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "product": serde_json::to_value(&p).unwrap_or(Value::Null),
+        "materials": serde_json::to_value(
+            store.list_product_materials(&p.id).map_err(bad)?,
+        )
+        .unwrap_or(Value::Null),
+    })))
+}
+
+/// Copy one material row with all its fields into the
+/// target product (tail line C, user ruling 2026-12-15:
+/// 材料复制＝材料行全字段；the local dispatch's POST
+/// /v1/products/:id/materials/:mid/duplicate twin): kind,
+/// title, reference, path, url and body verbatim — what
+/// the row references never copies (core
+/// `duplicate_product_material`; the file-tree folder
+/// carries only within the same product). The source
+/// gates on read access, so a row off a shared or
+/// dispatched product copies into the caller's own; the
+/// target must be the caller's own product.
+pub(crate) async fn duplicate_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Json(req): Json<ProductMaterialMoveReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    product_material_for_access(&store, &user, &id, &mid)?;
+    let target = req
+        .target_product_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id);
+    own_product(&store, &user, target)?;
+    let m = store
+        .duplicate_product_material(&mid, target)
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
+}
+
+/// Move one material row to another product (tail line C:
+/// the material cut's true move — identity survives, all
+/// fields verbatim; the local dispatch's POST
+/// /v1/products/:id/materials/:mid/transfer twin, core
+/// `transfer_product_material`). Both ends must be the
+/// caller's own products: a row never moves out of a
+/// shared or dispatched product, nor into one.
+pub(crate) async fn transfer_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Json(req): Json<ProductMaterialMoveReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    let m = store.get_product_material(&mid).map_err(|_| not_found())?;
+    if m.product_id != id {
+        return Err(not_found());
+    }
+    let target = req
+        .target_product_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id);
+    own_product(&store, &user, target)?;
+    let m = store
+        .transfer_product_material(&mid, target)
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
+}

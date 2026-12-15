@@ -1151,7 +1151,10 @@ impl LocalStore {
                 // and the file tree copy, references never do;
                 // the copy is the copier's personal product.
                 // folder_id absent files it with its source,
-                // null/"" unfiles it.
+                // null/"" unfiles it. A product this library
+                // does not hold falls through to the server
+                // duplicate route (tail line C); a held one
+                // is duplicated here and never reaches REST.
                 ("POST", ["v1", "products", id, "duplicate"]) => {
                     let store = self.store.lock().unwrap();
                     if store.get_product(id).is_err() {
@@ -1162,7 +1165,7 @@ impl LocalStore {
                         Some(Value::Null) => Some(None),
                         Some(v) => Some(v.as_str()),
                     };
-                    let p = store.duplicate_product(id, folder_id)?;
+                    let p = store.duplicate_product(id, folder_id, &self.owner.id)?;
                     Ok(json!({
                         "product": serde_json::to_value(&p).unwrap_or(Value::Null),
                         "materials": serde_json::to_value(
@@ -1178,8 +1181,29 @@ impl LocalStore {
                 // the very row there.
                 ("POST", ["v1", "products", id, "materials", mid, "duplicate"]) => {
                     let store = self.store.lock().unwrap();
-                    if store.get_product(id).is_err() {
-                        return Err(UNHANDLED.to_string());
+                    // Holding rule (tail line C, the line-E
+                    // caliber): both products held answers
+                    // locally and never reaches REST; neither
+                    // held is an organization pair and falls
+                    // through to the server route; exactly one
+                    // held is cross-library, refused here.
+                    let target = str_field(&body, "target_product_id")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| id.to_string());
+                    match (
+                        store.get_product(id).is_ok(),
+                        store.get_product(&target).is_ok(),
+                    ) {
+                        (true, true) => {}
+                        (false, false) => {
+                            return Err(UNHANDLED.to_string())
+                        }
+                        _ => {
+                            return Err(
+                                "材料与目标产品不在同一库中，不能跨本地库与组织库复制"
+                                    .into(),
+                            )
+                        }
                     }
                     let m = store
                         .get_product_material(mid)
@@ -1187,16 +1211,30 @@ impl LocalStore {
                     if m.product_id != *id {
                         return Err(NOT_FOUND.to_string());
                     }
-                    let target = str_field(&body, "target_product_id")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| id.to_string());
                     let m = store.duplicate_product_material(mid, &target)?;
                     Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "products", id, "materials", mid, "transfer"]) => {
                     let store = self.store.lock().unwrap();
-                    if store.get_product(id).is_err() {
-                        return Err(UNHANDLED.to_string());
+                    // Same holding rule as the duplicate arm
+                    // above (tail line C).
+                    let target = str_field(&body, "target_product_id")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| id.to_string());
+                    match (
+                        store.get_product(id).is_ok(),
+                        store.get_product(&target).is_ok(),
+                    ) {
+                        (true, true) => {}
+                        (false, false) => {
+                            return Err(UNHANDLED.to_string())
+                        }
+                        _ => {
+                            return Err(
+                                "材料与目标产品不在同一库中，不能跨本地库与组织库过户"
+                                    .into(),
+                            )
+                        }
                     }
                     let m = store
                         .get_product_material(mid)
@@ -1204,9 +1242,6 @@ impl LocalStore {
                     if m.product_id != *id {
                         return Err(NOT_FOUND.to_string());
                     }
-                    let target = str_field(&body, "target_product_id")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| id.to_string());
                     let m = store.transfer_product_material(mid, &target)?;
                     Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
                 }

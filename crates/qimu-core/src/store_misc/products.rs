@@ -893,13 +893,17 @@ impl Store {
     /// files, links) never does. The copy is the copier's own
     /// personal product even when the source was a dispatched
     /// (admin) catalog entry: origin lands 'personal', shelf
-    /// state 'on', owner carried. Files under `folder_id`
-    /// (None = the source's own folder; Some("") = unfiled),
-    /// sort appended at the wall's end.
+    /// state 'on', and the copy belongs to the copier
+    /// (`owner_id` — tail line C: carrying the source owner
+    /// left a dispatched/shared product's copy owned by
+    /// nobody the copier's wall lists). Files under
+    /// `folder_id` (None = the source's own folder;
+    /// Some("") = unfiled), sort appended at the wall's end.
     pub fn duplicate_product(
         &self,
         id: &str,
         folder_id: Option<Option<&str>>,
+        owner_id: &str,
     ) -> SResult<ProductRec> {
         let source = self.get_product(id)?;
         let materials = self.list_product_materials(id)?;
@@ -926,7 +930,7 @@ impl Store {
                     format!("{} 副本", source.name),
                     source.intro,
                     source.cover_ref,
-                    source.owner_id,
+                    owner_id,
                     folder,
                     now,
                     sort

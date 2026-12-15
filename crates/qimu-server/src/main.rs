@@ -865,6 +865,8 @@ async fn main() {
         .route("/v1/module-indexes/:index_id/exports", get(list_module_index_exports_v2).post(record_module_index_export_v2))
         .route("/v1/module-indexes/:index_id/lineage", get(get_module_index_lineage_v2))
         .route("/v1/module-indexes/:index_id/export", post(export_module_index_h))
+        .route("/v1/module-indexes/:index_id/duplicate", post(duplicate_module_index_v2))
+        .route("/v1/module-indexes/reorder", post(reorder_module_indexes_v2))
         .route("/v1/modules", get(list_modules_v2).post(create_module_v2))
         .route("/v1/modules/:id", get(get_module_v2).put(update_module_v2))
         .route("/v1/modules/:id/folder", post(set_module_folder_v2))
@@ -990,7 +992,16 @@ async fn main() {
             get(get_product_h).patch(patch_product_h),
         )
         .route("/v1/products/:id/delete", post(delete_product_h))
+        .route("/v1/products/:id/duplicate", post(duplicate_product_h))
         .route("/v1/products/:id/materials", post(add_product_material_h))
+        .route(
+            "/v1/products/:id/materials/:mid/duplicate",
+            post(duplicate_product_material_h),
+        )
+        .route(
+            "/v1/products/:id/materials/:mid/transfer",
+            post(transfer_product_material_h),
+        )
         .route(
             "/v1/products/:id/materials/:mid/delete",
             post(delete_product_material_h),

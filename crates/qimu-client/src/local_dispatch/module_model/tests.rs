@@ -4206,3 +4206,126 @@ fn duplicate_transfer_family_falls_through_only_for_unheld_objects() {
     drop(local);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Tail line C: the index / product / material duplicate
+/// family's holding rule, the line-E caliber on five arms
+/// (index duplicate, index reorder, product duplicate,
+/// material duplicate, material transfer) — locally held
+/// answers here and never reaches REST, unheld falls
+/// through (NotHeld) to the server routes, exactly one
+/// side held (or a mixed reorder batch) is cross-library
+/// and refused locally.
+#[test]
+fn index_product_material_duplicate_family_holding_rule() {
+    use crate::local_dispatch::DispatchOutcome;
+    let root = root();
+    let local = LocalStore::open(&root).unwrap();
+    let seat = |path: &str, body: Value| local.dispatch_ui_outcome("POST", path, Some(&body));
+    let answered = |path: &str, body: Value| match seat(path, body) {
+        DispatchOutcome::Answered(Ok(v)) => v,
+        _ => panic!("{path} must answer locally"),
+    };
+
+    // Index duplicate + reorder.
+    let index_id = call(
+        &local,
+        "POST",
+        &["v1", "module-indexes"],
+        "",
+        json!({ "name": "Held index", "group_id": local.default_group_id.clone(), "folder_id": "folder-a" }),
+    )["index"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copied = answered(
+        &format!("/v1/module-indexes/{index_id}/duplicate"),
+        json!({ "folder_id": "folder-a" }),
+    );
+    assert_ne!(copied["index"]["id"].as_str().unwrap(), index_id);
+    assert!(matches!(
+        seat("/v1/module-indexes/org-index/duplicate", json!({ "folder_id": "f" })),
+        DispatchOutcome::NotHeld
+    ));
+    assert!(matches!(
+        seat("/v1/module-indexes/reorder", json!({ "index_ids": ["org-index"] })),
+        DispatchOutcome::NotHeld
+    ));
+    assert!(matches!(
+        seat(
+            "/v1/module-indexes/reorder",
+            json!({ "index_ids": [index_id.clone(), "org-index"] })
+        ),
+        DispatchOutcome::Answered(Err(_))
+    ));
+    answered(
+        "/v1/module-indexes/reorder",
+        json!({ "index_ids": [index_id.clone()] }),
+    );
+
+    // Product duplicate: held deep-copies locally (copy
+    // owned by this library's owner), unheld falls through.
+    let product_id = answered("/v1/products", json!({ "name": "Held product" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let target_id = answered("/v1/products", json!({ "name": "Target product" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let material_id = answered(
+        &format!("/v1/products/{product_id}/materials"),
+        json!({ "kind": "intro", "title": "介绍", "body": "正文" }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copied = answered(&format!("/v1/products/{product_id}/duplicate"), json!({}));
+    assert_ne!(copied["product"]["id"].as_str().unwrap(), product_id);
+    assert_eq!(copied["materials"].as_array().unwrap().len(), 1);
+    assert!(matches!(
+        seat("/v1/products/org-product/duplicate", json!({})),
+        DispatchOutcome::NotHeld
+    ));
+
+    // Material duplicate + transfer: neither side held
+    // falls through, one side held refuses locally, both
+    // held lands here (copy all fields / identity kept).
+    for verb in ["duplicate", "transfer"] {
+        assert!(matches!(
+            seat(
+                &format!("/v1/products/org-product/materials/org-material/{verb}"),
+                json!({ "target_product_id": "org-target" })
+            ),
+            DispatchOutcome::NotHeld
+        ));
+        assert!(matches!(
+            seat(
+                &format!("/v1/products/{product_id}/materials/{material_id}/{verb}"),
+                json!({ "target_product_id": "org-target" })
+            ),
+            DispatchOutcome::Answered(Err(_))
+        ));
+        assert!(matches!(
+            seat(
+                &format!("/v1/products/org-product/materials/org-material/{verb}"),
+                json!({ "target_product_id": target_id.clone() })
+            ),
+            DispatchOutcome::Answered(Err(_))
+        ));
+    }
+    let row = answered(
+        &format!("/v1/products/{product_id}/materials/{material_id}/duplicate"),
+        json!({ "target_product_id": target_id.clone() }),
+    );
+    assert_ne!(row["id"].as_str().unwrap(), material_id);
+    assert_eq!(row["body"], "正文");
+    let moved = answered(
+        &format!("/v1/products/{product_id}/materials/{material_id}/transfer"),
+        json!({ "target_product_id": target_id.clone() }),
+    );
+    assert_eq!(moved["id"], material_id.as_str());
+    assert_eq!(moved["product_id"], target_id.as_str());
+
+    drop(local);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1924,10 +1924,11 @@ mod product_tests {
         // Deep copy (line S3): header + file tree + material
         // rows travel; the referenced index does not, and the
         // copy is the copier's own personal product.
-        let copy = store.duplicate_product(&p.id, None).unwrap();
+        let copy = store.duplicate_product(&p.id, None, "copier-1").unwrap();
         assert_ne!(copy.id, p.id);
         assert_eq!(copy.name, "储能柜 副本");
         assert_eq!(copy.origin, "personal");
+        assert_eq!(copy.owner_id, "copier-1", "the copy is the copier's");
         let copied_folders = store.list_product_material_folders(&copy.id).unwrap();
         assert_eq!(copied_folders.len(), 1);
         assert_ne!(copied_folders[0].id, folder_id);

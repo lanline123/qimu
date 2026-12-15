@@ -2410,6 +2410,243 @@ mod import_route_tests {
         }
     }
 
+    /// Tail line C: the server index / product / material
+    /// duplicate+transfer routes — index structure copy by
+    /// reference with the paste-seam reorder, product deep
+    /// copy into the copier's ownership, material row copy
+    /// with all fields and true transfer, and the gates on
+    /// every arm (publish for indexes, read for duplicate
+    /// sources, own for write targets).
+    #[tokio::test]
+    async fn server_index_product_material_duplicate_transfer_routes() {
+        let (st, group_id, super_token, member_token) = fixture("tail-c");
+        let (member_id, index_id, other_index_id, admin_product_id, own_product_id, material_id) = {
+            let mut store = st.store.lock().unwrap();
+            let member_id = store.user_by_username("member").unwrap().id;
+            // One module + formal so the index head carries a
+            // real entry; the copy must reference, not clone.
+            let module = store
+                .create_module_in_group("被引模块", "", &group_id, "")
+                .unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page(&draft.id, "zh", "hash-a", "P1", "")
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Minor)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("源索引", &group_id, "folder-a")
+                .unwrap();
+            let entry = qimu_core::module_model::ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".into(),
+                policy_json: "{\"mode\":\"latest\"}".into(),
+                entry_json: format!(
+                    "{{\"module_id\":\"{}\",\"version_id\":\"{}\"}}",
+                    module.id, formal.id
+                ),
+            };
+            store
+                .commit_module_index_entries(&index.id, "main", "me", "seed", &[entry])
+                .unwrap();
+            let other = store
+                .create_module_index_in_group("邻索引", &group_id, "folder-a")
+                .unwrap();
+            // A dispatched (admin) product with a filed intro
+            // row, and the member's own product as the write
+            // target.
+            let admin = store
+                .create_product("下发产品", "介绍", "admin", "", None)
+                .unwrap();
+            let folder = store
+                .create_product_material_folder(&admin.id, "", "资料")
+                .unwrap();
+            let material = store
+                .add_product_material_body(
+                    &admin.id, "intro", "介绍", "", "", "", "", "正文",
+                )
+                .unwrap();
+            store.move_product_material(&material.id, &folder.id).unwrap();
+            let own = store
+                .create_product("我的产品", "", "personal", &member_id, None)
+                .unwrap();
+            (member_id, index.id, other.id, admin.id, own.id, material.id)
+        };
+
+        // Index duplicate: a member with no grants copies
+        // nothing; the super copy is a fresh identity in the
+        // source group and named folder, head entries
+        // verbatim by reference.
+        let denied = duplicate_module_index_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Path(index_id.clone()),
+            Json(ModuleIndexDuplicateReq { folder_id: None }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+        let Json(copied) = duplicate_module_index_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(index_id.clone()),
+            Json(ModuleIndexDuplicateReq {
+                folder_id: Some("folder-a".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        let copy_index_id = copied["index"]["id"].as_str().unwrap().to_string();
+        assert_ne!(copy_index_id, index_id);
+        assert_eq!(copied["index"]["group_id"], group_id.as_str());
+        assert_eq!(copied["index"]["name"], "源索引 副本");
+        {
+            let store = st.store.lock().unwrap();
+            let head = store
+                .get_module_index_branch_head(&copy_index_id, "main")
+                .unwrap()
+                .expect("copy head");
+            let entries = store.read_module_index_entries(&head).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].policy_json, "{\"mode\":\"latest\"}");
+        }
+        // Reorder: the copy seats first in its group; a
+        // member reorders nothing; an empty order refuses
+        // in the local words.
+        let denied = reorder_module_indexes_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Json(ModuleIndexReorderReq {
+                index_ids: vec![copy_index_id.clone()],
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+        let empty = reorder_module_indexes_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleIndexReorderReq { index_ids: vec![] }),
+        )
+        .await;
+        assert!(empty.is_err());
+        let Json(_) = reorder_module_indexes_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleIndexReorderReq {
+                index_ids: vec![
+                    copy_index_id.clone(),
+                    index_id.clone(),
+                    other_index_id.clone(),
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+        {
+            let store = st.store.lock().unwrap();
+            let seat = |id: &str| store.get_module_index(id).unwrap().unwrap().seat;
+            assert!(seat(&copy_index_id) < seat(&index_id));
+            assert!(seat(&index_id) < seat(&other_index_id));
+        }
+
+        // Product duplicate: deep copy with material rows
+        // aboard into the copier's ownership. (The
+        // dispatched gate is enterprise-off here, so the
+        // member's read of the admin product refuses below;
+        // the super copy proves the admin source, and the
+        // member's own product proves the member path.)
+        let Json(copied) = duplicate_product_h(
+            State(st.clone()),
+            headers(&super_token),
+            Path(admin_product_id.clone()),
+            Json(ProductDuplicateReq { folder_id: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(copied["product"]["origin"], "personal");
+        assert_eq!(copied["materials"].as_array().unwrap().len(), 1);
+        assert_eq!(copied["materials"][0]["body"], "正文");
+        let Json(copied) = duplicate_product_h(
+            State(st.clone()),
+            headers(&member_token),
+            Path(own_product_id.clone()),
+            Json(ProductDuplicateReq {
+                folder_id: Some(Value::Null),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(copied["product"]["owner_id"], member_id.as_str());
+        assert_eq!(copied["product"]["folder_id"], Value::Null);
+        // Someone else's personal product reads as not found.
+        let denied = duplicate_product_h(
+            State(st.clone()),
+            headers(&member_token),
+            Path(admin_product_id.clone()),
+            Json(ProductDuplicateReq { folder_id: None }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::NOT_FOUND);
+
+        // Material duplicate: all fields into the member's
+        // own product (super reads the admin source); a
+        // target the caller does not own refuses.
+        let Json(row) = duplicate_product_material_h(
+            State(st.clone()),
+            headers(&super_token),
+            Path((admin_product_id.clone(), material_id.clone())),
+            Json(ProductMaterialMoveReq {
+                target_product_id: Some(own_product_id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_ne!(row["id"].as_str().unwrap(), material_id);
+        assert_eq!(row["product_id"], own_product_id.as_str());
+        assert_eq!(row["body"], "正文");
+        assert_eq!(row["folder_id"], "", "cross-product copy lands unfiled");
+        let denied = duplicate_product_material_h(
+            State(st.clone()),
+            headers(&member_token),
+            Path((own_product_id.clone(), row["id"].as_str().unwrap().to_string())),
+            Json(ProductMaterialMoveReq {
+                target_product_id: Some(admin_product_id.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::NOT_FOUND);
+
+        // Material transfer: identity survives between the
+        // member's own products; moving a row out of the
+        // admin product refuses (not own).
+        let own_copy_id = copied["product"]["id"].as_str().unwrap().to_string();
+        let row_id = row["id"].as_str().unwrap().to_string();
+        let Json(moved) = transfer_product_material_h(
+            State(st.clone()),
+            headers(&member_token),
+            Path((own_product_id.clone(), row_id.clone())),
+            Json(ProductMaterialMoveReq {
+                target_product_id: Some(own_copy_id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved["id"], row_id.as_str());
+        assert_eq!(moved["product_id"], own_copy_id.as_str());
+        let denied = transfer_product_material_h(
+            State(st.clone()),
+            headers(&member_token),
+            Path((admin_product_id.clone(), material_id.clone())),
+            Json(ProductMaterialMoveReq {
+                target_product_id: Some(own_product_id.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::NOT_FOUND);
+    }
+
     fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
         let mut central: Vec<u8> = Vec::new();
