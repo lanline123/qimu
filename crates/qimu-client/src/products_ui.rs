@@ -2540,24 +2540,22 @@ impl App {
             // files there). Card rects are this frame's
             // mat_rects; block bottoms extend over them.
             if editable && st.dragging_mat.is_none() {
-                let mat_cards: Vec<(String, Option<String>, egui::Rect)> = sections
-                    .iter()
-                    .flat_map(|(fid, _, _, rows)| {
-                        rows.iter().filter_map(move |m| {
-                            st.mat_rects.get(&s(m, "id")).map(|r| {
-                                (
-                                    s(m, "id"),
-                                    if fid.is_empty() {
-                                        None
-                                    } else {
-                                        Some(fid.clone())
-                                    },
-                                    *r,
-                                )
-                            })
-                        })
-                    })
-                    .collect();
+                let mut mat_cards: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
+                for (fid, _, _, rows) in &sections {
+                    for m in rows {
+                        if let Some(r) = st.mat_rects.get(&s(m, "id")) {
+                            mat_cards.push((
+                                s(m, "id"),
+                                if fid.is_empty() {
+                                    None
+                                } else {
+                                    Some(fid.clone())
+                                },
+                                *r,
+                            ));
+                        }
+                    }
+                }
                 for (folder, block) in mat_blocks.iter_mut() {
                     for (_, f, r) in &mat_cards {
                         if f == folder {
