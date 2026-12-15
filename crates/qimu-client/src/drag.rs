@@ -926,6 +926,130 @@ pub(super) fn grid_seam_seat(
     }
 }
 
+/// The seam slot a pointer indicates in a single-column
+/// card list: the first card whose center the pointer has
+/// not passed vertically, else the list's end. Born for
+/// #105's right rail — its cards stack in one column
+/// (user ruling 2026-12-15: 单击选中 / 插入缝 on that
+/// rail) — where deck_drag_target's reading-order rule
+/// does not fit: its x half-zone would seat a pointer in
+/// a card's lower-left quadrant in front of that card
+/// even though the pointer is already past its middle.
+/// Here y alone decides, so the upper half of a card
+/// aims at the seam above it and the lower half at the
+/// seam below it. Shared by column_seam_seat's gap click
+/// / hover and the rail's drag drop, so both land on the
+/// seam the same pointer position paints.
+pub(super) fn column_seam_slot(slots: &[(usize, egui::Rect)], pos: egui::Pos2) -> usize {
+    slots
+        .iter()
+        .position(|(_, r)| r.center().y > pos.y)
+        .unwrap_or(slots.len())
+}
+
+/// Paint a single-column list's insertion seam by slot
+/// index (#105's right rail; see column_seam_slot): a
+/// horizontal 2pt accent line in the gap the seam names
+/// — above the card at `seam`, or below the last card
+/// at the list's end — spanning the clip, the located
+/// form carrying endpoint dots so the click's effect is
+/// visible at once (paint_seam_endpoints, the grid
+/// walls' located mark). The one seam line the rail
+/// shows for hover, drag feedback and the located
+/// (active) seam alike.
+pub(super) fn paint_column_seam(
+    painter: &egui::Painter,
+    slots: &[(usize, egui::Rect)],
+    seam: usize,
+    clip: egui::Rect,
+    located: bool,
+) {
+    let y = if let Some((_, r)) = slots.get(seam) {
+        r.top() - 6.0
+    } else if let Some((_, r)) = slots.last() {
+        r.bottom() + 6.0
+    } else {
+        return;
+    };
+    let a = egui::pos2(clip.left() + 4.0, y);
+    let b = egui::pos2(clip.right() - 4.0, y);
+    painter.line_segment([a, b], egui::Stroke::new(2.0, palette_color(ACCENT)));
+    if located {
+        paint_seam_endpoints(painter, a, b);
+    }
+}
+
+/// The single-column list's insertion-seam seat, beside
+/// grid_seam_seat: born for #105's right rail, whose
+/// cards stack in one column (user ruling 2026-12-15:
+/// 单击选中 / 插入缝 on that rail — a card click selects,
+/// a gap click locates the seam). The semantics are
+/// grid_seam_seat's whole: clicking the gap between two
+/// cards shows and locates the seam there — it becomes
+/// the activation target, its line stays lit, and a
+/// later paste lands at that position; hovering a gap
+/// previews the seam line; the located seam repaints
+/// from the shared target every frame; the seat resolves
+/// inside the column's band (the first card's top and
+/// the last card's bottom, each widened by the grid
+/// gap). Only the geometry differs: the seat resolves
+/// by y alone (column_seam_slot, never deck_drag_target
+/// — its x half-zone rule does not fit one column) and
+/// the seam paints as a horizontal line in the gap
+/// (paint_column_seam). `list` is the column's
+/// page-list identity; a column without one still
+/// previews on hover but locates nothing. Callers gate
+/// the seat themselves, as grid_seam_seat's do: never
+/// while a drag is armed (the drag owns the seam then,
+/// painting it through paint_column_seam), and only
+/// over a non-empty column.
+pub(super) fn column_seam_seat(
+    ui: &egui::Ui,
+    slots: &[(usize, egui::Rect)],
+    ids: &[String],
+    list: Option<crate::page_ref_state::ListId>,
+    target: &mut crate::page_ref_state::TargetManager,
+) {
+    let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
+    let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
+    let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
+    let in_band = |pos: egui::Pos2| {
+        band_top.is_some_and(|t| pos.y >= t)
+            && band_bottom.is_some_and(|b| pos.y <= b)
+    };
+    if let Some(pos) = gap_click_pos(ui, &card_rects) {
+        if in_band(pos) {
+            if let Some(list) = &list {
+                let seam = column_seam_slot(slots, pos);
+                target.activate_seam(crate::page_ref_state::SeamAnchor {
+                    list: list.clone(),
+                    before: seam
+                        .checked_sub(1)
+                        .and_then(|i| ids.get(i).cloned()),
+                    after: ids.get(seam).cloned(),
+                });
+            }
+        }
+    }
+    let clip = ui.clip_rect();
+    let located = match target.current() {
+        crate::page_ref_state::ActivationTarget::Seam(anchor)
+            if list.as_ref() == Some(&anchor.list) =>
+        {
+            Some(seam_slot_of(ids, &anchor.before, &anchor.after))
+        }
+        _ => None,
+    };
+    if let Some(seam) = located {
+        paint_column_seam(ui.painter(), slots, seam, clip, true);
+    } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
+        if in_band(pos) {
+            let seam = column_seam_slot(slots, pos);
+            paint_column_seam(ui.painter(), slots, seam, clip, false);
+        }
+    }
+}
+
 /// The flat (single-list, folder-less) wall's drag seam
 /// target: Some(id) seats in front of that card, None
 /// appends to the wall — the merged showroom walls'

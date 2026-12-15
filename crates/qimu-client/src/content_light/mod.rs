@@ -25,6 +25,7 @@ mod stage;
 mod light_ui;
 
 pub(super) use state::{
-    CanonGroup, LangModule, LangTarget, LightCtx, LightPage, LightState, light_pages_of,
+    CanonGroup, LangModule, LangTarget, LightCtx, LightPage, LightState, RailDrag,
+    light_pages_of,
 };
 pub(crate) use state::obj_name_resolved;

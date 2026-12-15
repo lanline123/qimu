@@ -803,6 +803,14 @@ impl App {
         // the unified page-reference service on the face's
         // shown group (spec §5) — the fragment paste below
         // never sees a canonical frame.
+        // The #105 rail seam/card target (user ruling
+        // 2026-12-15): paste lands in that language group
+        // at the located seam, ahead of the face beneath.
+        if self.light_rail_paste_key() {
+            paste_log("paste_key", "pressed; #105 rail target -> page-ref paste");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            return;
+        }
         if self.canonical_unit_face_active() {
             paste_log("paste_key", "pressed; canonical face -> page-ref paste");
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
@@ -928,7 +936,13 @@ impl App {
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
-        if let Some((items, source)) = self.canonical_clip_source() {
+        // The #105 rail selection copies/cuts first while
+        // a Canon light stands (its cards are the ones in
+        // front); the #31 face's selection is the fallback.
+        if let Some((items, source)) = self
+            .light_rail_clip_source()
+            .or_else(|| self.canonical_clip_source())
+        {
             if items.is_empty() {
                 return;
             }

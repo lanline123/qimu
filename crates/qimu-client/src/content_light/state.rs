@@ -149,17 +149,53 @@ pub(crate) struct LightState {
     pub lang_menu_open: bool,
     /// The add-language panel's custom-name input buffer.
     pub lang_input: String,
+    /// The rail cards' selection (user ruling 2026-12-15:
+    /// a rail card's single click SELECTS, its double
+    /// click performs the stage switch the single click
+    /// used to): reference ids in click order plus the
+    /// range anchor, the shared wall selection model's
+    /// pair (apply_wall_select). The display order the
+    /// range walks is the rail's own — language modules
+    /// in rail order, slots within — so a Shift range may
+    /// cross language modules. Cleared when the stage
+    /// swaps group (the selected cards leave the rail)
+    /// and on a blank rail click. Canon lights only.
+    pub rail_selected: Vec<String>,
+    pub rail_anchor: Option<String>,
+    /// The rail card drag in flight (reorder within its
+    /// language group, or move into another rail group),
+    /// armed on drag start and resolved on release in
+    /// the rail render, the #31 page wall's shape.
+    pub rail_drag: Option<RailDrag>,
+}
+
+/// One rail card drag: the dragged reference, the
+/// language group it started in (its code as the rail
+/// names it), and the ghost's grip/size/title.
+#[derive(Clone)]
+pub(crate) struct RailDrag {
+    pub reference_id: String,
+    pub from_code: String,
+    pub title: String,
+    pub grab: egui::Vec2,
+    pub size: egui::Vec2,
 }
 
 /// One language group of a canonical module version, as
 /// the #105 rail reads it: the group's language code and
-/// its pages' (title, description) in group order. The
-/// rail builds one module per group (plus the global
-/// list's languages the version holds no group for).
+/// its page rows in group order. The rows ride whole
+/// (reference id, group id, entity fields — the pages
+/// read's own shape) because the rail's gestures act on
+/// references: selection, the insertion seam's anchors,
+/// drag reorder and cross-group move all name
+/// reference ids, never slots (user ruling 2026-12-15).
+/// The rail builds one module per group (plus the
+/// global list's languages the version holds no group
+/// for).
 #[derive(Clone)]
 pub(crate) struct CanonGroup {
     pub language: String,
-    pub pages: Vec<(String, String)>,
+    pub pages: Vec<crate::content_detail::CanonicalPage>,
 }
 
 /// One language module of the #105 sidebar (language module
@@ -298,11 +334,9 @@ impl App {
                 {
                     continue;
                 }
-                let group_pages: Vec<(String, String)> = if language == resolved {
-                    pages
-                        .iter()
-                        .map(|pg| (pg.title.clone(), pg.description.clone()))
-                        .collect()
+                let group_pages: Vec<crate::content_detail::CanonicalPage> =
+                    if language == resolved {
+                    pages.clone()
                 } else {
                     match self.call_work(
                         "GET",
@@ -316,11 +350,6 @@ impl App {
                                 crate::content_detail::canonical_pages_from(&resp);
                             if landed == language {
                                 group
-                                    .iter()
-                                    .map(|pg| {
-                                        (pg.title.clone(), pg.description.clone())
-                                    })
-                                    .collect()
                             } else {
                                 Vec::new()
                             }
@@ -337,10 +366,7 @@ impl App {
         if !canon_groups.iter().any(|g| g.language == resolved) {
             canon_groups.push(CanonGroup {
                 language: resolved.clone(),
-                pages: pages
-                    .iter()
-                    .map(|pg| (pg.title.clone(), pg.description.clone()))
-                    .collect(),
+                pages: pages.clone(),
             });
         }
         let version = json!({
@@ -395,6 +421,9 @@ impl App {
             main_lang: None,
             lang_menu_open: false,
             lang_input: String::new(),
+            rail_selected: Vec::new(),
+            rail_anchor: None,
+            rail_drag: None,
         };
         self.overlays
             .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
@@ -480,10 +509,7 @@ impl App {
             .iter_mut()
             .find(|g| g.language == resolved)
         {
-            group.pages = pages
-                .iter()
-                .map(|pg| (pg.title.clone(), pg.description.clone()))
-                .collect();
+            group.pages = pages.clone();
         }
         let home = {
             let c = lang_code_of(&light.cur_lang);
@@ -500,6 +526,218 @@ impl App {
         };
         let landing = landing.min(pages.len() - 1);
         light.sync_to(landing);
+        // The swap moves the selected cards' group onto
+        // the stage and another group into the rail: the
+        // rail selection (and any drag) belongs to the
+        // old display set and clears with it, the
+        // language-rebuild caliber.
+        light.rail_selected.clear();
+        light.rail_anchor = None;
+        light.rail_drag = None;
+    }
+
+    /// Re-read a Canon light's whole rail inventory and
+    /// stage sequence after a rail data operation
+    /// (reorder / cross-group move / paste into a rail
+    /// group): every group's rows re-read by exact
+    /// language, the stage rebuilds on its standing
+    /// language and slot (clamped). The selection clears
+    /// — reference ids it named may have been consumed
+    /// by a move — and the drag ends. A group whose read
+    /// lands elsewhere keeps its standing rows rather
+    /// than mislabelling.
+    pub(crate) fn refresh_canonical_light(&mut self, light: &mut LightState) {
+        if !matches!(light.ctx, LightCtx::Canon) {
+            return;
+        }
+        let version_id = s(&light.version, "id");
+        let stage_lang = s(&light.version, "lang");
+        let stage_slot = light.slot;
+        let mut groups: Vec<CanonGroup> = Vec::new();
+        if let Ok(detail) =
+            self.call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+        {
+            if let Some(langs) = detail.get("languages").and_then(Value::as_array) {
+                for row in langs {
+                    let language = s(row, "language");
+                    if language.is_empty()
+                        || groups.iter().any(|g| g.language == language)
+                    {
+                        continue;
+                    }
+                    let pages = match self.call_work(
+                        "GET",
+                        &format!(
+                            "/v1/module-versions/{version_id}/pages?language={language}"
+                        ),
+                        None,
+                    ) {
+                        Ok(resp) => {
+                            let (landed, _fb, rows) =
+                                crate::content_detail::canonical_pages_from(&resp);
+                            if landed == language {
+                                rows
+                            } else {
+                                light
+                                    .canon_groups
+                                    .iter()
+                                    .find(|g| g.language == language)
+                                    .map(|g| g.pages.clone())
+                                    .unwrap_or_default()
+                            }
+                        }
+                        Err(_) => light
+                            .canon_groups
+                            .iter()
+                            .find(|g| g.language == language)
+                            .map(|g| g.pages.clone())
+                            .unwrap_or_default(),
+                    };
+                    groups.push(CanonGroup { language, pages });
+                }
+            }
+        }
+        if !groups.is_empty() {
+            light.canon_groups = groups;
+        }
+        light.rail_selected.clear();
+        light.rail_anchor = None;
+        light.rail_drag = None;
+        if !stage_lang.is_empty() {
+            // Rebuild the stage sequence on its standing
+            // group (a cut-paste out of it, or a move,
+            // changes its rows under the light).
+            let main_lang = light.main_lang.clone();
+            self.switch_canonical_light_group(light, &stage_lang, stage_slot);
+            light.main_lang = main_lang;
+        }
+    }
+
+    /// The #105 rail list identity of one language
+    /// group: Other + light:{version}:{code} — the seam
+    /// and card targets the rail activates name the
+    /// group by its version and language, the identity
+    /// that survives the group's rows reordering.
+    pub(crate) fn light_rail_list_id(
+        version_id: &str,
+        code: &str,
+    ) -> crate::page_ref_state::ListId {
+        crate::page_ref_state::ListId::new(
+            crate::page_ref_state::WorkspaceKind::Other,
+            format!("light:{version_id}:{code}"),
+        )
+    }
+
+    /// The rail selection as a clipboard payload (the
+    /// copy/cut chords while a Canon light stands):
+    /// items in rail display order, source the first
+    /// selected card's group list. None when no Canon
+    /// light is open or nothing is selected.
+    pub(crate) fn light_rail_clip_source(
+        &self,
+    ) -> Option<(Vec<crate::page_ref_state::ClipItem>, crate::page_ref_state::ListId)>
+    {
+        let light = self.overlays.iter().rev().find_map(|o| match o {
+            Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon) => Some(l),
+            _ => None,
+        })?;
+        if light.rail_selected.is_empty() {
+            return None;
+        }
+        let version_id = s(&light.version, "id");
+        let mut items = Vec::new();
+        let mut source = None;
+        for group in &light.canon_groups {
+            for page in &group.pages {
+                if light.rail_selected.contains(&page.reference_id) {
+                    if source.is_none() {
+                        source = Some(Self::light_rail_list_id(
+                            &version_id,
+                            &lang_code_of(&group.language),
+                        ));
+                    }
+                    items.push(crate::page_ref_state::ClipItem {
+                        reference_id: page.reference_id.clone(),
+                        page_id: page.id.clone(),
+                    });
+                }
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        Some((items, source?))
+    }
+
+    /// Ctrl+V while a Canon light stands and the active
+    /// target is a rail seam/card: paste into that
+    /// language group at the seam (the unified service's
+    /// copy/move anchor — cross-group insertion is its
+    /// standing capability), then re-read the light.
+    /// Returns true when the chord was this seat's.
+    pub(crate) fn light_rail_paste_key(&mut self) -> bool {
+        use crate::page_ref_state::ActivationTarget;
+        let target_list = match self.page_ref.target.current() {
+            ActivationTarget::Seam(anchor) => anchor.list.clone(),
+            ActivationTarget::Card(card) => card.list.clone(),
+            ActivationTarget::None => return false,
+        };
+        if !target_list.key.starts_with("light:") {
+            return false;
+        }
+        let Some(pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::Light(l) if matches!(l.ctx, LightCtx::Canon)))
+        else {
+            return false;
+        };
+        let Overlay::Light(mut light) = self.overlays.remove(pos) else {
+            return false;
+        };
+        let version_id = s(&light.version, "id");
+        // Resolve the target group from the list key's
+        // language code against the rail inventory.
+        let code = target_list
+            .key
+            .rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let group = light
+            .canon_groups
+            .iter()
+            .find(|g| lang_code_of(&g.language) == code)
+            .cloned();
+        let result = match group {
+            Some(group) => {
+                let group_id = group
+                    .pages
+                    .first()
+                    .map(|p| p.group_id.clone())
+                    .unwrap_or_default();
+                if group_id.is_empty() {
+                    Err("目标语言组为空，无法粘贴".to_string())
+                } else {
+                    self.page_ref_paste(
+                        &group_id,
+                        &group.pages,
+                        &version_id,
+                        &group.language,
+                    )
+                }
+            }
+            None => Err("激活的插入位置不属于当前页面组".to_string()),
+        };
+        match result {
+            Ok(msg) => {
+                self.say(msg);
+                self.refresh_canonical_light(&mut light);
+            }
+            Err(e) => self.say(format!("粘贴失败：{e}")),
+        }
+        self.overlays.insert(pos, Overlay::Light(light));
+        true
     }
 
     /// The global content-language list as (code, name)

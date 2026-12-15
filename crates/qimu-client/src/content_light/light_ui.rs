@@ -97,7 +97,33 @@ impl App {
         // (target version + slot + language code), recorded
         // by the render pass and applied in the epilogue:
         // a Canon module card lands the stage on that page.
-        let mut select_card: Option<(String, i64, Option<String>)> = None;
+        // The rail card double-clicked this frame
+        // (language code + slot): the epilogue swaps the
+        // stage to that group landing on that page — the
+        // action the single click used to perform, moved
+        // to the double click (user ruling 2026-12-15:
+        // single click selects, double click executes).
+        let mut rail_open: Option<(String, usize)> = None;
+        // A rail drag's landing, resolved in the render
+        // and executed in the epilogue: reorder within
+        // one language group, or move the reference into
+        // another group at the seam (creating the group
+        // first when the module holds none yet).
+        enum RailAct {
+            Reorder {
+                code: String,
+                group_id: String,
+                ids: Vec<String>,
+            },
+            Move {
+                reference_id: String,
+                code: String,
+                before: Option<String>,
+                after: Option<String>,
+                create_group: bool,
+            },
+        }
+        let mut rail_act: Option<RailAct> = None;
         // The module whose switch button was clicked this
         // frame (language code); the epilogue swaps the
         // stage to that language's version.
@@ -315,8 +341,8 @@ impl App {
                             "id": ver_id.clone(),
                             "page_count": g.pages.len() as i64,
                             "lang": g.language,
-                            "pages": g.pages.iter().map(|(title, desc)| {
-                                json!({ "title": title, "desc": desc })
+                            "pages": g.pages.iter().map(|pg| {
+                                json!({ "title": pg.title, "desc": pg.description })
                             }).collect::<Vec<_>>(),
                         }),
                     });
@@ -336,8 +362,8 @@ impl App {
                             "id": ver_id.clone(),
                             "page_count": g.pages.len() as i64,
                             "lang": g.language,
-                            "pages": g.pages.iter().map(|(title, desc)| {
-                                json!({ "title": title, "desc": desc })
+                            "pages": g.pages.iter().map(|pg| {
+                                json!({ "title": pg.title, "desc": pg.description })
                             }).collect::<Vec<_>>(),
                         }),
                     }),
@@ -1137,6 +1163,46 @@ impl App {
                                         .color(palette_color(TEXT_FAINT)),
                                     );
                                 }
+                                // The rail gestures' collected
+                                // geometry (user ruling
+                                // 2026-12-15): content rects
+                                // for the blank-click clear
+                                // (module heads and status
+                                // lines count as content, so
+                                // clicking a language name
+                                // never clears), one section
+                                // per module for the seam
+                                // seats and the drag landing,
+                                // and the display order the
+                                // Shift range walks (rail
+                                // order, across modules).
+                                let mut rail_content: Vec<egui::Rect> = Vec::new();
+                                let mut rail_sections: Vec<(
+                                    String,
+                                    egui::Rect,
+                                    Vec<(usize, egui::Rect)>,
+                                    Vec<String>,
+                                )> = Vec::new();
+                                let rail_order: Vec<String> = modules
+                                    .iter()
+                                    .flat_map(|m| {
+                                        light
+                                            .canon_groups
+                                            .iter()
+                                            .find(|g| {
+                                                lang_code_of(&g.language) == m.code
+                                            })
+                                            .map(|g| {
+                                                g.pages
+                                                    .iter()
+                                                    .map(|pg| {
+                                                        pg.reference_id.clone()
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .collect();
                                 for (mi, module) in modules.iter().enumerate() {
                                     if mi > 0 {
                                         // Module divider (spacing
@@ -1192,7 +1258,7 @@ impl App {
                                     // order is rightmost-first,
                                     // so the switch is added
                                     // first.
-                                    ui.horizontal(|ui| {
+                                    let name_resp = ui.horizontal(|ui| {
                                         ui.label(
                                             egui::RichText::new(&module.name)
                                                 .strong()
@@ -1232,11 +1298,14 @@ impl App {
                                     // no longer right-aligned on
                                     // the name row, and never on
                                     // the buttons' line.
-                                    ui.label(
+                                    let status_resp = ui.label(
                                         egui::RichText::new(status)
                                             .size(12.0)
                                             .color(palette_color(TEXT_FAINT)),
                                     );
+                                    rail_content.push(name_resp.response.rect);
+                                    rail_content.push(status_resp.rect);
+                                    let section_top = name_resp.response.rect.top();
                                     match &module.target {
                                         Some(t) => {
                                             // Status line to first
@@ -1246,11 +1315,33 @@ impl App {
                                             ui.add_space(6.0);
                                             let target = t.clone();
                                             let target_id = s(&target.version, "id");
-                                            let pages =
-                                                i(&target.version, "page_count").max(0) as usize;
-                                            for slot in 0..pages {
+                                            // The group's rows whole:
+                                            // reference identity for
+                                            // selection / seam / drag.
+                                            let group_pages: Vec<
+                                                crate::content_detail::CanonicalPage,
+                                            > = light
+                                                .canon_groups
+                                                .iter()
+                                                .find(|g| {
+                                                    lang_code_of(&g.language)
+                                                        == module.code
+                                                })
+                                                .map(|g| g.pages.clone())
+                                                .unwrap_or_default();
+                                            let mut slots: Vec<(usize, egui::Rect)> =
+                                                Vec::new();
+                                            let mut slot_ids: Vec<String> = Vec::new();
+                                            for (slot, page) in
+                                                group_pages.iter().enumerate()
+                                            {
                                                 if slot > 0 {
-                                                    ui.add_space(6.0);
+                                                    // Card gap 12 with
+                                                    // item_spacing (the
+                                                    // grid walls' gap, so
+                                                    // the seam seat's
+                                                    // hit band matches).
+                                                    ui.add_space(7.0);
                                                 }
                                                 // The standard card itself
                                                 // (user ruling 2026-12-03):
@@ -1281,7 +1372,9 @@ impl App {
                                                 // only).
                                                 let card_title =
                                                     page_title(&target.version, slot);
-                                                let card_selected = false;
+                                                let card_selected = light
+                                                    .rail_selected
+                                                    .contains(&page.reference_id);
                                                 let cand_desc =
                                                     page_desc(&target.version, slot);
                                                 let card_resp = self.std_card(
@@ -1326,62 +1419,388 @@ impl App {
                                                     },
                                                 );
                                                 let card_rect = card_resp.response.rect;
-                                                // No corner unbind button
-                                                // (user ruling 2026-12-03):
-                                                // the × that used to ride
-                                                // a bound card's cover is
-                                                // retired — unbinding a
-                                                // module card is the
-                                                // long-press drag to the
-                                                // rail-foot zone only,
-                                                // the same `unbind` local
-                                                // the resolve pass feeds.
-                                                // Whole-card click selects the card
-                                                // and, on an unbound card, binds.
-                                                // While a drag press is armed the release
-                                                // belongs to the resolve pass, not to this
-                                                // click (drag-bind design §三).
-                                                if card_rect.is_positive()
-                                                    && ui.input(|inp| {
-                                                        inp.pointer.primary_clicked()
-                                                    })
-                                                {
-                                                    if let Some(pos) =
-                                                        ui.input(|inp| inp.pointer.interact_pos())
-                                                    {
-                                                        if card_rect.contains(pos) {
-                                                            // Every card click
-                                                            // lands on the
-                                                            // module's card
-                                                            // selection — the
-                                                            // thumbnail takes
-                                                            // the same click
-                                                            // the card does
-                                                            // (user ruling
-                                                            // 2026-12-02). An
-                                                            // unbound card's
-                                                            // bind rides along
-                                                            // exactly as
-                                                            // before; a bound
-                                                            // card's click,
-                                                            // previously a
-                                                            // silent no-op,
-                                                            // now selects.
-                                                            select_card = Some((
-                                                                target_id.clone(),
-                                                                slot as i64,
-                                                                Some(module.code.clone()),
-                                                            ));
-                                                        }
-                                                    }
+                                                slots.push((slot, card_rect));
+                                                slot_ids
+                                                    .push(page.reference_id.clone());
+                                                rail_content.push(card_rect);
+                                                // The standard card
+                                                // gestures (user ruling
+                                                // 2026-12-15): single
+                                                // click selects (the
+                                                // shared wall model —
+                                                // plain / Ctrl / Shift
+                                                // over the rail display
+                                                // order) and activates
+                                                // the card as the paste
+                                                // target, topping any
+                                                // located seam; double
+                                                // click executes the
+                                                // stage switch the
+                                                // single click used to;
+                                                // drag reorders / moves
+                                                // (resolved after the
+                                                // modules). Open is
+                                                // consumed before
+                                                // select, the site-wide
+                                                // chain.
+                                                let signals = std_card_signals(
+                                                    ui,
+                                                    card_rect,
+                                                    ui.id().with((
+                                                        "light-rail-card",
+                                                        page.reference_id.as_str(),
+                                                    )),
+                                                    egui::Sense::click_and_drag(),
+                                                );
+                                                if signals.open {
+                                                    rail_open = Some((
+                                                        module.code.clone(),
+                                                        slot,
+                                                    ));
+                                                } else if signals.select {
+                                                    let mods =
+                                                        ui.input(|i| i.modifiers);
+                                                    apply_wall_select(
+                                                        &mut light.rail_anchor,
+                                                        &mut light.rail_selected,
+                                                        &rail_order,
+                                                        &page.reference_id,
+                                                        mods,
+                                                    );
+                                                    self.page_ref
+                                                        .target
+                                                        .activate_card(
+                                                            Self::light_rail_list_id(
+                                                                &target_id,
+                                                                &module.code,
+                                                            ),
+                                                            page.reference_id
+                                                                .clone(),
+                                                        );
+                                                }
+                                                if signals.response.drag_started() {
+                                                    let grab_pos = signals
+                                                        .response
+                                                        .interact_pointer_pos()
+                                                        .unwrap_or(card_rect.center());
+                                                    light.rail_drag = Some(RailDrag {
+                                                        reference_id: page
+                                                            .reference_id
+                                                            .clone(),
+                                                        from_code: module
+                                                            .code
+                                                            .clone(),
+                                                        title: card_title.clone(),
+                                                        grab: grab_pos
+                                                            - card_rect.min,
+                                                        size: card_rect.size(),
+                                                    });
                                                 }
                                             }
+                                            // The module's insertion-
+                                            // seam seat: clicking the
+                                            // gap locates the seam
+                                            // (paste lands there),
+                                            // hover previews, the
+                                            // located line stays lit
+                                            // with endpoint dots.
+                                            // Never while a rail drag
+                                            // is armed — the drag
+                                            // owns the seam then.
+                                            if light.rail_drag.is_none()
+                                                && !slots.is_empty()
+                                            {
+                                                column_seam_seat(
+                                                    ui,
+                                                    &slots,
+                                                    &slot_ids,
+                                                    Some(Self::light_rail_list_id(
+                                                        &target_id,
+                                                        &module.code,
+                                                    )),
+                                                    &mut self.page_ref.target,
+                                                );
+                                            }
+                                            let section_bottom = slots
+                                                .last()
+                                                .map(|(_, r)| r.bottom())
+                                                .unwrap_or(status_resp.rect.bottom());
+                                            rail_sections.push((
+                                                module.code.clone(),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(
+                                                        status_resp.rect.left(),
+                                                        section_top,
+                                                    ),
+                                                    egui::pos2(
+                                                        status_resp.rect.left()
+                                                            + side_width,
+                                                        section_bottom,
+                                                    ),
+                                                ),
+                                                slots,
+                                                slot_ids,
+                                            ));
                                         }
                                         None => {
                                             // No version in this language
-                                            // yet: the module is its
-                                            // name row and status line
-                                            // only.
+                                            // yet: name row and status
+                                            // line only — still a drag
+                                            // landing (the drop creates
+                                            // the group, the 标记语言
+                                            // create-on-the-way-in
+                                            // seat).
+                                            rail_sections.push((
+                                                module.code.clone(),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(
+                                                        status_resp.rect.left(),
+                                                        section_top,
+                                                    ),
+                                                    egui::pos2(
+                                                        status_resp.rect.left()
+                                                            + side_width,
+                                                        status_resp.rect.bottom(),
+                                                    ),
+                                                ),
+                                                Vec::new(),
+                                                Vec::new(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                // Blank rail click clears the
+                                // selection (module heads,
+                                // status lines and cards are
+                                // content; a seam-gap click
+                                // inside a section's card band
+                                // is the seam's, not blank).
+                                if light.rail_drag.is_none()
+                                    && blank_click_clear(ui, &rail_content)
+                                {
+                                    let release =
+                                        ui.input(|i| i.pointer.interact_pos());
+                                    let in_seam_band = release.is_some_and(|pos| {
+                                        rail_sections.iter().any(|(_, rect, slots, _)| {
+                                            !slots.is_empty()
+                                                && pos.x >= rect.left()
+                                                && pos.x <= rect.right()
+                                                && pos.y
+                                                    >= slots.first().map_or(
+                                                        rect.top(),
+                                                        |(_, r)| r.top() - 12.0,
+                                                    )
+                                                && pos.y
+                                                    <= slots.last().map_or(
+                                                        rect.bottom(),
+                                                        |(_, r)| r.bottom() + 12.0,
+                                                    )
+                                        })
+                                    });
+                                    if !in_seam_band {
+                                        light.rail_selected.clear();
+                                        light.rail_anchor = None;
+                                    }
+                                }
+                                // The rail drag's resolve: the
+                                // seam line at the landing
+                                // seat, the title ghost, edge
+                                // auto-scroll inside the rail's
+                                // scroll area, and on release
+                                // the reorder / cross-group
+                                // move recorded for the
+                                // epilogue. Only the dragged
+                                // card moves (the #31 rule).
+                                if let Some(drag) = light.rail_drag.clone() {
+                                    if ui.input(|i| {
+                                        i.key_pressed(egui::Key::Escape)
+                                    }) {
+                                        light.rail_drag = None;
+                                    } else if let Some(pos) = ui.input(|i| {
+                                        i.pointer
+                                            .interact_pos()
+                                            .or_else(|| i.pointer.hover_pos())
+                                    }) {
+                                        let released =
+                                            ui.input(|i| i.pointer.any_released());
+                                        let clip = ui.clip_rect();
+                                        // Edge auto-scroll: a drag
+                                        // resting near the scroll
+                                        // area's edge walks the
+                                        // rail under it.
+                                        if !released {
+                                            if pos.y < clip.top() + 40.0 {
+                                                ui.scroll_to_rect(
+                                                    egui::Rect::from_min_size(
+                                                        egui::pos2(pos.x, pos.y - 60.0),
+                                                        egui::vec2(1.0, 1.0),
+                                                    ),
+                                                    Some(egui::Align::TOP),
+                                                );
+                                                ui.ctx().request_repaint();
+                                            } else if pos.y > clip.bottom() - 40.0 {
+                                                ui.scroll_to_rect(
+                                                    egui::Rect::from_min_size(
+                                                        egui::pos2(pos.x, pos.y + 60.0),
+                                                        egui::vec2(1.0, 1.0),
+                                                    ),
+                                                    Some(egui::Align::BOTTOM),
+                                                );
+                                                ui.ctx().request_repaint();
+                                            }
+                                        }
+                                        let landing = rail_sections
+                                            .iter()
+                                            .find(|(_, rect, _, _)| {
+                                                pos.x >= rect.left() - 6.0
+                                                    && pos.x <= rect.right() + 6.0
+                                                    && pos.y >= rect.top() - 6.0
+                                                    && pos.y <= rect.bottom() + 12.0
+                                            })
+                                            .map(|(code, rect, slots, ids)| {
+                                                (
+                                                    code.clone(),
+                                                    *rect,
+                                                    slots.clone(),
+                                                    ids.clone(),
+                                                )
+                                            });
+                                        if let Some((code, rect, slots, ids)) =
+                                            &landing
+                                        {
+                                            let seam = if slots.is_empty() {
+                                                0
+                                            } else {
+                                                column_seam_slot(slots, pos)
+                                            };
+                                            if slots.is_empty() {
+                                                // Empty group: the
+                                                // landing line under
+                                                // its status row.
+                                                let y = rect.bottom() + 6.0;
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(
+                                                            clip.left() + 4.0,
+                                                            y,
+                                                        ),
+                                                        egui::pos2(
+                                                            clip.right() - 4.0,
+                                                            y,
+                                                        ),
+                                                    ],
+                                                    egui::Stroke::new(
+                                                        2.0,
+                                                        palette_color(ACCENT),
+                                                    ),
+                                                );
+                                            } else {
+                                                paint_column_seam(
+                                                    ui.painter(),
+                                                    slots,
+                                                    seam,
+                                                    clip,
+                                                    false,
+                                                );
+                                            }
+                                            if released {
+                                                if *code == drag.from_code {
+                                                    if let Some(from) = ids
+                                                        .iter()
+                                                        .position(|r| {
+                                                            r == &drag.reference_id
+                                                        })
+                                                    {
+                                                        let mut at = seam;
+                                                        if at > from {
+                                                            at -= 1;
+                                                        }
+                                                        if at != from {
+                                                            let mut order =
+                                                                ids.clone();
+                                                            let moved =
+                                                                order.remove(from);
+                                                            order.insert(
+                                                                at.min(order.len()),
+                                                                moved,
+                                                            );
+                                                            let group_id = light
+                                                                .canon_groups
+                                                                .iter()
+                                                                .find(|g| {
+                                                                    lang_code_of(
+                                                                        &g.language,
+                                                                    ) == *code
+                                                                })
+                                                                .and_then(|g| {
+                                                                    g.pages
+                                                                        .first()
+                                                                        .map(|pg| {
+                                                                            pg.group_id
+                                                                                .clone()
+                                                                        })
+                                                                })
+                                                                .unwrap_or_default();
+                                                            rail_act = Some(
+                                                                RailAct::Reorder {
+                                                                    code: code
+                                                                        .clone(),
+                                                                    group_id,
+                                                                    ids: order,
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    rail_act =
+                                                        Some(RailAct::Move {
+                                                            reference_id: drag
+                                                                .reference_id
+                                                                .clone(),
+                                                            code: code.clone(),
+                                                            before: seam
+                                                                .checked_sub(1)
+                                                                .and_then(|i| {
+                                                                    ids.get(i)
+                                                                        .cloned()
+                                                                }),
+                                                            after: ids
+                                                                .get(seam)
+                                                                .cloned(),
+                                                            create_group: !light
+                                                                .canon_groups
+                                                                .iter()
+                                                                .any(|g| {
+                                                                    lang_code_of(
+                                                                        &g.language,
+                                                                    ) == *code
+                                                                }),
+                                                        });
+                                                }
+                                            }
+                                        }
+                                        if released {
+                                            light.rail_drag = None;
+                                        } else {
+                                            let ghost = drag_ghost_rect(
+                                                pos,
+                                                drag.grab,
+                                                drag.size,
+                                                ui.ctx().content_rect(),
+                                            );
+                                            paint_drag_ghost_on(
+                                                &ui.ctx().layer_painter(
+                                                    egui::LayerId::new(
+                                                        egui::Order::Foreground,
+                                                        egui::Id::new(
+                                                            "light-rail-drag-ghost",
+                                                        ),
+                                                    ),
+                                                ),
+                                                ghost,
+                                                &drag.title,
+                                                1,
+                                            );
                                         }
                                     }
                                 }
@@ -1399,14 +1818,102 @@ impl App {
             save_light_rail_collapsed(collapsed);
         }
 
-        if let Some((_to_version_id, to_slot, to_code)) = select_card {
-            // A Canon module card is the page itself in its
-            // group: clicking it lands the stage on that
-            // page (the switch, at the card's slot).
+        if let Some((code, landing)) = rail_open {
+            // A Canon module card double-clicked: the stage
+            // lands on that page of its group (the switch,
+            // at the card's slot) — the single click's old
+            // action, now the double click's.
             if is_canon {
-                if let Some(code) = to_code {
-                    let landing = to_slot.max(0) as usize;
-                    self.switch_canonical_light_group(&mut light, &code, landing);
+                self.switch_canonical_light_group(&mut light, &code, landing);
+            }
+        }
+        if let Some(act) = rail_act {
+            if is_canon {
+                let version_id = s(&light.version, "id");
+                let result: Result<Option<String>, String> = match act {
+                    RailAct::Reorder {
+                        code,
+                        group_id,
+                        ids,
+                    } => {
+                        let body = if group_id.is_empty() {
+                            json!({
+                                "version_id": &version_id,
+                                "language": &code,
+                                "ordered_reference_ids": ids,
+                            })
+                        } else {
+                            json!({
+                                "group_id": group_id,
+                                "ordered_reference_ids": ids,
+                            })
+                        };
+                        match self.call_work(
+                            "POST",
+                            "/v1/page-ref-ops/reorder",
+                            Some(body),
+                        ) {
+                            Ok(resp) => {
+                                let record = crate::content_detail::reorder_record_from_outcome(
+                                    &resp, &version_id, &code,
+                                );
+                                crate::page_history::PAGE_REF_HISTORY
+                                    .lock()
+                                    .unwrap()
+                                    .record(record);
+                                Ok(None)
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    RailAct::Move {
+                        reference_id,
+                        code,
+                        before,
+                        after,
+                        create_group,
+                    } => {
+                        let pages: Vec<crate::content_detail::CanonicalPage> =
+                            light
+                                .canon_groups
+                                .iter()
+                                .flat_map(|g| g.pages.iter().cloned())
+                                .collect();
+                        let created = if create_group {
+                            self.call_work(
+                                "POST",
+                                &format!(
+                                    "/v1/module-versions/{version_id}/languages"
+                                ),
+                                Some(json!({ "language": code })),
+                            )
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                        } else {
+                            Ok(())
+                        };
+                        created.and_then(|_| {
+                            self.page_ref_move_to_language_at(
+                                &reference_id,
+                                &version_id,
+                                &code,
+                                before,
+                                after,
+                                false,
+                                &pages,
+                            )
+                            .map(Some)
+                        })
+                    }
+                };
+                match result {
+                    Ok(msg) => {
+                        if let Some(msg) = msg {
+                            self.say(msg);
+                        }
+                        self.refresh_canonical_light(&mut light);
+                    }
+                    Err(e) => self.say(format!("操作失败：{e}")),
                 }
             }
         }

@@ -81,7 +81,15 @@ impl App {
         // means no paste (never an implicit append).
         let anchor = match self.page_ref.paste_plan(WorkspaceKind::UnitDetail) {
             PasteTargetPlan::AtSeam { anchor, .. } => {
-                if group_of_list(&anchor.list) != Some(group_id) {
+                // The #105 rail's seam lists name their
+                // group by (version, language) in the key
+                // (light:{version}:{code}); their caller
+                // resolves that group and passes its id
+                // here, so the group check is the caller's
+                // resolution, not this string compare.
+                if group_of_list(&anchor.list) != Some(group_id)
+                    && !anchor.list.key.starts_with("light:")
+                {
                     return Err(
                         "激活的插入位置不属于当前页面组".to_string()
                     );
@@ -93,7 +101,9 @@ impl App {
                 })
             }
             PasteTargetPlan::AfterCard { card, .. } => {
-                if group_of_list(&card.list) != Some(group_id) {
+                if group_of_list(&card.list) != Some(group_id)
+                    && !card.list.key.starts_with("light:")
+                {
                     return Err("激活的卡片不属于当前页面组".to_string());
                 }
                 let after = pages
@@ -188,11 +198,44 @@ impl App {
         language: &str,
         pages: &[CanonicalPage],
     ) -> Result<String, String> {
-        // The target group's current rows, for the anchor:
-        // the strict move resolution wants the seam named —
-        // appended after the group's last reference, or the
-        // bare (version, language) anchor while the group
-        // is still empty.
+        self.page_ref_move_to_language_at(
+            reference_id,
+            version_id,
+            language,
+            None,
+            None,
+            true,
+            pages,
+        )
+    }
+
+    /// The language move at a named seam (the #105 rail
+    /// drag's cross-group landing): `before` / `after`
+    /// are the seam's neighbour reference ids in the
+    /// target group; both None with `append` set is the
+    /// standing append-after-last form, both None without
+    /// it is the group-head seam. The anchor names the
+    /// (version, language) pair plus the neighbours, so
+    /// the unified service inserts at exactly that
+    /// position — cross-group insertion at a seam is the
+    /// service's own capability (the paste anchor's
+    /// shape), no new channel.
+    pub(crate) fn page_ref_move_to_language_at(
+        &mut self,
+        reference_id: &str,
+        version_id: &str,
+        language: &str,
+        before: Option<String>,
+        after: Option<String>,
+        append: bool,
+        pages: &[CanonicalPage],
+    ) -> Result<String, String> {
+        // The target group's current rows, for the anchor
+        // and the created half's enrichment: the strict
+        // move resolution wants the seam named — appended
+        // after the group's last reference, or the bare
+        // (version, language) anchor while the group is
+        // still empty.
         let read =
             format!("/v1/module-versions/{version_id}/pages?language={language}");
         let fresh_pages = match self.call_work("GET", &read, None) {
@@ -206,8 +249,17 @@ impl App {
             "version_id": version_id,
             "language": language,
         });
-        if let Some(last) = fresh_pages.last() {
-            anchor["before_reference_id"] = json!(last.reference_id);
+        if append {
+            if let Some(last) = fresh_pages.last() {
+                anchor["before_reference_id"] = json!(last.reference_id);
+            }
+        } else {
+            if let Some(before) = &before {
+                anchor["before_reference_id"] = json!(before);
+            }
+            if let Some(after) = &after {
+                anchor["after_reference_id"] = json!(after);
+            }
         }
         let resp = self
             .call_work(

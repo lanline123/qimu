@@ -150,6 +150,9 @@ impl App {
             cur_lang: String::new(),
             lang_menu_open: false,
             lang_input: String::new(),
+            rail_selected: Vec::new(),
+            rail_anchor: None,
+            rail_drag: None,
         };
         light.sync_to(index);
         self.overlays.push(Overlay::Light(light));
@@ -248,6 +251,9 @@ impl App {
                 cur_lang: String::new(),
                     lang_menu_open: false,
                 lang_input: String::new(),
+                rail_selected: Vec::new(),
+                rail_anchor: None,
+                rail_drag: None,
             };
             light.sync_to(index);
             self.overlays.push(Overlay::Light(light));
