@@ -175,14 +175,14 @@ pub(crate) struct LightState {
 #[derive(Clone)]
 pub(crate) struct RailDrag {
     pub reference_id: String,
-    /// The whole dragged set in rail display order (S5
-    /// batch drag): the rail selection when the pressed
-    /// card stands in it, else the pressed card alone.
-    pub ids: Vec<String>,
     pub from_code: String,
-    pub title: String,
-    pub grab: egui::Vec2,
-    pub size: egui::Vec2,
+    /// The shared card-drag seat (line B): the whole
+    /// dragged set in rail display order (S5 batch drag
+    /// -- the rail selection when the pressed card stands
+    /// in it, else the pressed card alone), the ghost's
+    /// title / grip / size, and the site-wide 0.25s
+    /// long-press gate.
+    pub seat: CardDragSeat,
 }
 
 /// One language group of a canonical module version, as

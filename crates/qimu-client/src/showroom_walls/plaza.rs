@@ -478,29 +478,11 @@ impl App {
         // one. The dragged set is the wall's effective
         // selection when this card belongs to it, this card
         // alone otherwise (the content wall's CardDrag rule).
-        if self.showroom.zone == "org"
-            && !self.org_order_mode()
-            && self.showroom.deck_press.is_none()
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
-            })
-        {
-            let origin = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(cover_rect.center());
-            let effective = self.showroom.targets();
-            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
-                self.sr_wall_order()
-                    .into_iter()
-                    .filter(|t| effective.contains(t))
-                    .collect()
-            } else {
-                vec![id.clone()]
-            };
-            if !ids.is_empty() {
-                let now = ui.input(|i| i.time);
-                self.showroom.deck_press = Some(DeckPress::new(ids, title.clone(), false, origin, cover_rect, now));
+        if self.showroom.zone == "org" && !self.org_order_mode() && self.showroom.deck_press.is_none() {
+            if let Some((origin, now)) = press_hit(ui, cover_rect) {
+                let ids = dragged_set(&self.showroom.targets(), &self.sr_wall_order(), &id);
+                self.showroom.deck_press =
+                    Some(DeckPress::new(ids, title.clone(), false, origin, cover_rect, now));
             }
         }
         // Armed for this card — read off the press, or off
@@ -517,28 +499,22 @@ impl App {
         // this card belongs to it, this card alone otherwise
         // (the content wall's CardDrag rule, read in the
         // merged wall's selection space).
-        if self.wall_order_mode()
-            && self.showroom.order_press.is_none()
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
-            })
-        {
-            let origin = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(cover_rect.center());
-            let effective = self.showroom.targets();
-            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
-                self.sr_wall_order()
-                    .into_iter()
-                    .filter(|t| effective.contains(t))
-                    .collect()
-            } else {
-                vec![id.clone()]
-            };
-            if !ids.is_empty() {
-                let now = ui.input(|i| i.time);
-                self.showroom.order_press = Some(DeckOrderPress::new(ids, title.clone(), origin, cover_rect, now));
+        if self.wall_order_mode() && self.showroom.order_press.is_none() {
+            if let Some((origin, now)) = press_hit(ui, cover_rect) {
+                let ids = dragged_set(&self.showroom.targets(), &self.sr_wall_order(), &id);
+                let list = if self.showroom.zone == "all" {
+                    "showroom:all"
+                } else {
+                    "showroom:org"
+                };
+                self.showroom.order_press = Some(DeckOrderPress::new(
+                    ids,
+                    title.clone(),
+                    list.to_string(),
+                    origin,
+                    cover_rect,
+                    now,
+                ));
             }
         }
         // An armed order drag owns this card's gesture the

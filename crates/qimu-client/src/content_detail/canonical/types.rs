@@ -304,14 +304,16 @@ pub(crate) enum CanonicalAct {
 #[derive(Clone)]
 pub(crate) struct CanonCardDrag {
     pub id: String,
-    /// The whole dragged set in display order (S5 batch
-    /// drag): the selection when the pressed card stands
-    /// in it, else the pressed card alone. `id` stays the
-    /// pressed card (merge subject checks read it).
-    pub ids: Vec<String>,
-    pub title: String,
-    pub grab: egui::Vec2,
-    pub size: egui::Vec2,
+    /// The shared card-drag seat (line B): the whole
+    /// dragged set in display order (S5 batch drag --
+    /// the selection when the pressed card stands in it,
+    /// else the pressed card alone), the ghost's title /
+    /// grip / size, and the site-wide 0.25s long-press
+    /// gate. `id` stays the pressed card (merge subject
+    /// checks read it). Both drags were movement-armed
+    /// (drag_started) until the six-capability
+    /// convergence put every card wall on the one seat.
+    pub seat: CardDragSeat,
 }
 
 /// The canonical face's whole state: the loaded snapshot

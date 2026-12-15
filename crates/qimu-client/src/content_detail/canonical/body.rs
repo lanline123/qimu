@@ -38,6 +38,19 @@ impl App {
             self.say("已取消剪贴板中的待粘贴内容");
         }
 
+        // The drag seats' housekeeping (line B): a press
+        // that moves off or lifts before the 0.25s rest
+        // cancels without becoming a drag; an armed seat
+        // stands through the release frame for the
+        // resolves below.
+        for drag in [&mut cu.page_drag, &mut cu.version_drag] {
+            if let Some(d) = drag {
+                if matches!(d.seat.gate.update(ui.ctx()), LongPressStep::Cancel) {
+                    *drag = None;
+                }
+            }
+        }
+
         let mut dialog_clear = false;
 
         // ---- 页面缩略图: the active version's pages ----
@@ -329,7 +342,13 @@ impl App {
                     if !is_selected && signals.response.secondary_clicked() {
                         cu.selected_refs = vec![page.reference_id.clone()];
                     }
-                    if signals.open {
+                    let page_drag_armed = matches!(
+                        &cu.page_drag,
+                        Some(d) if d.seat.carries(&page.reference_id)
+                    );
+                    if page_drag_armed {
+                        paint_armed_wash(ui, resp.response.rect);
+                    } else if signals.open {
                         // Double click drills (site-wide
                         // card gesture): into the #105
                         // canonical light on this page.
@@ -344,34 +363,34 @@ impl App {
                         ref_toggles.push(page.reference_id.clone());
                     }
                     page_rects.push((slot, resp.response.rect));
-                    if signals.response.drag_started() {
-                        // The drag's press record (line WK):
-                        // the reference id with the card's
-                        // title, grip and size for the shared
-                        // ghost.
-                        let grab_pos = signals
-                            .response
-                            .interact_pointer_pos()
-                            .unwrap_or(resp.response.rect.center());
-                        let drag_ids: Vec<String> = if cu
-                            .selected_refs
-                            .iter()
-                            .any(|r| r == &page.reference_id)
-                        {
-                            cu.selected_in_shown_order()
+                    if cu.page_drag.is_none() {
+                        // The drag's initiation (line B):
+                        // a fresh press seats the shared
+                        // long-press watch.
+                        if let Some((origin, now)) = press_hit(ui, resp.response.rect) {
+                            let drag_ids: Vec<String> = if cu
+                                .selected_refs
                                 .iter()
-                                .map(|p| p.reference_id.clone())
-                                .collect()
-                        } else {
-                            vec![page.reference_id.clone()]
-                        };
-                        cu.page_drag = Some(CanonCardDrag {
-                            id: page.reference_id.clone(),
-                            ids: drag_ids,
-                            title: title.clone(),
-                            grab: grab_pos - resp.response.rect.min,
-                            size: resp.response.rect.size(),
-                        });
+                                .any(|r| r == &page.reference_id)
+                            {
+                                cu.selected_in_shown_order()
+                                    .iter()
+                                    .map(|p| p.reference_id.clone())
+                                    .collect()
+                            } else {
+                                vec![page.reference_id.clone()]
+                            };
+                            cu.page_drag = Some(CanonCardDrag {
+                                id: page.reference_id.clone(),
+                                seat: CardDragSeat::new(
+                                    drag_ids,
+                                    title.clone(),
+                                    origin,
+                                    resp.response.rect,
+                                    now,
+                                ),
+                            });
+                        }
                     }
                     // (The drop resolves after the grid,
                     // line WK: a dragged reference released
@@ -626,7 +645,7 @@ impl App {
             // inside the band. The drag state itself clears
             // after the version wall, beside the version
             // drag's own clear.
-            if let Some(drag) = cu.page_drag.clone() {
+            if let Some(drag) = cu.page_drag.clone().filter(|d| d.seat.armed()) {
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cu.page_drag = None;
                 } else if let Some(pos) = ui.input(|i| {
@@ -660,11 +679,11 @@ impl App {
                                 // block at the seam.
                                 let before_id = refs[target.min(refs.len())..]
                                     .iter()
-                                    .find(|r| !drag.ids.iter().any(|d| d == *r))
+                                    .find(|r| !drag.seat.ids.iter().any(|d| d == *r))
                                     .cloned();
                                 if let Some(ids) = batch_reseat_order(
                                     &refs,
-                                    &drag.ids,
+                                    &drag.seat.ids,
                                     before_id.as_deref(),
                                 ) {
                                     acts.push(
@@ -683,8 +702,8 @@ impl App {
                     }
                     let ghost = drag_ghost_rect(
                         pos,
-                        drag.grab,
-                        drag.size,
+                        drag.seat.grab,
+                        drag.seat.size,
                         ui.ctx().content_rect(),
                     );
                     paint_drag_ghost_on(
@@ -693,8 +712,8 @@ impl App {
                             egui::Id::new("canon-page-drag-ghost"),
                         )),
                         ghost,
-                        &drag.title,
-                        drag.ids.len(),
+                        &drag.seat.title,
+                        drag.seat.ids.len(),
                     );
                 }
             }
@@ -711,7 +730,7 @@ impl App {
             // only inside the page wall's band, and never
             // while a page drag is armed (the drag owns
             // the seam then).
-            if cu.page_drag.is_none() {
+            if !matches!(&cu.page_drag, Some(d) if d.seat.armed()) {
                 grid_seam_seat(
                     ui,
                     &page_rects,
@@ -1080,7 +1099,11 @@ impl App {
                 // read above (line YA); a card in its
                 // first frame has no read yet.
                 if let Some(signals) = &pre_signals {
-                    if signals.open {
+                    if matches!(&cu.version_drag, Some(d) if d.seat.carries(&vid)) {
+                        paint_armed_wash(ui, resp.response.rect);
+                        // The armed drag owns the gesture:
+                        // no open, no select.
+                    } else if signals.open {
                         // Double click drills (site-wide
                         // card gesture, user ruling
                         // 2026-12-06): select this version
@@ -1114,22 +1137,22 @@ impl App {
                             vid.clone(),
                         );
                     }
-                    if signals.response.drag_started() {
-                        // The drag's press record (line
-                        // WK): the version id with the
-                        // card's title, grip and size for
-                        // the shared ghost.
-                        let grab_pos = signals
-                            .response
-                            .interact_pointer_pos()
-                            .unwrap_or(resp.response.rect.center());
-                        cu.version_drag = Some(CanonCardDrag {
-                            id: vid.clone(),
-                            ids: vec![vid.clone()],
-                            title: title.clone(),
-                            grab: grab_pos - resp.response.rect.min,
-                            size: resp.response.rect.size(),
-                        });
+                    if cu.version_drag.is_none() {
+                        // The drag's initiation (line B):
+                        // a fresh press seats the shared
+                        // long-press watch.
+                        if let Some((origin, now)) = press_hit(ui, resp.response.rect) {
+                            cu.version_drag = Some(CanonCardDrag {
+                                id: vid.clone(),
+                                seat: CardDragSeat::new(
+                                    vec![vid.clone()],
+                                    title.clone(),
+                                    origin,
+                                    resp.response.rect,
+                                    now,
+                                ),
+                            });
+                        }
                     }
                 }
                 // The drop: a dragged version released over
@@ -1142,7 +1165,7 @@ impl App {
                 // frame marks it as the merge subject (line
                 // WK — the feedback layer the drag used to
                 // lack).
-                if let Some(src) = cu.version_drag.clone() {
+                if let Some(src) = cu.version_drag.clone().filter(|d| d.seat.armed()) {
                     if src.id != vid {
                         let drop = ui.interact(
                             resp.response.rect,
@@ -1181,7 +1204,7 @@ impl App {
                 // The hovered target wears the same dashed
                 // onto frame while the page drag rides over
                 // it.
-                if let Some(pdrag) = cu.page_drag.clone() {
+                if let Some(pdrag) = cu.page_drag.clone().filter(|d| d.seat.armed()) {
                     if vid != selected_id {
                         let drop = ui.interact(
                             resp.response.rect,
@@ -1195,7 +1218,7 @@ impl App {
                             paint_onto_frame(ui.painter(), resp.response.rect);
                             if ui.input(|i| i.pointer.any_released())
                             {
-                                for rid in &pdrag.ids {
+                                for rid in &pdrag.seat.ids {
                                     ref_acts.push(
                                         CanonicalRefAct::MoveRefToVersion {
                                             reference_id: rid.clone(),
@@ -1524,7 +1547,9 @@ impl App {
         // identity for the paste dispatch (S3): Other +
         // "versions:{module_id}" -- independent of any
         // version card existing. Never while a drag rides.
-        if cu.version_drag.is_none() && cu.page_drag.is_none() {
+        if !matches!(&cu.version_drag, Some(d) if d.seat.armed())
+            && !matches!(&cu.page_drag, Some(d) if d.seat.armed())
+        {
             let slots: Vec<(usize, egui::Rect)> = order
                 .iter()
                 .enumerate()
@@ -1556,7 +1581,7 @@ impl App {
         // The version drag's ghost (line WK): the shared
         // transparent title ghost on the Foreground layer —
         // the layer the page drag's ghost rides above.
-        if let Some(drag) = cu.version_drag.clone() {
+        if let Some(drag) = cu.version_drag.clone().filter(|d| d.seat.armed()) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 cu.version_drag = None;
             } else if let Some(pos) = ui.input(|i| {
@@ -1564,8 +1589,8 @@ impl App {
             }) {
                 let ghost = drag_ghost_rect(
                     pos,
-                    drag.grab,
-                    drag.size,
+                    drag.seat.grab,
+                    drag.seat.size,
                     ui.ctx().content_rect(),
                 );
                 paint_drag_ghost_on(
@@ -1574,7 +1599,7 @@ impl App {
                         egui::Id::new("canon-version-drag-ghost"),
                     )),
                     ghost,
-                    &drag.title,
+                    &drag.seat.title,
                     1,
                 );
             }

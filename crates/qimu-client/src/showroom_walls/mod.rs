@@ -1520,10 +1520,15 @@ impl App {
     /// Escape aborts an armed drag. No payload is set:
     /// nothing outside the wall consumes this drag.
     pub(super) fn all_order_housekeep(&mut self, ui: &mut egui::Ui) {
-        if !self.wall_order_mode() {
-            self.showroom.order_press = None;
-            return;
-        }
+        // Line B: the order press stands on every zone
+        // now (each card seats it with its list identity),
+        // so no mode gate retires it here -- the gate, the
+        // Escape abort, and the release retire below are
+        // the whole discipline. The release frame keeps
+        // the press for the wall's resolve; the frame
+        // after clears whatever no wall resolved (a drop
+        // over the sidebar tree, a zone switch mid-drag),
+        // so a press can never stick.
         if gate_housekeep(ui, self.showroom.order_press.as_mut().map(|p| &mut p.gate))
             == DragSeatStep::Cancel
         {
@@ -1533,6 +1538,137 @@ impl App {
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.showroom.order_press = None;
+        }
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.any_released()) {
+            self.showroom.order_press = None;
+        }
+    }
+
+    /// The current display order a personal-seat list's
+    /// drop reseats within (line B): the list's whole
+    /// standing order, un-narrowed by the wall's search /
+    /// filter anchors -- a drop under a narrowing seats
+    /// in front of the visible card it names and leaves
+    /// every hidden card's seat standing. The merged
+    /// walls read their own order inside reorder(), so
+    /// they pass none.
+    pub(super) fn order_current(&self, list: &str) -> Vec<String> {
+        match list {
+            "favorites" => self
+                .apply_personal_seats("favorites", self.library_refs.clone(), |e| {
+                    s(e, "item_id")
+                })
+                .iter()
+                .map(|e| s(e, "item_id"))
+                .collect(),
+            "showroom:library" => self
+                .apply_personal_seats(
+                    "showroom:library",
+                    self.local_showroom
+                        .iter()
+                        .filter(|e| showroom_is_canon(e))
+                        .cloned()
+                        .collect(),
+                    |e| s(e, "id"),
+                )
+                .iter()
+                .map(|e| s(e, "id"))
+                .collect(),
+            "showroom:inbox" => self
+                .apply_personal_seats("showroom:inbox", self.inbox.clone(), |item| {
+                    s(item, "item_id")
+                })
+                .iter()
+                .map(|item| s(item, "item_id"))
+                .collect(),
+            _ => match list.strip_prefix("showroom:groups:") {
+                Some(gid) => {
+                    let items = self
+                        .group_spaces
+                        .iter()
+                        .find(|space| s(&space["group"], "id") == gid)
+                        .and_then(|space| space["items"].as_array().cloned())
+                        .unwrap_or_default();
+                    self.apply_personal_seats(list, items, |item| s(item, "item_id"))
+                        .iter()
+                        .map(|item| s(item, "item_id"))
+                        .collect()
+                }
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Land an order drop through the unified reorder
+    /// seat (line S8) and speak the merged walls' move
+    /// line for the personal-seat lists too (the merged
+    /// moves speak their own inside reorder()).
+    fn order_land(&mut self, press: &DeckOrderPress, before: Option<String>) {
+        let current = self.order_current(&press.list);
+        let landed = self.reorder(&press.list, &current, &press.ids, before.as_deref());
+        if landed && !matches!(press.list.as_str(), "showroom:org" | "showroom:all") {
+            self.msg = craft_i18n::fmt(
+                tr("已移动 {n} 份演示"),
+                &[("n", &press.ids.len().to_string())],
+            );
+        }
+    }
+
+    /// Whether a sibling folder-drag press already paints
+    /// the one drag ghost (the home zones arm the folder
+    /// press and the order press on the same long press;
+    /// the drop resolves by where the pointer stands --
+    /// the sidebar tree files, the wall reseats).
+    fn order_ghost_free(&self) -> bool {
+        !matches!(&self.showroom.deck_press, Some(p) if p.gate.armed)
+            && !matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed)
+    }
+
+    /// The flat order resolve for one list (line B): the
+    /// shared flat_drag_resolve over this wall's card
+    /// rects, landed through order_land. A press seated
+    /// for another list never resolves here.
+    pub(super) fn order_resolve_flat(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &str,
+        rects: &[(String, egui::Rect)],
+    ) {
+        let Some(press) = self.showroom.order_press.clone() else {
+            return;
+        };
+        if press.list != list {
+            return;
+        }
+        let ghost = self.order_ghost_free();
+        if let Some(before) = flat_drag_resolve(ui, &press.seat(), rects, ghost) {
+            self.order_land(&press, before);
+        }
+    }
+
+    /// The partitioned order resolve for one list (line
+    /// B, the 我的 local decks): the shared
+    /// partitioned_drag_resolve restricted to the dragged
+    /// batch's home folder section.
+    pub(super) fn order_resolve_partitioned(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &str,
+        cards: &[(String, Option<String>, egui::Rect)],
+        blocks: &[(Option<String>, egui::Rect)],
+        home: &Option<String>,
+    ) {
+        let Some(press) = self.showroom.order_press.clone() else {
+            return;
+        };
+        if press.list != list {
+            return;
+        }
+        let ghost = self.order_ghost_free();
+        if let Some(before) =
+            partitioned_drag_resolve(ui, &press.seat(), cards, blocks, &[], home, ghost)
+        {
+            self.order_land(&press, before);
         }
     }
 
@@ -1544,55 +1680,21 @@ impl App {
     /// (the shared painters in drag.rs) and the ghost; on
     /// release it performs the drop through deck_order_move.
     pub(super) fn all_order_resolve(&mut self, ui: &mut egui::Ui) {
-        let Some(press) = self.showroom.order_press.clone() else {
+        // The merged walls' resolve (line B shape): the
+        // press names its list (showroom:org /
+        // showroom:all), the geometry is the merged
+        // render's order_rects, the landing is the shared
+        // order_land -- one resolve for every zone.
+        let Some(list) = self
+            .showroom
+            .order_press
+            .as_ref()
+            .map(|p| p.list.clone())
+        else {
             return;
         };
-        if !press.gate.armed {
-            return;
-        }
-        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-        let Some(pos) = pos else {
-            return;
-        };
-        let clip = ui.clip_rect();
-        if !clip.contains(pos) {
-            return;
-        }
-        // The seat under the pointer (drag.rs's flat
-        // seam, the shared seat resolution): Some(id)
-        // seats in front of that card, None appends to
-        // the wall.
-        let seat = flat_seam_before(&self.showroom.order_rects, pos);
-        let target_known = seat.is_some();
-        let before = seat.flatten();
-        if target_known {
-            paint_flat_seam(
-                ui.painter(),
-                &self.showroom.order_rects,
-                &before,
-                clip,
-            );
-        }
-        // The ghost, painted last so it floats over the
-        // wall — the shared painter, clamped into the wall
-        // the content wall's way.
-        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
-        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
-        // Perform the drop on release — on the restored
-        // 全部 wall the drop lands on that wall's own
-        // seat list, through its own move.
-        if target_known && ui.input(|i| i.pointer.any_released()) {
-            // The unified reorder landing (line S8): the
-            // merged walls route to their own seat moves
-            // inside reorder(); the current order is
-            // theirs to read, so none is passed.
-            let list_id = if self.showroom.zone == "all" {
-                "showroom:all"
-            } else {
-                "showroom:org"
-            };
-            self.reorder(list_id, &[], &press.ids, before.as_deref());
-        }
+        let rects = self.showroom.order_rects.clone();
+        self.order_resolve_flat(ui, &list, &rects);
     }
 
     /// The plaza sidebar's folders ("showroom" scope) in tree

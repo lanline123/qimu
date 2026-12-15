@@ -19,7 +19,8 @@
 //!   the visible-end rule stay theirs.
 //! - Everything else — another member's or a read-only
 //!   list (`showroom:library` / `showroom:inbox` /
-//!   `showroom:groups`, `favorites`, any future list):
+//!   `showroom:groups:{gid}` (keyed per group, line B),
+//!   `favorites`, any future list):
 //!   a PERSONAL seat list keyed by list_id, persisted
 //!   in client-settings under `personal_seats`. The
 //!   order is this client's view state only (the merged

@@ -148,6 +148,12 @@ pub(super) struct IndexPress {
 pub(super) struct DeckOrderPress {
     pub(super) ids: Vec<String>,
     pub(super) title: String,
+    /// The reorder list the drop lands on (reorder.rs's
+    /// list_id): showroom:org / showroom:all on the merged
+    /// walls, the personal-seat lists (favorites /
+    /// showroom:library / showroom:inbox /
+    /// showroom:groups:{gid}) on the home zones.
+    pub(super) list: String,
     pub(super) gate: LongPressGate,
     pub(super) grab: egui::Vec2,
     pub(super) size: egui::Vec2,
@@ -1548,6 +1554,124 @@ pub(super) fn card_drag_housekeep(
     step
 }
 
+/// A fresh primary press landing on `rect`: the
+/// initiation half every card wall hand-rolled (line B
+/// convergence -- the showroom cards wrote it six times).
+/// Returns (origin, now) for the caller to seat its press
+/// with its own identity fields; the long-press gate the
+/// seat starts is the one site-wide 0.25s gate.
+pub(super) fn press_hit(ui: &egui::Ui, rect: egui::Rect) -> Option<(egui::Pos2, f64)> {
+    if !ui.input(|i| i.pointer.primary_pressed()) {
+        return None;
+    }
+    let origin = ui.input(|i| i.pointer.interact_pos())?;
+    if !rect.contains(origin) {
+        return None;
+    }
+    Some((origin, ui.input(|i| i.time)))
+}
+
+/// The dragged set for a press on `id`: the effective
+/// selection in display order when the pressed card
+/// belongs to it, the pressed card alone otherwise --
+/// the content wall's CardDrag rule, written once (line
+/// B). `order` is the wall's display order; a selection
+/// member outside it (another group's card) does not
+/// travel.
+pub(super) fn dragged_set(
+    effective: &[String],
+    order: &[String],
+    id: &str,
+) -> Vec<String> {
+    if effective.iter().any(|t| t == id) {
+        let ids: Vec<String> = order
+            .iter()
+            .filter(|t| effective.contains(t))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            vec![id.to_string()]
+        } else {
+            ids
+        }
+    } else {
+        vec![id.to_string()]
+    }
+}
+
+/// The flat-wall drag resolve every order wall shares
+/// (line B): while the seat is armed and the pointer
+/// stands inside the wall clip, paint the seam and the
+/// ghost; on release return the seat's `before` (None =
+/// the wall's end). The outer None is "no drop this
+/// frame" (unarmed, pointer outside, still held). The
+/// caller lands the drop through reorder() and retires
+/// its press on release. `ghost` is false when a sibling
+/// folder-drag press already paints the one ghost.
+pub(super) fn flat_drag_resolve(
+    ui: &egui::Ui,
+    seat: &CardDragSeat,
+    rects: &[(String, egui::Rect)],
+    ghost: bool,
+) -> Option<Option<String>> {
+    if !seat.armed() {
+        return None;
+    }
+    let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))?;
+    let clip = ui.clip_rect();
+    if !clip.contains(pos) {
+        return None;
+    }
+    let before = flat_seam_before(rects, pos)?;
+    paint_flat_seam(ui.painter(), rects, &before, clip);
+    if ghost {
+        let ghost = drag_ghost_rect(pos, seat.grab, seat.size, clip);
+        paint_drag_ghost(ui, ghost, &seat.title, seat.ids.len());
+    }
+    if ui.input(|i| i.pointer.any_released()) {
+        Some(before)
+    } else {
+        None
+    }
+}
+
+/// The partitioned-wall drag resolve (line B): the flat
+/// resolve's sibling for folder-sectioned walls -- the
+/// seam resolves through drag_seam_target restricted to
+/// the dragged batch's home partition (`home`), so a
+/// reorder never silently refiles; cross-partition
+/// filing stays the folder tree's / menu's seat. Same
+/// return contract as flat_drag_resolve.
+pub(super) fn partitioned_drag_resolve(
+    ui: &egui::Ui,
+    seat: &CardDragSeat,
+    cards: &[(String, Option<String>, egui::Rect)],
+    blocks: &[(Option<String>, egui::Rect)],
+    empty: &[(Option<String>, egui::Rect)],
+    home: &Option<String>,
+    ghost: bool,
+) -> Option<Option<String>> {
+    if !seat.armed() {
+        return None;
+    }
+    let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))?;
+    let clip = ui.clip_rect();
+    if !clip.contains(pos) {
+        return None;
+    }
+    let (folder, before) = drag_seam_target(cards, blocks, pos, Some(home))?;
+    paint_drag_seam(ui.painter(), cards, empty, clip, &folder, &before, false);
+    if ghost {
+        let ghost = drag_ghost_rect(pos, seat.grab, seat.size, clip);
+        paint_drag_ghost(ui, ghost, &seat.title, seat.ids.len());
+    }
+    if ui.input(|i| i.pointer.any_released()) {
+        Some(before)
+    } else {
+        None
+    }
+}
+
 /// The folder-drag press housekeeping (moved from the
 /// showroom walls, S5): gate, payload keep-warm, ghost,
 /// Escape mirror, release retire -- one body for the deck
@@ -1845,9 +1969,20 @@ impl InboxPress {
     }
 }
 impl DeckOrderPress {
-    pub(super) fn new(ids: Vec<String>, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+    pub(super) fn new(ids: Vec<String>, title: String, list: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
         let seat = CardDragSeat::new(ids, title, origin, card, now);
-        Self { ids: seat.ids, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
+        Self { ids: seat.ids, title: seat.title, list, gate: seat.gate, grab: seat.grab, size: seat.size }
+    }
+    /// The press as the shared seat (the resolve helpers
+    /// read the seat shape only).
+    pub(super) fn seat(&self) -> CardDragSeat {
+        CardDragSeat {
+            ids: self.ids.clone(),
+            title: self.title.clone(),
+            gate: self.gate,
+            grab: self.grab,
+            size: self.size,
+        }
     }
 }
 impl IndexPress {

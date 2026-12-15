@@ -1184,6 +1184,19 @@ impl App {
                                 // and the display order the
                                 // Shift range walks (rail
                                 // order, across modules).
+                                // The rail drag seat's
+                                // housekeeping (line B): a
+                                // press that moves off or
+                                // lifts before the 0.25s
+                                // rest cancels.
+                                if let Some(d) = &mut light.rail_drag {
+                                    if matches!(
+                                        d.seat.gate.update(ui.ctx()),
+                                        LongPressStep::Cancel
+                                    ) {
+                                        light.rail_drag = None;
+                                    }
+                                }
                                 let mut rail_content: Vec<egui::Rect> = Vec::new();
                                 let mut rail_sections: Vec<(
                                     String,
@@ -1459,7 +1472,14 @@ impl App {
                                                     )),
                                                     egui::Sense::click_and_drag(),
                                                 );
-                                                if signals.open {
+                                                if matches!(
+                                                    &light.rail_drag,
+                                                    Some(d) if d.seat.carries(&page.reference_id)
+                                                ) {
+                                                    paint_armed_wash(ui, card_rect);
+                                                    // The armed drag
+                                                    // owns the gesture.
+                                                } else if signals.open {
                                                     rail_open = Some((
                                                         module.code.clone(),
                                                         slot,
@@ -1485,41 +1505,58 @@ impl App {
                                                                 .clone(),
                                                         );
                                                 }
-                                                if signals.response.drag_started() {
-                                                    let grab_pos = signals
-                                                        .response
-                                                        .interact_pointer_pos()
-                                                        .unwrap_or(card_rect.center());
-                                                    let drag_ids: Vec<String> = if light
-                                                        .rail_selected
-                                                        .iter()
-                                                        .any(|r| r == &page.reference_id)
+                                                if light.rail_drag.is_none() {
+                                                    // The drag's
+                                                    // initiation
+                                                    // (line B): a
+                                                    // fresh press
+                                                    // seats the
+                                                    // shared
+                                                    // long-press
+                                                    // watch.
+                                                    if let Some((origin, now)) =
+                                                        press_hit(ui, card_rect)
                                                     {
-                                                        rail_order
-                                                            .iter()
-                                                            .filter(|r| {
-                                                                light
-                                                                    .rail_selected
-                                                                    .contains(r)
-                                                            })
-                                                            .cloned()
-                                                            .collect()
-                                                    } else {
-                                                        vec![page.reference_id.clone()]
-                                                    };
-                                                    light.rail_drag = Some(RailDrag {
-                                                        reference_id: page
-                                                            .reference_id
-                                                            .clone(),
-                                                        ids: drag_ids,
-                                                        from_code: module
-                                                            .code
-                                                            .clone(),
-                                                        title: card_title.clone(),
-                                                        grab: grab_pos
-                                                            - card_rect.min,
-                                                        size: card_rect.size(),
-                                                    });
+                                                        let drag_ids: Vec<String> =
+                                                            if light
+                                                                .rail_selected
+                                                                .iter()
+                                                                .any(|r| {
+                                                                    r == &page
+                                                                        .reference_id
+                                                                })
+                                                            {
+                                                                rail_order
+                                                                    .iter()
+                                                                    .filter(|r| {
+                                                                        light
+                                                                            .rail_selected
+                                                                            .contains(r)
+                                                                    })
+                                                                    .cloned()
+                                                                    .collect()
+                                                            } else {
+                                                                vec![page
+                                                                    .reference_id
+                                                                    .clone()]
+                                                            };
+                                                        light.rail_drag =
+                                                            Some(RailDrag {
+                                                                reference_id: page
+                                                                    .reference_id
+                                                                    .clone(),
+                                                                from_code: module
+                                                                    .code
+                                                                    .clone(),
+                                                                seat: CardDragSeat::new(
+                                                                    drag_ids,
+                                                                    card_title.clone(),
+                                                                    origin,
+                                                                    card_rect,
+                                                                    now,
+                                                                ),
+                                                            });
+                                                    }
                                                 }
                                                 // Right-click selects
                                                 // first (line S6) and
@@ -1611,7 +1648,7 @@ impl App {
                                                 } else {
                                                     None
                                                 };
-                                            if light.rail_drag.is_none() {
+                                            if !matches!(&light.rail_drag, Some(d) if d.seat.armed()) {
                                                 column_seam_seat(
                                                     ui,
                                                     &slots,
@@ -1678,7 +1715,7 @@ impl App {
                                 // content; a seam-gap click
                                 // inside a section's card band
                                 // is the seam's, not blank).
-                                if light.rail_drag.is_none()
+                                if !matches!(&light.rail_drag, Some(d) if d.seat.armed())
                                     && blank_click_clear(ui, &rail_content)
                                 {
                                     let release =
@@ -1714,7 +1751,7 @@ impl App {
                                 // move recorded for the
                                 // epilogue. Only the dragged
                                 // card moves (the #31 rule).
-                                if let Some(drag) = light.rail_drag.clone() {
+                                if let Some(drag) = light.rail_drag.clone().filter(|d| d.seat.armed()) {
                                     if ui.input(|i| {
                                         i.key_pressed(egui::Key::Escape)
                                     }) {
@@ -1813,6 +1850,7 @@ impl App {
                                                     // dragged ids reseat
                                                     // here, as one block.
                                                     let here: Vec<String> = drag
+                                                        .seat
                                                         .ids
                                                         .iter()
                                                         .filter(|r| ids.contains(r))
@@ -1854,6 +1892,7 @@ impl App {
                                                     rail_act =
                                                         Some(RailAct::Move {
                                                             reference_ids: drag
+                                                                .seat
                                                                 .ids
                                                                 .clone(),
                                                             code: code.clone(),
@@ -1883,8 +1922,8 @@ impl App {
                                         } else {
                                             let ghost = drag_ghost_rect(
                                                 pos,
-                                                drag.grab,
-                                                drag.size,
+                                                drag.seat.grab,
+                                                drag.seat.size,
                                                 ui.ctx().content_rect(),
                                             );
                                             paint_drag_ghost_on(
@@ -1897,8 +1936,8 @@ impl App {
                                                     ),
                                                 ),
                                                 ghost,
-                                                &drag.title,
-                                                drag.ids.len(),
+                                                &drag.seat.title,
+                                                drag.seat.ids.len(),
                                             );
                                         }
                                     }

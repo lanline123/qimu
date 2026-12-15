@@ -149,10 +149,13 @@ impl Default for ContentState {
 /// folder tree, the one outside consumer.
 #[derive(Clone)]
 pub(crate) struct ModuleCardDrag {
-    pub(crate) ids: Vec<String>,
-    pub(crate) title: String,
-    pub(crate) grab: egui::Vec2,
-    pub(crate) size: egui::Vec2,
+    /// The shared card-drag seat (line B): the dragged
+    /// set, the ghost's title / grip / size, and the
+    /// site-wide 0.25s long-press gate -- this wall's
+    /// drag was movement-armed (drag_started) until the
+    /// six-capability convergence put every card wall
+    /// on the one seat.
+    pub(crate) seat: CardDragSeat,
 }
 
 /// Content frames: the maintenance wall (prototype wallView) and

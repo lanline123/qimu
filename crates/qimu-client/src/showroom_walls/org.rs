@@ -113,7 +113,23 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_max_width(wall_w);
-                        self.showroom_cards(ui, wall_w, &items, Self::showroom_org_card);
+                        self.showroom_cards(ui, wall_w, &items, |app, ui, item, width| {
+                            let id = s(item, "id");
+                            card_with_order_rect(
+                                app,
+                                ui,
+                                item,
+                                width,
+                                id,
+                                |app, ui, item, width| app.showroom_org_card(ui, item, width),
+                            );
+                        });
+                        // The dept filter's order drag lands
+                        // on the org wall's seats (line B:
+                        // the subset reseats within the
+                        // merged order).
+                        let rects = self.showroom.order_rects.clone();
+                        self.order_resolve_flat(ui, "showroom:org", &rects);
                         if blank_click_clear(ui, &self.showroom.frame_rects) {
                             self.showroom.selected_card = None;
                             self.showroom.multi.clear();
@@ -140,7 +156,25 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_max_width(wall_w);
-                        self.showroom_cards(ui, wall_w, &items, Self::showroom_shared_card);
+                        self.showroom_cards(ui, wall_w, &items, |app, ui, item, width| {
+                            let id = s(item, "item_id");
+                            card_with_order_rect(
+                                app,
+                                ui,
+                                item,
+                                width,
+                                id,
+                                |app, ui, item, width| {
+                                    app.showroom_shared_card(ui, item, width)
+                                },
+                            );
+                        });
+                        // The group filter's order drag
+                        // lands on that group's personal
+                        // seats (line B), the group zone's
+                        // own list.
+                        let rects = self.showroom.order_rects.clone();
+                        self.order_resolve_flat(ui, &format!("showroom:groups:{gid}"), &rects);
                         if blank_click_clear(ui, &self.showroom.frame_rects) {
                             self.showroom.selected_card = None;
                             self.showroom.multi.clear();

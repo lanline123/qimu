@@ -246,6 +246,39 @@ impl App {
                         // The meta the prototype folds into the
                         // card tooltip (folder · added time)
                         // rides the cover hover text.
+                        // The order drag (line B): the
+                        // favorites group had no drag
+                        // initiation at all -- the shared
+                        // long-press seat now arms it on
+                        // the personal-seat list
+                        // "favorites" (S8), resolved after
+                        // the wall render below.
+                        if matches!(&app.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &item_id))
+                        {
+                            paint_armed_wash(ui, cover_rect);
+                        }
+                        if app.showroom.order_press.is_none() {
+                            if let Some((origin, now)) = press_hit(ui, cover_rect) {
+                                let order: Vec<String> = app
+                                    .library_refs
+                                    .iter()
+                                    .map(|x| s(x, "item_id"))
+                                    .collect();
+                                let ids = dragged_set(
+                                    &app.showroom.targets(),
+                                    &order,
+                                    &item_id,
+                                );
+                                app.showroom.order_press = Some(DeckOrderPress::new(
+                                    ids,
+                                    app.obj_name(e, "title", None),
+                                    "favorites".to_string(),
+                                    origin,
+                                    cover_rect,
+                                    now,
+                                ));
+                            }
+                        }
                         let folder = s(&e, "folder");
                         let hover = if folder.is_empty() {
                             fmt_time(i(&e, "added_ms"))
@@ -295,7 +328,11 @@ impl App {
                                 app.delete_showroom_card(&item_id);
                             }
                         }
-                        if signals.open
+                        if matches!(&app.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &item_id))
+                        {
+                            // An armed order drag owns this
+                            // gesture: no open, no select.
+                        } else if signals.open
                             && app.share_ref_openable(e, &item_id)
                         {
                             let kind = s(&e, "item_kind");
@@ -422,6 +459,31 @@ impl App {
                         &mut self.page_ref.target,
                     );
                 }
+                // The order drags' resolves (line B):
+                // favorites flat over their card rects,
+                // the local decks partitioned to the
+                // dragged batch's home folder section.
+                let fav_order_rects: Vec<(String, egui::Rect)> = fav_items
+                    .iter()
+                    .map(|e| s(e, "item_id"))
+                    .zip(fav_rects.iter().cloned())
+                    .collect();
+                self.order_resolve_flat(ui, "favorites", &fav_order_rects);
+                let home = self.showroom.order_press.as_ref().and_then(|press| {
+                    local_cards
+                        .iter()
+                        .find(|(id, _, _)| press.ids.iter().any(|t| t == id))
+                        .map(|(_, folder, _)| folder.clone())
+                });
+                if let Some(home) = home {
+                    self.order_resolve_partitioned(
+                        ui,
+                        "showroom:library",
+                        &local_cards,
+                        &local_blocks,
+                        &home,
+                    );
+                }
                 // Blank click clears the selection (the
                 // shared wall model).
                 if !seam_located && blank_click_clear(ui, &self.showroom.frame_rects) {
@@ -520,8 +582,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid))
-            || (self.showroom.zone == "all"
-                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid)))
+            || matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid))
         {
             paint_armed_wash(ui, cover_rect);
         }
@@ -535,29 +596,13 @@ impl App {
         // effective selection when this card belongs to it,
         // this card alone otherwise (the content wall's
         // CardDrag rule).
-        if self.showroom.zone == "library"
-            && self.showroom.deck_press.is_none()
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
-            })
-        {
-            let origin = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(cover_rect.center());
-            let effective = self.showroom.targets();
-            let ids: Vec<String> = if effective.iter().any(|t| t == &lid) {
-                self.local_showroom
-                    .iter()
-                    .map(|x| s(x, "id"))
-                    .filter(|t| effective.contains(t))
-                    .collect()
-            } else {
-                vec![lid.clone()]
-            };
-            if !ids.is_empty() {
-                let now = ui.input(|i| i.time);
-                self.showroom.deck_press = Some(DeckPress::new(ids, s(e, "title"), true, origin, cover_rect, now));
+        if self.showroom.zone == "library" && self.showroom.deck_press.is_none() {
+            if let Some((origin, now)) = press_hit(ui, cover_rect) {
+                let order: Vec<String> =
+                    self.local_showroom.iter().map(|x| s(x, "id")).collect();
+                let ids = dragged_set(&self.showroom.targets(), &order, &lid);
+                self.showroom.deck_press =
+                    Some(DeckPress::new(ids, s(e, "title"), true, origin, cover_rect, now));
             }
         }
         // Armed for this card — read off the press, or off
@@ -574,35 +619,45 @@ impl App {
         // selection when this card belongs to it, this card
         // alone otherwise (the content wall's CardDrag rule,
         // read in the merged wall's selection space).
-        if self.showroom.zone == "all"
+        // Line B: the library zone arms the order press
+        // beside the folder press (the personal-seat list
+        // showroom:library, S8) -- one long press, the
+        // drop resolves by where the pointer stands: the
+        // sidebar tree files, the wall reseats within the
+        // card's folder section. The batch stays inside
+        // the pressed card's folder section, the #20
+        // index press's partition discipline.
+        if matches!(self.showroom.zone.as_str(), "all" | "library")
             && self.showroom.order_press.is_none()
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
-            })
         {
-            let origin = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(cover_rect.center());
-            let effective = self.showroom.targets();
-            let ids: Vec<String> = if effective.iter().any(|t| t == &lid) {
-                self.sr_wall_order()
-                    .into_iter()
-                    .filter(|t| effective.contains(t))
-                    .collect()
-            } else {
-                vec![lid.clone()]
-            };
-            if !ids.is_empty() {
-                let now = ui.input(|i| i.time);
-                self.showroom.order_press = Some(DeckOrderPress::new(ids, s(e, "title"), origin, cover_rect, now));
+            if let Some((origin, now)) = press_hit(ui, cover_rect) {
+                let (list, order) = if self.showroom.zone == "all" {
+                    ("showroom:all".to_string(), self.sr_wall_order())
+                } else {
+                    let folder = self.library_folder_of(&lid);
+                    let order: Vec<String> = self
+                        .local_showroom
+                        .iter()
+                        .filter(|x| self.library_folder_of(&s(x, "id")) == folder)
+                        .map(|x| s(x, "id"))
+                        .collect();
+                    ("showroom:library".to_string(), order)
+                };
+                let ids = dragged_set(&self.showroom.targets(), &order, &lid);
+                self.showroom.order_press = Some(DeckOrderPress::new(
+                    ids,
+                    s(e, "title"),
+                    list,
+                    origin,
+                    cover_rect,
+                    now,
+                ));
             }
         }
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.showroom.zone == "all"
-            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid));
+        let order_armed = matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid));
         let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid))
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
                 .is_some_and(|p| p.library && p.ids.iter().any(|t| t == &lid))

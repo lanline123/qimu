@@ -90,15 +90,26 @@ impl App {
                     egui::pos2(clip.max.x, ui.cursor().min.y),
                 ));
                 ui.add_space(12.0);
+                // The group's own personal-seat list (line
+                // B: keyed per group, so one group's order
+                // never rewrites another's seats away).
+                let list = format!("showroom:groups:{}", s(&space["group"], "id"));
                 let items = self.showroom_wall_search_filter(self.apply_personal_seats(
-                    "showroom:groups",
+                    &list,
                     space["items"]
                         .as_array()
                         .map(|items| items.to_vec())
                         .unwrap_or_default(),
                     |item| s(item, "item_id"),
                 ));
-                self.showroom_cards(ui, wall_w, &items, Self::showroom_shared_card);
+                self.showroom_cards(ui, wall_w, &items, |app, ui, item, width| {
+                    let id = s(item, "item_id");
+                    card_with_order_rect(app, ui, item, width, id, |app, ui, item, width| {
+                        app.showroom_shared_card(ui, item, width)
+                    });
+                });
+                let rects = self.showroom.order_rects.clone();
+                self.order_resolve_flat(ui, &list, &rects);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

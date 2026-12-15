@@ -875,6 +875,16 @@ impl App {
         } else {
             self.content.module_card_drag.clone()
         };
+        // The seat's housekeeping (line B): a press that
+        // moves off or lifts before the 0.25s rest cancels
+        // without ever becoming a drag (a click, a scroll
+        // start); an armed seat stands through the release
+        // frame for the resolve.
+        if let Some(drag) = &mut drag_source {
+            if matches!(drag.seat.gate.update(ui.ctx()), LongPressStep::Cancel) {
+                drag_source = None;
+            }
+        }
         let released = ui.input(|i| i.pointer.any_released());
         // The card context menu's data, precomputed here:
         // the menu renders inside nested closures, which
@@ -950,7 +960,7 @@ impl App {
         // standing #30 identity host_capture reads).
         if self.build_index.is_none()
             && self.insert_pick.is_none()
-            && drag_source.is_none()
+            && !matches!(&drag_source, Some(d) if d.seat.armed())
         {
             let cfg = PartitionedSeamConfig {
                 kind: crate::page_ref_state::WorkspaceKind::ContentWall,
@@ -2460,56 +2470,88 @@ impl App {
                                                     shift: false,
                                                 });
                                             }
-                                            if !in_session && card_resp.drag_started() {
-                                                // The drag's press
-                                                // record (line WK,
-                                                // the CardPress
-                                                // discipline): the
+                                            if !in_session
+                                                && ctx.drag_source.is_none()
+                                            {
+                                                // The drag's
+                                                // initiation
+                                                // (line B): a
+                                                // fresh press
+                                                // seats the
+                                                // shared
+                                                // long-press
+                                                // watch -- the
                                                 // dragged set in
-                                                // display order —
-                                                // the effective
+                                                // display order
+                                                // (the effective
                                                 // selection when
-                                                // the pressed card
-                                                // belongs to it, the
-                                                // pressed card alone
-                                                // otherwise — with
-                                                // the card's title,
-                                                // grip and size for
-                                                // the shared ghost.
-                                                let ids: Vec<String> = if selected {
-                                                    let wanted: Vec<String> =
-                                                        effective_selection(
-                                                            &self.content.module_selected_id,
-                                                            &self.content.module_multi,
-                                                        );
-                                                    let mut ordered: Vec<String> =
-                                                        Vec::new();
-                                                    for sec in ctx.sections.iter() {
-                                                        for row in sec.rows.iter() {
-                                                            let rid = s(row, "id");
-                                                            if wanted.contains(&rid) {
-                                                                ordered.push(rid);
+                                                // the pressed
+                                                // card belongs to
+                                                // it, the pressed
+                                                // card alone
+                                                // otherwise).
+                                                // The seat arms
+                                                // after the
+                                                // 0.25s rest; a
+                                                // click or scroll
+                                                // start cancels
+                                                // it in the
+                                                // housekeeping.
+                                                if let Some((origin, now)) =
+                                                    press_hit(ui, resp.response.rect)
+                                                {
+                                                    let ids: Vec<String> = if selected {
+                                                        let wanted: Vec<String> =
+                                                            effective_selection(
+                                                                &self.content.module_selected_id,
+                                                                &self.content.module_multi,
+                                                            );
+                                                        let mut ordered: Vec<String> =
+                                                            Vec::new();
+                                                        for sec in ctx.sections.iter() {
+                                                            for row in sec.rows.iter() {
+                                                                let rid = s(row, "id");
+                                                                if wanted.contains(&rid) {
+                                                                    ordered.push(rid);
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    if ordered.is_empty() {
-                                                        vec![id.clone()]
+                                                        if ordered.is_empty() {
+                                                            vec![id.clone()]
+                                                        } else {
+                                                            ordered
+                                                        }
                                                     } else {
-                                                        ordered
-                                                    }
-                                                } else {
-                                                    vec![id.clone()]
-                                                };
-                                                let grab_pos = card_resp
-                                                    .interact_pointer_pos()
-                                                    .unwrap_or(resp.response.rect.center());
-                                                *ctx.drag_source = Some(ModuleCardDrag {
-                                                    ids,
-                                                    title: name.clone(),
-                                                    grab: grab_pos
-                                                        - resp.response.rect.min,
-                                                    size: resp.response.rect.size(),
-                                                });
+                                                        vec![id.clone()]
+                                                    };
+                                                    *ctx.drag_source =
+                                                        Some(ModuleCardDrag {
+                                                            seat: CardDragSeat::new(
+                                                                ids,
+                                                                name.clone(),
+                                                                origin,
+                                                                resp.response.rect,
+                                                                now,
+                                                            ),
+                                                        });
+                                                }
+                                            }
+                                            // Armed wash +
+                                            // gesture ownership
+                                            // (line B): a card
+                                            // the armed seat
+                                            // carries wears the
+                                            // wash and takes no
+                                            // open / select.
+                                            let drag_armed = matches!(
+                                                ctx.drag_source,
+                                                Some(d) if d.seat.carries(&id)
+                                            );
+                                            if drag_armed {
+                                                paint_armed_wash(
+                                                    ui,
+                                                    resp.response.rect,
+                                                );
                                             }
                                             if self.insert_pick.is_some() {
                                                 // The insert
@@ -2583,6 +2625,9 @@ impl App {
                                                         id.clone(),
                                                     ));
                                                 }
+                                            } else if drag_armed {
+                                                // The armed drag
+                                                // owns the gesture.
                                             } else if card_signals.open {
                                                 ctx.acts.push(ModuleWallAct::Open(id.clone()));
                                             } else if card_signals.select {
@@ -2893,7 +2938,7 @@ impl App {
         // target frame and takes the drop (folders.rs). The
         // tree payload rides warm while the drag runs, the
         // dnd discipline every wall's payload keeps.
-        if let Some(drag) = ctx.drag_source.clone() {
+        if let Some(drag) = ctx.drag_source.clone().filter(|d| d.seat.armed()) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 *ctx.drag_source = None;
             } else {
@@ -2901,7 +2946,7 @@ impl App {
                     egui::DragAndDrop::set_payload(
                         ui.ctx(),
                         ModuleFolderDrag {
-                            ids: drag.ids.clone(),
+                            ids: drag.seat.ids.clone(),
                         },
                     );
                 }
@@ -2923,7 +2968,7 @@ impl App {
                         .map(|(id, _, r)| (id.clone(), *r))
                         .collect();
                     if let CardDropTarget::Centre(hid) =
-                        centre_drop_target(&centre_cards, pos, &drag.ids)
+                        centre_drop_target(&centre_cards, pos, &drag.seat.ids)
                     {
                         if let Some((_, _, hrect)) =
                             ctx.card_rects.iter().find(|(id, _, _)| id == &hid)
@@ -2965,8 +3010,8 @@ impl App {
                     // keeps it.
                     let ghost = drag_ghost_rect(
                         pos,
-                        drag.grab,
-                        drag.size,
+                        drag.seat.grab,
+                        drag.seat.size,
                         ui.ctx().content_rect(),
                     );
                     paint_drag_ghost_on(
@@ -2975,21 +3020,21 @@ impl App {
                             egui::Id::new("module-card-drag-ghost"),
                         )),
                         ghost,
-                        &drag.title,
-                        drag.ids.len(),
+                        &drag.seat.title,
+                        drag.seat.ids.len(),
                     );
                     // Perform the drop on release.
                     if ctx.released {
                         match target {
                             Some(Drop::Merge(tid)) => {
                                 ctx.acts.push(ModuleWallAct::DropMerge(
-                                    drag.ids[0].clone(),
+                                    drag.seat.ids[0].clone(),
                                     tid,
                                 ));
                             }
                             Some(Drop::Seam(folder, before)) => {
                                 ctx.acts.push(ModuleWallAct::DropSeat(
-                                    drag.ids.clone(),
+                                    drag.seat.ids.clone(),
                                     folder,
                                     before,
                                 ));

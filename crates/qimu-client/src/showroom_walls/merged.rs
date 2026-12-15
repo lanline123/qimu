@@ -277,12 +277,26 @@ pub(super) fn merged_card_with_order_rect(
     width: f32,
     card: impl FnOnce(&mut App, &mut egui::Ui, &Value, f32),
 ) {
+    let id = App::sr_entry_sel_id(item);
+    card_with_order_rect(app, ui, item, width, id, card);
+}
+
+/// The same capture with the caller naming the card's
+/// selection id (line B: the home zones' cards key on
+/// item_id where the merged stamp is absent, so
+/// sr_entry_sel_id cannot read it off the row).
+pub(super) fn card_with_order_rect(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    item: &Value,
+    width: f32,
+    id: String,
+    card: impl FnOnce(&mut App, &mut egui::Ui, &Value, f32),
+) {
     let built = app.showroom.frame_rects.len();
     card(app, ui, item, width);
     if app.showroom.frame_rects.len() > built {
         let rect = app.showroom.frame_rects[built];
-        app.showroom
-            .order_rects
-            .push((App::sr_entry_sel_id(item), rect));
+        app.showroom.order_rects.push((id, rect));
     }
 }

@@ -21,12 +21,16 @@ impl App {
                 // Pending LAN shares （待保存） sit above the
                 // server-share wall (lan_share.rs).
                 self.lan_pending_section(ui);
-                self.showroom_cards(
-                    ui,
-                    wall_w,
-                    &items,
-                    Self::showroom_shared_card,
-                );
+                self.showroom_cards(ui, wall_w, &items, |app, ui, item, width| {
+                    let id = s(item, "item_id");
+                    card_with_order_rect(app, ui, item, width, id, |app, ui, item, width| {
+                        app.showroom_shared_card(ui, item, width)
+                    });
+                });
+                // The order drag's resolve (line B): the
+                // personal-seat list showroom:inbox.
+                let rects = self.showroom.order_rects.clone();
+                self.order_resolve_flat(ui, "showroom:inbox", &rects);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {
@@ -142,8 +146,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
-            || (self.wall_order_mode()
-                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
+            || matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
         {
             paint_armed_wash(ui, cover_response);
         }
@@ -157,28 +160,11 @@ impl App {
         // The dragged set is the wall's effective selection
         // when this card belongs to it, this card alone
         // otherwise (the content wall's CardDrag rule).
-        if self.showroom.zone == "inbox"
-            && self.showroom.inbox_press.is_none()
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| cover_response.contains(p))
-            })
-        {
-            let origin = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(cover_response.center());
-            let effective = self.showroom.targets();
-            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
-                self.sr_wall_order()
-                    .into_iter()
-                    .filter(|t| effective.contains(t))
-                    .collect()
-            } else {
-                vec![id.clone()]
-            };
-            if !ids.is_empty() {
-                let now = ui.input(|i| i.time);
-                self.showroom.inbox_press = Some(InboxPress::new(ids, title.clone(), origin, cover_response, now));
+        if self.showroom.zone == "inbox" && self.showroom.inbox_press.is_none() {
+            if let Some((origin, now)) = press_hit(ui, cover_response) {
+                let ids = dragged_set(&self.showroom.targets(), &self.sr_wall_order(), &id);
+                self.showroom.inbox_press =
+                    Some(InboxPress::new(ids, title.clone(), origin, cover_response, now));
             }
         }
         // Armed for this card — read off the press, or off
@@ -195,35 +181,48 @@ impl App {
         // this card belongs to it, this card alone otherwise
         // (the content wall's CardDrag rule, read in the
         // merged wall's selection space).
-        if self.wall_order_mode()
-            && self.showroom.order_press.is_none()
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| cover_response.contains(p))
-            })
-        {
-            let origin = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(cover_response.center());
-            let effective = self.showroom.targets();
-            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
-                self.sr_wall_order()
-                    .into_iter()
-                    .filter(|t| effective.contains(t))
-                    .collect()
-            } else {
-                vec![id.clone()]
-            };
-            if !ids.is_empty() {
-                let now = ui.input(|i| i.time);
-                self.showroom.order_press = Some(DeckOrderPress::new(ids, title.clone(), origin, cover_response, now));
+        // Line B: every wall this card stands on arms the
+        // order press, each on its own list -- the inbox
+        // zone beside its folder press (showroom:inbox),
+        // the groups zone and the org tree's group filter
+        // on that group's personal seats
+        // (showroom:groups:{gid}, the group zone's own
+        // list), the merged walls on theirs. One long
+        // press; where a folder press stands beside it,
+        // the drop resolves by where the pointer stands.
+        let order_list: Option<String> = match self.showroom.zone.as_str() {
+            "inbox" => Some("showroom:inbox".to_string()),
+            "groups" => self
+                .active_showroom_group()
+                .map(|space| format!("showroom:groups:{}", s(&space["group"], "id"))),
+            "org" => match &self.showroom.org_tree_sel {
+                Some(OrgTreeSel::Group(gid)) => Some(format!("showroom:groups:{gid}")),
+                _ if self.wall_order_mode() => Some("showroom:org".to_string()),
+                _ => None,
+            },
+            "all" => Some("showroom:all".to_string()),
+            _ => None,
+        };
+        if let Some(list) = order_list {
+            if self.showroom.order_press.is_none() {
+                if let Some((origin, now)) = press_hit(ui, cover_response) {
+                    let ids =
+                        dragged_set(&self.showroom.targets(), &self.sr_wall_order(), &id);
+                    self.showroom.order_press = Some(DeckOrderPress::new(
+                        ids,
+                        title.clone(),
+                        list,
+                        origin,
+                        cover_response,
+                        now,
+                    ));
+                }
             }
         }
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.wall_order_mode()
-            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
+        let order_armed = matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let inbox_armed = matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())
                 .is_some_and(|p| p.ids.iter().any(|t| t == &id))

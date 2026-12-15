@@ -375,7 +375,7 @@ impl App {
                 mat_folder_collapsed: std::collections::HashSet::new(),
                 folder_name_open: None,
                 folder_name_draft: String::new(),
-                dragging_mat: None,
+                mat_press: None,
                 canonical_indexes: None,
                 canonical_modules: None,
                 canon_present: None,
@@ -824,6 +824,19 @@ impl App {
     }
 
     fn pd_wall(&mut self, ui: &mut egui::Ui) {
+        // The card drag's housekeeping (line B): the
+        // shared gate; Escape aborts an armed drag; the
+        // release frame keeps the seat for the resolve
+        // below, the frame after clears the unresolved.
+        card_drag_housekeep(ui, &mut self.products.drag_press);
+        if matches!(&self.products.drag_press, Some(p) if p.armed())
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.products.drag_press = None;
+        }
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.any_released()) {
+            self.products.drag_press = None;
+        }
         self.products.frame_rects.clear();
         // The sidebar click's one-shot scroll landing
         // (the unified outlet, user ruling 2026-12-05),
@@ -1165,14 +1178,58 @@ impl App {
                             key_prefix: "product-wall:".to_string(),
                             fallback: None,
                         };
-                        let seam_located = partitioned_seam_seat(
-                            ui,
-                            &seam_cards,
-                            &seam_blocks,
-                            &seam_empty,
-                            &seam_cfg,
-                            &mut self.page_ref.target,
+                        let drag_armed = matches!(
+                            &self.products.drag_press,
+                            Some(p) if p.armed()
                         );
+                        let seam_located = !drag_armed
+                            && partitioned_seam_seat(
+                                ui,
+                                &seam_cards,
+                                &seam_blocks,
+                                &seam_empty,
+                                &seam_cfg,
+                                &mut self.page_ref.target,
+                            );
+                        // The card drag's resolve (line B):
+                        // the shared partitioned resolve
+                        // restricted to the batch's home
+                        // folder section, landed through
+                        // the unified reorder seat (own
+                        // data, the sort column rewrites).
+                        if let Some(seat) = self.products.drag_press.clone() {
+                            let home = seam_cards
+                                .iter()
+                                .find(|(id, _, _)| seat.ids.iter().any(|t| t == id))
+                                .map(|(_, folder, _)| folder.clone());
+                            if let Some(home) = home {
+                                if let Some(before) = partitioned_drag_resolve(
+                                    ui,
+                                    &seat,
+                                    &seam_cards,
+                                    &seam_blocks,
+                                    &seam_empty,
+                                    &home,
+                                    true,
+                                ) {
+                                    let current: Vec<String> = self
+                                        .products
+                                        .items
+                                        .iter()
+                                        .map(|p| s(p, "id"))
+                                        .collect();
+                                    if self.reorder(
+                                        "products",
+                                        &current,
+                                        &seat.ids,
+                                        before.as_deref(),
+                                    ) {
+                                        self.msg =
+                                            format!("已移动 {} 个产品", seat.ids.len());
+                                    }
+                                }
+                            }
+                        }
                         if !seam_located
                             && blank_click_clear(ui, &self.products.frame_rects)
                         {
@@ -1578,6 +1635,41 @@ impl App {
         self.products
             .card_rects
             .insert(id.clone(), resp.response.rect);
+        // The order drag's initiation (line B): the
+        // product wall had none -- the shared long-press
+        // seat arms it for an editable product (own data;
+        // a dispatched admin product's order is the
+        // catalog's, read-only here). The batch stays
+        // inside the pressed card's folder section, the
+        // #20 partition discipline; pd_wall resolves the
+        // drop against the seam geometry.
+        let drag_editable =
+            origin != "admin" && (cached || s(p, "owner_id") == self.my_id);
+        if matches!(&self.products.drag_press, Some(seat) if seat.carries(&id)) {
+            paint_armed_wash(ui, resp.response.rect);
+        }
+        if drag_editable && self.products.drag_press.is_none() {
+            if let Some((origin_pos, now)) = press_hit(ui, resp.response.rect) {
+                let folder = s(p, "folder_id");
+                let group_order: Vec<String> = self
+                    .products
+                    .items
+                    .iter()
+                    .filter(|x| s(x, "folder_id") == folder)
+                    .map(|x| s(x, "id"))
+                    .collect();
+                let effective =
+                    effective_selection(&self.products.selected, &self.products.multi);
+                let ids = dragged_set(&effective, &group_order, &id);
+                self.products.drag_press = Some(CardDragSeat::new(
+                    ids,
+                    name.clone(),
+                    origin_pos,
+                    resp.response.rect,
+                    now,
+                ));
+            }
+        }
         if cover.is_empty() {
             // Placeholder cover: the product glyph centered on
             // the cover ground std_card_cover painted.
@@ -1595,7 +1687,9 @@ impl App {
         // card: a single click selects, a double click
         // opens the detail.
         if let Some(signals) = &signals {
-            if signals.open {
+            if matches!(&self.products.drag_press, Some(seat) if seat.carries(&id)) {
+                // An armed order drag owns this gesture.
+            } else if signals.open {
                 self.open_product_detail(&id);
             } else if signals.select {
                 let mods = ui.input(|inp| inp.modifiers);
@@ -1622,8 +1716,7 @@ impl App {
         // image needs blob distribution with the
         // snapshot (not built this phase), and a shared
         // product this user does not own is read-only.
-        let cover_editable = origin != "admin"
-            && (cached || s(p, "owner_id") == self.my_id);
+        let cover_editable = drag_editable;
         if cover_editable {
             nodes.push(CardMenuNode::item(5, tr("编辑产品")));
             nodes.push(CardMenuNode::item(3, tr("设置产品图片")));
@@ -2333,6 +2426,19 @@ impl App {
             self.pd_detail_editable(st) && st.detail_edit && st.view_lang.is_none();
         let pid = st.product_id.clone();
         let mut close = false;
+        // The material drag's housekeeping (line B): the
+        // shared gate; Escape aborts; the release frame
+        // keeps the seat for the tree / wall resolves,
+        // the frame after clears the unresolved.
+        card_drag_housekeep(ui, &mut st.mat_press);
+        if matches!(&st.mat_press, Some(p) if p.armed())
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            st.mat_press = None;
+        }
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.any_released()) {
+            st.mat_press = None;
+        }
 
         ui.horizontal(|ui| {
             ui.label(std_title_text(&s(&product, "name")));
@@ -2727,7 +2833,7 @@ impl App {
             // on a card, so paste into an empty folder
             // files there). Card rects are this frame's
             // mat_rects; block bottoms extend over them.
-            if editable && st.dragging_mat.is_none() {
+            if editable {
                 let mut mat_cards: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
                 for (fid, _, _, rows) in &sections {
                     for m in rows {
@@ -2774,14 +2880,55 @@ impl App {
                     key_prefix: format!("product-materials:{pid}:"),
                     fallback,
                 };
-                partitioned_seam_seat(
-                    ui,
-                    &mat_cards,
-                    &mat_blocks,
-                    &[],
-                    &mat_cfg,
-                    &mut self.page_ref.target,
-                );
+                if matches!(&st.mat_press, Some(p) if p.armed()) {
+                    // The material drag's wall resolve
+                    // (line B): the shared partitioned
+                    // resolve restricted to the batch's
+                    // home folder section, landed through
+                    // the unified reorder seat (own data,
+                    // the sort column rewrites; a section
+                    // end is a seat now, not only a
+                    // card's front).
+                    if let Some(seat) = st.mat_press.clone() {
+                        let home = mat_cards
+                            .iter()
+                            .find(|(id, _, _)| seat.ids.iter().any(|t| t == id))
+                            .map(|(_, folder, _)| folder.clone());
+                        if let Some(home) = home {
+                            if let Some(before) = partitioned_drag_resolve(
+                                ui,
+                                &seat,
+                                &mat_cards,
+                                &mat_blocks,
+                                &[],
+                                &home,
+                                true,
+                            ) {
+                                let current: Vec<String> =
+                                    materials.iter().map(|m| s(m, "id")).collect();
+                                if self.reorder(
+                                    &format!("product-materials:{pid}"),
+                                    &current,
+                                    &seat.ids,
+                                    before.as_deref(),
+                                ) {
+                                    self.pd_reload_detail(st);
+                                    self.msg =
+                                        format!("已移动 {} 个材料", seat.ids.len());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    partitioned_seam_seat(
+                        ui,
+                        &mat_cards,
+                        &mat_blocks,
+                        &[],
+                        &mat_cfg,
+                        &mut self.page_ref.target,
+                    );
+                }
             }
 
             // ---- danger zone, weakened at the foot ----
@@ -3223,19 +3370,19 @@ impl App {
             }
         }
         walk(self, ui, st, &pid, &folders, materials, "", 0, editable);
-        if st.dragging_mat.is_some() {
+        if matches!(&st.mat_press, Some(p) if p.armed()) {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr("拖到文件夹上松开即可归档"))
                     .size(11.0)
                     .color(palette_color(TEXT_WEAK)),
             );
-            if ui.input(|i| i.pointer.any_released()) {
-                // Released outside a row: the row handler
-                // clears on a hit; clear here otherwise on
-                // the next frame's release read.
-                st.dragging_mat = None;
-            }
+            // No release retire here (line B): the tree
+            // renders before the wall, and clearing on
+            // release starved the wall's reorder resolve
+            // of its drop frame. The seat retires in
+            // pd_detail's housekeeping, a frame after the
+            // resolves have read it.
         }
     }
 
@@ -3268,7 +3415,7 @@ impl App {
         } else if resp.hovered() {
             painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
         }
-        if st.dragging_mat.is_some() && !is_all && resp.hovered() {
+        if matches!(&st.mat_press, Some(p) if p.armed()) && !is_all && resp.hovered() {
             painter.rect_stroke(
                 rect,
                 6.0,
@@ -3335,24 +3482,34 @@ impl App {
         );
         // Drop target: a dragged material released over
         // this row files under it (unfiled row = '').
-        if editable && !is_all && st.dragging_mat.is_some() {
+        if editable
+            && !is_all
+            && matches!(&st.mat_press, Some(p) if p.armed())
+        {
             let released = ui.input(|i| i.pointer.any_released());
             let over = ui
                 .input(|i| i.pointer.hover_pos())
                 .map(|pos| rect.contains(pos))
                 .unwrap_or(false);
             if released && over {
-                if let Some(mid) = st.dragging_mat.take() {
-                    match self.call_work(
-                        "PATCH",
-                        &format!("/v1/products/{pid}/materials/{mid}"),
-                        Some(json!({ "folder_id": fid })),
-                    ) {
-                        Ok(_) => {
+                if let Some(seat) = st.mat_press.take() {
+                    let mut failure: Option<String> = None;
+                    for mid in &seat.ids {
+                        if let Err(e) = self.call_work(
+                            "PATCH",
+                            &format!("/v1/products/{pid}/materials/{mid}"),
+                            Some(json!({ "folder_id": fid })),
+                        ) {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                    match failure {
+                        None => {
                             self.pd_reload_detail(st);
                             self.msg = "材料已归档到文件夹".into();
                         }
-                        Err(e) => self.msg = format!("移动材料失败：{e}"),
+                        Some(e) => self.msg = format!("移动材料失败：{e}"),
                     }
                 }
             }
@@ -3612,11 +3769,42 @@ impl App {
                 palette_color(ICON_TINT),
             );
         }
-        if let Some(signals) = &signals {
-            if editable && signals.response.drag_started() {
-                st.dragging_mat = Some(mid.clone());
+        // The drag's initiation (line B): the shared
+        // long-press seat replaces the movement-armed
+        // drag_started -- 0.25s site-wide. The batch is
+        // the effective selection inside the pressed
+        // card's folder section; the tree rows file it,
+        // the wall reseats it (pd_detail's resolve).
+        if matches!(&st.mat_press, Some(seat) if seat.carries(&mid)) {
+            paint_armed_wash(ui, resp.response.rect);
+        }
+        if editable && st.mat_press.is_none() {
+            if let Some((origin, now)) = press_hit(ui, resp.response.rect) {
+                let folder = s(m, "folder_id");
+                let group_order: Vec<String> = st.detail["materials"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|x| s(x, "folder_id") == folder)
+                            .map(|x| s(x, "id"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let effective = effective_selection(&st.mat_selected, &st.mat_multi);
+                let ids = dragged_set(&effective, &group_order, &mid);
+                st.mat_press = Some(CardDragSeat::new(
+                    ids,
+                    title.clone(),
+                    origin,
+                    resp.response.rect,
+                    now,
+                ));
             }
-            if signals.open {
+        }
+        if let Some(signals) = &signals {
+            if matches!(&st.mat_press, Some(seat) if seat.carries(&mid)) {
+                // An armed drag owns this gesture.
+            } else if signals.open {
                 want_open = true;
             } else if signals.select {
                 let mods = ui.input(|i| i.modifiers);
@@ -3635,29 +3823,12 @@ impl App {
             if !selected && signals.response.secondary_clicked() {
                 st.mat_selected = Some(mid.clone());
             }
-            if editable {
-                if let Some(dragged) = st.dragging_mat.clone() {
-                    let released = ui.input(|i| i.pointer.any_released());
-                    let over = ui
-                        .input(|i| i.pointer.hover_pos())
-                        .is_some_and(|pos| resp.response.rect.contains(pos));
-                    if released && over && dragged != mid {
-                        st.dragging_mat = None;
-                        let current: Vec<String> = st.detail["materials"]
-                            .as_array()
-                            .map(|arr| arr.iter().map(|m| s(m, "id")).collect())
-                            .unwrap_or_default();
-                        if self.reorder(
-                            &format!("product-materials:{pid}"),
-                            &current,
-                            &[dragged],
-                            Some(&mid),
-                        ) {
-                            self.pd_reload_detail(st);
-                        }
-                    }
-                }
-            }
+            // (The reorder drop resolves after the wall
+            // render in pd_detail -- line B; the per-card
+            // released-over check it replaces could only
+            // seat in front of a card, never at a section
+            // end, and the tree's release-clear starved
+            // it of its drop frame.)
             {
                 let editable = editable;
                 let folders = st.detail["material_folders"]
@@ -4208,6 +4379,11 @@ pub(super) struct ProductsState {
     /// the deletes (the detail face's route). The bar
     /// itself never deletes a product.
     pub(super) wall_delete_confirm: Option<Vec<(String, String)>>,
+    /// The wall card drag's shared seat (line B): seated
+    /// by pd_product_card's long press, run by pd_wall's
+    /// housekeeping, resolved against the seam geometry
+    /// after the sections render.
+    pub(super) drag_press: Option<CardDragSeat>,
     pub(super) stack: NavStack<ProductsFrame>,
 }
 
@@ -4232,6 +4408,7 @@ impl Default for ProductsState {
             create_intro: String::new(),
             create_cover: None,
             wall_delete_confirm: None,
+            drag_press: None,
             stack: NavStack::new(ProductsFrame::Wall),
         }
     }
@@ -4308,7 +4485,11 @@ pub(super) struct ProductDetailState {
     pub(super) mat_folder_collapsed: std::collections::HashSet<String>,
     pub(super) folder_name_open: Option<(String, String)>,
     pub(super) folder_name_draft: String,
-    pub(super) dragging_mat: Option<String>,
+    /// The material drag's shared seat (line B): seated
+    /// by the card's long press, resolved by the tree
+    /// rows (filing) and the card wall (reorder) -- one
+    /// gesture, the drop reads where the pointer stands.
+    pub(super) mat_press: Option<CardDragSeat>,
     /// Canonical material sources (line SR2-a): the
     /// canonical index / module lists the add-material
     /// panel offers beside the legacy deck / index lists,
