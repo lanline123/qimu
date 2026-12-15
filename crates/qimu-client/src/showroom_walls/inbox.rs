@@ -303,7 +303,6 @@ impl App {
                 self.showroom
                     .select_click(&[], &id, egui::Modifiers::NONE);
             }
-            }
             match card_context_menu(&signals.response, 160.0, &nodes) {
                 Some(0) => self.open_shared_ref(&kind, &id, &title),
                 Some(1) => self.open_shared_product(&id),
@@ -324,7 +323,6 @@ impl App {
                     } else {
                         self.delete_showroom_card(&id);
                     }
-                }
                 }
                 _ => {}
             }
