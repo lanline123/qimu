@@ -158,9 +158,9 @@ impl Store {
     /// receive it, already-cached copies stand untouched,
     /// and updates stop (the row, its claims and its
     /// dismissals go, so inbox / resolve / access grant
-    /// all close at once). The group owner (or a super
-    /// admin) may likewise withdraw a share issued into
-    /// their group. A recipient's own delete is the
+    /// all close at once). The group owner, a super
+    /// admin, or the corresponding-level dept_admin may
+    /// likewise withdraw a share issued into the group. A recipient's own delete is the
     /// per-user dismissal above, never this. Returns
     /// None when no such share exists, Some(false) when
     /// the actor holds no withdraw right.
@@ -185,6 +185,22 @@ impl Store {
         if !allowed && target_kind == "group" {
             if let Some((_, owner)) = self.custom_group(&target_id)? {
                 allowed = owner == actor.id;
+            }
+            // A group share's management sits with the
+            // corresponding-level-or-above admin (share
+            // architecture, 2026-12-15): a dept_admin
+            // over the sender's department subtree may
+            // withdraw it, as for a publication.
+            if !allowed && actor.role == "dept_admin" {
+                let mine = self.user_dept_ids(&actor.id)?;
+                let theirs = self.user_dept_ids(&from_user)?;
+                for r in &mine {
+                    for s in &theirs {
+                        if self.dept_within(s, r)? {
+                            allowed = true;
+                        }
+                    }
+                }
             }
         }
         if !allowed {

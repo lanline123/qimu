@@ -274,7 +274,7 @@ impl App {
             let can_withdraw = single
                 && (s(item, "from_user") == self.my_id
                     || (s(item, "target_kind") == "group"
-                        && (self.role() == "super"
+                        && (matches!(self.role().as_str(), "super" | "dept_admin")
                             || self.my_teams.iter().any(|g| {
                                 s(g, "id") == s(item, "target_id")
                                     && s(g, "owner_id") == self.my_id
