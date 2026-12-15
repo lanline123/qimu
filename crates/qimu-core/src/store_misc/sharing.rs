@@ -191,16 +191,9 @@ impl Store {
             // architecture, 2026-12-15): a dept_admin
             // over the sender's department subtree may
             // withdraw it, as for a publication.
-            if !allowed && actor.role == "dept_admin" {
-                let mine = self.user_dept_ids(&actor.id)?;
-                let theirs = self.user_dept_ids(&from_user)?;
-                for r in &mine {
-                    for s in &theirs {
-                        if self.dept_within(s, r)? {
-                            allowed = true;
-                        }
-                    }
-                }
+            if !allowed {
+                allowed =
+                    self.dept_admin_covers_user(actor, &from_user, false)?;
             }
         }
         if !allowed {

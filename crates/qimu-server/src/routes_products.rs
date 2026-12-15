@@ -593,6 +593,17 @@ pub(crate) struct ProductShelfReq {
     on: bool,
 }
 
+/// POST /v1/admin/products/:id/shelf — the admin-product
+/// takedown door (user ruling 2026-12-15): an admin
+/// delete of a dispatched product is a takedown, shelf
+/// off for the whole organization while already-cached
+/// copies stand; re-shelving restores the same entry.
+/// The gate is core's one takedown resolution
+/// (`can_takedown_admin_product` — the dispatching admin
+/// level, super, over an origin='admin' row), shared with
+/// the client's delete verdict; a member / dept_admin
+/// delete never reaches here (their client removes the
+/// entry from their own list). Both directions audit.
 pub(crate) async fn shelf_admin_product_h(
     State(st): State<St>,
     headers: HeaderMap,
@@ -600,12 +611,23 @@ pub(crate) async fn shelf_admin_product_h(
     Json(req): Json<ProductShelfReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    require_super(&user)?;
     let store = st.store.lock().unwrap();
-    admin_product(&store, &id)?;
+    if !store.can_takedown_admin_product(&user, &id).map_err(bad)? {
+        return Err(forbidden());
+    }
     let p = store
         .set_product_status(&id, if req.on { "on" } else { "off" })
         .map_err(bad)?;
+    let _ = store.record_org_audit(
+        &user,
+        if req.on {
+            "product.shelf_on"
+        } else {
+            "product.takedown"
+        },
+        &id,
+        "",
+    );
     Ok(Json(product_json(&store, &p, true).map_err(bad)?))
 }
 

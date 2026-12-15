@@ -69,6 +69,46 @@ impl App {
                 && self.local.is_some()
                 && !self.showroom_is_local(&t.id)
             {
+                // Offline with a session standing, the
+                // shared verdict decides the landing: a
+                // takedown the actor holds needs the
+                // server and fails by name (never a silent
+                // local shadow dressed as a takedown);
+                // everyone else's local removal works
+                // offline exactly as online.
+                if self.user.is_some() && !self.org_online() {
+                    let item = self
+                        .showroom_live
+                        .iter()
+                        .find(|it| s(it, "id") == t.id)
+                        .cloned()
+                        .or_else(|| {
+                            self.group_spaces
+                                .iter()
+                                .filter_map(|space| {
+                                    space["items"].as_array()
+                                })
+                                .flatten()
+                                .find(|it| s(it, "item_id") == t.id)
+                                .cloned()
+                        })
+                        .or_else(|| {
+                            self.canon_group_rows
+                                .iter()
+                                .find(|it| s(it, "id") == t.id)
+                                .cloned()
+                        });
+                    if item
+                        .as_ref()
+                        .is_some_and(|it| self.can_takedown_showroom_item(it))
+                    {
+                        failures.push((
+                            t.clone(),
+                            "下架需要连接组织服务器".to_string(),
+                        ));
+                        continue;
+                    }
+                }
                 if self.user.is_some() && self.org_online() {
                     match self.call(
                         "POST",

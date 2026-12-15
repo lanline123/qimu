@@ -587,32 +587,61 @@ impl App {
             }
             ConfirmOutcome::Confirmed => {
                 self.products.wall_delete_confirm = None;
-                let mut ok = 0usize;
+                // Result families, worded separately: a
+                // takedown is not a trash move and an
+                // own-list removal deletes nothing.
+                let mut down: Vec<String> = Vec::new();
+                let mut removed: Vec<String> = Vec::new();
+                let mut trashed = 0usize;
                 let mut failures: Vec<String> = Vec::new();
                 for (id, name) in &pending {
-                    // The organization model (2026-12-15):
-                    // an admin-dispatched product not cached
-                    // here — admin deletes = takedown
-                    // (shelf off, whole org; cached copies
-                    // stand), employee deletes = own list
-                    // only (shadow). A cached/local copy
-                    // deletes into the trash, recoverable.
-                    // A personal server row keeps its route.
+                    // The organization model (2026-12-15),
+                    // one shared verdict
+                    // (`can_takedown_admin_product`): an
+                    // admin-dispatched product, cached or
+                    // not — the admin (super) deletes as
+                    // takedown (shelf off, whole org;
+                    // cached copies stand, this machine's
+                    // included), an employee deletes only
+                    // their own landing (uncached: own-list
+                    // shadow; cached: the copy into the
+                    // trash, shadowed so the dispatched
+                    // entry does not resurface uncached).
+                    // A personal local copy trashes; a
+                    // personal server row keeps its route.
+                    // The wall row is the record; a detail
+                    // opened outside the wall (a share)
+                    // reads its own product row instead.
                     let item = self
                         .products
                         .items
                         .iter()
                         .find(|p| s(p, "id") == *id)
-                        .cloned();
-                    let admin_remote = item.as_ref().is_some_and(|p| {
-                        s(p, "origin") == "admin"
-                            && p["_local"].as_bool() != Some(true)
-                    });
+                        .cloned()
+                        .or_else(|| match self.products.stack.top() {
+                            ProductsFrame::Detail(st)
+                                if st.product_id == *id =>
+                            {
+                                let mut p = st.detail["product"].clone();
+                                if st.detail["local"] == true {
+                                    p["_local"] = json!(true);
+                                }
+                                Some(p)
+                            }
+                            _ => None,
+                        });
+                    let admin_origin = item
+                        .as_ref()
+                        .is_some_and(|p| s(p, "origin") == "admin");
                     let local = item
                         .as_ref()
                         .is_some_and(|p| p["_local"].as_bool() == Some(true));
-                    let result = if admin_remote {
-                        if self.role() == "super" {
+                    let mut family = "trash";
+                    let result = if admin_origin
+                        && self.can_takedown_admin_product()
+                    {
+                        family = "down";
+                        if self.org_online() {
                             self.call(
                                 "POST",
                                 &format!("/v1/admin/products/{id}/shelf"),
@@ -620,20 +649,28 @@ impl App {
                             )
                             .map(|_| ())
                         } else {
-                            self.org_shadow_add(id);
-                            self.products.items.retain(|p| s(p, "id") != *id);
-                            Ok(())
+                            Err("下架需要连接组织服务器".to_string())
                         }
+                    } else if admin_origin && !local {
+                        family = "removed";
+                        self.org_shadow_add(id);
+                        self.products.items.retain(|p| s(p, "id") != *id);
+                        Ok(())
                     } else if local {
-                        self.call_work(
-                            "POST",
-                            "/v1/trash",
-                            Some(json!({
-                                "kind": "product",
-                                "object_id": id,
-                            })),
-                        )
-                        .map(|_| ())
+                        let r = self
+                            .call_work(
+                                "POST",
+                                "/v1/trash",
+                                Some(json!({
+                                    "kind": "product",
+                                    "object_id": id,
+                                })),
+                            )
+                            .map(|_| ());
+                        if r.is_ok() && admin_origin {
+                            self.org_shadow_add(id);
+                        }
+                        r
                     } else {
                         self.call_work(
                             "POST",
@@ -644,7 +681,11 @@ impl App {
                     };
                     match result {
                         Ok(_) => {
-                            ok += 1;
+                            match family {
+                                "down" => down.push(name.clone()),
+                                "removed" => removed.push(name.clone()),
+                                _ => trashed += 1,
+                            }
                             self.products.multi.retain(|m| m != id);
                             if self.products.selected.as_deref()
                                 == Some(id.as_str())
@@ -658,6 +699,7 @@ impl App {
                         }
                     }
                 }
+                let ok = down.len() + removed.len() + trashed;
                 // A detail frame whose product just went
                 // away closes to the wall.
                 if ok > 0 {
@@ -675,15 +717,30 @@ impl App {
                     self.products.stale = true;
                 }
                 let mut lines: Vec<String> = Vec::new();
-                if pending.len() == 1 && ok == 1 {
+                match down.len() {
+                    0 => {}
+                    1 => lines.push(format!(
+                        "已下架「{}」（全组织不再下发，本地已缓存副本不受影响）",
+                        down[0]
+                    )),
+                    n => lines.push(format!(
+                        "已下架 {n} 个产品（全组织不再下发，本地已缓存副本不受影响）"
+                    )),
+                }
+                match removed.len() {
+                    0 => {}
+                    1 => lines.push(format!("已从列表移除「{}」", removed[0])),
+                    n => lines.push(format!("已从列表移除 {n} 个产品")),
+                }
+                if trashed == 1 && down.is_empty() && removed.is_empty() {
                     lines.push(craft_i18n::fmt(
                         tr("「{name}」已删除"),
                         &[("name", pending[0].1.as_str())],
                     ));
-                } else if ok > 0 {
+                } else if trashed > 0 {
                     lines.push(craft_i18n::fmt(
                         tr("已删除 {n} 个产品"),
-                        &[("n", &ok.to_string())],
+                        &[("n", &trashed.to_string())],
                     ));
                 }
                 if !failures.is_empty() {
@@ -1591,7 +1648,7 @@ impl App {
         // own list; a cached copy deletes into the
         // trash. Execution is the one resolver (S7).
         let (del_enabled, del_label) = if origin == "admin" {
-            if self.role() == "super" {
+            if self.can_takedown_admin_product() {
                 (self.org_online(), tr("下架"))
             } else if cached {
                 (true, tr("删除副本"))

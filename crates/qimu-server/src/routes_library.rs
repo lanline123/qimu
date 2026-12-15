@@ -244,14 +244,16 @@ pub(crate) async fn rename_showroom(
 
 /// POST /v1/showroom/:id/takedown — take a published
 /// deck down for the whole organization (user ruling
-/// 2026-12-15, fifth item finalized): the submitter
-/// deleting their own published/shared deck, or an
-/// admin of the corresponding level or above deleting
-/// on the organization's behalf (core's
-/// `can_takedown_showroom` — super anywhere, dept_admin
-/// over their subtree). Everyone else is refused here
-/// and their client falls back to the local list
-/// removal; already-cached copies everywhere stand.
+/// 2026-12-15, fifth item refined): an approved
+/// publication belongs to the admin of its level or
+/// above (core's `can_takedown_showroom` — org_public:
+/// super only; parent_org: a dept_admin strictly above
+/// the submitter; dept tiers: a covering dept_admin;
+/// group scope: the group owner / covering dept_admin /
+/// super), and the publisher's own delete no longer
+/// takes the approved copy down. Everyone else is
+/// refused here and their client falls back to the
+/// local list removal; already-cached copies stand.
 pub(crate) async fn takedown_showroom(
     State(st): State<St>,
     headers: HeaderMap,

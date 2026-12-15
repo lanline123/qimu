@@ -358,16 +358,17 @@ impl App {
         // Delete splits on permission (fifth item,
         // 2026-12-15, refined): an organisation
         // publication, once approved, belongs to the
-        // admins of its level and above — only an
+        // admin of its level and above — only that
         // admin deletes as 下架 (grey offline, the
         // takedown needs the server; employees' cached
         // copies are unaffected). The publisher has no
         // takedown right over the approved copy, and
-        // every non-admin deletes as 从列表移除 (local
-        // shadow only, a cached copy unaffected). Both
-        // land through the standing trash funnel today.
-        let can_takedown =
-            matches!(self.role().as_str(), "super" | "dept_admin");
+        // everyone else deletes as 从列表移除 (local
+        // shadow only, a cached copy unaffected). The
+        // verdict is the ONE shared resolution
+        // (`can_takedown_showroom_item`, mirroring core);
+        // both land through the standing trash funnel.
+        let can_takedown = self.can_takedown_showroom_item(item);
         nodes.extend(six_ability_nodes(
             200,
             SixAbility::new(

@@ -288,13 +288,35 @@ impl App {
                                 // updates stop, saved/cached
                                 // copies stand. Target id is
                                 // the share record's own id.
+                                // The one exception mirrors
+                                // the card menu: a SINGLE
+                                // selection the actor may
+                                // withdraw (sender / group
+                                // owner / covering admin /
+                                // super — the shared
+                                // verdict) withdraws the
+                                // share itself, so menu,
+                                // Delete key and bar can
+                                // never disagree; a
+                                // multi-selection dismisses
+                                // records, never a mixed
+                                // withdraw.
+                                let single =
+                                    self.showroom.targets().len() == 1;
                                 for e in self
                                     .inbox
                                     .iter()
                                     .filter(|e| s(e, "item_id") == id)
                                 {
                                     out.push(DelTarget {
-                                        kind: "share",
+                                        kind: if single
+                                            && self
+                                                .can_withdraw_share_item(e)
+                                        {
+                                            "share_withdraw"
+                                        } else {
+                                            "share"
+                                        },
                                         id: s(e, "id"),
                                         label: s(e, "title"),
                                     });
@@ -409,7 +431,36 @@ impl App {
                                             });
                                         }
                                     }
-                                    _ => {}
+                                    _ => {
+                                        // The org tree's group
+                                        // node renders group
+                                        // publications on the
+                                        // org zone, outside the
+                                        // merged visible set:
+                                        // they resolve as the
+                                        // server decks they are
+                                        // (takedown / local
+                                        // removal in the
+                                        // funnel), never as no
+                                        // target at all.
+                                        if let Some(it) = self
+                                            .group_spaces
+                                            .iter()
+                                            .filter_map(|space| {
+                                                space["items"].as_array()
+                                            })
+                                            .flatten()
+                                            .find(|it| {
+                                                s(it, "item_id") == id
+                                            })
+                                        {
+                                            out.push(DelTarget {
+                                                kind: "showroom",
+                                                id: id.clone(),
+                                                label: s(it, "title"),
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             "groups" => {
@@ -545,9 +596,18 @@ impl App {
                             .get("product")
                             .map(|p| s(p, "origin"))
                             .unwrap_or_default();
-                        let local = st.detail["local"] == true;
                         vec![DelTarget {
-                            kind: if origin == "admin" && !local {
+                            // An admin product is the
+                            // organization-model kind cached
+                            // or not: the wall confirm's
+                            // execution splits takedown
+                            // (super) / own-list / cached
+                            // copy. (The detail face's own
+                            // confirm renders only for
+                            // editable products, so a cached
+                            // admin copy armed as "product"
+                            // deleted nothing at all.)
+                            kind: if origin == "admin" {
                                 "admin_product"
                             } else {
                                 "product"
@@ -573,17 +633,17 @@ impl App {
                                 .map(|p| s(p, "name"))
                                 .filter(|n| !n.is_empty())
                                 .unwrap_or_else(|| id.clone());
-                            // Admin-dispatched and not cached
-                            // here: the organization model
-                            // kind. A cached copy (and every
-                            // personal product) is the wall
+                            // Admin-dispatched, cached or
+                            // not: the organization model
+                            // kind — the confirm's execution
+                            // splits takedown (super, cached
+                            // copy stands) / own-list
+                            // removal / cached-copy trash by
+                            // the shared verdict. Every
+                            // personal product is the wall
                             // delete into the trash.
                             let kind = match item {
-                                Some(p)
-                                    if s(p, "origin") == "admin"
-                                        && p["_local"].as_bool()
-                                            != Some(true) =>
-                                {
+                                Some(p) if s(p, "origin") == "admin" => {
                                     "admin_product"
                                 }
                                 _ => "product_wall",
@@ -773,11 +833,22 @@ impl App {
         for _ in &entry_targets {
             self.canonical_delete_active_entry();
         }
+        // Share-withdraw targets (single selection, the
+        // shared verdict): the sender / group owner /
+        // covering admin withdraws the share itself —
+        // the card menu's seat, now the bar's and the
+        // Delete key's too, through this one execution.
+        let (withdraw_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "share_withdraw");
+        for t in &withdraw_targets {
+            self.withdraw_share_record(&t.id);
+        }
+        if !withdraw_targets.is_empty() && targets.is_empty() {
+            return;
+        }
         // Share-record targets: the recipient deletes
         // their record — per-user dismissal, updates
-        // stop, cached copies stand. Withdrawing an
-        // issued share is its own seat (menu), never
-        // this delete.
+        // stop, cached copies stand.
         let (share_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
             targets.into_iter().partition(|t| t.kind == "share");
         let mut share_lines: Vec<String> = Vec::new();

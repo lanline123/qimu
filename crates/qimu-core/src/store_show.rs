@@ -713,13 +713,41 @@ impl Store {
         actor: &UserRec,
         submitter_id: &str,
     ) -> SResult<bool> {
-        if actor.role != "dept_admin" || actor.id == submitter_id {
+        if actor.id == submitter_id {
+            return Ok(false);
+        }
+        self.dept_admin_covers_user(actor, submitter_id, false)
+    }
+
+    /// The ONE department-admin coverage resolution every
+    /// level gate shares (review gate, in-place management,
+    /// publication takedown, group-share withdraw — user
+    /// ruling 2026-12-15, corresponding-or-higher admin):
+    /// a dept_admin covers a user when one of the actor's
+    /// departments is that user's department or an ancestor
+    /// of it. With `strict_ancestor_only` the actor's
+    /// department must sit strictly ABOVE the user's — the
+    /// `parent_org` tier's corresponding level is the
+    /// parent organization, so the head of the submitter's
+    /// own department is below it and does not cover.
+    /// Supers are not decided here; each gate names its own
+    /// super arm.
+    pub fn dept_admin_covers_user(
+        &self,
+        actor: &UserRec,
+        user_id: &str,
+        strict_ancestor_only: bool,
+    ) -> SResult<bool> {
+        if actor.role != "dept_admin" {
             return Ok(false);
         }
         let mine = self.user_dept_ids(&actor.id)?;
-        let theirs = self.user_dept_ids(submitter_id)?;
+        let theirs = self.user_dept_ids(user_id)?;
         for r in &mine {
             for s in &theirs {
+                if strict_ancestor_only && r == s {
+                    continue;
+                }
                 if self.dept_within(s, r)? {
                     return Ok(true);
                 }
@@ -759,35 +787,37 @@ impl Store {
         if actor.role == "super" {
             return Ok(true);
         }
-        if actor.role != "dept_admin" {
-            return Ok(false);
-        }
-        let mine = self.user_dept_ids(&actor.id)?;
-        let theirs = self.user_dept_ids(&submitter)?;
-        for r in &mine {
-            for s in &theirs {
-                if self.dept_within(s, r)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        self.dept_admin_covers_user(actor, &submitter, false)
     }
 
     /// May `actor` take a published showroom row down for
     /// the whole organization (user ruling 2026-12-15,
-    /// fifth item, refined): once a publication is
-    /// approved and live at an organization/group scope,
-    /// that copy belongs to the admin level — the
-    /// corresponding-or-higher admin (super anywhere,
-    /// dept_admin over their subtree, the group owner
-    /// for group scope) deletes it down for everyone,
-    /// and the publisher no longer holds a takedown
-    /// right over the approved copy. Employees' local
-    /// cached copies stand either way; uncached, it is
-    /// gone. Only a not-yet-published / private row (one's
-    /// own share) is the submitter's to take down.
-    /// Everyone else's delete is a local list removal.
+    /// fifth item, refined; level resolution second batch):
+    /// once a publication is approved and live at an
+    /// organization/group scope, that copy belongs to the
+    /// admin OF ITS LEVEL OR ABOVE, and the publisher no
+    /// longer holds a takedown right over the approved
+    /// copy:
+    ///
+    /// - `org_public` — the organization level: super only.
+    ///   A dept_admin, even over the submitter, is below
+    ///   that level (the same split the review chain makes:
+    ///   this tier needed the admin publish gate).
+    /// - `parent_org` — the parent-organization level: a
+    ///   dept_admin whose department sits strictly above
+    ///   the submitter's, or super.
+    /// - `dept` / `dept_sub` — the department level: a
+    ///   dept_admin covering the submitter (their own
+    ///   department or an ancestor head), or super.
+    /// - `group:<id>` — the group level: the group owner,
+    ///   a dept_admin covering the submitter, or super.
+    ///
+    /// Employees' local cached copies stand either way;
+    /// uncached, it is gone. Only a not-yet-approved /
+    /// private row is the submitter's own to take down
+    /// (an admin covering them may too). Everyone else's
+    /// delete is a local list removal and never reaches
+    /// this door. A missing row is nobody's.
     pub fn can_takedown_showroom(
         &self,
         actor: &UserRec,
@@ -805,14 +835,16 @@ impl Store {
         let Some((submitter, state, scope)) = row else {
             return Ok(false);
         };
-        let approved_publication = state == "live" && scope != "private";
-        if submitter == actor.id && !approved_publication {
+        if actor.role == "super" {
             return Ok(true);
         }
-        let scope = Some(scope);
-        if let Some(gid) = scope
-            .as_deref()
-            .and_then(|s| s.strip_prefix(crate::store::SCOPE_GROUP_PREFIX))
+        let approved_publication = state == "live" && scope != "private";
+        if !approved_publication {
+            return Ok(submitter == actor.id
+                || self.dept_admin_covers_user(actor, &submitter, false)?);
+        }
+        if let Some(gid) =
+            scope.strip_prefix(crate::store::SCOPE_GROUP_PREFIX)
         {
             let owner: Option<String> = self
                 .conn
@@ -826,8 +858,20 @@ impl Store {
             if owner.as_deref() == Some(actor.id.as_str()) {
                 return Ok(true);
             }
+            return self.dept_admin_covers_user(actor, &submitter, false);
         }
-        self.can_manage_showroom_in_place(actor, showroom_id)
+        match scope.as_str() {
+            "dept" | "dept_sub" => {
+                self.dept_admin_covers_user(actor, &submitter, false)
+            }
+            "parent_org" => {
+                self.dept_admin_covers_user(actor, &submitter, true)
+            }
+            // org_public (and any unknown tier) is the
+            // organization level: the super arm above is
+            // the whole of it.
+            _ => Ok(false),
+        }
     }
 
     /// Take a published row down: state "down" — off

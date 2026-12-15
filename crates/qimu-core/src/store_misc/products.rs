@@ -158,6 +158,27 @@ impl Store {
         self.get_product(id)
     }
 
+    /// May `actor` take an admin-dispatched product down
+    /// (user ruling 2026-12-15, admin-product arm of the
+    /// organization model): the dispatched catalog belongs
+    /// to the administrator level that dispatched it — a
+    /// super — and an admin delete is a takedown (shelf
+    /// off for the whole organization; already-cached
+    /// copies stand). A dept_admin / member delete is
+    /// never this door: their client removes the entry
+    /// from their own list (or trashes their cached copy).
+    /// A personal product is nobody's takedown target.
+    pub fn can_takedown_admin_product(
+        &self,
+        actor: &UserRec,
+        product_id: &str,
+    ) -> SResult<bool> {
+        if actor.role != "super" {
+            return Ok(false);
+        }
+        Ok(matches!(self.get_product(product_id), Ok(p) if p.origin == "admin"))
+    }
+
     /// Set a product's shelf state ('on' | 'off', product
     /// module phase 2): withdrawing a dispatched product
     /// removes it from the dispatch catalog without deleting

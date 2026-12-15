@@ -258,36 +258,54 @@ impl App {
                 nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
             }
             // The six-ability segment (line S6, base
-            // 100). Share model (final, 2026-12-15):
-            // the sender withdraws their own share and
-            // the group owner / super withdraws a group
+            // 100). Two record shapes share this card:
+            // a group PUBLICATION row (scope `group:<id>`,
+            // no share sender — the group zone and the
+            // org tree's group node) deletes under the
+            // organization model (下架 for the group
+            // owner / covering admin, 从列表移除 for a
+            // member, through the one resolver); a share
+            // RECORD deletes under the share model
+            // (final, 2026-12-15): the sender withdraws
+            // their own share and the group owner /
+            // covering admin / super withdraws a group
             // share — 撤回分享 (uncached recipients can
             // no longer receive it, cached copies stand,
             // updates stop); the receiver deletes the
             // record — 删除记录, no further updates,
             // through the one resolver (S7). A
             // multi-selection deletes records (dismiss),
-            // never a mixed withdraw.
+            // never a mixed withdraw. Both verdicts are
+            // the shared resolutions in org_copy.rs.
+            let group_publication = s(item, "scope").starts_with("group:")
+                && s(item, "from_user").is_empty();
             let effective = self.showroom.targets();
             let single = !effective.iter().any(|t| t == &id)
                 || effective.len() == 1;
-            let can_withdraw = single
-                && (s(item, "from_user") == self.my_id
-                    || (s(item, "target_kind") == "group"
-                        && (matches!(self.role().as_str(), "super" | "dept_admin")
-                            || self.my_teams.iter().any(|g| {
-                                s(g, "id") == s(item, "target_id")
-                                    && s(g, "owner_id") == self.my_id
-                            }))));
+            let can_takedown =
+                group_publication && self.can_takedown_showroom_item(item);
+            let can_withdraw = !group_publication
+                && single
+                && self.can_withdraw_share_item(item);
             nodes.extend(six_ability_nodes(
                 100,
                 SixAbility::new(
                     Some(true),
                     Some(true),
                     Some(false),
-                    Some(self.org_online()),
+                    Some(if group_publication {
+                        !can_takedown || self.org_online()
+                    } else {
+                        self.org_online()
+                    }),
                 )
-                .delete_label(if can_withdraw {
+                .delete_label(if group_publication {
+                    if can_takedown {
+                        tr("下架")
+                    } else {
+                        tr("从列表移除")
+                    }
+                } else if can_withdraw {
                     tr("撤回分享")
                 } else {
                     tr("删除记录")

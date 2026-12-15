@@ -10,15 +10,24 @@
 //! the server's admin channel.
 //!
 //! DELETION splits by permission (user ruling
-//! 2026-12-15, fifth item finalized): the submitter, an
-//! admin of the corresponding level or above, or the
-//! group owner takes the deck down for the whole
-//! organization (the server's takedown door); everyone
-//! else's delete is a local list removal — shadow it
-//! (`org_remove_local`), server original untouched, and
-//! an already-cached copy stands unaffected (deleting
-//! the cached copy itself is a 我的库 action into the
-//! trash). Uncached, it is simply gone from the list.
+//! 2026-12-15, fifth item refined): an approved
+//! publication belongs to the admin of its level or
+//! above (org_public: super only; parent_org: a
+//! dept_admin strictly above the submitter; dept tiers:
+//! a covering dept_admin; group scope: the group owner /
+//! covering dept_admin / super) and that admin's delete
+//! takes it down for the whole organization (the
+//! server's takedown door); the publisher's own delete
+//! of the approved copy, and everyone else's, is a local
+//! list removal — shadow it (`org_remove_local`), server
+//! original untouched, and an already-cached copy stands
+//! unaffected (deleting the cached copy itself is a
+//! 我的库 action into the trash). Uncached, it is simply
+//! gone from the list. The ONE client verdict every face
+//! reads is `can_takedown_showroom_item` below, mirroring
+//! core's `can_takedown_showroom`; the server stays the
+//! word when the two disagree (a refusal lands as the
+//! local removal).
 
 use super::*;
 
@@ -116,7 +125,178 @@ impl App {
     pub(super) fn org_drop_from_lists(&mut self, item_id: &str) {
         self.showroom_live.retain(|it| s(it, "id") != item_id);
         self.showroom_pending.retain(|it| s(it, "id") != item_id);
+        // The group walls derive from the group bucket
+        // rows under the shadow filter alone: a taken-down
+        // group deck must leave the bucket rows themselves,
+        // or its card stands until the next refresh.
+        self.canon_group_rows
+            .retain(|it| s(it, "id") != item_id);
         self.rebuild_group_spaces();
+    }
+
+    /// My department ids as this client knows them: the
+    /// session user's own `dept_id` plus the org user
+    /// list's row for me (either may be the fresher).
+    fn my_dept_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(u) = &self.user {
+            let d = s(u, "dept_id");
+            if !d.is_empty() {
+                out.push(d);
+            }
+        }
+        if let Some(users) = self.org.get("users").and_then(|u| u.as_array()) {
+            for u in users.iter().filter(|u| s(u, "id") == self.my_id) {
+                let d = s(u, "dept_id");
+                if !d.is_empty() && !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
+    /// One user's department as the org user list knows
+    /// it (empty when the list has not landed — the
+    /// verdict then fails closed to local removal and the
+    /// server's refusal arm agrees).
+    fn dept_of_user(&self, user_id: &str) -> String {
+        if user_id == self.my_id {
+            return self.my_dept_ids().into_iter().next().unwrap_or_default();
+        }
+        self.org
+            .get("users")
+            .and_then(|u| u.as_array())
+            .and_then(|users| {
+                users
+                    .iter()
+                    .find(|u| s(u, "id") == user_id)
+                    .map(|u| s(u, "dept_id"))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Is `dept_id` the `ancestor_id` department or inside
+    /// its subtree (the client mirror of core's
+    /// `dept_within`, over `org["departments"]`)? Unknown
+    /// structure reads as equality only.
+    fn dept_within_client(&self, dept_id: &str, ancestor_id: &str) -> bool {
+        if dept_id.is_empty() || ancestor_id.is_empty() {
+            return false;
+        }
+        let depts = self
+            .org
+            .get("departments")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut cur = dept_id.to_string();
+        for _ in 0..=depts.len() {
+            if cur == ancestor_id {
+                return true;
+            }
+            match depts
+                .iter()
+                .find(|d| s(d, "id") == cur)
+                .and_then(|d| d["parent_id"].as_str())
+            {
+                Some(p) if !p.is_empty() => cur = p.to_string(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The client mirror of core's
+    /// `dept_admin_covers_user`: am I a dept_admin whose
+    /// department covers `user_id`'s department (strictly
+    /// above it when `strict_ancestor_only` — the
+    /// `parent_org` level)?
+    pub(super) fn dept_admin_covers_user(
+        &self,
+        user_id: &str,
+        strict_ancestor_only: bool,
+    ) -> bool {
+        if self.role() != "dept_admin" {
+            return false;
+        }
+        let theirs = self.dept_of_user(user_id);
+        if theirs.is_empty() {
+            return false;
+        }
+        self.my_dept_ids().iter().any(|mine| {
+            (!strict_ancestor_only || mine != &theirs)
+                && self.dept_within_client(&theirs, mine)
+        })
+    }
+
+    /// THE takedown verdict every organization/group face
+    /// reads (card menu label + offline grey, the trash
+    /// funnel's offline landing): may I take this server
+    /// deck down for the whole organization, or is my
+    /// delete the local list removal? Mirrors core's
+    /// `can_takedown_showroom` level for level over the
+    /// row's own `scope` / `state` / `submitted_by_id`;
+    /// the server remains the word (its refusal lands as
+    /// the local removal in the funnel).
+    pub(super) fn can_takedown_showroom_item(&self, item: &Value) -> bool {
+        if self.user.is_none() {
+            return false;
+        }
+        if self.role() == "super" {
+            return true;
+        }
+        let scope = s(item, "scope");
+        let state = s(item, "state");
+        let submitter = s(item, "submitted_by_id");
+        let approved = state == "live" && !scope.is_empty() && scope != "private";
+        if !approved {
+            return (!submitter.is_empty() && submitter == self.my_id)
+                || self.dept_admin_covers_user(&submitter, false);
+        }
+        if let Some(gid) = scope.strip_prefix("group:") {
+            let owner = self.my_teams.iter().any(|g| {
+                s(g, "id") == gid && s(g, "owner_id") == self.my_id
+            });
+            return owner || self.dept_admin_covers_user(&submitter, false);
+        }
+        match scope.as_str() {
+            "dept" | "dept_sub" => {
+                self.dept_admin_covers_user(&submitter, false)
+            }
+            "parent_org" => self.dept_admin_covers_user(&submitter, true),
+            _ => false,
+        }
+    }
+
+    /// The share-withdraw verdict (mirror of core's
+    /// `withdraw_share`): the sender withdraws their own
+    /// share; a super withdraws any; a group share also
+    /// answers to the group owner and to a dept_admin
+    /// covering the sender. Everyone else's delete is the
+    /// recipient record dismissal.
+    pub(super) fn can_withdraw_share_item(&self, item: &Value) -> bool {
+        if self.user.is_none() {
+            return false;
+        }
+        let from = s(item, "from_user");
+        if from == self.my_id || self.role() == "super" {
+            return true;
+        }
+        s(item, "target_kind") == "group"
+            && (self.my_teams.iter().any(|g| {
+                s(g, "id") == s(item, "target_id")
+                    && s(g, "owner_id") == self.my_id
+            }) || self.dept_admin_covers_user(&from, false))
+    }
+
+    /// The admin-product takedown verdict (mirror of
+    /// core's `can_takedown_admin_product`): the
+    /// dispatched catalog belongs to the super level; an
+    /// admin delete is the shelf-off takedown, everyone
+    /// else's is their own list / cached copy.
+    pub(super) fn can_takedown_admin_product(&self) -> bool {
+        self.user.is_some() && self.role() == "super"
     }
 
     /// Land an organization presentation into this library
