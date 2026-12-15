@@ -2427,7 +2427,7 @@ Err(error) => {
                     })),
                     ctx,
                 ),
-            }
+            };
             return;
         }
         self.pull_dialog = Some(state);
