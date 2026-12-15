@@ -17,7 +17,7 @@ fn canonical_wall_share_subject(
     use crate::share_dialogs::ShareSubject;
     match seats {
         [] => None,
-        [(_, version_id, name)] => Some(ShareSubject::ModuleVersion {
+        [(_, version_id, name, _)] => Some(ShareSubject::ModuleVersion {
             title: name.clone(),
             meta: "整个模块".to_string(),
             version_id: version_id.clone(),
@@ -1890,7 +1890,6 @@ impl App {
             // slot's).
             if self.page == Page::Index {
                 self.index.canonical_wall_selected_id = None;
-                self.index.canonical_wall_multi.clear();
             }
             // The recycle bin's batch selection (line WC):
             // the bin's own batch bar spends the same set;
