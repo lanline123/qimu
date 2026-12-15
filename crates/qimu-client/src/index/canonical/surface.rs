@@ -174,12 +174,14 @@ pub(in crate::index) enum CanonicalAction {
     ClearTarget,
     TogglePolicy(usize),
     MoveEntry(usize, bool),
-    /// The entry drag's landing (line WJ): move the entry
-    /// at `from` to the insertion seam `to` (pre-move
-    /// coordinates, the deck_move_page convention), through
-    /// the same full-order commit + history record the
-    /// ↑/↓ buttons land through.
-    MoveEntryTo(usize, usize),
+    /// The entry drag's landing (line WJ, batch width
+    /// tail line A): the dragged positions (display
+    /// order; a lone card is a batch of one) reseat as
+    /// one block in front of insertion seam `to`
+    /// (pre-move coordinates), through the same
+    /// full-order commit + history record the ↑/↓
+    /// buttons land through.
+    MoveEntriesTo(Vec<usize>, usize),
     /// The wall drag's reseat (line WJ): the dragged
     /// folder group's FULL new order, computed by the
     /// resolve from the display order and the drop seam;

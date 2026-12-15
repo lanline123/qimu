@@ -818,15 +818,30 @@ impl App {
     /// adopts these rows unchanged when it lands).
     pub(super) fn lan_pending_section(&mut self, ui: &mut egui::Ui) {
         if self.lan_pending.is_empty() {
+            self.lan_drag_press = None;
             return;
+        }
+        // The rows' order drag (tail line A): the shared
+        // card-drag seat over each row's lan code -- the
+        // rows were the inbox wall's last card-shaped
+        // surface with no drag initiation. The list is
+        // this client's own persisted state, so the drop
+        // reseats lan_pending itself and persists it; no
+        // record beyond the pending list is touched.
+        card_drag_housekeep(ui, &mut self.lan_drag_press);
+        if matches!(&self.lan_drag_press, Some(p) if p.armed())
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.lan_drag_press = None;
         }
         ui.label(mini_title_text(tr("待保存 · 局域网分享")));
         ui.add_space(6.0);
         let pending = self.lan_pending.clone();
+        let mut row_rects: Vec<(String, egui::Rect)> = Vec::new();
         for item in &pending {
             let code = normalize_lan_code(&s(item, "lan_code"));
             let saving = self.lan_saving.contains(&code);
-            egui::Frame::new()
+            let row = egui::Frame::new()
                 .fill(palette_color(CARD_BG))
                 .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER)))
                 .corner_radius(8)
@@ -897,7 +912,53 @@ impl App {
                         });
                     });
                 });
+            row_rects.push((code.clone(), row.response.rect));
+            if matches!(&self.lan_drag_press, Some(p) if p.carries(&code)) {
+                paint_armed_wash(ui, row.response.rect);
+            }
+            if self.lan_drag_press.is_none() {
+                if let Some((origin, now)) = press_hit(ui, row.response.rect) {
+                    self.lan_drag_press = Some(CardDragSeat::new(
+                        vec![code.clone()],
+                        s(item, "title"),
+                        origin,
+                        row.response.rect,
+                        now,
+                    ));
+                }
+            }
             ui.add_space(8.0);
+        }
+        // The drop: the shared flat resolve paints the
+        // seam and the ghost; on release the pending list
+        // reseats through the one reorder arithmetic and
+        // persists in its new order.
+        if let Some(seat) = self.lan_drag_press.clone() {
+            if let Some(before) = flat_drag_resolve(ui, &seat, &row_rects, true) {
+                let codes: Vec<String> = pending
+                    .iter()
+                    .map(|p| normalize_lan_code(&s(p, "lan_code")))
+                    .collect();
+                if let Some(next) =
+                    reorder_next(&codes, &seat.ids, before.as_deref())
+                {
+                    let mut rows = self.lan_pending.clone();
+                    let mut seated: Vec<Value> = Vec::new();
+                    for code in &next {
+                        if let Some(pos) = rows.iter().position(|p| {
+                            normalize_lan_code(&s(p, "lan_code")) == *code
+                        }) {
+                            seated.push(rows.remove(pos));
+                        }
+                    }
+                    seated.extend(rows);
+                    self.lan_pending = seated;
+                    self.lan_persist_pending();
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.lan_drag_press = None;
         }
         ui.add_space(6.0);
     }

@@ -906,6 +906,11 @@ struct App {
     lan_rx: std::sync::mpsc::Receiver<lan_share::LanEvent>,
     lan_share_on: bool,
     lan_pending: Vec<Value>,
+    /// The pending LAN rows' order-drag press (tail line
+    /// A): the shared card-drag seat over the row's lan
+    /// code; the drop reseats lan_pending itself (the
+    /// list is this client's own persisted state).
+    lan_drag_press: Option<CardDragSeat>,
     lan_saving: std::collections::HashSet<String>,
     lan_import: Option<(u64, String)>,
     /// Product wall covers resolved per presentation
@@ -1511,6 +1516,7 @@ impl App {
             lan_rx,
             lan_share_on,
             lan_pending,
+            lan_drag_press: None,
             lan_saving: std::collections::HashSet::new(),
             lan_import: None,
             dc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),

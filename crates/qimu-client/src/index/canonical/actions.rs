@@ -41,7 +41,7 @@ impl App {
                 CanonicalAction::ClearTarget => self.canonical_action_clear_target(),
                 CanonicalAction::TogglePolicy(i) => self.canonical_action_toggle_policy(i),
                 CanonicalAction::MoveEntry(i, up) => self.canonical_action_move_entry(i, up),
-                CanonicalAction::MoveEntryTo(from, to) => self.canonical_action_move_entry_to(from, to),
+                CanonicalAction::MoveEntriesTo(positions, to) => self.canonical_action_move_entries_to(positions, to),
                 CanonicalAction::DeleteEntry(i) => self.canonical_action_delete_entry(i),
                 CanonicalAction::OpenReplace(entry_id) => self.canonical_action_open_replace(entry_id),
                 CanonicalAction::OpenVersion(entry_id) => self.canonical_action_open_version(entry_id),
@@ -550,23 +550,40 @@ impl App {
         }
     }
 
-    fn canonical_action_move_entry_to(&mut self, from: usize, to: usize) {
-        // The entry drag's landing (line WJ):
-        // the same full-order commit + history
-        // record as MoveEntry, at drag distance —
-        // `to` is the insertion seam in pre-move
-        // coordinates, so past the origin it
-        // steps back one once the row is out.
+    /// The entry batch drag's landing (tail line A): the
+    /// dragged positions reseat as one block in front of
+    /// seam `to` (pre-move coordinates), through the same
+    /// full-order commit + history record as MoveEntry.
+    /// A drop that lands the batch back on its standing
+    /// order stays silent.
+    fn canonical_action_move_entries_to(&mut self, positions: Vec<usize>, to: usize) {
         let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
         let (stored, _) = self.canonical_head_entries(&index_id);
-        if from >= stored.len() || to > stored.len() || to == from || to == from + 1 {
+        if positions.is_empty()
+            || to > stored.len()
+            || positions.iter().any(|p| *p >= stored.len())
+        {
             return;
         }
-        let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
-        let row = rows.remove(from);
-        let at = if to > from { to - 1 } else { to };
-        rows.insert(at, row);
-        if self.canonical_commit_entries(&index_id, rows, "调整条目顺序") {
+        // The shared batch reseat (drag.rs) over entry
+        // ids: the batch keeps display order and lands as
+        // one block in front of the seam's entry (None =
+        // the list end); a no-change landing is None.
+        let order: Vec<String> = stored.iter().map(canonical_entry_id).collect();
+        let batch: Vec<String> =
+            positions.iter().map(|p| order[*p].clone()).collect();
+        let before = order.get(to).map(String::as_str);
+        let Some(new_order) = batch_reseat_order(&order, &batch, before) else {
+            return;
+        };
+        let next: Vec<Value> = new_order
+            .iter()
+            .map(|id| {
+                let at = order.iter().position(|x| x == id).unwrap_or(0);
+                canonical_commit_row(&stored[at])
+            })
+            .collect();
+        if self.canonical_commit_entries(&index_id, next, "调整条目顺序") {
             let branch = self.index.canonical_branch.clone();
             let after = self.canonical_stored_entries_on(&index_id, &branch);
             self.canonical_record_entry_history(vec![(
@@ -584,9 +601,16 @@ impl App {
         if i >= stored.len() {
             return;
         }
-        let removed_id = canonical_entry_id(&stored[i]);
-        let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
-        rows.remove(i);
+        // The whole multi-selection goes in one commit
+        // when the acted-on card belongs to it (tail line
+        // A); a card outside the selection deletes alone.
+        let removed_ids =
+            self.canonical_entry_batch_ids(&canonical_entry_id(&stored[i]), &stored);
+        let rows: Vec<Value> = stored
+            .iter()
+            .filter(|e| !removed_ids.contains(&canonical_entry_id(e)))
+            .map(canonical_commit_row)
+            .collect();
         if self.canonical_commit_entries(&index_id, rows, "删除条目") {
             let branch = self.index.canonical_branch.clone();
             let after = self.canonical_stored_entries_on(&index_id, &branch);
@@ -597,7 +621,14 @@ impl App {
                 after,
             )]);
             let list = self.canonical_list_id();
-            self.page_ref.target.reference_deleted(&list, &removed_id);
+            for removed_id in &removed_ids {
+                self.page_ref.target.reference_deleted(&list, removed_id);
+            }
+            selection_remove(
+                &mut self.index.canonical_entry_anchor,
+                &mut self.index.canonical_entry_multi,
+                &removed_ids,
+            );
         }
     }
 

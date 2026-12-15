@@ -440,7 +440,10 @@ impl App {
                         if self.index.canonical_selected_id.is_some()
                             && self.canonical_entry_clip_ready()
                         {
-                            Some("已选 1 个条目".to_string())
+                            Some(format!(
+                                "已选 {} 个条目",
+                                self.canonical_entry_batch_len().max(1)
+                            ))
                         } else if !effective_selection(
                             &self.index.canonical_wall_selected_id,
                             &self.index.canonical_wall_multi,

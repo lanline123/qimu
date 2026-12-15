@@ -32,30 +32,84 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 impl App {
+    /// The entry batch an operation on `focus_id` spends
+    /// (tail line A): the face's effective multi-selection
+    /// in display order when the acted-on card belongs to
+    /// it, that card alone otherwise -- dragged_set's rule
+    /// read over the stored head, so ids of another index
+    /// or branch never ride along. Every entry batch
+    /// consumer (drag / copy / cut / delete, the count
+    /// chip) resolves through here.
+    pub(crate) fn canonical_entry_batch_ids(
+        &self,
+        focus_id: &str,
+        stored: &[Value],
+    ) -> Vec<String> {
+        let order: Vec<String> = stored.iter().map(canonical_entry_id).collect();
+        let effective = effective_selection(
+            &self.index.canonical_entry_anchor,
+            &self.index.canonical_entry_multi,
+        );
+        dragged_set(&effective, &order, focus_id)
+    }
+
+    /// How many entries the active card's batch holds
+    /// (the bottom bar's count chip): 0 when no card of
+    /// this face is active.
+    pub(crate) fn canonical_entry_batch_len(&self) -> usize {
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return 0;
+        };
+        let list = self.canonical_list_id();
+        let entry_id = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
+                card.reference_id.clone()
+            }
+            _ => return 0,
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        if !stored.iter().any(|e| canonical_entry_id(e) == entry_id) {
+            return 0;
+        }
+        self.canonical_entry_batch_ids(&entry_id, &stored).len()
+    }
+
     /// Copy the active card's entry into the app clipboard
     /// (SS4.3): the source entry stays; every paste mints a
     /// fresh entry carrying a fresh ID.
     pub(crate) fn canonical_service_copy(&mut self) {
-        let Some(clip) = self.canonical_active_clip_entry() else {
+        let clips = self.canonical_active_clip_entries();
+        if clips.is_empty() {
             self.msg = "复制失败：先点击一张条目卡片".to_string();
             return;
-        };
+        }
+        let count = clips.len();
         let list = self.canonical_list_id();
-        self.page_ref.clipboard.set_copy_entries(vec![clip], list);
-        self.msg = "已复制条目：到目标索引激活插入位置后粘贴".to_string();
+        self.page_ref.clipboard.set_copy_entries(clips, list);
+        self.msg = if count > 1 {
+            format!("已复制 {count} 条条目：到目标索引激活插入位置后粘贴")
+        } else {
+            "已复制条目：到目标索引激活插入位置后粘贴".to_string()
+        };
     }
 
     /// Cut the active card's entry (SS4.4): registration only —
     /// the entry leaves its source index in the paste that
     /// truly moves it, never before.
     pub(crate) fn canonical_service_cut(&mut self) {
-        let Some(clip) = self.canonical_active_clip_entry() else {
+        let clips = self.canonical_active_clip_entries();
+        if clips.is_empty() {
             self.msg = "剪切失败：先点击一张条目卡片".to_string();
             return;
-        };
+        }
+        let count = clips.len();
         let list = self.canonical_list_id();
-        self.page_ref.clipboard.set_cut_entries(vec![clip], list);
-        self.msg = "已剪切条目：到目标位置粘贴即完成移动".to_string();
+        self.page_ref.clipboard.set_cut_entries(clips, list);
+        self.msg = if count > 1 {
+            format!("已剪切 {count} 条条目：到目标位置粘贴即完成移动")
+        } else {
+            "已剪切条目：到目标位置粘贴即完成移动".to_string()
+        };
     }
 
     /// Whether the face's active target is a card whose
@@ -101,26 +155,39 @@ impl App {
         else {
             return false;
         };
+        // The handler spends the whole batch when the
+        // active card belongs to the multi-selection
+        // (tail line A).
         self.canonical_action_delete_entry(pos);
         true
     }
 
-    /// The stored entry behind the active card, when the
-    /// active target is a card of THIS face's list.
-    fn canonical_active_clip_entry(&mut self) -> Option<crate::page_ref_state::ClipEntry> {
-        let index_id = self.index.canonical_selected_id.clone()?;
+    /// The stored entries behind the active card's batch
+    /// (tail line A), when the active target is a card of
+    /// THIS face's list: the whole multi-selection in
+    /// display order when the active card belongs to it,
+    /// the active entry alone otherwise. Empty when no
+    /// card of this face is active.
+    fn canonical_active_clip_entries(
+        &mut self,
+    ) -> Vec<crate::page_ref_state::ClipEntry> {
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return Vec::new();
+        };
         let list = self.canonical_list_id();
         let entry_id = match self.page_ref.target.current() {
             crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
                 card.reference_id.clone()
             }
-            _ => return None,
+            _ => return Vec::new(),
         };
         let (stored, _) = self.canonical_head_entries(&index_id);
+        let batch = self.canonical_entry_batch_ids(&entry_id, &stored);
         stored
             .iter()
-            .find(|e| canonical_entry_id(e) == entry_id)
+            .filter(|e| batch.contains(&canonical_entry_id(e)))
             .map(canonical_clip_entry)
+            .collect()
     }
 
     /// The face's paste entry point — also the deck bar's

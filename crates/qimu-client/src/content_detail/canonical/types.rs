@@ -378,6 +378,15 @@ pub(crate) struct CanonicalUnit {
     /// when the pointer releases. Session-transient — a
     /// snapshot reload drops it with the gesture.
     pub version_drag: Option<CanonCardDrag>,
+    /// A formal version's drag-reorder awaiting its
+    /// renumber tier (tail line A): (version_id, the full
+    /// new wall order the seam drop computed). Moving a
+    /// formal version renumbers it (move != merge), so the
+    /// seam drop arms this pick -- the menu's 上移/下移
+    /// three tiers in modal form -- and only the pick
+    /// fires MoveVersion. A draft's seam drop needs no
+    /// tier and lands directly.
+    pub version_move_pick: Option<(String, Vec<String>)>,
     /// The page card being dragged (line VB), as its
     /// press record (line WK) — the page twin of
     /// `version_drag`, by reference id.
@@ -455,6 +464,7 @@ impl CanonicalUnit {
             page_merge_pick: None,
             group_input: None,
             version_drag: None,
+            version_move_pick: None,
             page_drag: None,
             selected_refs: Vec::new(),
             selection_group: String::new(),

@@ -757,6 +757,22 @@ impl App {
         }
     }
 
+    /// Whether a product row's wall order is this
+    /// client's own data to rewrite (tail line A): an own
+    /// or cached product's sort column is ours; a
+    /// dispatched (admin) or another member's product is
+    /// read-only here -- its catalog order belongs to the
+    /// admin / owner, so dragging it reseats only this
+    /// client's personal seat list (products:personal),
+    /// the read-only-list landing reorder.rs already
+    /// defines. The card's initiation and the wall's
+    /// landing read this one predicate.
+    fn pd_order_editable(&self, p: &Value) -> bool {
+        s(p, "origin") != "admin"
+            && (p["_local"].as_bool().unwrap_or(false)
+                || s(p, "owner_id") == self.my_id)
+    }
+
     fn pd_filtered_items(&self) -> Vec<Value> {
         let q = self.products.search.trim().to_string();
         // The filter anchor narrows the list (dual-state
@@ -774,7 +790,8 @@ impl App {
             }
             _ => None,
         };
-        self.products
+        let items: Vec<Value> = self
+            .products
             .items
             .iter()
             .filter(|p| match &self.products.folder_filter {
@@ -786,7 +803,15 @@ impl App {
             })
             .filter(|p| q.is_empty() || s(p, "name").contains(&q) || s(p, "intro").contains(&q))
             .cloned()
-            .collect()
+            .collect();
+        // The personal seat overlay (tail line A): a
+        // dispatched / read-only product's drag reseats
+        // this client's view order only, so the wall
+        // presents the seat list over the catalog order.
+        // Own-product drops write the sort column AND the
+        // same seats (pd_wall), so the overlay never
+        // fights the sort it mirrors.
+        self.apply_personal_seats("products:personal", items, |p| s(p, "id"))
     }
 
     /// The products-scope folders in the shared tree's
@@ -1212,18 +1237,72 @@ impl App {
                                     &home,
                                     true,
                                 ) {
+                                    // The full display order
+                                    // (personal seats over the
+                                    // catalog order), so the
+                                    // landing seats against
+                                    // what the wall shows.
                                     let current: Vec<String> = self
-                                        .products
-                                        .items
+                                        .apply_personal_seats(
+                                            "products:personal",
+                                            self.products.items.clone(),
+                                            |p| s(p, "id"),
+                                        )
                                         .iter()
                                         .map(|p| s(p, "id"))
                                         .collect();
-                                    if self.reorder(
-                                        "products",
-                                        &current,
-                                        &seat.ids,
-                                        before.as_deref(),
-                                    ) {
+                                    // Own data rewrites the
+                                    // sort column; a batch
+                                    // carrying a dispatched
+                                    // (admin) or another
+                                    // member's product is
+                                    // read-only data and
+                                    // reseats only the
+                                    // personal seat list
+                                    // (tail line A -- the
+                                    // catalog order is the
+                                    // admin's, this client's
+                                    // view order is its own).
+                                    let all_editable =
+                                        seat.ids.iter().all(|id| {
+                                            self.products
+                                                .items
+                                                .iter()
+                                                .find(|p| s(p, "id") == *id)
+                                                .is_some_and(|p| {
+                                                    self.pd_order_editable(p)
+                                                })
+                                        });
+                                    let landed = if all_editable {
+                                        let ok = self.reorder(
+                                            "products",
+                                            &current,
+                                            &seat.ids,
+                                            before.as_deref(),
+                                        );
+                                        if ok {
+                                            // Mirror the same
+                                            // landing into the
+                                            // personal seats so
+                                            // the overlay and
+                                            // the sort agree.
+                                            self.reorder(
+                                                "products:personal",
+                                                &current,
+                                                &seat.ids,
+                                                before.as_deref(),
+                                            );
+                                        }
+                                        ok
+                                    } else {
+                                        self.reorder(
+                                            "products:personal",
+                                            &current,
+                                            &seat.ids,
+                                            before.as_deref(),
+                                        )
+                                    };
+                                    if landed {
                                         self.msg =
                                             format!("已移动 {} 个产品", seat.ids.len());
                                     }
@@ -1635,25 +1714,28 @@ impl App {
         self.products
             .card_rects
             .insert(id.clone(), resp.response.rect);
-        // The order drag's initiation (line B): the
-        // product wall had none -- the shared long-press
-        // seat arms it for an editable product (own data;
-        // a dispatched admin product's order is the
-        // catalog's, read-only here). The batch stays
-        // inside the pressed card's folder section, the
-        // #20 partition discipline; pd_wall resolves the
-        // drop against the seam geometry.
-        let drag_editable =
-            origin != "admin" && (cached || s(p, "owner_id") == self.my_id);
+        // The order drag's initiation (line B; tail line
+        // A completes it): the shared long-press seat arms
+        // it for every product card. An editable product's
+        // drop rewrites the sort column; a dispatched
+        // (admin) or another member's product is read-only
+        // data whose catalog order is not ours to rewrite,
+        // so its drop reseats only this client's personal
+        // seat list (pd_order_editable / pd_wall) -- the
+        // card still drags, the landing splits on
+        // ownership. The batch stays inside the pressed
+        // card's folder section, the #20 partition
+        // discipline; pd_wall resolves the drop against
+        // the seam geometry.
+        let drag_editable = self.pd_order_editable(p);
         if matches!(&self.products.drag_press, Some(seat) if seat.carries(&id)) {
             paint_armed_wash(ui, resp.response.rect);
         }
-        if drag_editable && self.products.drag_press.is_none() {
+        if self.products.drag_press.is_none() {
             if let Some((origin_pos, now)) = press_hit(ui, resp.response.rect) {
                 let folder = s(p, "folder_id");
                 let group_order: Vec<String> = self
-                    .products
-                    .items
+                    .pd_filtered_items()
                     .iter()
                     .filter(|x| s(x, "folder_id") == folder)
                     .map(|x| s(x, "id"))

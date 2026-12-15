@@ -210,7 +210,7 @@ pub(in crate::index) fn canonical_wall_splice_order(full: &[String], presented: 
 /// passed; past the last card, the trailing seam. Seam
 /// indices are pre-move coordinates — seam k sits in
 /// front of card k — the same convention the painted
-/// seams and MoveEntryTo speak.
+/// seams and MoveEntriesTo speak.
 pub(in crate::index) fn canonical_entry_drag_target(
     card_rects: &[(usize, egui::Rect)],
     pos: egui::Pos2,

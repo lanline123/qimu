@@ -981,6 +981,18 @@ pub(super) struct IndexState {
     /// door — the ↑/↓ buttons' own landing, at drag
     /// distance.
     pub(super) canonical_entry_press: Option<EntryPress>,
+    /// The entry face's multi-selection (tail line A):
+    /// the shared wall model's (anchor, multi) pair over
+    /// entry ids, exactly the #20 wall's
+    /// canonical_wall_selected_id / canonical_wall_multi
+    /// one face in. Plain click anchors one entry,
+    /// Ctrl toggles, Shift ranges (select.rs); drag /
+    /// copy / cut / delete spend the whole set when the
+    /// acted-on card belongs to it. Ids are pruned
+    /// against the standing head on every render, so a
+    /// selection never rides an index or branch switch.
+    pub(super) canonical_entry_anchor: Option<String>,
+    pub(super) canonical_entry_multi: Vec<String>,
 }
 
 impl Default for IndexState {
@@ -1018,6 +1030,8 @@ impl Default for IndexState {
             canonical_wall_facts_stamp: None,
             canonical_wall_press: None,
             canonical_entry_press: None,
+            canonical_entry_anchor: None,
+            canonical_entry_multi: Vec::new(),
         }
     }
 }
@@ -1062,6 +1076,11 @@ impl IndexState {
         // so both retire with it.
         self.canonical_wall_press = None;
         self.canonical_entry_press = None;
+        // The entry multi-selection is selection state
+        // over the retired display set on the same ground
+        // (tail line A).
+        self.canonical_entry_anchor = None;
+        self.canonical_entry_multi.clear();
         // The comparison picks and the open comparison
         // (line YV) are selection state over the old
         // display set on the same ground: the picks retire

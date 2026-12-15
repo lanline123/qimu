@@ -20,7 +20,10 @@
 //! - Everything else — another member's or a read-only
 //!   list (`showroom:library` / `showroom:inbox` /
 //!   `showroom:groups:{gid}` (keyed per group, line B),
-//!   `favorites`, any future list):
+//!   `favorites`, `products:personal` (a dispatched
+//!   admin product's catalog order is the admin's; the
+//!   employee's drag reseats only their own view order,
+//!   tail line A), any future list):
 //!   a PERSONAL seat list keyed by list_id, persisted
 //!   in client-settings under `personal_seats`. The
 //!   order is this client's view state only (the merged

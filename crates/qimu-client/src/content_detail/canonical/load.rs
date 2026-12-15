@@ -83,6 +83,7 @@ impl App {
             page_merge_pick: None,
             group_input: None,
             version_drag: None,
+            version_move_pick: None,
             page_drag: None,
             selected_refs: Vec::new(),
             selection_group: String::new(),

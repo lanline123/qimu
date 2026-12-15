@@ -163,6 +163,26 @@ impl App {
         // to tell the tabs apart, are not wanted here.
         // The history / pin / submission faces keep
         // their heads.
+        // The entry multi-selection (tail line A): prune
+        // ids the standing head no longer carries, so a
+        // selection never rides an index / branch switch
+        // or a delete done elsewhere. The display order
+        // is the stored order (canonical_pair_entries).
+        let entry_order: Vec<String> = cards
+            .iter()
+            .map(|c| canonical_entry_id(&c.stored))
+            .collect();
+        self.index
+            .canonical_entry_multi
+            .retain(|id| entry_order.contains(id));
+        if self
+            .index
+            .canonical_entry_anchor
+            .as_ref()
+            .is_some_and(|id| !entry_order.contains(id))
+        {
+            self.index.canonical_entry_anchor = None;
+        }
         let list_id = self.canonical_list_id();
         // The entry drag's geometry, collected with the
         // render: every card's position and frame rect, and
@@ -236,9 +256,26 @@ impl App {
                         .index
                         .canonical_entry_press
                         .as_ref()
-                        .is_some_and(|p| p.gate.armed && p.pos == i)
+                        .is_some_and(|p| p.gate.armed && p.positions.contains(&i))
                     {
                         paint_armed_wash(ui, card_rect);
+                    }
+                    // The multi-selection's frame (tail
+                    // line A): the standard selected border
+                    // on every selected card; the active
+                    // card's own frame below paints over it
+                    // in the same accent.
+                    if selection_contains(
+                        &self.index.canonical_entry_anchor,
+                        &self.index.canonical_entry_multi,
+                        &entry_id,
+                    ) {
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            6.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
                     }
                     // The missing-translation frame (the
                     // original's missing-counterpart orange,
@@ -279,6 +316,20 @@ impl App {
                             egui::Sense::click(),
                         );
                         if resp.clicked() {
+                            // The shared wall selection
+                            // model (tail line A): plain
+                            // single, Ctrl toggle, Shift
+                            // range over the entry order;
+                            // the activation target follows
+                            // the click as before.
+                            let mods = ui.input(|i| i.modifiers);
+                            apply_wall_select(
+                                &mut self.index.canonical_entry_anchor,
+                                &mut self.index.canonical_entry_multi,
+                                &entry_order,
+                                &entry_id,
+                                mods,
+                            );
                             actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
                         }
                         // The entry card's context menu
@@ -290,7 +341,21 @@ impl App {
                         // delete is the card cluster's
                         // DeleteEntry. Right-click
                         // activates the card first.
-                        if resp.secondary_clicked() && !is_active_card {
+                        if resp.secondary_clicked()
+                            && !selection_contains(
+                                &self.index.canonical_entry_anchor,
+                                &self.index.canonical_entry_multi,
+                                &entry_id,
+                            )
+                        {
+                            // Right-click selects first --
+                            // unless the card already
+                            // stands in the multi-selection,
+                            // whose batch the menu then
+                            // spends whole (tail line A).
+                            self.index.canonical_entry_anchor =
+                                Some(entry_id.clone());
+                            self.index.canonical_entry_multi.clear();
                             actions.push(CanonicalAction::ActivateCard(
                                 entry_id.clone(),
                             ));
@@ -400,14 +465,33 @@ impl App {
                         }
                     });
                     let now = ui.input(|i| i.time);
-                    self.index.canonical_entry_press = Some(EntryPress::new(at, title, pos, rect, now));
+                    // The dragged batch (tail line A):
+                    // the whole multi-selection in display
+                    // order when the pressed card belongs
+                    // to it, the pressed card alone
+                    // otherwise.
+                    let batch = self.canonical_entry_batch_ids(
+                        &canonical_entry_id(&card.stored),
+                        &stored_entries,
+                    );
+                    let positions: Vec<usize> = cards
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            batch.contains(&canonical_entry_id(&c.stored))
+                        })
+                        .map(|(p, _)| p)
+                        .collect();
+                    self.index.canonical_entry_press = Some(EntryPress::new(
+                        at, positions, title, pos, rect, now,
+                    ));
                 }
             }
         }
         // The resolve: the target seam lights in the seam
         // language, the ghost rides the pointer (the shared
         // paint_drag_ghost over drag_ghost_rect), and the
-        // drop on release lands as a MoveEntryTo — the
+        // drop on release lands as a MoveEntriesTo — the
         // full-order commit the ↑/↓ buttons use. The drag
         // never activates a seam or a card on the way: the
         // activation target belongs to clicks alone (spec
@@ -429,12 +513,15 @@ impl App {
                     }
                     let clip = ui.clip_rect();
                     let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
-                    paint_drag_ghost(ui, ghost, &press.title, 1);
-                    if ui.input(|i| i.pointer.any_released())
-                        && target != press.pos
-                        && target != press.pos + 1
-                    {
-                        actions.push(CanonicalAction::MoveEntryTo(press.pos, target));
+                    paint_drag_ghost(ui, ghost, &press.title, press.positions.len());
+                    if ui.input(|i| i.pointer.any_released()) {
+                        // The batch reseats as one block;
+                        // a no-change landing stays silent
+                        // in the handler (tail line A).
+                        actions.push(CanonicalAction::MoveEntriesTo(
+                            press.positions.clone(),
+                            target,
+                        ));
                     }
                 }
             }

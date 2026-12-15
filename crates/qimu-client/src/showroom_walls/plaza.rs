@@ -24,16 +24,23 @@ impl App {
         // the un-narrowed presentations (grouped under
         // 全组织， merged under 全部/部门） read this list
         // whole.
-        if let Some(anchor) = &self.showroom.folder_anchor {
+        let items: Vec<Value> = if let Some(anchor) = &self.showroom.folder_anchor {
             let set = self.folder_subtree_set("showroom", anchor);
-            return self
-                .showroom_live
+            self.showroom_live
                 .iter()
                 .filter(|item| set.contains(&self.plaza_folder_of(&s(item, "id"))))
                 .cloned()
-                .collect();
-        }
-        self.showroom_live.iter().cloned().collect()
+                .collect()
+        } else {
+            self.showroom_live.iter().cloned().collect()
+        };
+        // One seat list, both presentations (tail line A):
+        // the folder form reads the merged wall's manual
+        // seats (all_wall_seats) exactly as the merged
+        // form does, so an in-wall reorder here and there
+        // is the same order -- grouping only partitions
+        // it, never re-sorts it.
+        apply_manual_seats(items, &self.all_wall_seats)
     }
 
     /// `plaza_wall_items` narrowed to one derived face
@@ -180,10 +187,36 @@ impl App {
                 }
                 let groups = self.plaza_folder_groups(&items);
                 let has_folders = groups.iter().any(|(fid, _, _, _, _)| !fid.is_empty());
+                // The order drag's partitioned geometry
+                // (tail line A, the library wall's shape):
+                // every card's folder partition and rect,
+                // every group's block -- collected with the
+                // render for the resolve below.
+                let mut order_cards: Vec<(String, Option<String>, egui::Rect)> =
+                    Vec::new();
+                let mut order_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
                 if !has_folders {
+                    let start = self.showroom.frame_rects.len();
                     self.showroom_cards(ui, wall_w, &items, Self::showroom_plaza_card);
+                    let mut block: Option<egui::Rect> = None;
+                    for (item, rect) in items
+                        .iter()
+                        .zip(self.showroom.frame_rects[start..].iter())
+                    {
+                        order_cards.push((s(item, "id"), None, *rect));
+                        block = Some(block.map_or(*rect, |b| b.union(*rect)));
+                    }
+                    if let Some(block) = block {
+                        order_blocks.push((None, block));
+                    }
                 } else {
                     for (gi, (fid, name, note, depth, list)) in groups.iter().enumerate() {
+                        let folder = if fid.is_empty() {
+                            None
+                        } else {
+                            Some(fid.clone())
+                        };
+                        let mut block: Option<egui::Rect> = None;
                         if fid.is_empty() {
                             // The folder-less lead group:
                             // no header, a 14px lead-in
@@ -192,16 +225,62 @@ impl App {
                             if gi > 0 {
                                 ui.add_space(14.0);
                             }
+                            let start = self.showroom.frame_rects.len();
                             self.showroom_cards(ui, wall_w, list, Self::showroom_plaza_card);
+                            for (item, rect) in list
+                                .iter()
+                                .zip(self.showroom.frame_rects[start..].iter())
+                            {
+                                order_cards
+                                    .push((s(item, "id"), folder.clone(), *rect));
+                                block = Some(block.map_or(*rect, |b| b.union(*rect)));
+                            }
                         } else {
                             let hdr = group_header(ui, name, Some(note.as_str()), *depth, |_| {});
                             if matches!(&folder_scroll, Some(Some(want)) if want == fid) {
                                 ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                             }
+                            block = Some(hdr);
+                            let start = self.showroom.frame_rects.len();
                             self.showroom_cards(ui, wall_w, list, Self::showroom_plaza_card);
+                            for (item, rect) in list
+                                .iter()
+                                .zip(self.showroom.frame_rects[start..].iter())
+                            {
+                                order_cards
+                                    .push((s(item, "id"), folder.clone(), *rect));
+                                block = Some(block.map_or(*rect, |b| b.union(*rect)));
+                            }
                             ui.add_space(12.0);
                         }
+                        if let Some(block) = block {
+                            order_blocks.push((folder, block));
+                        }
                     }
+                }
+                // The folder form's in-wall reorder (tail
+                // line A): the same long press that arms
+                // the move-to-folder drag arms this order
+                // press (the library / inbox dual-press
+                // shape); the drop resolves by where the
+                // pointer stands -- the sidebar tree files,
+                // the wall reseats within the batch's home
+                // folder group, landing on the merged
+                // wall's seat list (showroom:org).
+                let home = self.showroom.order_press.as_ref().and_then(|press| {
+                    order_cards
+                        .iter()
+                        .find(|(id, _, _)| press.ids.iter().any(|t| t == id))
+                        .map(|(_, folder, _)| folder.clone())
+                });
+                if let Some(home) = home {
+                    self.order_resolve_partitioned(
+                        ui,
+                        "showroom:org",
+                        &order_cards,
+                        &order_blocks,
+                        &home,
+                    );
                 }
                 // Blank click clears the selection (the
                 // shared wall model).
@@ -297,8 +376,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
-            || (self.wall_order_mode()
-                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
+            || matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
         {
             paint_armed_wash(ui, cover_rect);
         }
@@ -499,7 +577,14 @@ impl App {
         // this card belongs to it, this card alone otherwise
         // (the content wall's CardDrag rule, read in the
         // merged wall's selection space).
-        if self.wall_order_mode() && self.showroom.order_press.is_none() {
+        // Tail line A: the org wall's folder form arms the
+        // order press beside the move-to-folder press (the
+        // dual-press shape), so its cards reorder in-wall
+        // as the merged form's do; the merged forms keep
+        // their lists (showroom:org / showroom:all).
+        if (self.wall_order_mode() || self.showroom.zone == "org")
+            && self.showroom.order_press.is_none()
+        {
             if let Some((origin, now)) = press_hit(ui, cover_rect) {
                 let ids = dragged_set(&self.showroom.targets(), &self.sr_wall_order(), &id);
                 let list = if self.showroom.zone == "all" {
@@ -520,8 +605,7 @@ impl App {
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.wall_order_mode()
-            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
+        let order_armed = matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
                 .is_some_and(|p| !p.library && p.ids.iter().any(|t| t == &id))

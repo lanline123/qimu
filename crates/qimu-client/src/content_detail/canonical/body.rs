@@ -1184,19 +1184,29 @@ impl App {
                     }
                 }
                 // The drop: a dragged version released over
-                // this card merges into it on release
-                // (consumed = dragged, subject = this
-                // card) — no confirmation stands between
-                // the drop and the merge (user ruling
-                // 2026-12-07 13:27, line YK). While the drag
-                // hovers this card, the shared dashed onto
+                // this card's CENTRE merges into it on
+                // release (consumed = dragged, subject =
+                // this card) — no confirmation stands
+                // between the drop and the merge (user
+                // ruling 2026-12-07 13:27, line YK). The
+                // centre/seam split is the shared
+                // centre_drop_target rule (tail line A):
+                // the card's edge zone is the reorder seam
+                // the resolve below the grid spends, so one
+                // drag carries both landings and neither
+                // can fire by accident. While the drag
+                // hovers the centre, the shared dashed onto
                 // frame marks it as the merge subject (line
                 // WK — the feedback layer the drag used to
                 // lack).
                 if let Some(src) = cu.version_drag.clone().filter(|d| d.seat.armed()) {
                     if src.id != vid {
+                        let centre = egui::Rect::from_center_size(
+                            resp.response.rect.center(),
+                            resp.response.rect.size() * 0.5,
+                        );
                         let drop = ui.interact(
-                            resp.response.rect,
+                            centre,
                             ui.id().with((
                                 "canonical-version-drop",
                                 vid.as_str(),
@@ -1588,6 +1598,53 @@ impl App {
             versions_snapshot.iter().any(|v| &v.id == id)
         });
         ui.spacing_mut().item_spacing = prev_spacing;
+        // The version drag's seam resolve (tail line A):
+        // released outside every card's centre, the drag
+        // reseats the version at the seam -- the shared
+        // flat resolve paints the seam, batch_reseat_order
+        // computes the new wall order, and the landing is
+        // the menu's own MoveVersion act. A formal version
+        // renumbers on move, so its drop arms the tier
+        // pick below instead of firing; a draft lands
+        // directly. A centre release never reaches here:
+        // the merge drop inside the grid owns it.
+        if let Some(drag) = cu.version_drag.clone().filter(|d| d.seat.armed()) {
+            let rects: Vec<(String, egui::Rect)> = order
+                .iter()
+                .filter_map(|id| {
+                    cu.version_card_rects.get(id).map(|r| (id.clone(), *r))
+                })
+                .collect();
+            let centre = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .map(|pos| centre_drop_target(&rects, pos, &drag.seat.ids));
+            if centre == Some(CardDropTarget::Seam) {
+                if let Some(before) =
+                    flat_drag_resolve(ui, &drag.seat, &rects, false)
+                {
+                    if let Some(new_order) = batch_reseat_order(
+                        &order,
+                        std::slice::from_ref(&drag.id),
+                        before.as_deref(),
+                    ) {
+                        let formal = versions_snapshot
+                            .iter()
+                            .find(|v| v.id == drag.id)
+                            .is_some_and(|v| v.is_formal());
+                        if formal {
+                            cu.version_move_pick =
+                                Some((drag.id.clone(), new_order));
+                        } else {
+                            acts.push(CanonicalAct::MoveVersion {
+                                version_id: drag.id.clone(),
+                                ordered_ids: new_order,
+                                increment: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         // The version wall's insertion-seam seat (S4 grid
         // seat): gap click locates, hover previews, empty
         // version list seats seam 0 on a strip. List
@@ -1717,6 +1774,48 @@ impl App {
                     cu.page_merge_pick = None;
                 }
                 _ => {}
+            }
+        }
+        // The formal move's renumber tier pick (tail line
+        // A): the seam drop's computed order stands in
+        // version_move_pick; the three tiers are the menu
+        // 上移/下移 submenu's own, and the pick fires the
+        // same MoveVersion act. Every dismissal cancels
+        // the move -- the wall order never changed.
+        if let Some((version_id, new_order)) = cu.version_move_pick.clone() {
+            let mut picked: Option<&'static str> = None;
+            let resp = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("canonical-version-move-tier"),
+                    tr("移动版本"),
+                    ChromeIcon::Bell,
+                )
+                .no_icon()
+                .subtitle(tr("移动正式版将按所选档位改号，版本身份保留。"))
+                .width(420.0),
+                |ui| {
+                    for (label, tier) in [
+                        (tr("小修改"), "patch"),
+                        (tr("大修改"), "minor"),
+                        (tr("新版本"), "major"),
+                    ] {
+                        if crate::modal_kit::choice_row(ui, label, "", false) {
+                            picked = Some(tier);
+                        }
+                        ui.add_space(6.0);
+                    }
+                },
+            );
+            if let Some(increment) = picked {
+                acts.push(CanonicalAct::MoveVersion {
+                    version_id,
+                    ordered_ids: new_order,
+                    increment: Some(increment),
+                });
+                cu.version_move_pick = None;
+            } else if resp.should_close() {
+                cu.version_move_pick = None;
             }
         }
         // The group-input form modal (line WV): the one

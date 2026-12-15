@@ -201,9 +201,16 @@ pub(super) struct DeckPress {
     pub(super) size: egui::Vec2,
 }
 
+/// One in-progress press on a #20.1.1 entry card: the
+/// pressed card's position plus the whole dragged batch
+/// (tail line A: the entry face's multi-selection travels
+/// as one block when the pressed card belongs to it, the
+/// pressed card alone otherwise -- dragged_set's rule in
+/// position coordinates, the entry list's identity).
 #[derive(Clone)]
 pub(super) struct EntryPress {
     pub(super) pos: usize,
+    pub(super) positions: Vec<usize>,
     pub(super) title: String,
     pub(super) gate: LongPressGate,
     pub(super) grab: egui::Vec2,
@@ -1992,9 +1999,9 @@ impl IndexPress {
     }
 }
 impl EntryPress {
-    pub(super) fn new(pos: usize, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
+    pub(super) fn new(pos: usize, positions: Vec<usize>, title: String, origin: egui::Pos2, card: egui::Rect, now: f64) -> Self {
         let seat = CardDragSeat::new(Vec::new(), title, origin, card, now);
-        Self { pos, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
+        Self { pos, positions, title: seat.title, gate: seat.gate, grab: seat.grab, size: seat.size }
     }
 }
 impl PagePress {
