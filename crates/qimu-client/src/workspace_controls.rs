@@ -1118,6 +1118,55 @@ impl App {
                                             ui.scope_id().with(("search-hit", position)),
                                             egui::Sense::click(),
                                         );
+                                        // 六能力段（第二批线 A；
+                                        // 搜索豁免缝/拖）：模块/
+                                        // 索引命中复制/剪切登记
+                                        // 对应载荷；页面命中无
+                                        // 页面引用身份、粘贴无
+                                        // 落点、删除无现成座位
+                                        // （解析器无搜索面），
+                                        // 三座置灰登记留尾。
+                                        let typed = match &hit.target {
+                                            SearchTarget::Module(id) => {
+                                                Some(("unit", id.clone()))
+                                            }
+                                            SearchTarget::Index(id) => {
+                                                Some(("index", id.clone()))
+                                            }
+                                            SearchTarget::Page { .. } => None,
+                                        };
+                                        let search_nodes = six_ability_nodes(
+                                            0,
+                                            SixAbility::new(
+                                                Some(typed.is_some()),
+                                                Some(typed.is_some()),
+                                                Some(false),
+                                                Some(false),
+                                            ),
+                                        );
+                                        if let Some(n) = card_context_menu(
+                                            &signals.response,
+                                            140.0,
+                                            &search_nodes,
+                                        ) {
+                                            if let Some((kind, id)) = &typed {
+                                                if n == SIX_COPY {
+                                                    self.clip_register_typed(
+                                                        kind,
+                                                        id,
+                                                        &hit.title,
+                                                        false,
+                                                    );
+                                                } else if n == SIX_CUT {
+                                                    self.clip_register_typed(
+                                                        kind,
+                                                        id,
+                                                        &hit.title,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         if signals.open {
                                             drill = Some(hit.target.clone());
                                         } else if signals.select {
@@ -1349,16 +1398,37 @@ impl App {
                                 // Menu delete: the same resolver
                                 // the bottom bar and Delete key
                                 // spend (applied below).
-                                if resp
-                                    .response
-                                    .context_menu(|ui| {
-                                        if ui.button(tr("删除")).clicked() {
-                                            menu_delete = Some(id.clone());
-                                            ui.close();
-                                        }
-                                    })
-                                    .is_some()
-                                {}
+                                // 六能力（第二批线 A；消息
+                                // 豁免缝/拖）：复制走系统剪
+                                // 贴板文本（无内部载荷类），
+                                // 删除走同一解析器；剪切/
+                                // 粘贴无座位置灰。
+                                let msg_nodes = six_ability_nodes(
+                                    0,
+                                    SixAbility::new(
+                                        Some(true),
+                                        Some(false),
+                                        Some(false),
+                                        Some(true),
+                                    ),
+                                );
+                                if let Some(n) = card_context_menu(
+                                    &resp.response,
+                                    140.0,
+                                    &msg_nodes,
+                                ) {
+                                    if n == SIX_COPY {
+                                        let title = s(message, "title");
+                                        let body = s(message, "body");
+                                        ui.ctx().copy_text(if body.is_empty() {
+                                            title
+                                        } else {
+                                            format!("{title}\n{body}")
+                                        });
+                                    } else if n == SIX_DELETE {
+                                        menu_delete = Some(id.clone());
+                                    }
+                                }
                                 if signals.select {
                                     click = Some((
                                         id.clone(),
