@@ -566,7 +566,7 @@ impl App {
                         let title = s(m, "title");
                         let summary = match s(m, "kind").as_str() {
                             "ppt" => s(m, "ref_id"),
-                            "pdf" => s(m, "path"),
+                            "pdf" => qimu_core::store_misc::product_material_display_path(&s(m, "path")),
                             _ => s(m, "url"),
                         };
                         ui.horizontal(|ui| {
@@ -647,7 +647,7 @@ impl App {
                     });
                     if self.settings.pd_admin_mat_kind == "pdf" {
                         ui.label(note_rt(
-                            tr("PDF 材料是路径引用：成员打开时按其本机上的该路径读文件。"),
+                            tr("PDF 材料文件会上传到服务器，成员打开与缓存时随产品一同获取。"),
                             11.5,
                         ));
                     }
@@ -655,7 +655,45 @@ impl App {
                         && self.require_org_online("添加下发产品材料")
                     {
                         let kind = self.settings.pd_admin_mat_kind.clone();
-                        let refr = self.settings.pd_admin_mat_ref.clone();
+                        let mut refr = self.settings.pd_admin_mat_ref.clone();
+                        // A dispatched PDF travels by blob
+                        // (product snapshot line): upload
+                        // the file first and file the row
+                        // under its blob form, never a
+                        // path on the admin's disk.
+                        if kind == "pdf"
+                            && qimu_core::store_misc::product_material_blob_ref(&refr).is_none()
+                        {
+                            match std::fs::read(&refr) {
+                                Ok(bytes) if !bytes.is_empty() => {
+                                    let file_name = std::path::Path::new(&refr)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| "material.pdf".to_string());
+                                    // P4 sync-registered: the
+                                    // add seat's upload leg.
+                                    match self.call(
+                                        "POST",
+                                        &format!("/v1/products/{pid}/materials/file"),
+                                        Some(json!({
+                                            "file_name": file_name,
+                                            "data_base64": b64e(&bytes),
+                                        })),
+                                    ) {
+                                        Ok(v) => refr = s(&v, "path"),
+                                        Err(e) => {
+                                            self.msg = format!("上传材料文件失败：{e}");
+                                            refr.clear();
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.msg = "请选择本机上存在的 PDF 文件".into();
+                                    refr.clear();
+                                }
+                            }
+                        }
+                        if !refr.is_empty() {
                         let body = match kind.as_str() {
                             "ppt" => json!({
                                 "kind": "ppt",
@@ -687,6 +725,7 @@ impl App {
                                 .clear(OrgField::MatTitle, mat_title_snap)
                                 .clear(OrgField::MatRef, mat_ref_snap),
                         );
+                        }
                     }
                 }
                 ui.add_space(8.0);

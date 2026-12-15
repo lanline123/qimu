@@ -1271,7 +1271,37 @@ impl LocalStore {
                     let materials: Vec<qimu_core::store::ProductMaterialRec> =
                         serde_json::from_value(body.get("materials").cloned().unwrap_or(json!([])))
                             .map_err(|e| format!("缓存数据损坏：{e}"))?;
-                    let p = store.import_product_snapshot(&product, &materials)?;
+                    // Every material kind lands (product
+                    // snapshot line): the material tree
+                    // and the file blobs beside the rows,
+                    // hash-verified in core.
+                    let folders: Vec<qimu_core::store::ProductMaterialFolderRec> =
+                        serde_json::from_value(
+                            body.get("material_folders")
+                                .cloned()
+                                .unwrap_or(json!([])),
+                        )
+                        .unwrap_or_default();
+                    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+                    if let Some(map) =
+                        body.get("blobs").and_then(|b| b.as_object())
+                    {
+                        for (hash, data) in map {
+                            let bytes = data
+                                .as_str()
+                                .and_then(|d| crate::b64d(d).ok())
+                                .ok_or_else(|| {
+                                    "缓存数据损坏：材料文件".to_string()
+                                })?;
+                            blobs.push((hash.clone(), bytes));
+                        }
+                    }
+                    let p = store.import_product_snapshot_full(
+                        &product,
+                        &materials,
+                        &folders,
+                        &blobs,
+                    )?;
                     Ok(json!({
                         "product": serde_json::to_value(&p).unwrap_or(Value::Null),
                         "materials": serde_json::to_value(

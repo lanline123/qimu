@@ -1802,6 +1802,25 @@ impl LocalStore {
         store.file_get(hash)
     }
 
+    /// Land a claimed product snapshot manifest as this
+    /// library's own personal product (product snapshot
+    /// line): every material kind travels — file blobs
+    /// hash-verified into the store, links and intros
+    /// verbatim, canonical PPT references verbatim.
+    pub fn land_product_snapshot(
+        &self,
+        manifest: &serde_json::Value,
+        blobs: &[(String, Vec<u8>)],
+    ) -> Result<String, String> {
+        let store = self.store.lock().unwrap();
+        let p = store.land_product_snapshot_manifest(
+            manifest,
+            blobs,
+            &self.owner.id,
+        )?;
+        Ok(p.id)
+    }
+
     /// (modules, folders, module indexes) counts for the
     /// settings diagnostic (canonical tables, retire batch
     /// 5 — the legacy units/indexes counts retired with

@@ -2117,10 +2117,28 @@ Err(error) => {
             self.msg = format!("保存快照失败：{e}");
             return;
         }
-        let path = std::path::PathBuf::from(s(report, "path"));
-        let folder_id = self.content.folder_filter.clone();
-        self.import_ppt_path(path, folder_id, None);
-        self.msg = format!("「{title}」快照已保存到我的库");
+        // A product snapshot already landed as this
+        // library's own product with every material
+        // kind (product snapshot line); its canonical
+        // PPT deck, when it has one, still imports
+        // beside it exactly as before. A product with
+        // no PPT material has no deck leg.
+        let path = s(report, "path");
+        if !path.is_empty() {
+            let folder_id = self.content.folder_filter.clone();
+            self.import_ppt_path(
+                std::path::PathBuf::from(path),
+                folder_id,
+                None,
+            );
+        }
+        if s(report, "product_id").is_empty() {
+            self.msg = format!("「{title}」快照已保存到我的库");
+        } else {
+            self.products.stale = true;
+            self.msg =
+                format!("「{title}」产品快照已保存到我的库（全部材料）");
+        }
     }
 
     /// The PPTX bytes behind the 链接 share form: local

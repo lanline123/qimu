@@ -177,6 +177,65 @@ impl Store {
                 }
             }
         }
+        // Share snapshot packages and product file
+        // materials (product snapshot line, 2026-12-15):
+        // a share's snapshot blob, and every blob-form
+        // file material (video / PDF / Word / 3D), stand
+        // until their rows go. The manifest's inner
+        // blobs (deck + file bytes) are named inside
+        // the manifest JSON itself, so the manifest is
+        // parsed for its blob list — a snapshot whose
+        // manifest survives but whose file bytes were
+        // swept would be a hollow save.
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT snapshot_hash FROM shares")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            for v in rows {
+                let v = v.map_err(db_err)?;
+                if is_file_hash(&v) {
+                    if let Ok(bytes) = self.file_get(&v) {
+                        if let Ok(manifest) =
+                            serde_json::from_slice::<serde_json::Value>(&bytes)
+                        {
+                            if manifest["format"].as_str()
+                                == Some("qimu-product-snapshot")
+                            {
+                                if let Some(list) = manifest["blobs"].as_array() {
+                                    for h in list {
+                                        if let Some(h) = h.as_str() {
+                                            if is_file_hash(h) {
+                                                set.insert(h.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    set.insert(v);
+                }
+            }
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT path FROM product_materials")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            for v in rows {
+                let v = v.map_err(db_err)?;
+                if let Some((hash, _)) =
+                    crate::store_misc::product_material_blob_ref(&v)
+                {
+                    set.insert(hash);
+                }
+            }
+        }
         // Product cover images (user ruling 2026-12-13):
         // cover_ref `img:<hash>` points at a standalone
         // image blob; the version-id form names no file

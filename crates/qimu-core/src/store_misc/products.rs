@@ -18,6 +18,68 @@ use rusqlite::params;
 pub const PRODUCT_REF_MODULE_INDEX: &str = "module_index";
 pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
 
+/// File materials (video / PDF / Word / 3D) travel by
+/// blob, not by machine path (product snapshot line,
+/// 2026-12-15): the `path` column carries
+/// `blob:<sha256>:<file_name>` once the file's bytes
+/// stand in the content-addressed store — the same
+/// posture the cover image's `img:<hash>` already
+/// takes. A plain filesystem path is the legacy form:
+/// it still opens on the machine that wrote it, and a
+/// snapshot assembly that can read it ingests it into
+/// the blob store and rewrites the row. Link materials
+/// keep their URL verbatim and intro materials their
+/// body; neither ever becomes a blob.
+pub fn product_material_is_file_kind(kind: &str) -> bool {
+    matches!(kind, "pdf" | "video" | "word" | "model3d")
+}
+
+/// Parse the blob form of a file material's path:
+/// (content hash, original file name). None for the
+/// legacy filesystem-path form.
+pub fn product_material_blob_ref(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("blob:")?;
+    let (hash, name) = rest.split_once(':')?;
+    if hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Some((
+            hash.to_string(),
+            if name.is_empty() {
+                "material.bin".to_string()
+            } else {
+                name.to_string()
+            },
+        ))
+    } else {
+        None
+    }
+}
+
+/// The blob form for one stored file. The name is the
+/// original file name only (never a directory): it is
+/// what the receiving side materializes and opens.
+pub fn product_material_blob_path(hash: &str, file_name: &str) -> String {
+    let name = std::path::Path::new(file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "material.bin".to_string());
+    format!("blob:{hash}:{name}")
+}
+
+/// What a file material's card shows as its standing
+/// name: the original file name for the blob form,
+/// the path itself for the legacy form.
+pub fn product_material_display_path(path: &str) -> String {
+    match product_material_blob_ref(path) {
+        Some((_, name)) => name,
+        None => path.to_string(),
+    }
+}
+
 /// One page of a canonical product material's presentation
 /// sequence (see `Store::product_material_pages`): the
 /// shared page entity the resolution landed on, the
@@ -254,6 +316,45 @@ impl Store {
                 .map_err(db_err)?;
         }
         self.get_product(&product.id)
+    }
+
+    /// import_product_snapshot with the material file
+    /// tree and the file blobs beside it (product
+    /// snapshot line): the dispatched-product cache
+    /// landing carries every material kind — canonical
+    /// PPT rows by reference, file materials by blob
+    /// (bytes verified against their content hash
+    /// before they land), link and intro rows verbatim —
+    /// so the cached copy opens offline whole, not just
+    /// its PPT spine.
+    pub fn import_product_snapshot_full(
+        &self,
+        product: &ProductRec,
+        materials: &[ProductMaterialRec],
+        folders: &[ProductMaterialFolderRec],
+        blobs: &[(String, Vec<u8>)],
+    ) -> SResult<ProductRec> {
+        for (hash, bytes) in blobs {
+            if &self.file_put(bytes)? != hash {
+                return Err("产品快照文件校验失败".into());
+            }
+        }
+        let landed = self.import_product_snapshot(product, materials)?;
+        self.conn
+            .execute(
+                "DELETE FROM product_material_folders WHERE product_id=?1",
+                params![product.id],
+            )
+            .map_err(db_err)?;
+        for f in folders {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO product_material_folders(id, product_id, parent_id, name, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![f.id, product.id, f.parent_id, f.name, f.sort, f.created_ms],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(landed)
     }
 
     /// Delete a product and its materials (the materials are
@@ -881,6 +982,262 @@ impl Store {
             )
             .map_err(db_err)?;
         self.get_product_material(id)
+    }
+
+    /// Assemble the product snapshot manifest (product
+    /// snapshot line, 2026-12-15): the whole product as
+    /// one portable package — header, material file
+    /// tree, and EVERY material kind. Canonical PPT
+    /// materials keep their references and additionally
+    /// contribute the concatenated deck package (the
+    /// standing snapshot deck, unchanged) as a blob, so
+    /// the PPT content stands even when the source is
+    /// gone. File materials (video / PDF / Word / 3D)
+    /// ride as blobs: a blob-form row contributes its
+    /// hash when the bytes stand in this store, and a
+    /// legacy path-form row whose file this machine can
+    /// read is ingested on the spot (the row itself is
+    /// rewritten to the blob form, so the next snapshot
+    /// is already portable); a legacy file this machine
+    /// cannot read keeps its path in the manifest and
+    /// simply has no blob — the receiving side shows
+    /// the material and its open fails honestly rather
+    /// than the material vanishing. Link URLs and intro
+    /// bodies ride verbatim. The cover image blob rides
+    /// too when it stands here. Returns the manifest
+    /// and the blob hashes it references (deck first).
+    pub fn product_snapshot_manifest(
+        &self,
+        product_id: &str,
+    ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
+        let Ok(product) = self.get_product(product_id) else {
+            return Ok(None);
+        };
+        let materials = self.list_product_materials(product_id)?;
+        let folders = self.list_product_material_folders(product_id)?;
+        let mut blobs: Vec<String> = Vec::new();
+        let mut push_blob = |blobs: &mut Vec<String>, hash: &str| {
+            if !hash.is_empty() && !blobs.iter().any(|h| h == hash) {
+                blobs.push(hash.to_string());
+            }
+        };
+        // The canonical PPT deck, assembled exactly as
+        // the standing share snapshot assembled it.
+        let deck_hash = match self.product_snapshot_deck_bytes(product_id)? {
+            Some(bytes) => {
+                let hash = self.file_put(&bytes)?;
+                push_blob(&mut blobs, &hash);
+                hash
+            }
+            None => String::new(),
+        };
+        let mut material_rows = Vec::new();
+        for m in &materials {
+            let mut path = m.path.clone();
+            if product_material_is_file_kind(&m.kind) {
+                match product_material_blob_ref(&m.path) {
+                    Some((hash, _)) => {
+                        if self.file_get(&hash).is_ok() {
+                            push_blob(&mut blobs, &hash);
+                        }
+                    }
+                    None if !m.path.is_empty() => {
+                        if let Ok(bytes) = std::fs::read(&m.path) {
+                            let hash = self.file_put(&bytes)?;
+                            path = product_material_blob_path(&hash, &m.path);
+                            let _ = self.conn.execute(
+                                "UPDATE product_materials SET path=?2 WHERE id=?1",
+                                params![m.id, path],
+                            );
+                            push_blob(&mut blobs, &hash);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            material_rows.push(serde_json::json!({
+                "kind": m.kind,
+                "title": m.title,
+                "ref_kind": m.ref_kind,
+                "ref_id": m.ref_id,
+                "path": path,
+                "url": m.url,
+                "body": m.body,
+                "folder_id": m.folder_id,
+                "sort": m.sort,
+            }));
+        }
+        if let Some(hash) = product.cover_ref.strip_prefix("img:") {
+            if self.file_get(hash).is_ok() {
+                push_blob(&mut blobs, hash);
+            }
+        }
+        let manifest = serde_json::json!({
+            "format": "qimu-product-snapshot",
+            "version": 1,
+            "product": {
+                "name": product.name,
+                "intro": product.intro,
+                "cover_ref": product.cover_ref,
+            },
+            "materials": material_rows,
+            "material_folders": folders.iter().map(|f| serde_json::json!({
+                "id": f.id,
+                "parent_id": f.parent_id,
+                "name": f.name,
+                "sort": f.sort,
+            })).collect::<Vec<_>>(),
+            "deck_hash": deck_hash,
+            "blobs": blobs,
+        });
+        Ok(Some((manifest, blobs)))
+    }
+
+    /// The concatenated canonical-PPT deck of one
+    /// product (the standing share-snapshot assembly):
+    /// every ppt material's canonical export pages in
+    /// material order, scripts written back. None when
+    /// the product presents no PPT pages.
+    pub fn product_snapshot_deck_bytes(
+        &self,
+        product_id: &str,
+    ) -> SResult<Option<Vec<u8>>> {
+        let mut singles: Vec<crate::pptx::Package> = Vec::new();
+        let mut scripts_all: Vec<Vec<String>> = Vec::new();
+        for m in self.list_product_materials(product_id)? {
+            if m.kind != "ppt" {
+                continue;
+            }
+            if let Some((pkgs, _b, scripts)) =
+                self.product_material_export(&m, None)?
+            {
+                singles.extend(pkgs);
+                scripts_all.extend(scripts);
+            }
+        }
+        if singles.is_empty() {
+            return Ok(None);
+        }
+        let mut assembled = crate::assemble::assemble(&singles)?;
+        let mut cursor = 0usize;
+        for scripts in &scripts_all {
+            for script in scripts {
+                if !script.is_empty() {
+                    crate::pptx::set_notes_text(&mut assembled, cursor, script);
+                }
+                cursor += 1;
+            }
+        }
+        Ok(Some(assembled.to_bytes()?))
+    }
+
+    /// Land a product snapshot manifest as the
+    /// receiver's own personal product (the 保存快照
+    /// landing): a fresh product identity under
+    /// `owner_id`, the material tree re-minted, every
+    /// material row carried — file materials by blob
+    /// (bytes hash-verified into this store before any
+    /// row lands), links and intros verbatim, canonical
+    /// PPT references verbatim (their deck package
+    /// rides the claim beside this landing, as it
+    /// always has). A file blob that did not arrive
+    /// keeps its manifest path, so the material still
+    /// shows and fails honestly on open.
+    pub fn land_product_snapshot_manifest(
+        &self,
+        manifest: &serde_json::Value,
+        blobs: &[(String, Vec<u8>)],
+        owner_id: &str,
+    ) -> SResult<ProductRec> {
+        if manifest["format"].as_str() != Some("qimu-product-snapshot") {
+            return Err("产品快照数据损坏".into());
+        }
+        let mut landed_blobs: Vec<String> = Vec::new();
+        for (hash, bytes) in blobs {
+            if &self.file_put(bytes)? != hash {
+                return Err("产品快照文件校验失败".into());
+            }
+            landed_blobs.push(hash.clone());
+        }
+        let head = &manifest["product"];
+        let name = head["name"].as_str().unwrap_or("产品").to_string();
+        let intro = head["intro"].as_str().unwrap_or("").to_string();
+        let mut cover_ref = head["cover_ref"].as_str().unwrap_or("").to_string();
+        if let Some(hash) = cover_ref.strip_prefix("img:") {
+            if !landed_blobs.iter().any(|h| h == hash) {
+                cover_ref.clear();
+            }
+        }
+        let product = self.create_product(&name, &intro, "personal", owner_id, None)?;
+        if !cover_ref.is_empty() {
+            let _ = self.update_product(&product.id, None, None, Some(&cover_ref), None);
+        }
+        let mut folder_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let folders = manifest["material_folders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for f in &folders {
+            if let Some(old) = f["id"].as_str() {
+                folder_map.insert(old.to_string(), new_id("pmf"));
+            }
+        }
+        let now = now_ms();
+        for f in &folders {
+            let Some(old) = f["id"].as_str() else { continue };
+            let parent_old = f["parent_id"].as_str().unwrap_or("");
+            let parent = if parent_old.is_empty() {
+                String::new()
+            } else {
+                folder_map.get(parent_old).cloned().unwrap_or_default()
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO product_material_folders(id, product_id, parent_id, name, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        folder_map[old],
+                        product.id,
+                        parent,
+                        f["name"].as_str().unwrap_or(""),
+                        f["sort"].as_i64().unwrap_or(0),
+                        now
+                    ],
+                )
+                .map_err(db_err)?;
+        }
+        let materials = manifest["materials"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for m in &materials {
+            let folder_old = m["folder_id"].as_str().unwrap_or("");
+            let folder = if folder_old.is_empty() {
+                String::new()
+            } else {
+                folder_map.get(folder_old).cloned().unwrap_or_default()
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        new_id("prm"),
+                        product.id,
+                        m["kind"].as_str().unwrap_or(""),
+                        m["title"].as_str().unwrap_or(""),
+                        m["ref_kind"].as_str().unwrap_or(""),
+                        m["ref_id"].as_str().unwrap_or(""),
+                        m["path"].as_str().unwrap_or(""),
+                        m["url"].as_str().unwrap_or(""),
+                        m["body"].as_str().unwrap_or(""),
+                        folder,
+                        m["sort"].as_i64().unwrap_or(0),
+                        now
+                    ],
+                )
+                .map_err(db_err)?;
+        }
+        self.get_product(&product.id)
     }
 
     /// Deep-copy a product (line S3, user ruling 2026-12-15:

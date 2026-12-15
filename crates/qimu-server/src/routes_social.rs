@@ -1133,7 +1133,7 @@ pub(crate) async fn create_share(
             let _ = store.set_share_snapshot(
                 &id,
                 &file_hash,
-                &format!("{title}.pptx"),
+                &share_snapshot_name(&req.item_kind, &title),
                 &fingerprint,
             );
             has_snapshot = true;
@@ -1173,6 +1173,17 @@ pub(crate) async fn create_share(
         "expires_ms": expires_ms,
         "has_snapshot": has_snapshot,
     })))
+}
+
+/// A snapshot package's standing file name: a product
+/// snapshot is the manifest (every material kind), the
+/// rest are deck packages.
+pub(crate) fn share_snapshot_name(item_kind: &str, title: &str) -> String {
+    if item_kind == "product" {
+        format!("{title}.qimu-product.json")
+    } else {
+        format!("{title}.pptx")
+    }
 }
 
 /// Follow-latest refresh of one share's server snapshot
@@ -1228,7 +1239,7 @@ pub(crate) fn refresh_share_snapshot_changed(
     match store.set_share_snapshot(
         share_id,
         &file_hash,
-        &format!("{title}.pptx"),
+        &share_snapshot_name(item_kind, title),
         &fingerprint,
     ) {
         Ok(changed) => {
@@ -1578,6 +1589,46 @@ pub(crate) async fn claim_share_snapshot(
         .filter(|(h, _, _)| !h.is_empty())
         .ok_or_else(|| bad("这份分享没有服务器快照"))?;
     let bytes = store.file_get(&file_hash).map_err(bad)?;
+    // A product snapshot is the manifest (product
+    // snapshot line): the claim carries it whole —
+    // every material kind, file bytes by blob, links
+    // and intros verbatim — and the canonical PPT
+    // deck rides data_base64 exactly as before, so
+    // the deck import landing does not regress. A
+    // product with no PPT material claims with an
+    // empty deck and the manifest alone.
+    if share["item_kind"].as_str() == Some("product") {
+        if let Ok(manifest) =
+            serde_json::from_slice::<Value>(&bytes)
+        {
+            if manifest["format"].as_str() == Some("qimu-product-snapshot") {
+                let mut blobs = serde_json::Map::new();
+                if let Some(list) = manifest["blobs"].as_array() {
+                    for h in list {
+                        if let Some(h) = h.as_str() {
+                            if let Ok(b) = store.file_get(h) {
+                                blobs.insert(h.to_string(), json!(b64e(&b)));
+                            }
+                        }
+                    }
+                }
+                let deck_hash =
+                    manifest["deck_hash"].as_str().unwrap_or("");
+                let deck = if deck_hash.is_empty() {
+                    Vec::new()
+                } else {
+                    store.file_get(deck_hash).unwrap_or_default()
+                };
+                return Ok(Json(json!({
+                    "title": share["title"],
+                    "file_name": format!("{}.pptx", share["title"].as_str().unwrap_or("产品")),
+                    "data_base64": b64e(&deck),
+                    "product_snapshot": manifest,
+                    "blobs": Value::Object(blobs),
+                })));
+            }
+        }
+    }
     Ok(Json(json!({
         "title": share["title"],
         "file_name": file_name,
@@ -2012,7 +2063,7 @@ pub(crate) fn refresh_link_share(
     {
         return (Some(share), false);
     }
-    let Ok(Some(bytes)) = store.share_snapshot_bytes(source_kind, source_id) else {
+    let Ok(Some(bytes)) = store.share_deck_bytes(source_kind, source_id) else {
         return (Some(share), false);
     };
     let Ok(file_hash) = store.file_put(&bytes) else {

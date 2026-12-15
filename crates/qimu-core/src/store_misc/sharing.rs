@@ -238,11 +238,40 @@ impl Store {
     /// seat consumes — one byte source. A showroom deck
     /// presents its anchored index's resolved entries, a
     /// canonical index its own, a product its canonical
-    /// PPT materials concatenated in material order
-    /// (non-PPT materials do not enter a deck package,
-    /// the link form's standing caliber). None when the
-    /// source presents no pages (gone, legacy, empty) —
-    /// the share then stands on its reference alone.
+    /// PPT materials concatenated in material order.
+    /// This deck form is what the link-share package
+    /// follows to the latest (its artifact is an
+    /// importable deck file, the standing caliber);
+    /// the share snapshot proper for a product is the
+    /// full manifest below. None when the source
+    /// presents no pages (gone, legacy, empty).
+    pub fn share_deck_bytes(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+    ) -> SResult<Option<Vec<u8>>> {
+        if item_kind == "product" {
+            return self.product_snapshot_deck_bytes(item_id);
+        }
+        self.share_snapshot_bytes(item_kind, item_id)
+    }
+
+    /// The snapshot package a share holds for
+    /// (item_kind, item_id). Showroom and canonical
+    /// index shares hold their deck bytes as before. A
+    /// product share holds the product snapshot
+    /// manifest (product snapshot line, 2026-12-15):
+    /// every material kind travels — canonical PPT by
+    /// reference plus its concatenated deck blob, file
+    /// materials (video / PDF / Word / 3D) by blob,
+    /// link URLs and intro bodies verbatim, the
+    /// material tree beside them — so a recipient can
+    /// see and save the whole product while the sharer
+    /// is offline or the source is gone, including a
+    /// product with no PPT material at all. None when
+    /// the source presents nothing (gone, legacy,
+    /// empty deck) — the share then stands on its
+    /// reference alone.
     pub fn share_snapshot_bytes(
         &self,
         item_kind: &str,
@@ -309,22 +338,13 @@ impl Store {
                 }
                 finish(self.canon_export_material(&entries)?)
             }
-            "product" => {
-                let mut singles: Vec<crate::pptx::Package> = Vec::new();
-                let mut scripts_all: Vec<Vec<String>> = Vec::new();
-                for m in self.list_product_materials(item_id)? {
-                    if m.kind != "ppt" {
-                        continue;
-                    }
-                    if let Some((pkgs, _b, scripts)) =
-                        self.product_material_export(&m, None)?
-                    {
-                        singles.extend(pkgs);
-                        scripts_all.extend(scripts);
-                    }
-                }
-                finish((singles, Vec::new(), scripts_all))
-            }
+            "product" => match self.product_snapshot_manifest(item_id)? {
+                Some((manifest, _blobs)) => Ok(Some(
+                    serde_json::to_vec(&manifest)
+                        .map_err(|e| format!("产品快照组装失败：{e}"))?,
+                )),
+                None => Ok(None),
+            },
             _ => Ok(None),
         }
     }
@@ -367,15 +387,51 @@ impl Store {
                 }
             }
             "product" => {
+                // Every material kind stands in the
+                // fingerprint (product snapshot line): a
+                // swapped video blob, an edited intro, a
+                // changed link or a re-filed material is a
+                // follow-latest change exactly like a new
+                // PPT version.
+                if let Ok(p) = self.get_product(item_id) {
+                    facts.push_str(&p.name);
+                    facts.push('|');
+                    facts.push_str(&p.intro);
+                    facts.push('|');
+                    facts.push_str(&p.cover_ref);
+                    facts.push(';');
+                }
+                if let Ok(folders) = self.list_product_material_folders(item_id) {
+                    for f in &folders {
+                        facts.push_str(&f.id);
+                        facts.push('|');
+                        facts.push_str(&f.parent_id);
+                        facts.push('|');
+                        facts.push_str(&f.name);
+                        facts.push(';');
+                    }
+                }
                 if let Ok(materials) = self.list_product_materials(item_id) {
                     for m in &materials {
                         facts.push_str(&m.id);
                         facts.push('|');
                         facts.push_str(&m.kind);
                         facts.push('|');
+                        facts.push_str(&m.title);
+                        facts.push('|');
                         facts.push_str(&m.ref_kind);
                         facts.push('|');
                         facts.push_str(&m.ref_id);
+                        facts.push('|');
+                        facts.push_str(&m.path);
+                        facts.push('|');
+                        facts.push_str(&m.url);
+                        facts.push('|');
+                        facts.push_str(&m.body);
+                        facts.push('|');
+                        facts.push_str(&m.folder_id);
+                        facts.push('|');
+                        facts.push_str(&m.sort.to_string());
                         facts.push(';');
                         if m.kind == "ppt" {
                             if let Ok(Some(entries)) =

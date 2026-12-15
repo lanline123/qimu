@@ -1994,4 +1994,144 @@ mod product_tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn product_snapshot_manifest_carries_every_material_kind() {
+        let (store, root) = store();
+        let p = store
+            .create_product("储能柜", "工商业储能", "personal", "alice", None)
+            .unwrap();
+        let folder_id = store
+            .create_product_material_folder(&p.id, "", "资料")
+            .unwrap()
+            .id;
+        // A blob-form video, a legacy path-form PDF this
+        // machine can read, a link, an intro, and a
+        // canonical PPT reference with no resolvable
+        // pages (the deck leg simply stands empty).
+        let video_hash = store.file_put(b"video-bytes").unwrap();
+        let video = store
+            .add_product_material(
+                &p.id,
+                "video",
+                "宣传片",
+                "",
+                "",
+                &crate::store_misc::product_material_blob_path(
+                    &video_hash,
+                    "promo.mp4",
+                ),
+                "",
+            )
+            .unwrap();
+        store.move_product_material(&video.id, &folder_id).unwrap();
+        let pdf_path = root.join("spec.pdf");
+        std::fs::write(&pdf_path, b"pdf-bytes").unwrap();
+        let pdf = store
+            .add_product_material(
+                &p.id,
+                "pdf",
+                "规格书",
+                "",
+                "",
+                &pdf_path.display().to_string(),
+                "",
+            )
+            .unwrap();
+        store
+            .add_product_material(
+                &p.id,
+                "link",
+                "官网",
+                "",
+                "",
+                "",
+                "https://example.com/a1",
+            )
+            .unwrap();
+        store
+            .add_product_material_body(
+                &p.id, "intro", "介绍", "", "", "", "", "正文介绍",
+            )
+            .unwrap();
+        store
+            .add_product_material(
+                &p.id, "ppt", "演示", "module_index", "idx-gone", "", "",
+            )
+            .unwrap();
+
+        let (manifest, blobs) =
+            store.product_snapshot_manifest(&p.id).unwrap().unwrap();
+        assert_eq!(manifest["format"], "qimu-product-snapshot");
+        assert_eq!(manifest["materials"].as_array().unwrap().len(), 5);
+        assert!(blobs.contains(&video_hash));
+        // The legacy PDF was ingested and its row
+        // rewritten to the blob form.
+        let pdf_row = store.get_product_material(&pdf.id).unwrap();
+        let (pdf_hash, pdf_name) =
+            crate::store_misc::product_material_blob_ref(&pdf_row.path)
+                .unwrap();
+        assert_eq!(pdf_name, "spec.pdf");
+        assert!(blobs.contains(&pdf_hash));
+        assert_eq!(store.file_get(&pdf_hash).unwrap(), b"pdf-bytes");
+        // Link and intro ride verbatim.
+        let mats = manifest["materials"].as_array().unwrap();
+        let link = mats.iter().find(|m| m["kind"] == "link").unwrap();
+        assert_eq!(link["url"], "https://example.com/a1");
+        let intro = mats.iter().find(|m| m["kind"] == "intro").unwrap();
+        assert_eq!(intro["body"], "正文介绍");
+
+        // The share snapshot is the manifest even with
+        // no PPT pages, and the fingerprint moves when
+        // a non-PPT material changes.
+        let snap = store
+            .share_snapshot_bytes("product", &p.id)
+            .unwrap()
+            .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&snap).unwrap();
+        assert_eq!(parsed["format"], "qimu-product-snapshot");
+        let fp1 = store.share_source_fingerprint("product", &p.id);
+        store
+            .update_product_material(&video.id, Some("新宣传片"), None)
+            .unwrap();
+        let fp2 = store.share_source_fingerprint("product", &p.id);
+        assert_ne!(fp1, fp2);
+
+        // Landing into a fresh store: the whole product
+        // stands as the receiver's own, blobs verified.
+        let (store2, root2) = store();
+        let blob_bytes: Vec<(String, Vec<u8>)> = blobs
+            .iter()
+            .map(|h| (h.clone(), store.file_get(h).unwrap()))
+            .collect();
+        let landed = store2
+            .land_product_snapshot_manifest(&manifest, &blob_bytes, "bob")
+            .unwrap();
+        assert_ne!(landed.id, p.id);
+        assert_eq!(landed.origin, "personal");
+        assert_eq!(landed.owner_id, "bob");
+        let landed_mats = store2.list_product_materials(&landed.id).unwrap();
+        assert_eq!(landed_mats.len(), 5);
+        let landed_video =
+            landed_mats.iter().find(|m| m.kind == "video").unwrap();
+        assert_eq!(
+            store2.file_get(&video_hash).unwrap(),
+            b"video-bytes"
+        );
+        assert!(!landed_video.folder_id.is_empty());
+        assert_ne!(landed_video.folder_id, folder_id);
+        let landed_link =
+            landed_mats.iter().find(|m| m.kind == "link").unwrap();
+        assert_eq!(landed_link.url, "https://example.com/a1");
+        // GC marks cover the material blobs.
+        let refs = store2.referenced_file_hashes().unwrap();
+        assert!(refs.contains(&video_hash));
+        assert!(refs.contains(&pdf_hash));
+
+        drop(store);
+        drop(store2);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root2).unwrap();
+    }
 }

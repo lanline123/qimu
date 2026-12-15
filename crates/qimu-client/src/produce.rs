@@ -748,37 +748,108 @@ pub(super) async fn exec_produce(
             match r {
                 Ok(response) => {
                     let title = s(&response, "title");
-                    match response
-                        .get("data_base64")
-                        .and_then(|x| x.as_str())
-                    {
-                        None => json!({ "error": "服务端未返回分享快照" }),
-                        Some(data) => match b64d(data) {
-                            Err(_) => json!({ "error": "分享快照数据损坏" }),
-                            Ok(bytes) => {
-                                let name = s(&response, "file_name");
-                                let file_name = if name.is_empty() {
-                                    format!("{}.pptx", sanitize_file_stem(&title))
-                                } else {
-                                    sanitize_file_stem(
-                                        name.strip_suffix(".pptx").unwrap_or(&name),
-                                    ) + ".pptx"
-                                };
-                                let dir = cache_dir().join("share");
-                                let path = dir.join(&file_name);
-                                match std::fs::create_dir_all(&dir)
-                                    .and_then(|_| std::fs::write(&path, &bytes))
+                    // A product snapshot lands whole
+                    // (product snapshot line): the
+                    // manifest becomes this library's own
+                    // product with every material kind —
+                    // file blobs, links, intros — and the
+                    // canonical PPT deck still rides the
+                    // import pipeline beside it, exactly
+                    // as before. A product with no PPT
+                    // material has no deck leg at all.
+                    let landed: Result<String, String> =
+                        match response.get("product_snapshot") {
+                            None => Ok(String::new()),
+                            Some(manifest) => {
+                                let mut blobs: Vec<(String, Vec<u8>)> =
+                                    Vec::new();
+                                let mut corrupt = false;
+                                if let Some(map) = response
+                                    .get("blobs")
+                                    .and_then(|b| b.as_object())
                                 {
-                                    Ok(()) => json!({
-                                        "title": title,
-                                        "path": path.display().to_string(),
-                                    }),
-                                    Err(e) => {
-                                        json!({ "error": format!("写入失败：{e}") })
+                                    for (hash, data) in map {
+                                        match data
+                                            .as_str()
+                                            .and_then(|d| b64d(d).ok())
+                                        {
+                                            Some(bytes) => blobs
+                                                .push((hash.clone(), bytes)),
+                                            None => corrupt = true,
+                                        }
+                                    }
+                                }
+                                if corrupt {
+                                    Err("分享快照数据损坏".to_string())
+                                } else {
+                                    match snap.local.as_ref() {
+                                        None => Err(
+                                            "本地库未打开，无法保存产品快照"
+                                                .to_string(),
+                                        ),
+                                        Some(local) => local
+                                            .land_product_snapshot(
+                                                manifest, &blobs,
+                                            ),
                                     }
                                 }
                             }
-                        },
+                        };
+                    let product_id =
+                        landed.clone().unwrap_or_default();
+                    if let Err(e) = landed {
+                        json!({ "error": e })
+                    } else {
+                        match response
+                            .get("data_base64")
+                            .and_then(|x| x.as_str())
+                        {
+                            None => {
+                                json!({ "error": "服务端未返回分享快照" })
+                            }
+                            Some(data) => match b64d(data) {
+                                Err(_) => {
+                                    json!({ "error": "分享快照数据损坏" })
+                                }
+                                Ok(bytes) if bytes.is_empty() => json!({
+                                    "title": title,
+                                    "path": "",
+                                    "product_id": product_id,
+                                }),
+                                Ok(bytes) => {
+                                    let name = s(&response, "file_name");
+                                    let file_name = if name.is_empty() {
+                                        format!(
+                                            "{}.pptx",
+                                            sanitize_file_stem(&title)
+                                        )
+                                    } else {
+                                        sanitize_file_stem(
+                                            name.strip_suffix(".pptx")
+                                                .unwrap_or(&name),
+                                        ) + ".pptx"
+                                    };
+                                    let dir = cache_dir().join("share");
+                                    let path = dir.join(&file_name);
+                                    match std::fs::create_dir_all(&dir)
+                                        .and_then(|_| {
+                                            std::fs::write(&path, &bytes)
+                                        })
+                                    {
+                                        Ok(()) => json!({
+                                            "title": title,
+                                            "path": path
+                                                .display()
+                                                .to_string(),
+                                            "product_id": product_id,
+                                        }),
+                                        Err(e) => json!({
+                                            "error": format!("写入失败：{e}")
+                                        }),
+                                    }
+                                }
+                            },
+                        }
                     }
                 }
                 Err(f) => json!({ "error": f.into_string() }),

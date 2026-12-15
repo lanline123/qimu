@@ -1001,6 +1001,14 @@ async fn main() {
         .route("/v1/products/:id/duplicate", post(duplicate_product_h))
         .route("/v1/products/:id/materials", post(add_product_material_h))
         .route(
+            "/v1/products/:id/materials/file",
+            post(upload_product_material_file_h),
+        )
+        .route(
+            "/v1/products/:id/materials/:mid/file",
+            get(get_product_material_file_h),
+        )
+        .route(
             "/v1/products/:id/materials/:mid/duplicate",
             post(duplicate_product_material_h),
         )

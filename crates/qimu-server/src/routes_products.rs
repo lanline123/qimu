@@ -120,6 +120,7 @@ pub(crate) async fn get_product_h(
     Ok(Json(json!({
         "product": serde_json::to_value(&p).unwrap_or(Value::Null),
         "materials": serde_json::to_value(store.list_product_materials(&p.id).map_err(bad)?).unwrap_or(Value::Null),
+        "material_folders": serde_json::to_value(store.list_product_material_folders(&p.id).map_err(bad)?).unwrap_or(Value::Null),
     })))
 }
 
@@ -266,6 +267,84 @@ pub(crate) async fn export_product_material_h(
     Ok(Json(json!({
         "data_base64": b64e(&deck),
         "page_count": page_count,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProductMaterialFileReq {
+    file_name: String,
+    data_base64: String,
+}
+
+/// POST /v1/products/:id/materials/file — upload one
+/// file material's bytes into the server blob store
+/// (product snapshot line): the answer is the blob
+/// form path the material row then carries, so a
+/// video / PDF / Word / 3D material on a server-held
+/// product (own or admin-dispatched) is portable —
+/// recipients open it and the snapshot carries it —
+/// instead of naming a path on the uploader's disk.
+/// Owner posture, like the material add beside it
+/// (a super uploading into a dispatched product
+/// passes the same gate).
+pub(crate) async fn upload_product_material_file_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductMaterialFileReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let bytes = b64d(&req.data_base64)?;
+    if bytes.is_empty() {
+        return Err(bad("材料文件为空"));
+    }
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    let hash = store.file_put(&bytes).map_err(bad)?;
+    Ok(Json(json!({
+        "path": qimu_core::store_misc::product_material_blob_path(&hash, &req.file_name),
+        "hash": hash,
+    })))
+}
+
+/// GET /v1/products/:id/materials/:mid/file — one file
+/// material's bytes under the detail read's access
+/// funnel (product snapshot line): how a recipient
+/// opens a shared/dispatched product's video, PDF,
+/// Word or 3D material, and how the cache landing
+/// pulls it into the local library. A legacy
+/// path-form row whose file stands on this server is
+/// served from that path; one that names another
+/// machine's disk answers honestly.
+pub(crate) async fn get_product_material_file_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let m = product_material_for_access(&store, &user, &id, &mid)?;
+    if !qimu_core::store_misc::product_material_is_file_kind(&m.kind) {
+        return Err(bad("该材料不是文件材料"));
+    }
+    let (file_name, bytes) =
+        match qimu_core::store_misc::product_material_blob_ref(&m.path) {
+            Some((hash, name)) => {
+                (name, store.file_get(&hash).map_err(bad)?)
+            }
+            None => {
+                let name = std::path::Path::new(&m.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "material.bin".to_string());
+                let bytes = std::fs::read(&m.path)
+                    .map_err(|_| bad("该材料文件不在服务器上"))?;
+                (name, bytes)
+            }
+        };
+    Ok(Json(json!({
+        "file_name": file_name,
+        "data_base64": b64e(&bytes),
     })))
 }
 

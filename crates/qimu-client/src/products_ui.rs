@@ -1889,6 +1889,68 @@ impl App {
     /// a link the browser. The legacy deck / index targets
     /// are retired (line R7b, ruling D5): their rows no
     /// longer open anywhere.
+    /// The on-disk file one file material opens from:
+    /// the legacy path itself, or the blob materialized
+    /// under the cache dir with its original name
+    /// (product snapshot line). Blob bytes come from
+    /// this library when it holds them; a server-held
+    /// product's blob is pulled once through the
+    /// material-file door and landed in the local blob
+    /// store, so the next open — and a later cache
+    /// landing — is already local.
+    fn pd_material_file(
+        &mut self,
+        st: &ProductDetailState,
+        m: &Value,
+    ) -> Result<std::path::PathBuf, String> {
+        let path = s(m, "path");
+        if path.is_empty() {
+            return Err("该材料没有文件".into());
+        }
+        let Some((hash, file_name)) =
+            qimu_core::store_misc::product_material_blob_ref(&path)
+        else {
+            return Ok(std::path::PathBuf::from(path));
+        };
+        let bytes = match self
+            .local
+            .as_ref()
+            .and_then(|local| local.file_get(&hash).ok())
+        {
+            Some(b) => b,
+            None => {
+                // P4 sync-registered: the open click's
+                // own pull, verdict in hand before the
+                // external program launches.
+                let v = self.call(
+                    "GET",
+                    &format!(
+                        "/v1/products/{}/materials/{}/file",
+                        st.product_id,
+                        s(m, "id")
+                    ),
+                    None,
+                )?;
+                let data = v
+                    .get("data_base64")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| "服务器未返回材料文件".to_string())?;
+                let bytes = b64d(data)
+                    .map_err(|_| "材料文件数据损坏".to_string())?;
+                if let Some(local) = self.local.as_ref() {
+                    let _ = local.file_put(&bytes);
+                }
+                bytes
+            }
+        };
+        let dir = cache_dir().join("product-materials").join(&hash[..12]);
+        let out = dir.join(&file_name);
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&out, &bytes))
+            .map_err(|e| format!("写入材料文件失败：{e}"))?;
+        Ok(out)
+    }
+
     fn pd_open_material(&mut self, st: &mut ProductDetailState, m: &Value) {
         match s(m, "kind").as_str() {
             "ppt" => match s(m, "ref_kind").as_str() {
@@ -1905,22 +1967,30 @@ impl App {
             // File materials open with the system default
             // program (video / Word / 3D model included —
             // no built-in viewer for those, user ruling
-            // 2026-12-13).
-            "pdf" => {
-                let path = s(m, "path");
-                if path.is_empty() {
-                    self.msg = "该材料没有文件路径".into();
-                } else {
+            // 2026-12-13). A blob-form row materializes
+            // from the blob store first (product snapshot
+            // line), so a shared, dispatched or saved
+            // product's files open on this machine; the
+            // legacy path form opens where it stands.
+            "pdf" => match self.pd_material_file(st, m) {
+                Ok(path) => {
                     let title = s(m, "title");
-                    self.pdf_open_local(&path, if title.is_empty() { &path } else { &title });
+                    let shown = path.display().to_string();
+                    self.pdf_open_local(
+                        &shown,
+                        if title.is_empty() { &shown } else { &title },
+                    );
                 }
-            }
+                Err(e) => self.msg = e,
+            },
             "video" | "word" | "model3d" => {
-                let path = s(m, "path");
-                if path.is_empty() {
-                    self.msg = "该材料没有文件路径".into();
-                } else if let Err(e) = spawn_open(std::path::Path::new(&path)) {
-                    self.msg = format!("打开文件失败：{e}");
+                match self.pd_material_file(st, m) {
+                    Ok(path) => {
+                        if let Err(e) = spawn_open(&path) {
+                            self.msg = format!("打开文件失败：{e}");
+                        }
+                    }
+                    Err(e) => self.msg = e,
                 }
             }
             "intro" => {
@@ -3621,10 +3691,10 @@ impl App {
                 };
                 (ChromeIcon::Showroom, standing, presented)
             }
-            "pdf" => (ChromeIcon::Pdf, s(m, "path"), s(m, "path")),
-            "video" => (ChromeIcon::Play, s(m, "path"), s(m, "path")),
-            "word" => (ChromeIcon::Doc, s(m, "path"), s(m, "path")),
-            "model3d" => (ChromeIcon::Content, s(m, "path"), s(m, "path")),
+            "pdf" => (ChromeIcon::Pdf, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
+            "video" => (ChromeIcon::Play, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
+            "word" => (ChromeIcon::Doc, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
+            "model3d" => (ChromeIcon::Content, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "intro" => (ChromeIcon::Notes, s(m, "title"), s(m, "body")),
             _ => (ChromeIcon::Link, s(m, "url"), s(m, "url")),
         };
@@ -4053,8 +4123,84 @@ impl App {
         }
     }
 
-    fn pd_add_material(&mut self, st: &mut ProductDetailState, body: Value) {
+    fn pd_add_material(&mut self, st: &mut ProductDetailState, mut body: Value) {
         let pid = st.product_id.clone();
+        // File materials travel by blob (product
+        // snapshot line): the picked file's bytes land
+        // in the blob store that holds this product —
+        // the local library for a local product, the
+        // server for a server-held one — and the row
+        // carries the blob form, never a path on this
+        // machine. Link and intro materials ride
+        // verbatim, as do canonical PPT references.
+        let kind = s(&body, "kind");
+        if qimu_core::store_misc::product_material_is_file_kind(&kind) {
+            let path = s(&body, "path");
+            if qimu_core::store_misc::product_material_blob_ref(&path)
+                .is_none()
+            {
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) if !b.is_empty() => b,
+                    Ok(_) => {
+                        self.msg = "所选文件为空".into();
+                        return;
+                    }
+                    Err(e) => {
+                        self.msg = format!("读取材料文件失败：{e}");
+                        return;
+                    }
+                };
+                let file_name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "material.bin".to_string());
+                let blob_path = if st.detail["local"] == true {
+                    match self.local.as_ref() {
+                        Some(local) => match local.file_put(&bytes) {
+                            Ok(hash) => {
+                                qimu_core::store_misc::product_material_blob_path(
+                                    &hash, &file_name,
+                                )
+                            }
+                            Err(e) => {
+                                self.msg =
+                                    format!("保存材料文件失败：{e}");
+                                return;
+                            }
+                        },
+                        None => {
+                            self.msg = "本地库未打开，无法保存材料文件".into();
+                            return;
+                        }
+                    }
+                } else {
+                    // P4 sync-registered: the add seat's
+                    // own upload leg, verdict in hand
+                    // before the row is written — a
+                    // failed upload writes no path-only
+                    // row.
+                    match self.call(
+                        "POST",
+                        &format!("/v1/products/{pid}/materials/file"),
+                        Some(json!({
+                            "file_name": file_name,
+                            "data_base64": b64e(&bytes),
+                        })),
+                    ) {
+                        Ok(v) => s(&v, "path"),
+                        Err(e) => {
+                            self.msg = format!("上传材料文件失败：{e}");
+                            return;
+                        }
+                    }
+                };
+                if blob_path.is_empty() {
+                    self.msg = "保存材料文件失败".into();
+                    return;
+                }
+                body["path"] = json!(blob_path);
+            }
+        }
         match self.call_work("POST", &format!("/v1/products/{pid}/materials"), Some(body)) {
             Ok(_) => {
                 self.msg = "材料已添加".into();
@@ -4679,9 +4825,75 @@ impl App {
         match ctx.stage {
             PdCacheStage::Detail => match ev.outcome {
                 Ok(detail) => {
+                    // The cache landing carries every
+                    // material kind (product snapshot
+                    // line): file materials' blobs are
+                    // pulled beside their rows and the
+                    // material tree rides along, so the
+                    // cached copy opens offline whole.
+                    // P4 sync-registered: the cache
+                    // click's own pulls, before the
+                    // landing leg is submitted.
+                    let mut blobs = serde_json::Map::new();
+                    let mut pull_err = String::new();
+                    if let Some(mats) =
+                        detail["materials"].as_array()
+                    {
+                        for m in mats {
+                            let kind = s(m, "kind");
+                            if !qimu_core::store_misc::product_material_is_file_kind(&kind) {
+                                continue;
+                            }
+                            let Some((hash, _)) =
+                                qimu_core::store_misc::product_material_blob_ref(&s(m, "path"))
+                            else {
+                                continue;
+                            };
+                            if blobs.contains_key(&hash) {
+                                continue;
+                            }
+                            if let Some(local) = self.local.as_ref() {
+                                if let Ok(bytes) = local.file_get(&hash) {
+                                    blobs.insert(
+                                        hash,
+                                        json!(b64e(&bytes)),
+                                    );
+                                    continue;
+                                }
+                            }
+                            match self.call(
+                                "GET",
+                                &format!(
+                                    "/v1/products/{}/materials/{}/file",
+                                    ctx.id,
+                                    s(m, "id")
+                                ),
+                                None,
+                            ) {
+                                Ok(v) => {
+                                    if let Some(data) = v
+                                        .get("data_base64")
+                                        .and_then(|x| x.as_str())
+                                    {
+                                        blobs.insert(
+                                            hash,
+                                            json!(data),
+                                        );
+                                    }
+                                }
+                                Err(e) => pull_err = e,
+                            }
+                        }
+                    }
+                    if !pull_err.is_empty() {
+                        self.msg = format!("缓存失败：{pull_err}");
+                        return;
+                    }
                     let body = json!({
                         "product": detail["product"].clone(),
                         "materials": detail["materials"].clone(),
+                        "material_folders": detail["material_folders"].clone(),
+                        "blobs": Value::Object(blobs),
                     });
                     match self.remote_submit_work(
                         RemoteKind::ProductCache,

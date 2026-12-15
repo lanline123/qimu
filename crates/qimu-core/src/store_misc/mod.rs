@@ -19,3 +19,7 @@ mod groups;
 mod products;
 mod profile;
 mod sharing;
+pub use products::{
+    product_material_blob_path, product_material_blob_ref,
+    product_material_display_path, product_material_is_file_kind,
+};
