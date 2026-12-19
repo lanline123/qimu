@@ -1215,3 +1215,366 @@
 	只删拼装本身，不删页面	Deletes the assembly only — the pages stay
 	已删除拼装	Assembly deleted
 	删除失败	Delete failed
+# Q4 i18n line (2026-12-19): English for every tr() key that
+# was missing from this catalog, plus pre-registered strings
+# for the B/C feature lines under construction (page revision,
+# publishing policy, enterprise modules, product Excel /
+# multi-image / customer showcase / visit checks, pending
+# translation updates, health check, role workspaces, AI
+# assembly, parameter library, statistics). Source-keyed:
+# construction lines get these by passing the Chinese source
+# verbatim to tr(). Register: qimu-quality-q4/I18N-KEYS.md.
+	3D 模型	3D model
+	PDF	PDF
+	PDF 材料文件会上传到服务器，成员打开与缓存时随产品一同获取。	PDF material files are uploaded to the server; members fetch them together with the product when opening or caching it.
+	Word	Word
+	Word 文档	Word document
+	{bound_count} 页	{bound_count} pages
+	上移	Move up
+	下移	Move down
+	不在本地库	Not in local library
+	个已删模块	deleted modules
+	个已删模块及其回收站中的全部版本将被永久删除，不可恢复。	deleted modules and all their versions in Trash will be permanently deleted and cannot be recovered.
+	个已删模块？随模块一同移入回收站的版本将一并恢复；先前单独删除的版本仍留在回收站。	deleted modules? Versions that went into Trash with the module come back with it; versions deleted on their own earlier stay in Trash.
+	个材料	materials
+	个模块的已删版本读取失败	modules' deleted versions could not be read
+	产品介绍	Product introduction
+	产品介绍正文	Introduction text
+	介绍标题	Introduction title
+	介绍标题（如：产品概述）	Introduction title (e.g. Product overview)
+	从列表移除	Remove from list
+	从文件替换内容…	Replace content from file…
+	从最近使用移除	Remove from recent
+	你已在设置中关闭局域网分享：对方现在无法保存；开启后即可保存。	You have turned off LAN sharing in Settings: the other side cannot save right now; turn it on and they will be able to save.
+	保存为新草稿	Save as new draft
+	保存介绍	Save introduction
+	保存信息	Save info
+	保存失败	Save failed
+	保存快照到我的库	Save snapshot to my library
+	保存文件失败	Could not save the file
+	保持最新（落地钉为审核版本）	Keep latest (landing pins the reviewed version)
+	保留	Keep
+	全屏编辑	Full-screen edit
+	全部材料	All materials
+	共享 · 被引用	Shared · referenced
+	其中的产品将移出分组，不会被删除。	The products in it will leave the group; they will not be deleted.
+	内容语言偏好	Content language preference
+	分享密码	Share password
+	分享密码（可选）	Share password (optional)
+	分享密码（如对方设置了）	Share password (if the sender set one)
+	分享的对应版本会在服务器存一份快照，分享者不在线群组成员也能看；管理权归对应层级及之上管理员。	A snapshot of the shared version is stored on the server, so group members can view it even when the sharer is offline; management rights belong to admins at the corresponding level and above.
+	删除下发产品	Delete distributed product
+	删除下发文件夹	Delete distribution folder
+	删除副本	Delete copy
+	删除存储桶	Delete storage bucket
+	删除文件夹	Delete folder
+	删除材料	Delete material
+	删除记录	Delete record
+	删除语言组	Delete language group
+	删除选中的	Delete the selected
+	到该模块的版本管理选择版本，确认后切换这个条目引用的版本	Pick a version in the module's version management; confirming switches the version this entry references
+	加入排序	Add to order
+	历史版本 · 只读	History version · read-only
+	原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹随之更新；此操作不能撤销。	The original image will be replaced and cannot be recovered: the compressed image becomes the new original, and the fingerprints of pages referencing it are updated; this cannot be undone.
+	及其回收站中的全部版本将被永久删除，不可恢复。	and all its versions in Trash will be permanently deleted and cannot be recovered.
+	发布到	Publish to
+	取消标记	Clear mark
+	受影响范围：{pages} 个页面 · {versions} 个版本引用这些页面（其中正式版本 {published} 个）。页面是全局共享实体，压缩后所有引用版本——正式版本在内——都会呈现压缩后的图片。	Impact scope: {pages} pages · {versions} versions reference these pages ({published} of them official versions). Pages are globally shared entities, so after compression every referencing version — official versions included — will show the compressed image.
+	另存为新草稿（转正在内容页进行）：	Save as a new draft (promote it on the Content page):
+	另有 {n} 个对象不在本地库中，已跳过	{n} further objects are not in the local library and were skipped
+	只移除材料引用，不删除被引用的内容。	Only the material reference is removed; the referenced content is not deleted.
+	合并到	Merge into
+	合并后保留页的身份存续，被合并页的全部引用改指保留页。请选择保留哪一页。	After merging, the kept page's identity survives and every reference to the merged page is repointed to it. Choose which page to keep.
+	合并失败	Merge failed
+	合并所选两页	Merge the two selected pages
+	回收站里没有已删内容。	There is nothing deleted in Trash.
+	图片	Images
+	处	places
+	处）。修改页面内容后，其他引用位置也会同步受到影响。	places). Editing this page's content also affects the other referencing locations.
+	复制	Copy
+	大修改	Major change
+	字节	bytes
+	定位插入缝（此卡前）	Locate insertion seam (before this card)
+	对偶散居	Counterparts scattered
+	导出 PDF 失败	PDF export failed
+	将当前版本合并到…	Merge the current version into…
+	将被删除（本地副本进回收站可恢复；下发产品按权限下架或只从自己列表移除）。	will be deleted (the local copy goes to Trash and can be restored; distributed products are delisted per permission or only removed from your own list).
+	小修改	Minor change
+	尚未选择模块	No module selected yet
+	已为「{name}」更换版本 {version}	Switched “{name}” to version {version}
+	已保存为新草稿	Saved as a new draft
+	已保存页面信息	Page info saved
+	已删模块读取失败	Could not read deleted modules
+	已删演示/产品	Deleted decks/products
+	已删除语言组	Language group deleted
+	已取消复核标记（{n} 处）	Review marks cleared ({n} places)
+	已合并页面：被合并页面的引用已全部改指保留页	Pages merged: every reference to the merged page now points to the kept page
+	已合并，被合并版本已消耗	Merged; the merged-away version has been consumed
+	已在本地库	Already in local library
+	已开始落地 {n} 份演示稿	Started landing {n} decks
+	已引用该页面（共享同一实体）	Now referencing that page (the same shared entity)
+	已恢复；原版本号	Restored; original version number
+	已打上需复核标记（{n} 处）	Marked as needing review ({n} places)
+	已拆出为独立模块	Split out as a standalone module
+	已拆出为独立模块《{name}》	Split out as standalone module “{name}”
+	已新建页面	New page created
+	已替换页面内容	Page content replaced
+	已有页面 ID	Existing page ID
+	已标记为	Marked as
+	已添加语言组	Language group added
+	已移到版本	Moved to version
+	已移动版本	Version moved
+	已移除引用	Reference removed
+	已被占用，自动改号为	was taken, automatically renumbered to
+	已覆盖保存到草稿	Overwritten into the draft
+	已设为内容语言偏好	Set as the content language preference
+	已转正为	Promoted to
+	已重命名	Renamed
+	引用已有页面	Reference an existing page
+	引用已有页面…	Reference an existing page…
+	当前内容	Current content
+	当前提交	Current commit
+	当前筛选下没有产品	No products under the current filter
+	彻底删除模块	Delete module permanently
+	彻底删除版本	Delete version permanently
+	忽略	Ignore
+	恢复后，该版本重新成为模块的活动版本。	Once restored, this version becomes an active version of the module again.
+	恢复模块	Restore module
+	恢复版本	Restore version
+	恢复选中的	Restore the selected
+	所选页面集的语言组（{lang}）已不存在，未翻译	The selected page set's language group ({lang}) no longer exists; not translated
+	拆出	Split out
+	拆出为独立模块	Split out as standalone module
+	拆出失败	Split-out failed
+	拖到文件夹上松开即可归档	Drop on a folder to file it there
+	拖动缩略图调整顺序	Drag thumbnails to reorder
+	拖动调整侧栏宽度，双击恢复默认	Drag to resize the sidebar; double-click to reset
+	描述	Description
+	提交包为旧格式（format 1），当前版本已不受理，请提交人用当前客户端重新提交	The submission package is in the old format (format 1) and is no longer accepted; ask the submitter to resubmit with the current client
+	提交包格式版本不受支持	Unsupported submission package format version
+	搜索失败	Search failed
+	搜索模块、索引、页面…	Search modules, indexes, pages…
+	撤回分享	Withdraw share
+	操作失败	Operation failed
+	数据根目录（设置、日志与临时缓存）	Data root (settings, logs and temporary cache)
+	新建	Create
+	新建子文件夹	New subfolder
+	新建模块	New module
+	新建组	New group
+	新建页面	New page
+	新建页面…	New page…
+	新版本	New version
+	新索引（点一行添加）	New index (click a row to add)
+	新页面标题	New page title
+	无可用版本	No version available
+	旧版对偶	Earlier counterpart
+	暂无产品。点「新建产品」创建第一个产品。	No products yet. Click “New product” to create the first one.
+	暂无介绍正文	No introduction text yet
+	暂无可选新索引	No new index to choose from
+	暂无可选模块	No module to choose from
+	服务器版本过低	Server version too old
+	未找到可标记的对象	No object found to mark
+	未排序语言	Unordered languages
+	未读	Unread
+	本地库未打开，无法演示	The local library is not open; cannot present
+	本地库未打开，无法落地	The local library is not open; cannot land
+	本地库未打开，本地内容不可用	The local library is not open; local content is unavailable
+	材料文件	Material files
+	材料标题	Material title
+	条目语言	Entry language
+	标记	Mark
+	模块不存在	The module does not exist
+	模块版本（点一行添加其最新正式版）	Module versions (click a row to add its latest official version)
+	正在加载…	Loading…
+	正在打开编辑器…	Opening the editor…
+	正式版本	Official version
+	正式版本 v{semver}	Official version v{semver}
+	正式版本不能覆盖保存；请另存为新草稿，再在内容页转正	An official version cannot be overwritten; save it as a new draft, then promote it on the Content page
+	此功能需要较新的服务器版本支持。本服务器版本过低，请联系管理员更新服务器后再试。	This feature needs a newer server. This server's version is too old; ask an admin to update it, then try again.
+	此页面正在被多个位置引用（共	This page is referenced from multiple locations (
+	没有可演示的页面	No pages to present
+	添加	Add
+	添加 3D 模型	Add 3D model
+	添加 Word	Add Word
+	添加产品介绍	Add product introduction
+	添加视频	Add video
+	添加语言组	Add language group
+	添加语言组…	Add language group…
+	清除图片	Clear image
+	源版本没有可翻译的语言内容	The source version has no language content to translate
+	演示失败	Presenting failed
+	版本不属于该模块	The version does not belong to this module
+	版本名称	Version name
+	版本已移入回收站	Version moved to Trash
+	生成链接	Generate link
+	的版本	version
+	直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹会更新（页面标识不变）。下一步先核查受影响范围。	Replaces the original image in the library directly, shrinking the library; the original cannot be recovered, and affected pages' fingerprints are updated (page identity unchanged). Next, review the impact scope first.
+	移动到文件夹	Move to folder
+	移动正式版将按所选档位改号，版本身份保留。	Moving an official version renumbers it to the chosen slot; the version's identity is kept.
+	移动版本	Move version
+	移除产品图片	Remove product image
+	移除引用	Remove reference
+	空文件夹	Empty folder
+	粘贴	Paste
+	粘贴到此卡前	Paste before this card
+	索引/版本 ID	Index / version ID
+	组长 {owner}	Group lead {owner}
+	编辑…	Edit…
+	编辑产品	Edit product
+	编辑信息	Edit info
+	编辑页面（全局共享实体）	Edit page (globally shared entity)
+	缺译	Missing translation
+	网址	URL
+	落地到本地库	Land in local library
+	视频	Video
+	解锁	Unlock
+	设为偏好	Set as preference
+	设置产品图片	Set product image
+	设置内容语言偏好失败	Could not set the content language preference
+	设置后，对方获取时需输入（含收件箱打开 / 保存）	Once set, the other side must enter it to fetch (including opening / saving from the inbox)
+	译文页面包页数异常，已放弃整单翻译	The translated page package has an abnormal page count; the whole translation was abandoned
+	该下发产品将被删除。	This distributed product will be deleted.
+	该产品将被删除（本地副本进回收站可恢复）。	This product will be deleted (the local copy goes to Trash and can be restored).
+	该桶将从列表移除，保存对象存储设置后生效；桶内已有文件不会被删除。	This bucket will be removed from the list, taking effect once object storage settings are saved; files already in the bucket will not be deleted.
+	该模块已在回收站	This module is already in Trash
+	该页面已不在当前页面组中。	This page is no longer in the current page group.
+	语言代码	Language code
+	读取文件失败	Could not read the file
+	转正	Promote
+	输入分享密码	Enter share password
+	这个模块不在新基座中	This module is not in the new foundation
+	这些语言已在模块内容中出现，但还没进入基准顺序，回退呈现暂时用不到它们。加入后排在末尾，可再拖动调整。	These languages already appear in module content but are not in the base order yet, so fallback rendering cannot use them for now. Adding one puts it at the end; drag to adjust afterwards.
+	这份分享设置了密码，输入正确后即可打开或保存	This share is password-protected; enter the correct password to open or save it
+	选好有效期与密码（可选）后点「生成链接」，统一可存进对方的库。	Choose a validity period and password (optional), then click “Generate link”; the recipient can save it into their library.
+	选择 3D 模型文件…	Choose a 3D model file…
+	选择 Word 文件…	Choose a Word file…
+	选择视频文件…	Choose a video file…
+	重命名文件夹	Rename folder
+	重试建索引	Retry building the index
+	随模块一同移入回收站的版本将一并恢复；先前单独删除的版本仍留在回收站。	Versions that went into Trash with the module come back with it; versions deleted on their own earlier stay in Trash.
+	需分享密码	Share password required
+	页面「{title}」没有可读的内容包，无法翻译	Page “{title}” has no readable content package; cannot translate
+	页面「{title}」的内容包不是单页包，无法翻译	Page “{title}”'s content package is not a single-page package; cannot translate
+	页面排序	Page order
+	页面缩略图	Page thumbnails
+	项已删演示/产品	deleted decks/products
+	项已删版本将被永久删除，不可恢复。	deleted versions will be permanently deleted and cannot be recovered.
+	＃31 已切换到新基座：旧模型模块不再从这里打开。待模块墙切换完成后，这里只处理新基座模块。	#31 has moved to the new foundation: old-model modules no longer open from here. Once the module wall switch is done, only new-foundation modules are handled here.
+	（无标题）	(Untitled)
+	页面修订	Page revision
+	修订历史	Revision history
+	修订记录	Revision records
+	查看修订	View revisions
+	对比修订	Compare revisions
+	恢复到此修订	Restore to this revision
+	修订说明	Revision note
+	修订人	Revised by
+	修订时间	Revised at
+	暂无修订记录	No revisions yet
+	本次修订	This revision
+	上一修订	Previous revision
+	修订后页面指纹已更新	Page fingerprint updated after revision
+	发布策略	Publishing policy
+	发布范围	Publishing scope
+	谁可以发布	Who can publish
+	发布需审核	Publishing requires review
+	免审核发布	Publish without review
+	发布有效期	Publishing validity
+	到期自动下架	Delist automatically on expiry
+	发布策略已保存	Publishing policy saved
+	默认发布策略	Default publishing policy
+	仅管理员可发布	Only admins can publish
+	部门负责人可发布	Department leads can publish
+	企业模块	Enterprise modules
+	企业模块库	Enterprise module library
+	启用企业模块	Enable enterprise modules
+	停用企业模块	Disable enterprise modules
+	企业模块仅组织成员可见	Enterprise modules are visible to organization members only
+	暂无企业模块	No enterprise modules yet
+	导入 Excel	Import Excel
+	导出 Excel	Export Excel
+	选择 Excel 文件…	Choose an Excel file…
+	Excel 导入失败	Excel import failed
+	已导入 {n} 个产品	Imported {n} products
+	产品图片	Product images
+	添加图片	Add image
+	图片排序	Image order
+	客户展示	Customer showcase
+	展示给客户	Show to customer
+	客户可见	Visible to customers
+	对客户隐藏	Hidden from customers
+	拜访检查	Visit check
+	拜访记录	Visit records
+	新建拜访检查	New visit check
+	检查项	Check items
+	检查结果	Check result
+	检查通过	Check passed
+	检查不通过	Check failed
+	待检查	Pending check
+	已检查	Checked
+	拜访日期	Visit date
+	拜访人	Visitor
+	检查备注	Check notes
+	暂无拜访记录	No visit records yet
+	待更新译文	Translations pending update
+	原文已变更，译文待更新	Source changed; translation pending update
+	{n} 条译文待更新	{n} translations pending update
+	查看待更新	View pending updates
+	标记为已更新	Mark as updated
+	忽略本次变更	Ignore this change
+	译文与原文不一致	Translation no longer matches the source
+	全部语言已是最新	All languages are up to date
+	健康检查	Health check
+	运行健康检查	Run health check
+	检查中…	Checking…
+	健康	Healthy
+	发现 {n} 个问题	{n} issues found
+	未发现问题	No issues found
+	修复建议	Suggested fix
+	一键修复	Fix all
+	上次检查	Last checked
+	库完整性	Library integrity
+	孤立页面	Orphaned pages
+	失效引用	Broken references
+	缺失文件	Missing files
+	角色工作区	Role workspace
+	切换工作区	Switch workspace
+	我的工作区	My workspace
+	管理员工作区	Admin workspace
+	销售工作区	Sales workspace
+	售前工作区	Pre-sales workspace
+	当前角色	Current role
+	角色权限	Role permissions
+	无权访问此工作区	No access to this workspace
+	AI 组装	AI assembly
+	用 AI 组装演示	Assemble a deck with AI
+	组装要求	Assembly brief
+	开始组装	Start assembly
+	组装中…	Assembling…
+	组装结果	Assembly result
+	重新组装	Reassemble
+	采用组装结果	Use assembly result
+	组装失败	Assembly failed
+	从模块库挑选页面组装	Assemble by picking pages from the module library
+	参数库	Parameter library
+	参数	Parameters
+	参数名	Parameter name
+	参数值	Parameter value
+	单位	Unit
+	添加参数	Add parameter
+	编辑参数	Edit parameter
+	删除参数	Delete parameter
+	暂无参数	No parameters yet
+	引用参数	Reference parameter
+	参数已更新	Parameter updated
+	统计	Statistics
+	使用统计	Usage statistics
+	演示次数	Presentations
+	打开次数	Opens
+	分享次数	Shares
+	下载次数	Downloads
+	最近 7 天	Last 7 days
+	最近 30 天	Last 30 days
+	按模块统计	By module
+	按成员统计	By member
+	暂无统计数据	No statistics yet
