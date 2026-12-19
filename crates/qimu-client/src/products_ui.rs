@@ -278,6 +278,10 @@ impl App {
     /// own posture — a referenced deck still follows the
     /// showroom cache, a PDF its path, a link its URL.
     pub(super) fn pd_cache_product(&mut self, id: &str, name: &str) {
+        self.pd_start_cache_product(id, name, PdCachePurpose::Cache);
+    }
+
+    fn pd_start_cache_product(&mut self, id: &str, name: &str, purpose: PdCachePurpose) {
         // Async P3: the read-then-cache chain rides two TM
         // flights (the detail GET, then the cache POST built
         // from it); the landings run in
@@ -298,6 +302,7 @@ impl App {
                         id: id.to_string(),
                         name: name.to_string(),
                         stage: PdCacheStage::Detail,
+                        purpose,
                     },
                 );
             }
@@ -350,6 +355,7 @@ impl App {
                 product_id: product_id.to_string(),
                 detail: json!({}),
                 open_in_flight: true,
+                visit_report: None,
                 detail_edit,
                 name_draft: String::new(),
                 intro_draft: String::new(),
@@ -2048,6 +2054,7 @@ impl App {
         if let Ok(v) = self.call_work("GET", &format!("/v1/products/{}", st.product_id), None) {
             st.detail = v;
         }
+        st.visit_report = None;
         let cover_ref = s(&st.detail["product"], "cover_ref");
         self.pd_ensure_cover_blob(&st.product_id.clone(), &cover_ref);
         // A reload lands back on the standing
@@ -2879,140 +2886,8 @@ impl App {
                 }
             });
         });
-        // Offline readiness (verify 5619ac56): the display
-        // face's one check, judged by the standing visit
-        // audit (line C-visit) plus an actual assembly of
-        // every PPT material in the language this face
-        // stands in — never a second, weaker verdict that
-        // can call a product ready while the visit check
-        // blocks it. The edit face does not carry it.
         if !st.detail_edit {
-            // The report is keyed to the product state it
-            // judged: an edit, a cache refresh or a language
-            // switch retires it instead of presenting a
-            // stale verdict as the last check.
-            let report_id = egui::Id::new((
-                "offline-report",
-                &pid,
-                i(&product, "updated_ms"),
-                materials.len(),
-                st.view_lang.clone(),
-            ));
-            ui.horizontal_wrapped(|ui| {
-                if st.detail["local"] == true {
-                    if ui.button(tr("检查离线演示材料")).clicked() {
-                        let language = st
-                            .view_lang
-                            .clone()
-                            .or_else(|| self.content_lang_pref.clone());
-                        let mut blocking: Vec<String> = Vec::new();
-                        let mut warnings: Vec<String> = Vec::new();
-                        let mut online = 0usize;
-                        let mut external = 0usize;
-                        for m in &materials {
-                            match s(m, "kind").as_str() {
-                                "link" => online += 1,
-                                "pdf" | "video" | "word" | "excel"
-                                | "model3d" | "photo" => external += 1,
-                                _ => {}
-                            }
-                        }
-                        match &self.local {
-                            Some(local) => {
-                                // The visit audit first: its
-                                // blocking locations dedupe the
-                                // assembly failures below.
-                                let mut blocked_materials =
-                                    std::collections::HashSet::new();
-                                match local.store.lock() {
-                                    Ok(store) => match store.visit_check(
-                                        &qimu_core::visit_check::VisitCheckRequest {
-                                            product_ids: vec![pid.clone()],
-                                            language: language.clone(),
-                                            ..Default::default()
-                                        },
-                                    ) {
-                                        Ok(report) => {
-                                            for issue in report.issues {
-                                                let line = format!(
-                                                    "{}：{}",
-                                                    issue.location_name,
-                                                    issue.detail
-                                                );
-                                                match issue.severity {
-                                                    qimu_core::visit_check::VisitSeverity::Blocking => {
-                                                        blocked_materials
-                                                            .insert(issue.location_id);
-                                                        blocking.push(line);
-                                                    }
-                                                    qimu_core::visit_check::VisitSeverity::Warning => {
-                                                        warnings.push(line)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(e) => blocking.push(e),
-                                    },
-                                    Err(_) => blocking
-                                        .push("本地库暂不可用".into()),
-                                }
-                                for m in &materials {
-                                    if s(m, "kind") != "ppt"
-                                        || blocked_materials
-                                            .contains(&s(m, "id"))
-                                    {
-                                        continue;
-                                    }
-                                    let result = local
-                                        .assemble_product_material_deck_lang(
-                                            &s(m, "ref_kind"),
-                                            &s(m, "ref_id"),
-                                            language.as_deref(),
-                                        );
-                                    if !matches!(
-                                        result,
-                                        Some(Ok((ref bytes, n)))
-                                            if n > 0 && !bytes.is_empty()
-                                    ) {
-                                        blocking.push(format!(
-                                            "{}：无法离线组装",
-                                            s(m, "title")
-                                        ));
-                                    }
-                                }
-                            }
-                            None => blocking.push("本地库未打开".into()),
-                        }
-                        let verdict = if !blocking.is_empty() {
-                            "不可离线"
-                        } else if !warnings.is_empty() {
-                            "可离线，但有提醒"
-                        } else {
-                            "全绿，可离线"
-                        };
-                        let mut parts = vec![format!(
-                            "{} 项材料，{} 个网址需联网，{} 项需外部应用",
-                            materials.len(),
-                            online,
-                            external
-                        )];
-                        parts.extend(blocking);
-                        parts.extend(warnings);
-                        let summary =
-                            format!("{verdict}。{}", parts.join("；"));
-                        ui.data_mut(|d| d.insert_temp(report_id, summary));
-                    }
-                    if let Some(report) = ui
-                        .data_mut(|d| d.get_temp::<String>(report_id))
-                    {
-                        ui.label(format!("上次检查 · {report}"));
-                    }
-                } else {
-                    ui.label(tr(
-                        "当前使用在线材料。外出前请在产品列表准备离线副本。",
-                    ));
-                }
-            });
+            self.pd_visit_preparation_ui(ui, st);
         }
         // Integrity banner (cross-library snapshot
         // line): materials that stand in the list but do
@@ -5584,6 +5459,8 @@ pub(super) struct ProductDetailState {
     /// renders its empty-detail body until the fill-in
     /// lands the payload (or retires the frame).
     pub(super) open_in_flight: bool,
+    /// The language and product state checked on the last visit preparation.
+    visit_report: Option<(Option<String>, i64, Value)>,
     /// Header edit drafts (name / intro), seeded from the
     /// payload at open time.
     pub(super) name_draft: String,
@@ -5775,15 +5652,98 @@ pub(super) struct PdCacheCtx {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) stage: PdCacheStage,
+    purpose: PdCachePurpose,
+}
+
+#[derive(Clone)]
+enum PdCachePurpose {
+    Cache,
+    Visit { language: Option<String> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum PdCacheStage {
     Detail,
     Cache,
+    VerifyVisit,
 }
 
 impl App {
+    fn pd_visit_preparation_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut ProductDetailState,
+    ) {
+        let language = st.view_lang.clone().or_else(|| self.content_lang_pref.clone());
+        let local = st.detail["local"] == true;
+        let supported = local || s(&st.detail["product"], "origin") == "admin";
+        let busy = self.pd_cache_ctx.values().any(|ctx| ctx.id == st.product_id);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(
+                supported && self.local.is_some() && !busy && !st.open_in_flight,
+                egui::Button::new(tr("准备离线拜访")),
+            ).clicked() {
+                st.visit_report = None;
+                let name = s(&st.detail["product"], "name");
+                if local {
+                    self.pd_submit_visit_verification(&st.product_id, &name, language.clone());
+                } else {
+                    self.pd_start_cache_product(
+                        &st.product_id, &name, PdCachePurpose::Visit { language: language.clone() },
+                    );
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.label(tr("正在准备并检查本地材料…"));
+            } else if !supported && !st.open_in_flight {
+                ui.label(tr("此共享产品没有可准备的本地副本。"));
+            }
+        });
+        let updated = i(&st.detail["product"], "updated_ms");
+        if let Some((_, _, report)) = st.visit_report.as_ref().filter(|(lang, stamp, _)| {
+            lang == &language && *stamp == updated
+        }) {
+            ui.label(format!("{} · {}", tr("上次准备"), pd_visit_verdict(report)));
+            if let Some(items) = report["blocking"].as_array() {
+                for issue in items.iter().filter_map(Value::as_str) {
+                    ui.label(format!("{}：{issue}", tr("未就绪")));
+                }
+            }
+            if let Some(items) = report["warnings"].as_array() {
+                for issue in items.iter().filter_map(Value::as_str) {
+                    ui.label(format!("{}：{issue}", tr("提醒")));
+                }
+            }
+            if report["external_apps"].as_u64().unwrap_or(0) > 0 {
+                ui.label(tr("部分文件需要本机安装相应应用。"));
+            }
+        }
+    }
+
+    fn pd_submit_visit_verification(&mut self, id: &str, name: &str, language: Option<String>) {
+        match self.remote_submit_work(
+            RemoteKind::ProductCache,
+            &format!("pd-verify-visit:{id}"),
+            "POST",
+            format!("/v1/products/{id}/verify-offline-visit"),
+            Some(json!({ "language": language })),
+            None,
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.pd_cache_ctx.insert(tok, PdCacheCtx {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    stage: PdCacheStage::VerifyVisit,
+                    purpose: PdCachePurpose::Visit { language },
+                });
+            }
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                self.msg = format!("{}：{}", tr("离线准备失败"), f.into_string());
+            }
+        }
+    }
+
     /// The product-cache chain's landing (async P3): leg 1
     /// builds the cache body from the detail payload and
     /// submits leg 2; leg 2 lands the sync seat's outcome
@@ -6049,6 +6009,20 @@ impl App {
             PdCacheStage::Cache => match ev.outcome {
                 Ok(v) => {
                     self.products.stale = true;
+                    if let PdCachePurpose::Visit { language } = ctx.purpose {
+                        for frame in self.products.stack.iter_mut() {
+                            if let ProductsFrame::Detail(st) = frame {
+                                if st.product_id == ctx.id {
+                                    st.detail = v.clone();
+                                    st.visit_report = None;
+                                    st.canon_present = None;
+                                    st.lang_probe_started = false;
+                                }
+                            }
+                        }
+                        self.pd_submit_visit_verification(&ctx.id, &ctx.name, language);
+                        return;
+                    }
                     let issues = v["material_issues"]
                         .as_array()
                         .map(|a| a.len())
@@ -6066,6 +6040,33 @@ impl App {
                     self.msg = format!("缓存失败：{}", f.into_string());
                 }
             },
+            PdCacheStage::VerifyVisit => {
+                let PdCachePurpose::Visit { language } = ctx.purpose else { return };
+                match ev.outcome {
+                    Ok(report) => {
+                        self.msg = format!("{}：{}", ctx.name, pd_visit_verdict(&report));
+                        let checked_ms = i(&report, "updated_ms");
+                        for frame in self.products.stack.iter_mut() {
+                            if let ProductsFrame::Detail(st) = frame {
+                                if st.product_id == ctx.id {
+                                    st.visit_report = Some((language.clone(), checked_ms, report.clone()));
+                                }
+                            }
+                        }
+                    }
+                    Err(f) => self.msg = format!("{}：{}", tr("离线准备失败"), f.into_string()),
+                }
+            }
         }
+    }
+}
+
+fn pd_visit_verdict(report: &Value) -> &str {
+    if report["ready"] != true {
+        tr("离线材料未全部就绪")
+    } else if report["warnings"].as_array().is_some_and(|rows| !rows.is_empty()) {
+        tr("材料可离线使用，有提醒")
+    } else {
+        tr("离线材料已就绪")
     }
 }

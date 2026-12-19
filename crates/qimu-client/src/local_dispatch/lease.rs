@@ -140,6 +140,7 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PATCH", ["v1", "products", _])
             | ("POST", ["v1", "products", _, "delete"])
             | ("POST", ["v1", "products", _, "cache"])
+            | ("POST", ["v1", "products", _, "verify-offline-visit"])
             | ("POST", ["v1", "products", _, "uncache"])
             | ("POST", ["v1", "products", _, "materials"])
             | ("POST", ["v1", "products", _, "materials", _, "delete"])

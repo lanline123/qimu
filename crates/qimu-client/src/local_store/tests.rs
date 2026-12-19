@@ -976,6 +976,22 @@ fn assemble_product_material_deck_builds_a_canonical_materials_deck() {
     let deck = Package::load(&bytes).unwrap();
     assert_eq!(qimu_core::pptx::slides(&deck).unwrap().len(), 2);
 
+    // The visit route also exercises real canonical assembly for both
+    // supported reference types before calling the product offline-ready.
+    let product = {
+        let store = local.store.lock().unwrap();
+        let product = store.create_product("PPT visit", "", "personal", "tester", None).unwrap();
+        store.add_product_material(&product.id, "ppt", "Index deck", "module_index", &index_id, "", "").unwrap();
+        store.add_product_material(&product.id, "ppt", "Version deck", "module_version", &version_id, "", "").unwrap();
+        product
+    };
+    let report = local
+        .dispatch("POST", &format!("/v1/products/{}/verify-offline-visit", product.id),
+            Some(&serde_json::json!({ "language": "zh" })))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["ready"], true, "{report}");
+
     // Targets this library does not hold — and the
     // legacy forms — are not this assembly's business.
     assert!(
@@ -1135,4 +1151,34 @@ fn received_canonical_deck_lands_as_a_canon_anchored_local_copy() {
     let rec = store.get_showroom(&copy_id).unwrap().unwrap();
     assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
     assert!(rec.source_index_id.is_none());
+}
+
+#[test]
+fn offline_visit_dispatch_verifies_real_local_files_and_names_blockers() {
+    let dir = TestDir::new();
+    let local = LocalStore::open(&dir.0).unwrap();
+    let product = {
+        let store = local.store.lock().unwrap();
+        let p = store.create_product("现场演示", "", "personal", "tester", None).unwrap();
+        let pdf = store.file_put(b"%PDF-1.7\n% local fixture").unwrap();
+        store.add_product_material(&p.id, "pdf", "已缓存说明书", "", "", &format!("blob:{pdf}:sheet.pdf"), "").unwrap();
+        p
+    };
+    let route = format!("/v1/products/{}/verify-offline-visit", product.id);
+    let check = || local.dispatch("POST", &route, Some(&serde_json::json!({}))).unwrap().unwrap();
+    let ready = check();
+    assert_eq!(ready["ready"], true, "{ready}");
+    assert_eq!(ready["external_apps"], 1, "{ready}");
+
+    {
+        let store = local.store.lock().unwrap();
+        store.add_product_material(&product.id, "link", "产品官网", "", "", "", "https://example.invalid/").unwrap();
+        store.add_product_material(&product.id, "pdf", "缺少文件的说明书", "", "", &format!("blob:{}:missing.pdf", "a".repeat(64)), "").unwrap();
+    }
+    let blocked = check();
+    assert_eq!(blocked["ready"], false, "{blocked}");
+    let blocking = blocked["blocking"].to_string();
+    assert!(blocking.contains("产品官网"), "{blocked}");
+    assert!(blocking.contains("缺少文件的说明书"), "{blocked}");
+    assert!(local.dispatch("POST", "/v1/products/missing/verify-offline-visit", None).unwrap().is_err());
 }

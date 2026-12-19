@@ -1390,6 +1390,11 @@ impl LocalStore {
                         "local": true,
                     }))
                 }
+                // Verification is a local-only background task. It checks
+                // bytes on disk rather than downloading from a blob server.
+                ("POST", ["v1", "products", id, "verify-offline-visit"]) => {
+                    self.verify_offline_product_visit(id, body["language"].as_str())
+                }
                 // Uncache: drop this library's local copy of a
                 // dispatched product; the product returns to
                 // reference-only (its server row is untouched).

@@ -1373,6 +1373,86 @@ impl LocalStore {
         Some(out)
     }
 
+    /// Last leg of product visit preparation, executed on the local
+    /// request worker. Read local paths directly; a server or object
+    /// store fallback cannot make a product ready to take offline.
+    pub(super) fn verify_offline_product_visit(
+        &self,
+        id: &str,
+        language: Option<&str>,
+    ) -> Result<Value, String> {
+        use qimu_core::visit_check::{VisitCheckRequest, VisitSeverity};
+        use std::io::Read;
+
+        let (product, materials, audit, file_status) = {
+            let store = self.lock_timed("verify_offline_product_visit");
+            let product = store.get_product(id)?;
+            let materials = store.list_product_materials(id)?;
+            let audit = store.visit_check(&VisitCheckRequest {
+                product_ids: vec![id.to_string()],
+                language: language.map(str::to_string),
+                ..Default::default()
+            })?;
+            let file_status = materials.iter().filter_map(|m| {
+                if !qimu_core::store_misc::product_material_is_file_kind(&m.kind) {
+                    return None;
+                }
+                // A legacy path may be on a NAS/removable disk. A
+                // successful stat now is not proof it will travel.
+                let readable = qimu_core::store_misc::product_material_blob_ref(&m.path)
+                    .is_some_and(|(hash, _)| {
+                        let path = store.file_path(&hash);
+                        std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+                            && std::fs::File::open(path)
+                                .and_then(|mut f| f.read_exact(&mut [0u8; 1]))
+                                .is_ok()
+                    });
+                Some((m.id.clone(), readable))
+            }).collect::<std::collections::HashMap<_, _>>();
+            (product, materials, audit, file_status)
+        };
+        let (mut blocking, mut warnings) = (Vec::new(), Vec::new());
+        let mut known_blocked = std::collections::HashSet::new();
+        for issue in audit.issues {
+            let line = format!("{}：{}", issue.location_name, issue.detail);
+            if issue.severity == VisitSeverity::Blocking || matches!(
+                issue.code.as_str(),
+                "link_material_offline" | "material_extension_mismatch" | "product_no_materials"
+            ) {
+                if issue.location_kind == "material" {
+                    known_blocked.insert(issue.location_id);
+                }
+                blocking.push(line);
+            } else {
+                warnings.push(line);
+            }
+        }
+        for m in &materials {
+            if known_blocked.contains(&m.id) {
+                continue;
+            }
+            let label = if m.title.trim().is_empty() { &m.kind } else { &m.title };
+            if file_status.get(&m.id) == Some(&false) {
+                blocking.push(format!("{label}：{}", tr("文件未保存在本机资料库，无法保证断网可用")));
+            }
+            if m.kind == "ppt" {
+                let assembled = self.assemble_product_material_deck_lang(
+                    &m.ref_kind, &m.ref_id, language,
+                );
+                if !matches!(assembled, Some(Ok((ref bytes, n))) if n > 0 && !bytes.is_empty()) {
+                    blocking.push(format!("{label}：{}", tr("无法离线组装演示")));
+                }
+            }
+        }
+        Ok(json!({
+            "ready": blocking.is_empty(),
+            "blocking": blocking,
+            "warnings": warnings,
+            "external_apps": file_status.len(),
+            "updated_ms": product.updated_ms,
+        }))
+    }
+
     /// Assemble ONE canonical product material's deck from
     /// this library (line SR2-b): the product share
     /// family's material deck for the canonical ref forms
