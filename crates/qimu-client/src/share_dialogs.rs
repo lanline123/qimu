@@ -2236,7 +2236,7 @@ Err(error) => {
     /// (canon_export_material) whichever seat assembles
     /// it. The twin seat (produce.rs) carries the same
     /// leg.
-    fn share_canonical_material_bytes(
+    pub(crate) fn share_canonical_material_bytes(
         &mut self,
         product_id: &str,
         material_id: &str,

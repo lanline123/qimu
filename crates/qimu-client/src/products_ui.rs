@@ -1780,7 +1780,7 @@ impl App {
                                 ui,
                                 true,
                                 true,
-                                tr("已缓存（点击更新缓存）"),
+                                tr("更新离线副本"),
                                 ChromeIcon::Download,
                             ) {
                                 app.pd_cache_product(&id, &name);
@@ -1791,7 +1791,7 @@ impl App {
                         });
                     } else if app.org_online() {
                         ui.horizontal(|ui| {
-                            if app.tool_slot(ui, true, false, tr("缓存到本地"), ChromeIcon::Download)
+                            if app.tool_slot(ui, true, false, tr("准备离线副本"), ChromeIcon::Download)
                             {
                                 app.pd_cache_product(&id, &name);
                             }
@@ -1902,10 +1902,10 @@ impl App {
         }
         if origin == "admin" {
             if cached {
-                nodes.push(CardMenuNode::item(1, tr("已缓存（点击更新缓存）")));
+                nodes.push(CardMenuNode::item(1, tr("更新离线副本")));
                 nodes.push(CardMenuNode::item(2, tr("取消缓存")));
             } else if self.org_online() {
-                nodes.push(CardMenuNode::item(1, tr("缓存到本地")));
+                nodes.push(CardMenuNode::item(1, tr("准备离线副本")));
             }
         }
         // The six-ability segment (line S6, base 100).
@@ -2130,6 +2130,29 @@ impl App {
 
     fn pd_open_material(&mut self, st: &mut ProductDetailState, m: &Value) {
         match s(m, "kind").as_str() {
+            "ppt" if !st.detail_edit => {
+                let mid = s(m,"id");
+                let bytes = if st.detail["local"] == true {
+                    self.local.as_ref().ok_or_else(|| "本地库未打开".to_string()).and_then(|local| {
+                        let snapshot = {
+                            let store = local.store.lock().map_err(|_| "本地库暂不可用".to_string())?;
+                            let material = store.get_product_material(&mid)?;
+                            store.product_material_export(&material, st.view_lang.as_deref())?
+                        };
+                        let (pages,_,_) = snapshot.ok_or("无法解析演示材料")?;
+                        if pages.is_empty() { return Err("没有可播放页面，请检查材料引用".into()); }
+                        let mut deck = qimu_core::assemble::assemble(&pages)?;
+                        for page in 0..pages.len() { qimu_core::pptx::set_notes_text(&mut deck, page, ""); }
+                        deck.to_bytes()
+                    })
+                } else {
+                    self.share_canonical_material_bytes(&st.product_id, &mid, &s(m,"ref_kind"), &s(m,"ref_id"))
+                };
+                match bytes {
+                    Ok(data) => { self.open_show_views(&s(m,"title"), &data, DcMode::Play, 0); }
+                    Err(e) => self.msg = format!("无法播放演示：{e}"),
+                }
+            }
             "ppt" => match s(m, "ref_kind").as_str() {
                 "module_index" => {
                     let ref_id = s(m, "ref_id");
@@ -2775,6 +2798,48 @@ impl App {
                 }
             });
         });
+        if !editable {
+            ui.horizontal_wrapped(|ui| {
+                if st.detail["local"] == true {
+                    if ui.button("检查离线演示材料").clicked() {
+                        let mut errors = Vec::new();
+                        let mut online = 0;
+                        let mut external = 0;
+                        if let Some(local) = &self.local {
+                            for m in &materials {
+                                let title = s(m,"title");
+                                match s(m,"kind").as_str() {
+                                    "ppt" => {
+                                        let result = local.assemble_product_material_deck(&s(m,"ref_kind"), &s(m,"ref_id"));
+                                        if !matches!(result, Some(Ok((ref bytes,n))) if n > 0 && !bytes.is_empty()) {
+                                            errors.push(format!("{} 无法离线组装", title));
+                                        }
+                                    }
+                                    "link" => online += 1,
+                                    "word" | "excel" | "model3d" | "video" => external += 1,
+                                    _ => {}
+                                }
+                            }
+                            match local.store.lock() {
+                                Ok(store) => match store.product_material_issues(&pid) {
+                                    Ok(list) => for issue in list { errors.push(format!("{} {}",issue.title,issue.reason)); },
+                                    Err(e) => errors.push(e),
+                                },
+                                Err(_) => errors.push("本地库暂不可用".into()),
+                            }
+                        } else { errors.push("本地库未打开".into()); }
+                        let summary = format!("{} 项材料，{} 个网址需联网，{} 项需外部应用。{}",materials.len(),online,external,
+                            if errors.is_empty() { "未发现文件缺失，请在出发前试播。".to_string() } else { errors.join("；") });
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new(("offline-report",&pid)),summary));
+                    }
+                    if let Some(report) = ui.data_mut(|d| d.get_temp::<String>(egui::Id::new(("offline-report",&pid)))) {
+                        ui.label(format!("上次检查 · {report}"));
+                    }
+                } else {
+                    ui.label("当前使用在线材料。外出前请在产品列表准备离线副本。");
+                }
+            });
+        }
         // Integrity banner (cross-library snapshot
         // line): materials that stand in the list but do
         // not open in this library are named here, with
@@ -4785,6 +4850,30 @@ impl App {
     }
 
     fn pd_add_ppt(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) {
+        if st.detail["local"] == true {
+            ui.collapsing("已发布的本地演示 · 添加当前放映快照", |ui| {
+                ui.label("保留本次播放内容，不随原索引后续发布改变。");
+                let mut pick = None;
+                for item in &self.local_showroom {
+                    if s(item,"state") != "live" || s(item,"canon_index_id").is_empty() { continue; }
+                    let title = s(item,"title");
+                    if ui.button(format!("＋ {title}")).clicked() { pick = Some((s(item,"id"),title)); }
+                }
+                if let Some((id,title)) = pick {
+                    let version = (|| -> Result<String,String> {
+                        let local = self.local.as_ref().ok_or("本地库未打开")?;
+                        let (bytes,_) = local.assemble_showroom_deck(&id,false).ok_or("本地演示不存在")??;
+                        let landing = local.store.lock().map_err(|_| "本地库暂不可用")?
+                            .land_paste_fragment("", &title, &bytes, None)?;
+                        Ok(landing.version_id)
+                    })();
+                    match version {
+                        Ok(v) => self.pd_add_material(st,json!({"kind":"ppt","title":title,"ref_kind":"module_version","ref_id":v})),
+                        Err(e) => self.msg = format!("无法添加演示快照：{e}"),
+                    }
+                }
+            });
+        }
         // Line R7a (D5): the legacy deck / index creation
         // segments are retired — a new ppt material can only
         // be created in the canonical module_index /
@@ -4829,7 +4918,7 @@ impl App {
         }
         ui.add_space(10.0);
         ui.label(
-            mini_title_text(tr("新索引（点一行添加）")),
+            mini_title_text(tr("索引（按索引发布策略更新）")),
         );
         ui.add_space(4.0);
         let canon_indexes = self.pd_canonical_indexes(st).to_vec();
@@ -5478,24 +5567,14 @@ impl App {
                             // stands in the integrity check
                             // instead of blocking the cache.
                             if kind == "ppt" {
-                                if let Ok(v) = self.call(
-                                    "POST",
-                                    &format!(
-                                        "/v1/products/{}/materials/{}/export",
-                                        ctx.id,
-                                        s(m, "id")
-                                    ),
-                                    Some(json!({})),
-                                ) {
-                                    if let Some(data) = v
-                                        .get("data_base64")
-                                        .and_then(|x| x.as_str())
-                                        .filter(|d| !d.is_empty())
-                                    {
-                                        material_decks.insert(
-                                            s(m, "id"),
-                                            json!(data),
-                                        );
+                                let mid = s(m,"id");
+                                match self.call("POST",&format!("/v1/products/{}/materials/{mid}/export",ctx.id),Some(json!({}))) {
+                                    Ok(v) if !s(&v,"data_base64").is_empty() => {
+                                        material_decks.insert(mid, v["data_base64"].clone());
+                                    }
+                                    _ => {
+                                        self.msg = format!("无法下载演示「{}」，已停止更新并保留原副本", s(m,"title"));
+                                        return;
                                     }
                                 }
                                 continue;
@@ -5587,6 +5666,17 @@ impl App {
                             }
                         }
                     }
+                    if let Some(mats) = detail["materials"].as_array() {
+                        for m in mats {
+                            if !qimu_core::store_misc::product_material_is_file_kind(&s(m,"kind")) { continue; }
+                            let present = qimu_core::store_misc::product_material_blob_ref(&s(m,"path"))
+                                .is_some_and(|(hash,_)| blobs.get(&hash).and_then(Value::as_str).is_some_and(|data| !data.is_empty()));
+                            if !present {
+                                self.msg = format!("材料「{}」未下载，已保留原副本", s(m,"title"));
+                                return;
+                            }
+                        }
+                    }
                     if !pull_err.is_empty() {
                         self.msg = format!("缓存失败：{pull_err}");
                         return;
@@ -5638,7 +5728,7 @@ impl App {
                             ctx.name
                         )
                     } else {
-                        format!("已缓存到本地：{}", ctx.name)
+                        format!("已下载「{}」，请在详情中检查离线演示材料", ctx.name)
                     };
                 }
                 Err(f) => {
