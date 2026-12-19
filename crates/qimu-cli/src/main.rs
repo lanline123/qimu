@@ -8,6 +8,7 @@ use base64::Engine;
 use clap::{Parser, Subcommand};
 use qimu_core::manifest::{read_deck_id, read_manifest, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
+use qimu_core::store_media::ExportImageQuality;
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
@@ -416,9 +417,9 @@ enum IndexesCommand {
         kind: Option<String>,
         #[arg(long)]
         lang: Option<String>,
-        /// Reuse a derivative of this tier when it fits; otherwise retain the source image.
-        #[arg(long, default_value = "original", value_parser = ["original", "220", "150", "96"])]
-        image_quality: String,
+        /// Image quality: original, 220, 150, 96, or custom:<ppi> (72–600).
+        #[arg(long, default_value = "original")]
+        image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
     },
@@ -525,9 +526,9 @@ enum ShowroomCommand {
         id: String,
         #[arg(long, default_value = "personal")]
         kind: String,
-        /// Reuse a derivative of this tier when it fits; otherwise retain the source image.
-        #[arg(long, default_value = "original", value_parser = ["original", "220", "150", "96"])]
-        image_quality: String,
+        /// Image quality: original, 220, 150, 96, or custom:<ppi> (72–600).
+        #[arg(long, default_value = "original")]
+        image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
     },
@@ -1569,6 +1570,7 @@ fn run() -> Result<i32, String> {
                         &format!("/v1/module-indexes/{id}/export"),
                         Some(json!({ "kind": kind, "language": lang, "image_quality": image_quality })),
                     )?;
+                    verify_custom_export_quality(&r, image_quality)?;
                     let data = r
                         .get("data_base64")
                         .and_then(|v| v.as_str())
@@ -1709,6 +1711,7 @@ fn run() -> Result<i32, String> {
                         &format!("/v1/showroom/{id}/export"),
                         Some(json!({ "kind": kind, "image_quality": image_quality })),
                     )?;
+                    verify_custom_export_quality(&r, image_quality)?;
                     let data = r
                         .get("data_base64")
                         .and_then(|v| v.as_str())
@@ -2595,6 +2598,47 @@ fn lan_run(library: &Option<String>, json: bool, cmd: LanCommand) -> Result<i32,
             print(&json!({ "peers": peers }));
             Ok(0)
         }
+    }
+}
+
+/// Do not save a deck from an older server that ignored the requested PPI.
+fn verify_custom_export_quality(response: &Value, quality: ExportImageQuality) -> Result<(), String> {
+    if matches!(quality, ExportImageQuality::Custom(_))
+        && response.get("image_quality_applied") != Some(&json!(quality))
+    {
+        return Err("服务器未确认自定义 PPI，请更新服务器后重试。".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod export_quality_tests {
+    use super::*;
+
+    #[test]
+    fn command_parser_accepts_custom_bounds_only() {
+        for prefix in [
+            &["qimu", "indexes", "export", "id"][..],
+            &["qimu", "showroom", "export", "id"],
+            &["qimu", "lib", "export", "index", "id"],
+            &["qimu", "lib", "export", "showroom", "id"],
+        ] {
+            for (quality, accepted) in [
+                ("custom:72", true), ("custom:600", true),
+                ("custom:071", false), ("custom:601", false),
+            ] {
+                let args = prefix.iter().copied().chain(["--image-quality", quality, "-o", "deck.pptx"]);
+                assert_eq!(Cli::try_parse_from(args).is_ok(), accepted, "{prefix:?}: {quality}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_old_server_missing_custom_confirmation() {
+        let quality = ExportImageQuality::custom(144).unwrap();
+        assert!(verify_custom_export_quality(&json!({}), quality).is_err());
+        assert!(verify_custom_export_quality(&json!({"image_quality_applied":"custom:144"}), quality).is_ok());
+        assert!(verify_custom_export_quality(&json!({}), ExportImageQuality::Original).is_ok());
     }
 }
 

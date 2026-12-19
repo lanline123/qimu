@@ -2506,7 +2506,7 @@ impl App {
                 if kind == "pdf" {
                     self.export_canon_bytes_pdf(bytes, &stem, ledger);
                 } else {
-                    self.begin_pptx_export(PptxExportTarget::Canonical { bytes, stem, ledger });
+                    self.begin_pptx_export(PptxExportTarget::Canonical { bytes: bytes.into(), stem, ledger });
                 }
             }
             Err(e) => {

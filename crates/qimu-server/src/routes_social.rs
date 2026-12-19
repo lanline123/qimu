@@ -3048,45 +3048,68 @@ pub(crate) async fn export_showroom(
     Path(id): Path<String>,
     Json(req): Json<ExportReq>,
 ) -> Api<Value> {
+    showroom_pptx_request(st, headers, id, req, false).await
+}
+
+pub(crate) async fn estimate_showroom_pptx(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ExportReq>,
+) -> Api<Value> {
+    showroom_pptx_request(st, headers, id, req, true).await
+}
+
+async fn showroom_pptx_request(
+    st: St,
+    headers: HeaderMap,
+    id: String,
+    req: ExportReq,
+    estimate_only: bool,
+) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let (entries, source, exporter, kind) = {
-        let store = st.store.lock().unwrap();
-        let item = store
-            .get_showroom(&id)
-            .map_err(bad)?
-            .ok_or_else(|| not_found())?;
-        if !store.showroom_item_access(&user, &item).map_err(bad)? {
-            return Err(not_found());
-        }
-        let exporter: Option<UserRec> = Some(user);
-        let (entries, source) = showroom_export_entries(&store, &item)?;
+    let estimate_slot = reserve_pptx_estimate(estimate_only)?;
+    tokio::task::spawn_blocking(move || {
+        // Keep the permit in the worker, not the HTTP future, so a disconnected
+        // requester can't leave an uncounted blocking job behind.
+        let _estimate_slot = estimate_slot;
+        let (entries, source) = {
+            let store = st.store.lock().unwrap();
+            let item = store
+                .get_showroom(&id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.showroom_item_access(&user, &item).map_err(bad)? {
+                return Err(not_found());
+            }
+            showroom_export_entries(&store, &item)?
+        };
         let kind = req.kind.as_deref().unwrap_or("personal");
-        (entries, source, exporter, kind)
-    };
-    let st_blk = st.clone();
-    let exporter_blk = exporter.clone();
-    let entries_blk = entries.clone();
-    let kind_blk = kind.to_string();
-    let include_notes = req.include_notes.unwrap_or(false);
-    let (deck, manifest, page_count, degraded) = tokio::task::spawn_blocking(move || {
-        build_export_canon(
-            &st_blk,
-            exporter_blk.as_ref(),
-            &entries_blk,
+        let include_notes = req.include_notes.unwrap_or(false);
+        if estimate_only {
+            return estimate_export_canon(
+                &st, Some(&user), &entries, Some(source), kind, include_notes, req.image_quality,
+            );
+        }
+        let (deck, manifest, page_count, degraded) = build_export_canon(
+            &st,
+            Some(&user),
+            &entries,
             Some(source),
-            &kind_blk,
+            kind,
             include_notes,
             req.image_quality,
-        )
+        )?;
+        Ok(Json(json!({
+            "page_count": page_count,
+            "manifest": manifest,
+            "image_quality_degraded": degraded,
+            "image_quality_applied": req.image_quality,
+            "data_base64": b64e(&deck),
+        })))
     })
     .await
-    .map_err(|e| bad(e.to_string()))??;
-    Ok(Json(json!({
-        "page_count": page_count,
-        "manifest": manifest,
-        "image_quality_degraded": degraded,
-        "data_base64": b64e(&deck),
-    })))
+    .map_err(|e| bad(e.to_string()))?
 }
 
 /// Convert an assembled deck PPTX to PDF in-process (qimu-render's
@@ -3170,6 +3193,7 @@ pub(crate) async fn export_showroom_pdf(
     let kind_blk = kind.to_string();
     let pdf_form = form.clone();
     let page_opt = req.page;
+    let image_quality = req.image_quality;
     let (pdf, page_count, degraded) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<u8>, i64, usize), (StatusCode, Json<Value>)> {
             let (deck, _manifest, page_count, degraded) = build_export_canon(
@@ -3179,7 +3203,7 @@ pub(crate) async fn export_showroom_pdf(
                 Some(source),
                 &kind_blk,
                 include_notes,
-                req.image_quality,
+                image_quality,
             )?;
             if let Some(p) = page_opt {
                 if (p as i64) >= page_count {
@@ -3196,6 +3220,7 @@ pub(crate) async fn export_showroom_pdf(
         "page_count": if req.page.is_some() { 1 } else { page_count },
         "form": form,
         "image_quality_degraded": degraded,
+        "image_quality_applied": image_quality,
         "data_base64": b64e(&pdf),
     })))
 }
@@ -3244,6 +3269,10 @@ mod share_route_tests {
                 // never creates one.
                 "ppt/notesSlides/notesSlide1.xml",
                 r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#,
+            ),
+            (
+                "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide1.xml"/></Relationships>"#,
             ),
             (
                 "ppt/slideLayouts/slideLayout1.xml",
@@ -3504,6 +3533,56 @@ mod share_route_tests {
         )
         .await?;
         Ok(value)
+    }
+
+    #[tokio::test]
+    async fn pptx_estimates_obey_export_access_and_measure_the_actual_package() {
+        use qimu_core::store_media::ExportImageQuality;
+        let (st, _, root, _, carol, _, index_id, item_id) = fixture("pptx-estimate");
+        let request = || Json(ExportReq {
+            kind: Some("company".to_string()),
+            include_notes: Some(true),
+            image_quality: ExportImageQuality::Ppi150,
+        });
+        assert!(
+            crate::routes_module_indexes::estimate_module_index_h(
+                State(st.clone()), headers(&carol), Path(index_id.clone()), None,
+            ).await.is_err()
+        );
+        let index_request = || Some(Json(serde_json::from_value(json!({
+            "pins": true, "language": "zh", "image_quality": "150"
+        })).unwrap()));
+        let Json(index_estimate) = crate::routes_module_indexes::estimate_module_index_h(
+            State(st.clone()), headers(&root), Path(index_id.clone()), index_request(),
+        ).await.unwrap();
+        let Json(index_export) = crate::routes_module_indexes::export_module_index_h(
+            State(st.clone()), headers(&root), Path(index_id), index_request(),
+        ).await.unwrap();
+        assert!(index_estimate.get("snapshot").is_none());
+        assert_eq!(index_export["snapshot"]["entries"][0]["language"], "zh");
+        let Json(showroom_estimate) = estimate_showroom_pptx(
+            State(st.clone()), headers(&root), Path(item_id.clone()), request(),
+        ).await.unwrap();
+        let Json(showroom_export) = export_showroom(
+            State(st.clone()), headers(&root), Path(item_id), request(),
+        ).await.unwrap();
+        for (preview, export, tolerance) in [
+            (index_estimate, index_export, 0),
+            // Showroom estimates include a temporary manifest; another export
+            // gets a fresh ID/timestamp with similar compressed length.
+            (showroom_estimate, showroom_export, 128),
+        ] {
+            assert!(preview.get("data_base64").is_none());
+            let bytes = b64d(export["data_base64"].as_str().unwrap()).unwrap();
+            let original = preview["estimate"]["original_bytes"].as_u64().unwrap();
+            let estimate = preview["estimate"]["estimated_bytes"].as_u64().unwrap();
+            assert_eq!(estimate, original);
+            assert!(estimate.abs_diff(bytes.len() as u64) <= tolerance);
+            assert_eq!(preview["estimate"]["image_quality_degraded"], 0);
+        }
+        let dir = st.data_dir.clone();
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The full share chain over canonical objects (line

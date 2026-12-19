@@ -2,32 +2,21 @@ use super::*;
 
 // ---------------- canonical export engine ----------------
 
-/// The assembly segment the canonical export snapshot feeds:
-/// assemble the page packages, swap in registered media
-/// derivatives, prune
-/// unused layouts, write speaker scripts back when asked,
-/// resolve personalization, embed the manifest and run the
-/// structural export gate. Runs with no store lock held (the
-/// snapshot segments materialize everything it needs).
-fn finish_export(
+/// Assemble the common package for either a real canonical export or a
+/// read-only size estimate. Layout pruning, notes and personalization are
+/// performed in exactly the same order, with the same manifest carriers.
+fn finish_export_package(
     user: Option<&UserRec>,
-    pkgs: Vec<Package>,
+    pkgs: &[Package],
     bindings: Vec<Binding>,
     binding_scripts: Vec<Vec<String>>,
-    derivative_plan: qimu_core::store_media::MediaDerivativePlan,
     company_profile: Vec<(String, String)>,
     user_profile: Vec<(String, String)>,
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
-) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
-    let page_count = pkgs.len() as i64;
-    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
-    // Media compression (derivative line): registered
-    // derivatives replace their originals in the assembled
-    // copy only; the library is untouched, and the export
-    // gate below still runs on the result.
-    qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
+) -> Result<(Package, Manifest), (StatusCode, Json<Value>)> {
+    let mut assembled = qimu_core::assemble::assemble(pkgs).map_err(bad)?;
     // Layout pruning (user ruling 2026-12-02): only the slide
     // layouts the exported slides actually use stay in the file;
     // the rest of the master family stays in the library.
@@ -91,7 +80,6 @@ fn finish_export(
             )));
         }
     }
-    let deck = assembled.to_bytes().map_err(bad)?;
     let manifest = Manifest {
         deck_id: qimu_core::auth::new_id("deck"),
         kind: kind.to_string(),
@@ -99,26 +87,15 @@ fn finish_export(
         exported_ms: qimu_core::auth::now_ms(),
         bindings,
     };
-    // The managed-file manifest rides inside the product (line
-    // ZD rebuilt the family on the canonical model); the gate
-    // below runs on the final, embedded bytes.
-    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest).map_err(bad)?;
-    // Export gate: a structurally broken package is refused here —
-    // never registered as an export, never handed to the caller —
-    // with the problem list as the error.
-    qimu_core::pptx::check_exportable(&deck).map_err(bad)?;
-    Ok((deck, manifest, page_count))
+    qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest).map_err(bad)?;
+    Ok((assembled, manifest))
 }
 
-/// The canonical export funnel (line SR1-c): the snapshot
-/// materializes from resolved canonical entries
-/// (`Store::canon_export_material` — each entry's resolved
-/// version, its landed language's page sequence in reference
-/// order, bytes from the canonical content channel), and the
-/// assembly segment is the shared `finish_export`, so media
-/// derivatives, layout pruning, speaker scripts,
-/// personalization and the export gate all apply.
-pub(crate) fn build_export_canon(
+type CanonExportPackage = (Package, Manifest, i64, qimu_core::store_media::MediaDerivativePlan);
+
+/// Materialize the visible version/language snapshot; use the same read chain
+/// for estimates, including the check for missing personalization values.
+fn build_export_canon_package(
     st: &St,
     user: Option<&UserRec>,
     entries: &[qimu_core::module_model::ModuleIndexEntry],
@@ -126,7 +103,8 @@ pub(crate) fn build_export_canon(
     kind: &str,
     include_notes: bool,
     image_quality: qimu_core::store_media::ExportImageQuality,
-) -> Result<(Vec<u8>, Manifest, i64, usize), (StatusCode, Json<Value>)> {
+    estimate_only: bool,
+) -> Result<CanonExportPackage, (StatusCode, Json<Value>)> {
     let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
         let store = st.store.lock().unwrap();
         let (pkgs, bindings, binding_scripts) =
@@ -137,7 +115,7 @@ pub(crate) fn build_export_canon(
         // The derivative registry and the personalization
         // profiles resolve against the snapshot under the
         // same short lock.
-        let derivative_plan = store.media_derivative_plan(&pkgs, image_quality).map_err(bad)?;
+        let derivative_plan = export_image_plan(&store, &pkgs, image_quality, estimate_only)?;
         let company_profile = store.company_profile().map_err(bad)?;
         let user_profile = match user {
             Some(u) if kind != "company" => store.profile(&u.id).map_err(bad)?,
@@ -152,20 +130,87 @@ pub(crate) fn build_export_canon(
             user_profile,
         )
     };
-    let degraded = derivative_plan.degraded_images();
-    let (deck, manifest, count) = finish_export(
+    let count = pkgs.len() as i64;
+    let (package, manifest) = finish_export_package(
         user,
-        pkgs,
+        &pkgs,
         bindings,
         binding_scripts,
-        derivative_plan,
         company_profile,
         user_profile,
         source,
         kind,
         include_notes,
     )?;
-    Ok((deck, manifest, count, degraded))
+    Ok((package, manifest, count, derivative_plan))
+}
+
+pub(crate) fn build_export_canon(
+    st: &St,
+    user: Option<&UserRec>,
+    entries: &[qimu_core::module_model::ModuleIndexEntry],
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+    image_quality: qimu_core::store_media::ExportImageQuality,
+) -> Result<(Vec<u8>, Manifest, i64, usize), (StatusCode, Json<Value>)> {
+    let (mut package, manifest, count, plan) =
+        build_export_canon_package(st, user, entries, source, kind, include_notes, image_quality, false)?;
+    qimu_core::store_media::apply_media_derivative_plan(&mut package, &plan);
+    let bytes = package.to_bytes().map_err(bad)?;
+    qimu_core::pptx::check_exportable(&bytes).map_err(bad)?;
+    Ok((bytes, manifest, count, plan.degraded_images()))
+}
+
+pub(crate) fn estimate_export_canon(
+    st: &St,
+    user: Option<&UserRec>,
+    entries: &[qimu_core::module_model::ModuleIndexEntry],
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+    image_quality: qimu_core::store_media::ExportImageQuality,
+) -> Api<Value> {
+    let (package, _, _, plan) =
+        build_export_canon_package(st, user, entries, source, kind, include_notes, image_quality, true)?;
+    finish_pptx_estimate(package, &plan)
+}
+
+pub(crate) fn export_image_plan(
+    store: &Store,
+    pkgs: &[Package],
+    image_quality: qimu_core::store_media::ExportImageQuality,
+    estimate_only: bool,
+) -> Result<qimu_core::store_media::MediaDerivativePlan, (StatusCode, Json<Value>)> {
+    if estimate_only {
+        store.media_derivative_plan_for_estimate(pkgs, image_quality)
+    } else {
+        store.media_derivative_plan(pkgs, image_quality)
+    }
+    .map_err(bad)
+}
+
+// A separate endpoint protects older servers from treating a dry-run as
+// an actual export. Limit concurrent speculative work on the LAN server.
+pub(crate) fn reserve_pptx_estimate(
+    estimate_only: bool,
+) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, (StatusCode, Json<Value>)> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    if !estimate_only {
+        return Ok(None);
+    }
+    SLOTS.try_acquire().map(Some).map_err(|_| (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({ "error": "体积预估繁忙，请稍后再试或直接导出" })),
+    ))
+}
+
+fn finish_pptx_estimate(
+    mut package: Package,
+    plan: &qimu_core::store_media::MediaDerivativePlan,
+) -> Api<Value> {
+    let estimate = qimu_core::store_media::estimate_pptx_size(&mut package, plan).map_err(bad)?;
+    Ok(Json(json!({ "estimate": estimate })))
 }
 
 /// Shared tail for direct index and product material exports; callers run
@@ -174,10 +219,11 @@ pub(crate) fn finish_material_deck(
     pkgs: Vec<Package>,
     binding_scripts: Vec<Vec<String>>,
     derivative_plan: qimu_core::store_media::MediaDerivativePlan,
+    estimate_only: bool,
+    image_quality: qimu_core::store_media::ExportImageQuality,
 ) -> Api<Value> {
     let page_count = pkgs.len();
     let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
-    qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
     let mut cursor = 0;
     for scripts in &binding_scripts {
         for script in scripts {
@@ -187,12 +233,17 @@ pub(crate) fn finish_material_deck(
             cursor += 1;
         }
     }
+    if estimate_only {
+        return finish_pptx_estimate(assembled, &derivative_plan);
+    }
+    qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
     let deck = assembled.to_bytes().map_err(bad)?;
     qimu_core::pptx::check_exportable(&deck).map_err(bad)?;
     Ok(Json(json!({
         "data_base64": b64e(&deck),
         "page_count": page_count,
         "image_quality_degraded": derivative_plan.degraded_images(),
+        "image_quality_applied": image_quality,
     })))
 }
 

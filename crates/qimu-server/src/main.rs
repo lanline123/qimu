@@ -877,6 +877,7 @@ async fn main() {
         .route("/v1/module-indexes/:index_id/exports", get(list_module_index_exports_v2).post(record_module_index_export_v2))
         .route("/v1/module-indexes/:index_id/lineage", get(get_module_index_lineage_v2))
         .route("/v1/module-indexes/:index_id/export", post(export_module_index_h))
+        .route("/v1/module-indexes/:index_id/export-estimate", post(estimate_module_index_h))
         .route("/v1/module-indexes/:index_id/duplicate", post(duplicate_module_index_v2))
         .route("/v1/module-indexes/reorder", post(reorder_module_indexes_v2))
         .route("/v1/modules", get(list_modules_v2).post(create_module_v2))
@@ -964,6 +965,7 @@ async fn main() {
         .route("/v1/submissions/:id/files/:hash", get(submission_staged_file))
         .route("/v1/submissions/:id", delete(delete_submission))
         .route("/v1/showroom/:id/export", post(export_showroom))
+        .route("/v1/showroom/:id/export-estimate", post(estimate_showroom_pptx))
         .route("/v1/showroom/:id/export-pdf", post(export_showroom_pdf))
         .route("/v1/presentations", get(list_presentations))
         .route("/v1/presentations/:id", get(get_presentation))
@@ -1082,6 +1084,10 @@ async fn main() {
         .route(
             "/v1/products/:id/materials/:mid/export",
             post(export_product_material_h),
+        )
+        .route(
+            "/v1/products/:id/materials/:mid/export-estimate",
+            post(estimate_product_material_h),
         )
         .route(
             "/v1/product-folders",

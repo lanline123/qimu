@@ -29,6 +29,7 @@ use qimu_core::module_model::{
 };
 use qimu_core::semver::Increment;
 use qimu_core::store::{FolderDeleteMode, Store, UserRec};
+use qimu_core::store_media::ExportImageQuality;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -678,9 +679,9 @@ pub enum ExportCmd {
         /// 把逐页讲稿写进备注页（跳转 DeckCraft 的导出必带）。
         #[arg(long)]
         notes: bool,
-        /// 缺省保留原始图片；有符合档位和显示尺寸的压缩副本时可复用。
-        #[arg(long, default_value = "original", value_parser = ["original", "220", "150", "96"])]
-        image_quality: String,
+        /// 图片品质：original、220、150、96，或自定义 custom:<ppi>（72–600）。
+        #[arg(long, default_value = "original")]
+        image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
         /// pptx（缺省）| pdf（进程内 DeckCraft 导出，不记台账）。
@@ -707,9 +708,9 @@ pub enum ExportCmd {
         kind: Option<String>,
         #[arg(long)]
         notes: bool,
-        /// 缺省保留原始图片；有符合档位和显示尺寸的压缩副本时可复用。
-        #[arg(long, default_value = "original", value_parser = ["original", "220", "150", "96"])]
-        image_quality: String,
+        /// 图片品质：original、220、150、96，或自定义 custom:<ppi>（72–600）。
+        #[arg(long, default_value = "original")]
+        image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
         /// pptx（缺省）| pdf（进程内 DeckCraft 导出，不记台账）。
@@ -995,7 +996,7 @@ fn assemble_deck(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
-    image_quality: qimu_core::store_media::ExportImageQuality,
+    image_quality: ExportImageQuality,
 ) -> Result<(Vec<u8>, Manifest, i64), String> {
     if pkgs.is_empty() {
         return Err("没有可导出的页面".into());
@@ -1822,7 +1823,7 @@ fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String
                 Some(source),
                 kind,
                 notes,
-                serde_json::from_value(json!(image_quality)).map_err(|e| e.to_string())?,
+                image_quality,
             )?;
             finish_export_maybe_pdf(
                 ctx,
@@ -1882,7 +1883,7 @@ fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String
                 Some(source),
                 kind,
                 notes,
-                serde_json::from_value(json!(image_quality)).map_err(|e| e.to_string())?,
+                image_quality,
             )?;
             finish_export_maybe_pdf(
                 ctx,

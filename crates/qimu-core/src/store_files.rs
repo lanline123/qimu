@@ -226,7 +226,8 @@ impl Store {
             cursor = range.end;
             resources.push(Resource {
                 name: Some(name.clone()),
-                offset: range.start, size: range.len(),
+                offset: range.start,
+                size: range.len(),
                 hash: self.ensure_object(&bytes[range.clone()])?,
             });
         }

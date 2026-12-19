@@ -15,7 +15,10 @@
 //! equivalence), so every 导出失败：{e} seat reads identically.
 
 use super::*;
-use qimu_core::store_media::ExportImageQuality;
+use qimu_core::store_media::{ExportImageQuality, PptxSizeEstimate};
+
+mod pptx_estimate;
+pub(crate) use pptx_estimate::PptxEstimateSource;
 
 /// One production job (the worker's orders). The variants are
 /// the sync producers, ported.
@@ -31,8 +34,9 @@ pub(super) enum ProduceJob {
     DeckPdf { item_id: String },
     /// Apply image quality to a canonical module, index, or assembly
     /// snapshot off the UI thread, then land through the PPTX save gate.
-    RemoteIndexPptx { id: String, selection: Value },
-    CanonicalPptx { bytes: Vec<u8>, image_quality: ExportImageQuality },
+    RemoteIndexPptx { id: String, selection: Value, image_quality: ExportImageQuality },
+    CanonicalPptx { bytes: std::sync::Arc<Vec<u8>>, image_quality: ExportImageQuality },
+    PptxEstimate { source: PptxEstimateSource, image_quality: ExportImageQuality },
     /// export_showroom_pdf's server arm alone.
     ShowroomPdfServer {
         item_id: String,
@@ -104,6 +108,7 @@ pub(super) enum ProduceJob {
 /// finish, with everything it needs carried home.
 pub(super) enum ProduceCtx {
     PptxExport { title: String, ledger: Option<(String, Value)> },
+    PptxEstimate { request_id: u64, quality: ExportImageQuality },
     ShowroomPdfServer { stem: String },
     ShowroomPdfRender {
         stem: String,
@@ -255,6 +260,14 @@ impl App {
             .and_then(|v| v.as_str())
             .and_then(|d| b64d(d).ok());
         match ctx {
+            ProduceCtx::PptxEstimate { request_id, quality } => {
+                let result = match err {
+                    Some(error) => Err(error),
+                    None => serde_json::from_value::<PptxSizeEstimate>(report["estimate"].clone())
+                        .map_err(|_| tr("未能估算导出大小").to_string()),
+                };
+                self.finish_pptx_estimate(request_id, quality, result);
+            }
             ProduceCtx::PptxExport { title, ledger } => {
                 if let Some(e) = err {
                     self.msg = format!("导出失败：{e}");
@@ -669,23 +682,34 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::RemoteIndexPptx { id, selection } => {
+        ProduceJob::PptxEstimate { source, image_quality } => {
+            match pptx_estimate::run(&client, &snap, source, image_quality, &mut knocked).await {
+                Ok(estimate) => json!({ "estimate": estimate }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        ProduceJob::RemoteIndexPptx { id, mut selection, image_quality } => {
+            selection["image_quality"] = json!(image_quality);
             knocked = true;
             match client.call(
                 &snap.server, snap.token.as_deref(), "POST",
                 &format!("/v1/module-indexes/{id}/export"), Some(selection),
             ).await {
-                Ok(v) if v["snapshot"].is_object() && v["data_base64"].is_string() => json!({
-                    "bytes_b64": v["data_base64"],
-                    "snapshot": v["snapshot"],
-                    "exported_index": id,
-                    "image_quality_degraded": image_quality_degraded(&v),
-                }),
-                Ok(_) => json!({"error": "服务端未返回索引版本快照或文件内容"}),
-                Err(error) => json!({"error": error.into_string()}),
+                Ok(v) => match require_custom_export_quality(&v, image_quality) {
+                    Err(error) => json!({ "error": error }),
+                    Ok(()) if v["snapshot"].is_object() && v["data_base64"].is_string() => json!({
+                        "bytes_b64": v["data_base64"],
+                        "snapshot": v["snapshot"],
+                        "exported_index": id,
+                        "image_quality_degraded": image_quality_degraded(&v),
+                    }),
+                    Ok(()) => json!({ "error": "服务端未返回索引版本快照或文件内容" }),
+                },
+                Err(error) => json!({ "error": error.into_string() }),
             }
         }
         ProduceJob::CanonicalPptx { bytes, image_quality } => {
+            let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.as_ref().clone());
             let prepared = match &snap.local {
                 Some(local) => local.prepare_export_pptx(bytes, image_quality),
                 None if image_quality == ExportImageQuality::Original => Ok((bytes, 0)),
@@ -1203,6 +1227,30 @@ fn image_quality_degraded(report: &Value) -> usize {
     report["image_quality_degraded"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
 }
 
+// Legacy servers may ignore unknown request fields and return an ordinary
+// deck. Require the amended response before saving a custom-quality export.
+fn require_custom_export_quality(
+    report: &Value,
+    requested: ExportImageQuality,
+) -> Result<(), String> {
+    if matches!(requested, ExportImageQuality::Custom(_))
+        && report.get("image_quality_applied") != Some(&json!(requested))
+    {
+        return Err(tr("服务端未确认自定义 PPI，请更新服务端后重试。").to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_custom_ppi_requires_matching_server_acknowledgement() {
+    let requested = ExportImageQuality::custom(257).unwrap();
+    assert!(require_custom_export_quality(&json!({ "image_quality_applied": "custom:257" }), requested).is_ok());
+    assert!(require_custom_export_quality(&json!({ "image_quality_applied": "custom:258" }), requested).is_err());
+    assert!(require_custom_export_quality(&json!({}), requested).is_err());
+    assert!(require_custom_export_quality(&json!({}), ExportImageQuality::Ppi150).is_ok());
+}
+
 async fn deck_bytes(
     client: &RemoteClient,
     snap: &RouteSnap,
@@ -1231,6 +1279,7 @@ async fn deck_bytes(
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
+    require_custom_export_quality(&v, image_quality)?;
     let data = v
         .get("data_base64")
         .and_then(|x| x.as_str())
@@ -1412,6 +1461,9 @@ async fn share_canonical_material_bytes(
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
+    if let Some(quality) = image_quality {
+        require_custom_export_quality(&v, quality)?;
+    }
     Ok((server_export_bytes(&v, "服务端导出未返回文件内容")?, image_quality_degraded(&v)))
 }
 

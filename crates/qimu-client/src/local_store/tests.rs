@@ -1145,16 +1145,36 @@ fn desktop_pptx_quality_applies_to_the_assembled_deck_without_editing_pages() {
 
     let dir = TestDir::new();
     let local = LocalStore::open(&dir.0).unwrap();
+    // Chromatic smooth and textured regions mimic the pixel statistics
+    // of a photo; a flat swatch is deliberately protected as ambiguous.
+    let pixels: Vec<u8> = (0..900).flat_map(|y| (0..900).flat_map(move |x| {
+        let (x, y) = (x as f64, y as f64);
+        let a = (x * 0.086 + y * 0.015).sin();
+        let b = (y * 0.1 - x * 0.039).sin();
+        let c = (x * 0.027 + y * 0.094).sin();
+        let d = (x * 0.13 - y * 0.097).sin();
+        [
+            (124. + 51. * a + 33. * b + 22. * d) as u8,
+            (124. + 37. * b + 38. * c + 13. * d) as u8,
+            (119. + 53. * c - 29. * a + 22. * d) as u8,
+        ]
+    })).collect();
     let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 96)
         .encode(
-            &vec![122; 900 * 900 * 3],
+            &pixels,
             900,
             900,
             image::ExtendedColorType::Rgb8,
         )
         .unwrap();
     let mut page = Package::load(&page_package("Desktop image quality")).unwrap();
+    // The lightweight fixture already has a notes page. Add its
+    // back-reference as PowerPoint does, since this test runs export validation.
+    page.parts.insert(
+        "ppt/notesSlides/_rels/notesSlide1.xml.rels".into(),
+        br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide1.xml"/></Relationships>"#.to_vec(),
+    );
     let slide = page.get_text("ppt/slides/slide1.xml").unwrap().replace(
         "</p:spTree>",
         r#"<p:pic xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:nvPicPr><p:cNvPr id="5" name="Picture"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree>"#,
@@ -1188,15 +1208,21 @@ fn desktop_pptx_quality_applies_to_the_assembled_deck_without_editing_pages() {
     };
     let (bytes, _) = local.assemble_product_material_deck("module_version", &version)
         .unwrap().unwrap();
+    let original_image_hash = local.store.lock().unwrap().file_put(&jpeg).unwrap();
+    let quality = ExportImageQuality::custom(137).unwrap();
+    let estimate = local.estimate_export_pptx(&bytes, quality).unwrap();
+    assert!(estimate.estimated_bytes < estimate.original_bytes);
+    assert!(local.store.lock().unwrap().media_derivatives(&original_image_hash).unwrap().is_empty());
     let (original, degraded) = local.prepare_export_pptx(bytes.clone(), ExportImageQuality::Original).unwrap();
     assert_eq!(original, bytes);
     assert_eq!(degraded, 0);
 
-    let (compressed, degraded) = local.prepare_export_pptx(bytes, ExportImageQuality::Ppi96).unwrap();
+    let (compressed, degraded) = local.prepare_export_pptx(bytes, quality).unwrap();
     assert_eq!(degraded, 0);
+    assert_eq!(estimate.estimated_bytes, compressed.len() as u64);
     let exported = Package::load(&compressed).unwrap();
     assert!(exported.parts.iter().any(|(path, data)| {
-        path.starts_with("ppt/media/") && image_dimensions(data, "jpeg") == Some((96, 96))
+        path.starts_with("ppt/media/") && image_dimensions(data, "jpeg") == Some((137, 137))
     }));
     assert!(exported.parts.iter().any(|(path, data)| {
         path.contains("notesSlide") && String::from_utf8_lossy(data).contains("notes from canonical page")

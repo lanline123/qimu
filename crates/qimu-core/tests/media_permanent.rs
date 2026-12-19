@@ -14,12 +14,21 @@ fn fixture(label: &str) -> (Store, String, String, String) {
     let draft = store
         .create_module_version(&module.id, VersionKind::Draft, None)
         .unwrap();
-    let src: Vec<u8> = (0u32..600 * 400 * 3)
-        .map(|i| (i.wrapping_mul(37) ^ (i / 113)) as u8)
-        .collect();
+    let src = image::RgbImage::from_fn(600, 400, |x, y| {
+        let (x, y) = (x as f64, y as f64);
+        let a = (x * 0.086 + y * 0.015).sin();
+        let b = (y * 0.10 - x * 0.039).sin();
+        let c = (x * 0.027 + y * 0.094).sin();
+        let d = (x * 0.13 - y * 0.097).sin();
+        image::Rgb([
+            (124. + 51. * a + 33. * b + 22. * d) as u8,
+            (124. + 37. * b + 38. * c + 13. * d) as u8,
+            (119. + 53. * c - 29. * a + 22. * d) as u8,
+        ])
+    });
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 96)
-        .encode(&src, 600, 400, ExtendedColorType::Rgb8)
+        .encode(src.as_raw(), 600, 400, ExtendedColorType::Rgb8)
         .unwrap();
     let hash = format!("{:x}", Sha256::digest(&jpeg));
     let mut pkg = Package::load(&deck_bytes_multi(&["test"])).unwrap();

@@ -135,6 +135,13 @@ pub fn read_manifest(deck: &[u8]) -> Option<Manifest> {
 /// previous copy. The exact inverse of `read_manifest`.
 pub fn embed_manifest(deck: &[u8], manifest: &Manifest) -> Result<Vec<u8>, String> {
     let mut pkg = Package::load(deck)?;
+    embed_manifest_into_package(&mut pkg, manifest)?;
+    pkg.to_bytes()
+}
+
+/// Embed the manifest into a deck already in memory. The regular export and
+/// the dry-run size estimate reuse the same package without a ZIP round-trip.
+pub fn embed_manifest_into_package(pkg: &mut Package, manifest: &Manifest) -> Result<(), String> {
     let json = serde_json::to_string(manifest).map_err(|e| e.to_string())?;
 
     // 1) custom document property
@@ -160,7 +167,7 @@ pub fn embed_manifest(deck: &[u8], manifest: &Manifest) -> Result<Vec<u8>, Strin
 
     // 2b) deck-id token in the standard core keywords (survives editors
     // that strip custom properties and unknown parts)
-    upsert_keywords_token(&mut pkg, &format!("qimu:{}", manifest.deck_id));
+    upsert_keywords_token(pkg, &format!("qimu:{}", manifest.deck_id));
 
     // 3) content types overrides for all three parts embed touches.
     // core.xml is in the list because upsert_keywords_token CREATES
@@ -206,7 +213,7 @@ pub fn embed_manifest(deck: &[u8], manifest: &Manifest) -> Result<Vec<u8>, Strin
         }
     }
 
-    pkg.to_bytes()
+    Ok(())
 }
 
 /// Add/replace the `qimu:<deck_id>` token inside docProps/core.xml's

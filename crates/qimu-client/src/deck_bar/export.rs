@@ -2,13 +2,18 @@
 
 use crate::*;
 use super::*;
-use qimu_core::store_media::ExportImageQuality;
+use crate::produce::PptxEstimateSource;
+use qimu_core::store_media::{ExportImageQuality, PptxSizeEstimate};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 pub(crate) enum PptxExportTarget {
     Showroom(Value),
     WallBatch(Vec<WallExportItem>),
     Canonical {
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
         stem: String,
         ledger: Option<(String, Value)>,
     },
@@ -18,8 +23,120 @@ pub(crate) enum PptxExportTarget {
 
 pub(crate) struct PptxExportDialog {
     target: PptxExportTarget,
-    quality: ExportImageQuality,
+    estimate: PptxEstimateUi,
+    /// A preset, or None while the Custom field is selected.
+    quality: Option<ExportImageQuality>,
+    custom_ppi: String,
 }
+
+impl PptxExportDialog {
+    fn effective_quality(&self) -> Option<ExportImageQuality> {
+        effective_export_quality(self.quality, &self.custom_ppi)
+    }
+}
+
+fn effective_export_quality(
+    preset: Option<ExportImageQuality>,
+    custom_ppi: &str,
+) -> Option<ExportImageQuality> {
+    preset.or_else(|| crate::widgets::parse_custom_ppi(custom_ppi).map(ExportImageQuality::Custom))
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_custom_ppi_picker_never_dispatches_an_invalid_value() {
+    use ExportImageQuality::Original;
+    assert_eq!(
+        effective_export_quality(Some(Original), "601"),
+        Some(Original),
+    );
+    assert_eq!(effective_export_quality(None, "601"), None);
+    assert_eq!(
+        effective_export_quality(None, "257"),
+        ExportImageQuality::custom(257),
+    );
+}
+
+#[derive(Default)]
+struct PptxEstimateUi {
+    quality: Option<ExportImageQuality>,
+    pending: Option<u64>,
+    result: Option<Result<PptxSizeEstimate, String>>,
+}
+
+impl PptxEstimateUi {
+    fn select_quality(&mut self, quality: Option<ExportImageQuality>) {
+        if self.quality != quality {
+            self.quality = quality;
+            self.pending = None;
+            self.result = None;
+        }
+    }
+
+    fn finish(
+        &mut self,
+        request_id: u64,
+        quality: ExportImageQuality,
+        result: Result<PptxSizeEstimate, String>,
+    ) {
+        if self.pending == Some(request_id) && self.quality == Some(quality) {
+            self.pending = None;
+            self.result = Some(result);
+        }
+    }
+
+    fn ui(&self, ui: &mut egui::Ui, worker_busy: bool) -> bool {
+        let request = ui.horizontal(|ui| {
+            let clicked = ui.add_enabled(
+                !worker_busy && self.quality.is_some(),
+                egui::Button::new(tr("预估导出大小")),
+            ).clicked();
+            if worker_busy {
+                ui.spinner();
+                ui.label(tr("正在计算大小…"));
+            }
+            clicked
+        }).inner;
+        match &self.result {
+            Some(Ok(estimate)) => {
+                let size = crate::migration::mig_fmt_bytes(estimate.estimated_bytes);
+                let original = crate::migration::mig_fmt_bytes(estimate.original_bytes);
+                ui.label(craft_i18n::fmt(
+                    tr("预计约 {size}（原始品质约 {original}）"),
+                    &[("size", &size), ("original", &original)],
+                ));
+                if estimate.image_quality_degraded > 0 {
+                    ui.label(tr("部分图片已压缩，导出时沿用现有画质。"));
+                }
+            }
+            Some(Err(error)) => {
+                ui.label(format!("{}：{error}", tr("未能估算导出大小")));
+            }
+            None => {}
+        }
+        request
+    }
+}
+
+impl PptxExportTarget {
+    fn estimate_source(&self) -> PptxEstimateSource {
+        match self {
+            Self::Showroom(item) => PptxEstimateSource::Showroom(s(item, "id")),
+            Self::WallBatch(items) => PptxEstimateSource::WallBatch(items.iter().map(|item| {
+                let WallExportItem::Deck(deck) = item;
+                s(deck, "id")
+            }).collect()),
+            Self::Canonical { bytes, .. } => PptxEstimateSource::Canonical(Arc::clone(bytes)),
+            Self::RemoteIndex { id, selection, .. } => PptxEstimateSource::RemoteIndex {
+                id: id.clone(),
+                selection: selection.clone(),
+            },
+            Self::Product { id, .. } => PptxEstimateSource::Product(id.clone()),
+        }
+    }
+}
+
+static PPTX_ESTIMATE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn image_quality_notice(degraded: usize) -> String {
     if degraded == 0 {
@@ -33,7 +150,9 @@ impl App {
         if self.pptx_export.is_none() {
             self.pptx_export = Some(PptxExportDialog {
                 target,
-                quality: ExportImageQuality::default(),
+                estimate: PptxEstimateUi::default(),
+                quality: Some(ExportImageQuality::default()),
+                custom_ppi: crate::widgets::DEFAULT_CUSTOM_PPI_TEXT.to_string(),
             });
         }
     }
@@ -44,6 +163,11 @@ impl App {
             return;
         };
         let mut start = false;
+        let mut estimate = false;
+        let worker_busy = self.produce_ctx.values().any(|ctx| matches!(ctx, ProduceCtx::PptxEstimate { .. }));
+        if !worker_busy {
+            request.estimate.pending = None;
+        }
         let dialog = crate::modal_kit::show(
             ctx,
             crate::modal_kit::ModalSpec::new(
@@ -53,42 +177,54 @@ impl App {
             )
             .width(420.0),
             |ui| {
-                ui.radio_value(&mut request.quality, Original, tr("原始品质"));
-                ui.radio_value(&mut request.quality, Ppi220, tr("高清 220 PPI"));
-                ui.radio_value(&mut request.quality, Ppi150, tr("标准 150 PPI"));
-                ui.radio_value(&mut request.quality, Ppi96, tr("小文件 96 PPI"));
+                ui.radio_value(&mut request.quality, Some(Original), tr("原始品质"));
+                ui.radio_value(&mut request.quality, Some(Ppi220), tr("高清 220 PPI"));
+                ui.radio_value(&mut request.quality, Some(Ppi150), tr("标准 150 PPI"));
+                ui.radio_value(&mut request.quality, Some(Ppi96), tr("小文件 96 PPI"));
+                ui.radio_value(&mut request.quality, None, tr("自定义 PPI"));
+                if request.quality.is_none() {
+                    crate::widgets::custom_ppi_editor(ui, &mut request.custom_ppi);
+                }
                 ui.label(tr("原始品质使用当前页面中的图片，不恢复历史原图。其他档位按需压缩 JPEG，保留 PNG、裁剪图和组合内图片。"));
+                ui.label(tr("优先复用合格的压缩副本，否则按需生成；无法安全压缩的图片保持不变。"));
+                let chosen_quality = request.effective_quality();
+                request.estimate.select_quality(chosen_quality);
+                estimate = request.estimate.ui(ui, worker_busy);
                 ui.horizontal(|ui| {
-                    start = ui.button(tr("导出")).clicked();
+                    start = ui
+                        .add_enabled(
+                            request.effective_quality().is_some(),
+                            egui::Button::new(tr("导出")),
+                        )
+                        .clicked();
                     if ui.button(tr("取消")).clicked() {
                         ui.close();
                     }
                 });
             },
         );
-        if start {
+        if let Some(quality) = start.then(|| request.effective_quality()).flatten() {
             match request.target {
-                PptxExportTarget::Showroom(item) => self.save_showroom_pptx(&item, request.quality),
-                PptxExportTarget::WallBatch(items) => self.start_wall_export(items, "pptx", request.quality),
+                PptxExportTarget::Showroom(item) => self.save_showroom_pptx(&item, quality),
+                PptxExportTarget::WallBatch(items) => self.start_wall_export(items, "pptx", quality),
                 PptxExportTarget::Canonical { bytes, stem, ledger } => {
                     if let Err(e) = self.submit_produce(
                         RemoteKind::ProducePptx,
                         "canonical-pptx",
                         ProduceJob::CanonicalPptx {
                             bytes,
-                            image_quality: request.quality,
+                            image_quality: quality,
                         },
                         ProduceCtx::PptxExport { title: stem, ledger },
                     ) {
                         self.msg = format!("{}：{}", tr("导出失败"), e.into_string());
                     }
                 }
-                PptxExportTarget::RemoteIndex { id, title, mut selection } => {
-                    selection["image_quality"] = json!(request.quality);
+                PptxExportTarget::RemoteIndex { id, title, selection } => {
                     if let Err(e) = self.submit_produce(
                         RemoteKind::ProducePptx,
                         &format!("index-pptx:{id}"),
-                        ProduceJob::RemoteIndexPptx { id, selection },
+                        ProduceJob::RemoteIndexPptx { id, selection, image_quality: quality },
                         ProduceCtx::PptxExport { title, ledger: None },
                     ) {
                         self.msg = format!("{}：{}", tr("导出失败"), e.into_string());
@@ -101,7 +237,7 @@ impl App {
                         &key,
                         ProduceJob::ProductPptx {
                             product_id: id,
-                            image_quality: request.quality,
+                            image_quality: quality,
                         },
                         ProduceCtx::PptxExport { title, ledger: None },
                     ) {
@@ -110,7 +246,36 @@ impl App {
                 }
             }
         } else if !dialog.should_close() {
+            if estimate {
+                if let Some(quality) = request.effective_quality() {
+                    let request_id = PPTX_ESTIMATE_ID.fetch_add(1, Ordering::Relaxed);
+                    request.estimate.result = None;
+                    match self.submit_produce(
+                        RemoteKind::ProducePptxEstimate,
+                        "pptx-estimate",
+                        ProduceJob::PptxEstimate {
+                            source: request.target.estimate_source(),
+                            image_quality: quality,
+                        },
+                        ProduceCtx::PptxEstimate { request_id, quality },
+                    ) {
+                        Ok(()) => request.estimate.pending = Some(request_id),
+                        Err(error) => request.estimate.result = Some(Err(error.into_string())),
+                    }
+                }
+            }
             self.pptx_export = Some(request);
+        }
+    }
+
+    pub(crate) fn finish_pptx_estimate(
+        &mut self,
+        request_id: u64,
+        quality: ExportImageQuality,
+        result: Result<PptxSizeEstimate, String>,
+    ) {
+        if let Some(open) = self.pptx_export.as_mut() {
+            open.estimate.finish(request_id, quality, result);
         }
     }
 
@@ -349,7 +514,7 @@ impl App {
     /// write leaves no record).
     pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: Vec<u8>, stem: &str) {
         self.begin_pptx_export(PptxExportTarget::Canonical {
-            bytes,
+            bytes: bytes.into(),
             stem: stem.to_owned(),
             ledger: None,
         });
@@ -503,5 +668,30 @@ mod tests {
             App::canon_export_ledger_body("pptx", "索引", 456, true).unwrap(),
             json!({ "kind": "pptx", "file_name": "索引.pptx", "byte_count": 456 })
         );
+    }
+}
+
+#[cfg(test)]
+mod size_preview_tests {
+    use super::*;
+
+    fn preview() -> Result<PptxSizeEstimate, String> {
+        Ok(PptxSizeEstimate { original_bytes: 6000, estimated_bytes: 3000, image_quality_degraded: 0 })
+    }
+
+    #[test]
+    fn size_estimate_drops_old_quality_and_old_request() {
+        let mut ui = PptxEstimateUi::default();
+        ui.select_quality(Some(ExportImageQuality::Original));
+        ui.pending = Some(1);
+        ui.select_quality(Some(ExportImageQuality::Ppi96));
+        ui.select_quality(Some(ExportImageQuality::Original));
+        ui.pending = Some(2);
+        ui.finish(1, ExportImageQuality::Original, preview());
+        assert_eq!(ui.pending, Some(2));
+        assert!(ui.result.is_none());
+        ui.finish(2, ExportImageQuality::Original, preview());
+        assert_eq!(ui.pending, None);
+        assert_eq!(ui.result.unwrap().unwrap().estimated_bytes, 3000);
     }
 }

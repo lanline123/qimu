@@ -1590,7 +1590,17 @@ pub fn set_notes_text_or_create(pkg: &mut Package, slide_idx: usize, text: &str)
     let mut clrmap = El::new("p:clrMapOvr");
     clrmap.push(El::new("a:masterClrMapping"));
     root.push(clrmap);
+    // The notes part must also link back to the slide for a valid
+    // PPTX. Write both ends of this cycle when creating the page.
+    let notes_rels_part = rels_part_name(&notes_part);
+    let notes_rels = self::rels_xml(&[(
+        "rId1".into(),
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide".into(),
+        format!("/{slide_part}"),
+        false,
+    )]);
     pkg.parts.insert(notes_part, serialize_xml(&root));
+    pkg.parts.insert(notes_rels_part, notes_rels.into_bytes());
     // Wire the slide -> notes relationship under a fresh id.
     let mut max_id = 0usize;
     for r in &rels {

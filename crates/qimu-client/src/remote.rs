@@ -313,6 +313,8 @@ pub(super) enum RemoteKind {
     /// `export_showroom_pptx`'s server/local production):
     /// res_key = the item id; the tail rides `App::produce_ctx`.
     ProducePptx,
+    /// Read-only size estimate for the currently selected PPTX quality.
+    ProducePptxEstimate,
     /// Single showroom PDF export (`export_showroom_pdf` /
     /// `try_pdf_local` production): res_key = the item id.
     ProduceShowroomPdf,
@@ -382,6 +384,7 @@ pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
     matches!(
         kind,
         RemoteKind::ProducePptx
+            | RemoteKind::ProducePptxEstimate
             | RemoteKind::ProduceShowroomPdf
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen
@@ -1868,6 +1871,7 @@ impl App {
             }
             // ---- async P3: pipelines and sensitive chains ----
             RemoteKind::ProducePptx
+            | RemoteKind::ProducePptxEstimate
             | RemoteKind::ProduceShowroomPdf
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen

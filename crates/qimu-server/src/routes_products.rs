@@ -254,6 +254,25 @@ pub(crate) async fn export_product_material_h(
     Path((id, mid)): Path<(String, String)>,
     body: Option<Json<Value>>,
 ) -> Api<Value> {
+    product_material_pptx_request(st, headers, (id, mid), body, false).await
+}
+
+pub(crate) async fn estimate_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Api<Value> {
+    product_material_pptx_request(st, headers, (id, mid), body, true).await
+}
+
+async fn product_material_pptx_request(
+    st: St,
+    headers: HeaderMap,
+    (id, mid): (String, String),
+    body: Option<Json<Value>>,
+    estimate_only: bool,
+) -> Api<Value> {
     let user = auth(&st, &headers)?;
     // Verify 5619ac56: direct playback presents the
     // language the product face stands in; the standing
@@ -271,25 +290,29 @@ pub(crate) async fn export_product_material_h(
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(e.to_string())))
         .transpose()?
         .unwrap_or_default();
-    let (pkgs, binding_scripts, derivative_plan) = {
-        let store = st.store.lock().unwrap();
-        let m = product_material_for_access(&store, &user, &id, &mid)?;
-        let Some((pkgs, _bindings, binding_scripts)) =
-            store
-                .product_material_export(&m, language.as_deref())
-                .map_err(bad)?
-        else {
-            return Err(bad("该材料不是 canonical 引用"));
+    let estimate_slot = reserve_pptx_estimate(estimate_only)?;
+    tokio::task::spawn_blocking(move || {
+        let _estimate_slot = estimate_slot;
+        let (pkgs, binding_scripts, derivative_plan) = {
+            let store = st.store.lock().unwrap();
+            let m = product_material_for_access(&store, &user, &id, &mid)?;
+            let Some((pkgs, _bindings, binding_scripts)) =
+                store
+                    .product_material_export(&m, language.as_deref())
+                    .map_err(bad)?
+            else {
+                return Err(bad("该材料不是 canonical 引用"));
+            };
+            if pkgs.is_empty() {
+                return Err(bad("没有可导出的页面"));
+            }
+            let derivative_plan = export_image_plan(&store, &pkgs, image_quality, estimate_only)?;
+            (pkgs, binding_scripts, derivative_plan)
         };
-        if pkgs.is_empty() {
-            return Err(bad("没有可导出的页面"));
-        }
-        let derivative_plan = store.media_derivative_plan(&pkgs, image_quality).map_err(bad)?;
-        (pkgs, binding_scripts, derivative_plan)
-    };
-    tokio::task::spawn_blocking(move || finish_material_deck(pkgs, binding_scripts, derivative_plan))
-        .await
-        .map_err(|e| bad(e.to_string()))?
+        finish_material_deck(pkgs, binding_scripts, derivative_plan, estimate_only, image_quality)
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
 }
 
 #[derive(Deserialize)]

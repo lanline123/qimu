@@ -17,6 +17,7 @@
 //! REPORT）。设计稿：~/workspace/qimu-mediacompress/DESIGN.md。
 
 use super::*;
+use qimu_core::store_media::MediaTier;
 
 /// ppi 档位（与 PowerPoint 对齐，用户已有心智模型；设计稿
 /// §6）：内部键、segctl 显示名。JPEG 质量由核心按档绑定
@@ -26,6 +27,19 @@ pub(super) const MEDIA_TIERS: [(&str, &str); 3] = [
     ("150", "150 标准"),
     ("96", "96 小文件"),
 ];
+
+/// Cache keys remain internal; show the numeric target in the table and
+/// distinguish a custom target from a preset with the same PPI.
+fn media_tier_label(key: &str) -> String {
+    match MediaTier::parse(key) {
+        Some(MediaTier::Custom(ppi)) => craft_i18n::fmt(
+            tr("自定义 {ppi} PPI"),
+            &[("ppi", &ppi.get().to_string())],
+        ),
+        Some(tier) => format!("{} PPI", tier.ppi()),
+        None => key.to_string(),
+    }
+}
 
 /// 一张图的一份衍生登记（核心登记表的 UI 镜像）。
 #[derive(Clone)]
@@ -61,10 +75,14 @@ pub(super) struct MediaRowUi {
 }
 
 impl MediaRowUi {
-    /// 保留 PNG，压缩 JPEG。SVG/EMF/WDP/GIF 与其他格式按
-    /// 评估口径跳过（矢量/专有/动画，PowerPoint 自己也不压）。
+    /// Only JPEG is a candidate; the engine makes the content-based decision.
     pub(super) fn compressible(&self) -> bool {
         self.format == "jpeg" && self.orig_quality == 0
+    }
+
+    /// Protected formats may still have a legacy copy a user wants to delete.
+    fn selectable(&self) -> bool {
+        self.compressible() || self.has_derivative()
     }
 
     /// 不可压的原因短句（置灰行注明用）。
@@ -108,7 +126,7 @@ impl MediaRowUi {
     pub(super) fn status_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.orig_compressed() {
-            parts.push(format!("已压原件·{}", self.orig_tier));
+            parts.push(format!("已压原件·{}", media_tier_label(&self.orig_tier)));
         }
         if self.has_derivative() {
             // 多档并存时显示最近生成的档（设计稿 §6）。
@@ -116,7 +134,7 @@ impl MediaRowUi {
                 .derivatives
                 .iter()
                 .max_by_key(|d| d.created_ms)
-                .map(|d| d.tier.clone())
+                .map(|d| media_tier_label(&d.tier))
                 .unwrap_or_default();
             parts.push(format!("已压衍生·{latest}"));
         }
@@ -132,10 +150,11 @@ impl MediaRowUi {
     /// 缩参数；衍生参数在「压缩后」列，不在此混列。
     pub(super) fn quality_text(&self) -> String {
         if self.orig_compressed() {
+            let tier = media_tier_label(&self.orig_tier);
             if self.orig_quality > 0 {
-                return format!("{} ppi · JPEG q{}", self.orig_tier, self.orig_quality);
+                return format!("{tier} · JPEG q{}", self.orig_quality);
             }
-            return format!("{} ppi · PNG", self.orig_tier);
+            return format!("{tier} · PNG");
         }
         match self.format.as_str() {
             "png" => tr("无损原件").to_string(),
@@ -168,9 +187,9 @@ impl MediaRowUi {
                     String::new()
                 };
                 format!(
-                    "{} · {} ppi{}{}",
+                    "{} · {}{}{}",
                     media_fmt_bytes(d.derived_bytes),
-                    d.tier,
+                    media_tier_label(&d.tier),
                     q,
                     pct
                 )
@@ -224,8 +243,7 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 //   Store::compress_media_derivative(&self, hash, tier)
 //       -> SResult<Option<MediaDerivativeRec>>
 //       生成衍生：先写 CAS 后写登记（media_derivatives），
-//       同图同档幂等返回既有登记；Ok(None) = 该档下无可
-//       压缩空间、不铸登记（本页计为逐项失败并注明原因）。
+//       同图同档可复用既有登记；Ok(None) 保持原样，不铸登记。
 //   Store::delete_media_derivative(&self, hash, tier)
 //       -> SResult<bool>   删一份衍生登记（bool = 是否真
 //       删掉一行；false 视为已不存在的无操作成功）。
@@ -329,15 +347,12 @@ fn core_media_compress_derivative(
     local: &std::sync::Arc<local_store::LocalStore>,
     hash: &str,
     tier: &str,
-) -> Result<MediaOutcomeUi, String> {
+) -> Result<Option<MediaOutcomeUi>, String> {
     let store = local.store.lock().unwrap();
-    // Ok(None) = 引擎判定该图在此档已合身、无增益，核心
-    // 不铸登记；本页无「跳过」计数桶，如实计为逐项失败
-    // 并以原因注明（汇总里能看到短哈希与原因）。
+    // A protected image or one that cannot benefit stays unchanged.
     let rec = store
-        .compress_media_derivative(hash, tier)?
-        .ok_or_else(|| "图片已合身，该档位下无可压缩空间".to_string())?;
-    Ok(MediaOutcomeUi {
+        .compress_media_derivative(hash, tier)?;
+    Ok(rec.map(|rec| MediaOutcomeUi {
         result_hash: rec.derived_hash,
         format: rec.format,
         quality: rec.quality,
@@ -345,7 +360,7 @@ fn core_media_compress_derivative(
         width: rec.width,
         height: rec.height,
         created_ms: rec.created_ms,
-    })
+    }))
 }
 
 fn core_media_delete_derivative(
@@ -390,11 +405,11 @@ fn core_media_compress_original(
     hash: &str,
     tier: &str,
     permanent_confirmation: Option<&str>,
-) -> Result<MediaOutcomeUi, String> {
+) -> Result<Option<MediaOutcomeUi>, String> {
     let store = local.store.lock().unwrap();
     if let Some(confirmation) = permanent_confirmation {
         let o = store.compress_media_permanent(hash, tier, &local.owner.display_name, confirmation)?;
-        return Ok(MediaOutcomeUi {
+        return Ok(Some(MediaOutcomeUi {
             result_hash: String::new(),
             format: String::new(),
             quality: 0,
@@ -402,13 +417,16 @@ fn core_media_compress_original(
             width: 0,
             height: 0,
             created_ms: 0,
-        });
+        }));
     }
     let o = store.compress_media_original(hash, tier, &local.owner.display_name)?;
+    if o.pages_migrated == 0 {
+        return Ok(None);
+    }
     // MediaOriginalOutcome 只有新图哈希与迁移计数，没有
     // 格式/品质/尺寸：原件作业在本页只计成败（收口整表
     // 重扫），这些字段不读，置空占位。
-    Ok(MediaOutcomeUi {
+    Ok(Some(MediaOutcomeUi {
         result_hash: o.new_media_hash,
         format: String::new(),
         quality: 0,
@@ -416,7 +434,7 @@ fn core_media_compress_original(
         width: 0,
         height: 0,
         created_ms: 0,
-    })
+    }))
 }
 
 // ================= 页面状态与后台事件 =================
@@ -433,10 +451,39 @@ pub(super) struct MediaCompressDialog {
     /// 本次要压的图片哈希（打开瞬间冻结的选择集）。
     pub(super) targets: Vec<String>,
     /// 对话框内档位（以本页 segctl 的当前档初始化）。
-    pub(super) tier: usize,
+    tier: usize,
+    custom_ppi: String,
     /// 语义：false = 压衍生（默认），true = 压原件。
     pub(super) original: bool,
     permanent: bool,
+}
+
+impl MediaCompressDialog {
+    const CUSTOM_INDEX: usize = MEDIA_TIERS.len();
+
+    fn effective_tier(&self) -> Option<MediaTier> {
+        if self.tier == Self::CUSTOM_INDEX {
+            return crate::widgets::parse_custom_ppi(&self.custom_ppi).map(MediaTier::Custom);
+        }
+        MediaTier::parse(MEDIA_TIERS.get(self.tier)?.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_custom_ppi_compression_only_uses_a_valid_exact_tier() {
+    let mut dlg = MediaCompressDialog {
+        targets: Vec::new(),
+        tier: 1,
+        custom_ppi: "700".to_string(),
+        original: false,
+        permanent: false,
+    };
+    assert_eq!(dlg.effective_tier().unwrap().cache_key(), "150");
+    dlg.tier = MediaCompressDialog::CUSTOM_INDEX;
+    assert!(dlg.effective_tier().is_none());
+    dlg.custom_ppi = "150".to_string();
+    assert_eq!(dlg.effective_tier().unwrap().cache_key(), "custom:150");
 }
 
 /// 压原件的受影响范围确认（对话框二次确认）：先逐图查影
@@ -444,7 +491,8 @@ pub(super) struct MediaCompressDialog {
 pub(super) struct MediaImpactDialog {
     permanent: bool,
     pub(super) targets: Vec<String>,
-    pub(super) tier: usize,
+    /// Freeze the exact validated tier used for the impact check.
+    tier: MediaTier,
     /// true = 影响查询仍在后台跑，确认按钮禁用。
     pub(super) loading: bool,
     /// 查成功的逐图影响。
@@ -460,6 +508,7 @@ pub(super) struct MediaJob {
     pub(super) total: usize,
     pub(super) done: usize,
     pub(super) ok: usize,
+    unchanged: usize,
     estimated_net_bytes_after_gc: i64,
     pub(super) failed: Vec<(String, String)>,
 }
@@ -478,7 +527,7 @@ pub(super) enum MediaEvent {
     ScanDone(u64, Result<(Vec<MediaRowUi>, i64), String>),
     Thumb(u64, String, Option<(usize, usize, Vec<u8>)>),
     ImpactDone(u64, Vec<(String, Result<MediaImpactUi, String>)>),
-    ItemDone(u64, String, Result<MediaOutcomeUi, String>),
+    ItemDone(u64, String, Result<Option<MediaOutcomeUi>, String>),
     DeleteDone(u64, String, Result<(), String>),
     JobDone(u64),
 }
@@ -739,7 +788,7 @@ impl App {
                     if let Some(job) = &mut job {
                         job.done += 1;
                         match r {
-                            Ok(o) => {
+                            Ok(Some(o)) => {
                                 job.ok += 1;
                                 if job.kind == MediaJobKind::Derivative {
                                     self.media_apply_derivative(&hash, &job.tier.clone(), &o);
@@ -747,6 +796,7 @@ impl App {
                                     job.estimated_net_bytes_after_gc = o.bytes;
                                 }
                             }
+                            Ok(None) => job.unchanged += 1,
                             Err(e) => job.failed.push((hash, e)),
                         }
                     }
@@ -776,16 +826,18 @@ impl App {
                         let failed_n = job.failed.len();
                         let summary = match job.kind {
                             MediaJobKind::Derivative => craft_i18n::fmt(
-                                tr("媒体压缩完成：成功 {ok} 张，失败 {failed} 张"),
+                                tr("压缩副本：已处理 {ok} 张，原样保留 {unchanged} 张，失败 {failed} 张"),
                                 &[
                                     ("ok", job.ok.to_string().as_str()),
+                                    ("unchanged", job.unchanged.to_string().as_str()),
                                     ("failed", failed_n.to_string().as_str()),
                                 ],
                             ),
                             MediaJobKind::Original => craft_i18n::fmt(
-                                tr("原件压缩完成：成功 {ok} 张，失败 {failed} 张"),
+                                tr("原件压缩：已替换 {ok} 张，原样保留 {unchanged} 张，失败 {failed} 张"),
                                 &[
                                     ("ok", job.ok.to_string().as_str()),
+                                    ("unchanged", job.unchanged.to_string().as_str()),
                                     ("failed", failed_n.to_string().as_str()),
                                 ],
                             ),
@@ -870,6 +922,7 @@ impl App {
             total: targets.len(),
             done: 0,
             ok: 0,
+            unchanged: 0,
             estimated_net_bytes_after_gc: 0,
             failed: Vec::new(),
         });
@@ -918,6 +971,7 @@ impl App {
             total: items.len(),
             done: 0,
             ok: 0,
+            unchanged: 0,
             estimated_net_bytes_after_gc: 0,
             failed: Vec::new(),
         });
@@ -1116,6 +1170,14 @@ impl App {
                 .line_height(Some(12.0 * 1.45))
                 .color(palette_color(TEXT_WEAK)),
             );
+            ui.label(
+                egui::RichText::new(tr(
+                    "只尝试缩小判定为照片的 JPEG。优先保护截图、图纸和二维码；判断不准就保留原样。PNG、动图和矢量图不压缩。",
+                ))
+                .size(12.0)
+                .line_height(Some(12.0 * 1.45))
+                .color(palette_color(TEXT_WEAK)),
+            );
             ui.add_space(10.0);
 
             if self.local.is_none() {
@@ -1243,6 +1305,7 @@ impl App {
                         self.media.dialog = Some(MediaCompressDialog {
                             targets: compress_targets.clone(),
                             tier: self.media.tier,
+                            custom_ppi: crate::widgets::DEFAULT_CUSTOM_PPI_TEXT.to_string(),
                             original: false,
                             permanent: false,
                         });
@@ -1330,10 +1393,10 @@ impl App {
             .into_iter()
             .cloned()
             .collect();
-        // 可见的可压图逐个补缩略图（后台串行取，本帧只派工）。
+        // Keep PNG thumbnails available even though PNGs are not compressed.
         let thumb_hashes: Vec<String> = visible
             .iter()
-            .filter(|r| r.compressible())
+            .filter(|r| matches!(r.format.as_str(), "png" | "jpeg"))
             .map(|r| r.hash.clone())
             .collect();
         self.media_queue_thumbs(thumb_hashes);
@@ -1418,11 +1481,12 @@ impl App {
                         ui.allocate_exact_size(egui::vec2(width, MC_ROW_H), egui::Sense::click());
                     row_rects.push(rect);
                     let selected = self.media.selected.contains(&row.hash);
-                    let grey = !row.compressible() && !row.has_derivative();
+                    let grey = !row.compressible();
+                    let selectable = row.selectable();
                     let painter = ui.painter();
-                    if selected && !grey {
+                    if selected && selectable {
                         painter.rect_filled(rect, 4.0, palette_color(SEL_BG));
-                    } else if resp.hovered() && !grey {
+                    } else if resp.hovered() && selectable {
                         painter.rect_filled(rect, 4.0, palette_color(HOVER_BG));
                     }
                     let main_color = if grey {
@@ -1435,8 +1499,8 @@ impl App {
                     } else {
                         palette_color(TEXT_WEAK)
                     };
-                    // 勾选框（不可压行不画，留空）。
-                    if !grey {
+                    // 受保护的格式仍可通过勾选删除旧压缩副本。
+                    if selectable {
                         let box_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x + 6.0, rect.center().y - 7.0),
                             egui::vec2(14.0, 14.0),
@@ -1568,6 +1632,17 @@ impl App {
                             weak_color,
                             false,
                         );
+                        if row.has_derivative() {
+                            media_paint_cell(
+                                painter,
+                                rect,
+                                x_derived,
+                                &row.derived_text(tier_key),
+                                12.0,
+                                weak_color,
+                                false,
+                            );
+                        }
                     } else {
                         media_paint_cell(
                             painter,
@@ -1602,7 +1677,7 @@ impl App {
                         rect.max.y - 0.5,
                         egui::Stroke::new(1.0, palette_color(SEPARATOR)),
                     );
-                    if resp.clicked() && !grey {
+                    if resp.clicked() && selectable {
                         let on_check = resp
                             .interact_pointer_pos()
                             .map(|p| p.x < rect.min.x + MC_CHECK)
@@ -1655,7 +1730,7 @@ impl App {
 
     /// 行点击的选择语义（#6 口径）：普通点击单选并设锚，
     /// Ctrl 增减，Shift 以锚为起点连选（替换选择集），勾选
-    /// 框点击 = 增减。连选只收可压行（置灰行不可选）。
+    /// 框点击 = 增减。连选包含可压或有旧副本可删除的行。
     fn media_row_click(
         &mut self,
         visible: &[MediaRowUi],
@@ -1679,7 +1754,7 @@ impl App {
                     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                     let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
                     for r in &visible[lo..=hi] {
-                        if r.compressible() || r.has_derivative() {
+                        if r.selectable() {
                             set.insert(r.hash.clone());
                         }
                     }
@@ -1749,7 +1824,8 @@ impl App {
                 ("size", media_fmt_bytes(total_bytes).as_str()),
             ],
         );
-        let tier_labels: Vec<&str> = MEDIA_TIERS.iter().map(|t| t.1).collect();
+        let mut tier_labels: Vec<&str> = MEDIA_TIERS.iter().map(|t| t.1).collect();
+        tier_labels.push("自定义 PPI");
         let mut submit = false;
         let dialog = super::modal_kit::show(
             ctx,
@@ -1765,6 +1841,9 @@ impl App {
                 ui.add_space(6.0);
                 if let Some(sel) = segmented(ui, &tier_labels, dlg.tier) {
                     dlg.tier = sel;
+                }
+                if dlg.tier == MediaCompressDialog::CUSTOM_INDEX {
+                    crate::widgets::custom_ppi_editor(ui, &mut dlg.custom_ppi);
                 }
                 ui.add_space(14.0);
                 super::modal_kit::section_label(ui, tr("压缩方式"));
@@ -1805,20 +1884,24 @@ impl App {
                 } else {
                     tr("开始压缩")
                 };
-                if super::modal_kit::footer(ui, primary_label, !dlg.targets.is_empty()) {
+                if super::modal_kit::footer(
+                    ui,
+                    primary_label,
+                    !dlg.targets.is_empty() && dlg.effective_tier().is_some(),
+                ) {
                     submit = true;
                 }
             },
         );
-        if submit {
-            let tier_key = MEDIA_TIERS[dlg.tier].0.to_string();
+        if let Some(tier) = submit.then(|| dlg.effective_tier()).flatten() {
+            let tier_key = tier.cache_key().into_owned();
             if dlg.original {
                 // 压原件：先逐图核查受影响范围，确认框回来
                 // 才允许执行（media_impact_dialog_ui）。
                 self.media.impact = Some(MediaImpactDialog {
                     permanent: dlg.permanent,
                     targets: dlg.targets.clone(),
-                    tier: dlg.tier,
+                    tier,
                     loading: true,
                     items: Vec::new(),
                     failed: Vec::new(),
@@ -1871,6 +1954,10 @@ impl App {
             )
             .width(520.0),
             |ui| {
+                ui.label(craft_i18n::fmt(
+                    tr("目标分辨率：{quality}"),
+                    &[("quality", &media_tier_label(dlg.tier.cache_key().as_ref()))],
+                ));
                 if dlg.loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1955,7 +2042,7 @@ impl App {
         );
         if confirm {
             let targets: Vec<String> = dlg.items.iter().map(|(h, _)| h.clone()).collect();
-            let tier_key = MEDIA_TIERS[dlg.tier].0.to_string();
+            let tier_key = dlg.tier.cache_key().into_owned();
             let (kind, confirmation) = if dlg.permanent {
                 (MediaJobKind::Permanent, dlg.items.first().and_then(|(_, item)| item.permanent_confirmation.clone()))
             } else {

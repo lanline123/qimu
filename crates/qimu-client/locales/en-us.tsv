@@ -775,6 +775,10 @@
 	不可压缩	Not compressible
 	标准档已有副本：图片数据少 {size}	Existing standard copies: {size} less image data
 	默认保留原图，只生成压缩副本。替换当前原图前会核查影响范围，并保留页面历史。引用页数包含版式和母版的间接引用。	Keep original images by default and create compressed copies only. Replacing a current original checks the impact first and keeps page history. Counts include indirect layout and master references.
+	PNG 原样保留	PNG kept as-is
+	只尝试缩小判定为照片的 JPEG。优先保护截图、图纸和二维码；判断不准就保留原样。PNG、动图和矢量图不压缩。	Only JPEGs recognized as photos are candidates for downsizing. The app checks for screenshots, drawings and QR codes and keeps uncertain images unchanged. PNGs, animations and vectors are not compressed.
+	压缩副本：已处理 {ok} 张，原样保留 {unchanged} 张，失败 {failed} 张	Compressed copies: {ok} processed, {unchanged} left unchanged, {failed} failed
+	原件压缩：已替换 {ok} 张，原样保留 {unchanged} 张，失败 {failed} 张	Original image compression: {ok} replaced, {unchanged} left unchanged, {failed} failed
 	保留原图（推荐）	Keep originals (recommended)
 	生成供导出选用的压缩副本，不修改库内页面，也不会释放原图占用的本地空间。	Creates compressed copies for eligible exports. It does not change library pages or free local storage used by originals.
 	替换当前原图，保留历史恢复。旧图仍可能占用空间，库体积可能暂时增加。下一步核查受影响范围。	Replaces current originals but keeps history for recovery. Old images may still occupy storage, so the library can temporarily grow. Next, review the impact.
@@ -824,6 +828,11 @@
 	高清 220 PPI	High quality · 220 PPI
 	标准 150 PPI	Standard · 150 PPI
 	小文件 96 PPI	Smaller file · 96 PPI
+	自定义 PPI	Custom PPI
+	自定义 {ppi} PPI	Custom {ppi} PPI
+	请输入 {min} 到 {max} 之间的整数。	Enter a whole number from {min} to {max}.
+	目标分辨率：{quality}	Compression target: {quality}
+	服务端未确认自定义 PPI，请更新服务端后重试。	The server did not confirm custom PPI. Update the server and try again.
 	开始压缩	Start Compression
 	压缩原件 · 确认	Compress Originals · Confirm
 	正在核查受影响范围…	Checking the impact scope…
@@ -1880,3 +1889,12 @@
 	原始品质使用当前页面中的图片，不恢复历史原图。其他档位按需压缩 JPEG，保留 PNG、裁剪图和组合内图片。	Original uses the current images without restoring older revisions. Other presets compress eligible JPEGs and preserve PNGs, cropped images and grouped images.
 	保留 PNG，保护文字和透明背景	PNG preserved for text clarity and transparency
 	已压缩，避免再次损失画质	Already compressed. Preserved to avoid further quality loss.
+
+
+	预估导出大小	Estimate file size
+	正在计算大小…	Estimating size…
+	预计约 {size}（原始品质约 {original}）	About {size} (original quality: about {original})
+	部分图片已压缩，导出时沿用现有画质。	Some images were previously compressed and will keep their current quality.
+	未能估算导出大小	Could not estimate file size
+	文件过大或项目过多，无法预估；仍可直接导出。	Too large to estimate. You can still export.
+	部分产品演示材料不在本地，无法预估合并后的大小；仍可直接导出。	Some product presentations are not in the local library. You can export without a combined estimate.
