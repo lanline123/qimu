@@ -159,6 +159,48 @@ pub fn merge_versions(
     })
 }
 
+fn module_merge_reanchors_entry(
+    source_module_id: &str,
+    entry_module_id: &str,
+    policy_json: &str,
+    conversion_allowed: bool,
+) -> bool {
+    entry_module_id == source_module_id
+        && (conversion_allowed || entry_policy_is_latest(policy_json))
+}
+
+/// Unlike a single-version move, a module merge rewrites live index heads.
+/// Only admit references that the rewrite below will actually re-anchor.
+fn guard_module_merge_references(
+    tx: &rusqlite::Transaction<'_>,
+    source_module_id: &str,
+    transferred_version_ids: &[String],
+) -> rusqlite::Result<()> {
+    for version_id in transferred_version_ids {
+        super::versions::guard_published_version_move(tx, version_id)?;
+    }
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT b.index_id,e.module_id,e.policy_json
+         FROM module_index_branches b
+         JOIN module_index_entries e ON e.commit_id=b.head_commit_id
+         JOIN module_versions v ON v.id=e.version_id
+         WHERE v.module_id=?1",
+    )?;
+    let rows = stmt.query_map([source_module_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    for row in rows {
+        let (index_id, module_id, policy_json) = row?;
+        let can_convert = fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
+        if !module_merge_reanchors_entry(source_module_id, &module_id, &policy_json, can_convert) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "来源版本仍被无法重挂的索引条目引用（例如冻结的固定条目），请先处理引用".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Module-merge counterpart of `reanchor_index_branch_heads`: every
 /// active branch head carrying an entry for the dissolved source module
 /// receives a replacement commit in which those entries belong to the
@@ -214,9 +256,7 @@ fn reanchor_index_branch_heads_for_module(
             params![commit_id, index_id, branch, head_id, crate::auth::now_ms()],
         )?;
         for (position, module_id, version_id, language, policy_json, entry_json) in rows {
-            let (new_module, new_version, new_policy, new_payload) = if module_id != source_module_id
-                || (!conversion_allowed && !entry_policy_is_latest(&policy_json))
-            {
+            let (new_module, new_version, new_policy, new_payload) = if !module_merge_reanchors_entry(source_module_id, &module_id, &policy_json, conversion_allowed) {
                 (module_id, version_id, policy_json, entry_json)
             } else {
                 let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
@@ -322,9 +362,7 @@ fn dissolve_module_into_tx(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    for id in &transferred_version_ids {
-        super::versions::guard_version_move(tx, id)?;
-    }
+    guard_module_merge_references(tx, source_module_id, &transferred_version_ids)?;
     // Demote before moving: once every source version is a draft, the
     // active-formal-number uniqueness triggers have nothing to conflict
     // with in the target module.

@@ -581,17 +581,28 @@ pub fn entry_policy_is_latest(policy_json: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Refuse moves that would orphan a published or active reference.
-pub(super) fn guard_version_move(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-    let used: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM module_index_pins WHERE version_id=?1
-         UNION ALL SELECT 1 FROM module_index_entries e JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1)",
+/// Guard references that neither a single-version move nor a module merge rewrites.
+pub(super) fn guard_published_version_move(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    let pinned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_index_pins WHERE version_id=?1)",
         [id], |r| r.get(0))?;
     let has_products: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='product_materials')", [], |r| r.get(0))?;
-    if used || (has_products && conn.query_row("SELECT EXISTS(SELECT 1 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?1)", [id], |r| r.get::<_,bool>(0))?) {
-        return Err(rusqlite::Error::InvalidParameterName("版本仍被索引、发布记录或产品引用，请先替换引用或复制为新草稿".into()));
+    if pinned || (has_products && conn.query_row("SELECT EXISTS(SELECT 1 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?1)", [id], |r| r.get::<_,bool>(0))?) {
+        return Err(rusqlite::Error::InvalidParameterName("版本仍被发布记录或产品引用，请先替换引用或复制为新草稿".into()));
     }
     Ok(())
+}
+
+/// A single-version move does not re-anchor any index branch.
+pub(super) fn guard_version_move(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    let used: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_index_entries e
+         JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1)",
+        [id], |r| r.get(0))?;
+    if used {
+        return Err(rusqlite::Error::InvalidParameterName("版本仍被索引引用，请先替换引用或复制为新草稿".into()));
+    }
+    guard_published_version_move(conn, id)
 }
 
 /// Moving within the same module only changes placement.
