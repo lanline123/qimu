@@ -1845,3 +1845,14 @@
 	数据格式异常，请重试；若反复出现，请联系管理员并提供日志	The data format is abnormal. Retry; if it keeps happening, contact an admin and provide the log
 	读写文件时出错，请确认磁盘空间与文件占用情况后重试	Reading or writing the file failed. Check disk space and whether the file is in use, then retry
 	操作未完成，请重试；若反复出现，请联系管理员并提供日志	The operation did not complete. Retry; if it keeps happening, contact an admin and provide the log
+	示例项目 · 一页更新两份演示	Sample project · One page updates two decks
+	试着修改下方页面。示例只在当前窗口生效，关闭后自动还原。	Try editing the page below. The sample lives only in this window and resets when closed.
+	售后服务模块 / 中文 / 第 1 页	After-sales module / Chinese / Page 1
+	公司介绍 · 共享页面	Company introduction · Shared page
+	客户方案 · 独立页面	Customer proposal · Independent page
+	客户方案 · 共享页面	Customer proposal · Shared page
+	恢复共享	Restore sharing
+	仅为此客户制作独立副本	Make an independent copy for this customer only
+	重置示例	Reset sample
+	关闭示例	Close sample
+	标准质保 2 年	Standard 2-year warranty

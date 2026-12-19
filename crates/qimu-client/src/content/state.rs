@@ -52,11 +52,15 @@ pub(crate) struct ContentState {
     /// 2026-12-06 18:07); the placeholder's entry now
     /// opens this dialog instead.
     pub(crate) module_pending_create: Option<String>,
+    /// The home page's disposable offline sample (shared
+    /// page text + optional separated copy): window-local
+    /// state only, never written to the library, dropped
+    /// when the sample dialog closes.
+    pub(crate) sample_page: Option<(String, Option<String>)>,
     /// Module-level merge source on the canonical wall (line Q):
     /// the module whose versions will transfer into the target
     /// module the user picks next (POST /v1/modules/merge, line
     /// M).
-    pub(crate) sample_page: Option<(String,Option<String>)>,
     pub(crate) merge_review: Option<(String,String,String,String,Option<String>)>,
     pub(crate) module_merge_module_source: Option<String>,
     /// The #30 wall's own interaction state (line UF, the

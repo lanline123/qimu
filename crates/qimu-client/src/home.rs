@@ -576,36 +576,47 @@ impl App {
     /// A disposable offline walkthrough, isolated from the user's library.
     pub(super) fn open_sample_project(&mut self) {
         self.page = Page::Home;
-        self.content.sample_page = Some(("标准质保 2 年".into(),None));
+        self.content.sample_page = Some((tr("标准质保 2 年").to_string(), None));
     }
 
     fn home_sample_ui(&mut self, ui: &mut egui::Ui) {
-        let Some((mut text,mut separate)) = self.content.sample_page.take() else { return; };
+        let Some((mut text, mut separate)) = self.content.sample_page.take() else {
+            return;
+        };
         let mut close = false;
         let dialog = egui::Modal::new(egui::Id::new("offline-sample")).show(ui.ctx(), |ui| {
             ui.set_max_width(460.0);
-            ui.heading("示例项目 · 一页更新两份演示");
-            ui.label("试着修改下方页面。示例只在当前窗口生效，关闭后自动还原。");
+            ui.heading(tr("示例项目 · 一页更新两份演示"));
+            ui.label(tr("试着修改下方页面。示例只在当前窗口生效，关闭后自动还原。"));
             ui.separator();
-            ui.strong("售后服务模块 / 中文 / 第 1 页");
+            ui.strong(tr("售后服务模块 / 中文 / 第 1 页"));
             ui.text_edit_singleline(&mut text);
             ui.separator();
-            ui.label(format!("公司介绍 · 共享页面　{text}"));
+            ui.label(format!("{}　{text}", tr("公司介绍 · 共享页面")));
             if let Some(value) = separate.as_mut() {
-                ui.label("客户方案 · 独立页面");
+                ui.label(tr("客户方案 · 独立页面"));
                 ui.text_edit_singleline(value);
-                if ui.button("恢复共享").clicked() { separate = None; }
+                if ui.button(tr("恢复共享")).clicked() {
+                    separate = None;
+                }
             } else {
-                ui.label(format!("客户方案 · 共享页面　{text}"));
-                if ui.button("仅为此客户制作独立副本").clicked() { separate = Some(text.clone()); }
+                ui.label(format!("{}　{text}", tr("客户方案 · 共享页面")));
+                if ui.button(tr("仅为此客户制作独立副本")).clicked() {
+                    separate = Some(text.clone());
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("重置示例").clicked() { text = "标准质保 2 年".into(); separate = None; }
-                close = ui.button("关闭示例").clicked();
+                if ui.button(tr("重置示例")).clicked() {
+                    text = tr("标准质保 2 年").to_string();
+                    separate = None;
+                }
+                close = ui.button(tr("关闭示例")).clicked();
             });
         });
-        if !close && !dialog.should_close() { self.content.sample_page = Some((text,separate)); }
+        if !close && !dialog.should_close() {
+            self.content.sample_page = Some((text, separate));
+        }
     }
 
     /// Record a recent-use entry (home launcher): newest first,

@@ -291,6 +291,34 @@ impl App {
             });
     }
 
+    /// Personal removal of one organization deck from
+    /// this machine's lists (user ruling 2026-12-15):
+    /// shadow only -- the server original and any cached
+    /// local copy stand -- with the same undo record the
+    /// batch trash funnel writes for a removed server
+    /// deck, so Ctrl+Z lifts the shadow and the deck
+    /// rejoins at the next refresh. The selection sheds
+    /// the id either way; a stale selected id would keep
+    /// the bottom bar armed on a card that is gone.
+    fn plaza_remove_personal(&mut self, id: &str) {
+        self.org_remove_local(id);
+        self.hist_record_local(
+            crate::page_history::RefOpRecord::RemovedDecks {
+                rows: Vec::new(),
+                org_ids: vec![id.to_string()],
+            },
+        );
+        self.plaza_shed_selection(id);
+        self.msg = "仅从我的列表移除，组织演示仍可用".into();
+    }
+
+    fn plaza_shed_selection(&mut self, id: &str) {
+        if self.showroom.selected_card.as_deref() == Some(id) {
+            self.showroom.selected_card = None;
+        }
+        self.showroom.multi.retain(|t| t != id);
+    }
+
     pub(crate) fn showroom_plaza_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
         let id = s(item, "id");
         let title = self.obj_name(item, "title", None);
@@ -444,8 +472,16 @@ impl App {
         // everyone else deletes as 从列表移除 (local
         // shadow only, a cached copy unaffected). The
         // verdict is the ONE shared resolution
-        // (`can_takedown_showroom_item`, mirroring core);
-        // both land through the standing trash funnel.
+        // (`can_takedown_showroom_item`, mirroring core).
+        // The two landings stay separate on this card: a
+        // takedown holder also gets the personal-removal
+        // row (6) and the takedown row arms a confirmation
+        // before the server door; everyone else's delete
+        // is the personal removal directly. Neither rides
+        // the batch trash funnel -- that funnel would trash
+        // a landed local copy instead of shadowing the
+        // organization row -- so the personal removal
+        // records its own undo history (plaza_remove_personal).
         let can_takedown = self.can_takedown_showroom_item(item);
         if can_takedown {
             nodes.push(CardMenuNode::item(6, tr("仅从我的列表移除")));
@@ -510,10 +546,7 @@ impl App {
             }
             Some(n) if n == 200 + SIX_DELETE => menu_action = Some("trash"),
             Some(5) => menu_action = Some("withdraw"),
-            Some(6) => {
-                self.org_remove_local(&id);
-                self.msg = "仅从我的列表移除，组织演示仍可用".into();
-            }
+            Some(6) => self.plaza_remove_personal(&id),
             Some(n) if usize::MAX - n < folder_targets.len() => {
                 move_pick = Some(folder_targets[usize::MAX - n].clone());
             }
@@ -544,8 +577,7 @@ impl App {
                 }
             }
             Some("trash") if !can_takedown => {
-                self.org_remove_local(&id);
-                self.msg = "仅从我的列表移除，组织演示仍可用".into();
+                self.plaza_remove_personal(&id);
             }
             Some("trash") => {
                 let key = egui::Id::new(("confirm-org-takedown", &id));
@@ -565,7 +597,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<bool>(down_key));
                 if can_takedown && matches!(outcome, crate::modal_kit::ConfirmOutcome::Confirmed) {
                     match self.call("POST", &format!("/v1/showroom/{id}/takedown"), Some(json!({}))) {
-                        Ok(_) => { self.org_drop_from_lists(&id); self.msg = "组织演示已下架".into(); }
+                        Ok(_) => { self.org_drop_from_lists(&id); self.plaza_shed_selection(&id); self.msg = "组织演示已下架".into(); }
                         Err(e) => self.msg = format!("下架失败：{e}"),
                     }
                 }
