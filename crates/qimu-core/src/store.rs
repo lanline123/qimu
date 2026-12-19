@@ -1325,6 +1325,10 @@ pub(crate) const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
     // Publish strategy (line B2): additive column,
     // stock rows read the default tier 'latest'.
     ("submissions", "publish_strategy", "TEXT NOT NULL DEFAULT 'latest'"),
+    // Line B3 source mapping: the source server a
+    // package's modules came from ('' = submitter's
+    // local library). Additive; stock rows read ''.
+    ("submissions", "source_server", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 fn table_exists(conn: &Connection, table: &str) -> SResult<bool> {
@@ -1632,90 +1636,6 @@ impl Store {
                 )
                 .map_err(db_err)?;
             }
-        }
-        // migrations for databases created before these columns existed
-        for (table, col, decl) in [
-            ("exports", "deck_id", "TEXT NOT NULL DEFAULT ''"),
-            ("exports", "manifest_json", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "main_index_id", "TEXT"),
-            ("folders", "scope", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "color", "TEXT"),
-            ("folders", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "owner_id", "TEXT"),
-            ("showroom", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-            ("sessions", "kind", "TEXT NOT NULL DEFAULT 'user'"),
-            ("sessions", "client_ip", "TEXT"),
-            ("sessions", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("sessions", "install_id", "TEXT"),
-            ("showroom", "review_note", "TEXT NOT NULL DEFAULT ''"),
-            ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
-            ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
-            // Share architecture (user ruling 2026-12-15):
-            // optional acquisition password (hash only),
-            // the server-held snapshot package of a group
-            // share (content-addressed file hash + the
-            // source fingerprint it was assembled from,
-            // the follow-latest change detector), and the
-            // last follow-update stamp. Link shares carry
-            // the same password seat plus their source
-            // identity, so their server package can follow
-            // the source's latest; a library entry saved
-            // from a share remembers which share it follows
-            // and the snapshot hash it last saw.
-            ("shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "snapshot_name", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "snapshot_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("shares", "snapshot_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("link_shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "source_kind", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "source_id", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "source_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("library_entries", "share_id", "TEXT NOT NULL DEFAULT ''"),
-            ("library_entries", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
-            // Share tail D (2026-12-15): a link claimer
-            // remembers the package hash last delivered
-            // to them, so a follow-latest update can be
-            // claimed by identity alone (no link re-paste)
-            // exactly once per new package.
-            ("link_share_claims", "delivered_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
-            ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
-            // Product intro material text (2026-12-13):
-            // additive column on the non-canonical
-            // materials table, stock rows read ''.
-            ("product_materials", "body", "TEXT NOT NULL DEFAULT ''"),
-            ("product_materials", "folder_id", "TEXT NOT NULL DEFAULT ''"),
-            ("showroom", "folder_id", "TEXT"),
-            ("showroom", "canon_index_id", "TEXT"),
-            ("showroom", "canon_commit_id", "TEXT"),
-            ("folders", "dept_id", "TEXT"),
-            ("submissions", "folder_id", "TEXT"),
-            ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
-            ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-            // Line B3 source mapping: the source server a
-            // package's modules came from ('' = submitter's
-            // local library). Additive; stock rows read ''.
-            ("submissions", "source_server", "TEXT NOT NULL DEFAULT ''"),
-        ] {
-            let has: bool = conn
-                .prepare(&format!("PRAGMA table_info({table})"))
-                .and_then(|mut s| {
-                    let rows = s.query_map([], |r| r.get::<_, String>(1))?;
-                    Ok(rows
-                        .collect::<Result<Vec<_>, _>>()?
-                        .iter()
-                        .any(|n| n == col))
-                })
-                .unwrap_or(false);
-            if !has {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))
             // Additive columns for databases created before
             // they existed: ADD COLUMN only, never a rebuild
             // that could drop a column, and only where the
