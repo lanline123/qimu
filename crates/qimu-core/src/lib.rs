@@ -11,6 +11,7 @@ pub mod blob;
 pub mod blob_s3;
 pub mod canon_presentation;
 pub mod control;
+pub mod frozen_manifest;
 pub mod governance;
 pub mod health;
 pub mod import;

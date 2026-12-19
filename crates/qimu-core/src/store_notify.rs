@@ -1258,6 +1258,16 @@ impl Store {
                 &base_order,
             )
             .map_err(db_err)?;
+            // The complete-freeze manifest rides the same
+            // publish freeze (line B2b): the displayed list
+            // the board presents, captured inside this
+            // landing transaction exactly as the standalone
+            // publish freeze captures it — a landed item's
+            // frozen list is the reviewed list, by hash
+            // reference, from the moment it publishes.
+            let frozen_presentation =
+                self.read_canon_presentation(&index_id, Some(&commit_id), None)?;
+            self.capture_frozen_manifest_in_tx(&frozen_presentation)?;
             // One showroom entry per landed source: a repeat
             // landing refreshes the existing entry and
             // re-anchors it -- explicitly, to this landing's

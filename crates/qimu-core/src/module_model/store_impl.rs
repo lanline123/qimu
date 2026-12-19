@@ -1462,17 +1462,35 @@ impl crate::store::Store {
 
     /// Freeze a commit's resolved versions as the index's pin
     /// board (publish). See `set_index_pins`.
+    ///
+    /// The same publish freeze also captures the complete-
+    /// freeze manifest (line B2b, `frozen_manifest`): the
+    /// actual displayed list the board presents at this
+    /// moment, page content/notes by hash reference. The
+    /// capture changes no published-face semantics — that
+    /// face keeps resolving through the pin board chain —
+    /// it only makes the frozen list exist from publish
+    /// time for the strategy that routes to it. A capture
+    /// failure fails the publish: a freeze that silently
+    /// left a stale or hollow manifest behind would
+    /// present the wrong deck as frozen.
     pub fn set_module_index_pins(&mut self, index_id: &str, commit_id: &str) -> Result<ModuleIndexPinSet, String> {
         let order = self.base_lang_order();
-        set_index_pins(&mut self.conn, index_id, commit_id, &order).map_err(|e| e.to_string())
+        let set = set_index_pins(&mut self.conn, index_id, commit_id, &order).map_err(|e| e.to_string())?;
+        self.freeze_module_index_manifest(index_id, Some(commit_id), None)?;
+        Ok(set)
     }
 
     pub fn list_module_index_pins(&self, index_id: &str) -> Result<Option<ModuleIndexPinSet>, String> {
         list_index_pins(&self.conn, index_id).map_err(|e| e.to_string())
     }
 
+    /// Unpublish: the pin board and the complete-freeze
+    /// manifest clear together — neither half of the
+    /// publish freeze outlives the other.
     pub fn clear_module_index_pins(&mut self, index_id: &str) -> Result<(), String> {
-        clear_index_pins(&self.conn, index_id).map_err(|e| e.to_string())
+        clear_index_pins(&self.conn, index_id).map_err(|e| e.to_string())?;
+        self.clear_module_index_frozen_manifest(index_id)
     }
 
     /// The pin board read through the unified resolution chain,

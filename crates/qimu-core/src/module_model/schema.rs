@@ -19,7 +19,62 @@ pub(crate) const MIGRATION_BASE_VERSION: i64 = 13;
 /// test pins the chain's top to SCHEMA_VERSION, so a bump
 /// without its migration step fails CI instead of wiping the
 /// libraries of everyone who installs the new package.
-pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21)];
+pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22)];
+
+/// Schema 22 (line B2b): the complete-freeze manifest —
+/// one index's actual displayed list captured at
+/// publish/freeze time (entry order and landed language;
+/// per page, in display sequence, the content hash and
+/// speaker-notes hash referencing file-store blobs, never
+/// a copied deck). Frozen resolution/export read these
+/// rows alone, so source edits, reorders, new formals
+/// and trashes cannot drift a fully frozen face. The
+/// identity columns (module/version/page/reference)
+/// deliberately carry no foreign keys, like the pin
+/// board: they are the freeze-time trace and must
+/// survive the sources being purged; only index_id
+/// cascades, so deleting the index deletes its freeze.
+/// One DDL source for install and the 21→22 migration
+/// step alike, so the two can never diverge.
+pub(crate) const FROZEN_MANIFEST_DDL: &str = "
+         CREATE TABLE IF NOT EXISTS module_index_frozen_manifests (
+            index_id TEXT PRIMARY KEY REFERENCES module_indexes(id) ON DELETE CASCADE,
+            index_name TEXT NOT NULL DEFAULT '',
+            commit_id TEXT,
+            requested_language TEXT,
+            created_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS module_index_frozen_entries (
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position>=0),
+            entry_id TEXT NOT NULL DEFAULT '',
+            module_id TEXT NOT NULL,
+            module_name TEXT NOT NULL DEFAULT '',
+            version_id TEXT NOT NULL,
+            version_number TEXT,
+            language TEXT NOT NULL DEFAULT '',
+            policy_json TEXT NOT NULL DEFAULT '{}',
+            entry_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY(index_id,position)
+         );
+         CREATE TABLE IF NOT EXISTS module_index_frozen_pages (
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL CHECK(sequence>=0),
+            entry_position INTEGER NOT NULL CHECK(entry_position>=0),
+            page_position INTEGER NOT NULL CHECK(page_position>=0),
+            page_id TEXT NOT NULL,
+            reference_id TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            fingerprint TEXT NOT NULL DEFAULT '',
+            content_hash TEXT NOT NULL DEFAULT '',
+            notes_hash TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(index_id,sequence)
+         );
+         CREATE INDEX IF NOT EXISTS module_index_frozen_pages_entry
+            ON module_index_frozen_pages(index_id,entry_position,page_position);
+         ";
 
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 ///
@@ -473,6 +528,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_page_translation_links(target_page_id);
          "
     )?;
+    conn.execute_batch(FROZEN_MANIFEST_DDL)?;
     conn.execute(
         "INSERT INTO module_model_meta(key,value) VALUES('schema_version',?1)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -542,7 +598,8 @@ fn run_migration_chain(conn: &Connection, from: i64) -> rusqlite::Result<()> {
 /// index export + lineage ledgers (line YQ), 18→19 the
 /// lightweight assembly ledgers (line ZC), 19→20 the version
 /// card name, 20→21 the optional page translation links
-/// (line C). Every
+/// (line C), 21→22 the complete-freeze manifest ledgers
+/// (line B2b). Every
 /// statement is idempotent, so a library that somehow already
 /// carries part of a step still migrates cleanly.
 fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
@@ -647,6 +704,13 @@ fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
                     ON module_page_translation_links(target_page_id);",
             )
         }
+        // The complete-freeze manifest ledgers (line
+        // B2b): pure additions — every existing row is
+        // untouched, and a library that already carries
+        // the tables (a retried migration) passes
+        // through unchanged. The DDL is install's own
+        // constant, so the two shapes cannot diverge.
+        21 => conn.execute_batch(FROZEN_MANIFEST_DDL),
         _ => Err(rusqlite::Error::InvalidParameterName(format!(
             "no canonical migration step from schema {from}"
         ))),

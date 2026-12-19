@@ -18,7 +18,11 @@
 //!   `link_shares.file_hash`,
 //!   `media_derivatives.derived_hash` and the canonical
 //!   model's `module_pages.content_hash` and
-//!   `module_page_contents.content_hash`. The canonical
+//!   `module_page_contents.content_hash`, plus the
+//!   complete-freeze manifest's
+//!   `module_index_frozen_pages.content_hash` /
+//!   `notes_hash` (line B2b: after a source edit those
+//!   rows are the frozen bytes' only reference). The canonical
 //!   pair is load-bearing, not decorative: since the
 //!   page-content ownership move (line C), a canonical
 //!   page's content package is registered ONLY in those
@@ -156,6 +160,15 @@ impl Store {
             // content the canonical model itself owns.
             ("module_pages", "content_hash"),
             ("module_page_contents", "content_hash"),
+            // Complete-freeze manifest (line B2b): a
+            // frozen page's content package and speaker
+            // notes stand by hash reference alone once
+            // the source entity moves to new bytes —
+            // without these two sources the sweep would
+            // reclaim exactly the bytes the freeze exists
+            // to keep presenting.
+            ("module_index_frozen_pages", "content_hash"),
+            ("module_index_frozen_pages", "notes_hash"),
             // Conservative (module docs): media originals
             // are not standalone files today, but a hash in
             // this domain is treated as in use on doubt.
