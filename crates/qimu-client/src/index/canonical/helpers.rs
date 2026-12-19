@@ -289,6 +289,15 @@ pub(in crate::index) fn canonical_submission_body(
     if let CanonicalSubmissionTarget::Index { index_id, .. } = &submission.target {
         body["source_index_id"] = json!(index_id);
     }
+    // Upload intent (line B3b): the four-choice adapter
+    // parameters pass through verbatim — the server's
+    // discrimination is line B3's landing work, and until
+    // it reads them the landing keeps today's behaviour.
+    if let Some(upload) = &submission.upload {
+        for (key, value) in upload.adapter_params() {
+            body[key] = value;
+        }
+    }
     if !submission.folder_id.is_empty() {
         body["folder_id"] = json!(submission.folder_id);
     }

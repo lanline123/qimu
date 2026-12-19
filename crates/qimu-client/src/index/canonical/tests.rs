@@ -153,6 +153,7 @@
                 index_id: "midx-1".to_string(),
                 commit_id: None,
             },
+            upload: None,
             title: "演示索引".to_string(),
             folder_id: String::new(),
             scope: "org_public".to_string(),
@@ -254,6 +255,41 @@
         };
         let body = canonical_submission_body(&submission, &manifest, &files);
         assert!(body.get("source_index_id").is_none());
+    }
+
+    #[test]
+    fn submission_body_carries_upload_intent_adapter_params() {
+        // Line B3b: a module submission's four-choice
+        // intent rides the body verbatim; update/reference
+        // also carry the picked existing module, and an
+        // index submission (no single intent) carries
+        // neither field.
+        let manifest = json!({ "format": 2 });
+        let files = json!({});
+        let mut submission = submission_fixture();
+        submission.target = CanonicalSubmissionTarget::Module {
+            module_id: "mod-1".to_string(),
+        };
+        let mut upload = crate::upload_intent::UploadIntentChoice::new(
+            vec![("ent-9".to_string(), "标准封面".to_string())],
+            true,
+        );
+        submission.upload = Some(upload.clone());
+        let body = canonical_submission_body(&submission, &manifest, &files);
+        assert_eq!(body["upload_intent"], "new_enterprise_module");
+        assert!(body.get("target_module_id").is_none());
+
+        upload.intent = crate::upload_intent::UploadIntent::UpdateExistingModule;
+        upload.existing_module_id = "ent-9".to_string();
+        upload.existing_module_name = "标准封面".to_string();
+        submission.upload = Some(upload);
+        let body = canonical_submission_body(&submission, &manifest, &files);
+        assert_eq!(body["upload_intent"], "update_existing_module");
+        assert_eq!(body["target_module_id"], "ent-9");
+
+        let bare = canonical_submission_body(&submission_fixture(), &manifest, &files);
+        assert!(bare.get("upload_intent").is_none());
+        assert!(bare.get("target_module_id").is_none());
     }
 
     #[test]

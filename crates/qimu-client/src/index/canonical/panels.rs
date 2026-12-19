@@ -214,6 +214,16 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text("投稿".to_string()));
             ui.add_space(4.0);
+            // ── What the landing means (line B3b) ──
+            // Module/version targets pick one of the four
+            // upload intents; update/reference also name
+            // the existing enterprise module through the
+            // shared selector. Index targets carry no
+            // single intent and skip the seat entirely.
+            if let Some(upload) = submission.upload.as_mut() {
+                crate::upload_intent::upload_intent_picker(ui, upload);
+                ui.add_space(6.0);
+            }
             let preview = self.index.submission_preview.clone();
             egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 210.0).clamp(90.0, 490.0)).show(ui, |ui| {
             if let Some(m) = &preview {

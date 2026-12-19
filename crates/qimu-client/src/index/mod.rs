@@ -727,6 +727,12 @@ pub(super) enum CanonicalSubmissionTarget {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CanonicalSubmission {
     pub(super) target: CanonicalSubmissionTarget,
+    /// The four upload intents (line B3b): present for
+    /// module/version targets, whose landing is one
+    /// enterprise module; an index target packages many
+    /// modules and carries no single intent (each package
+    /// module lands by source identity, line B3).
+    pub(super) upload: Option<crate::upload_intent::UploadIntentChoice>,
     /// Editable in the dialog (line T7): seeded from the
     /// object's own name, but the submitter may retitle the
     /// package — the CLI's --title, in the dialog. An empty
@@ -1215,6 +1221,7 @@ mod canonical_pick_session_tests {
                     index_id: "idx-1".to_string(),
                     commit_id: None,
                 },
+                upload: None,
                 title: "索引".to_string(),
                 folder_id: String::new(),
                 scope: "dept".to_string(),

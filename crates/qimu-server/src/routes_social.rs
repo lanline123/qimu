@@ -61,6 +61,20 @@ pub(crate) struct SubmissionReq {
     folder_name: Option<String>,
     /// Publication scope (§7.8), carried to the landing item.
     scope: Option<String>,
+    /// Upload intent (line B3b): one of
+    /// `new_enterprise_module` / `update_existing_module` /
+    /// `independent_copy` / `reference_standard_module`,
+    /// chosen in the submission dialog for module/version
+    /// targets. Accepted and validated here; the landing
+    /// discrimination is line B3's source-mapping work —
+    /// until it reads the intent, the landing keeps
+    /// today's behaviour.
+    #[serde(default)]
+    upload_intent: Option<String>,
+    /// The existing enterprise module an update/reference
+    /// intent names (line B3b).
+    #[serde(default)]
+    target_module_id: Option<String>,
     /// Publish strategy tier chosen at submit time (line
     /// B2): `latest` （始终最新， the default) / `reviewed`
     /// （跟随审核版） / `frozen` （完全冻结）. Absent reads as the
@@ -138,6 +152,25 @@ pub(crate) async fn create_submission(
     }
     if manifest.format != 2 {
         return Err(bad("提交包格式版本不受支持"));
+    }
+    // Upload-intent adapter validation (line B3b): a
+    // named intent must be one of the four wire spellings,
+    // and the two intents that act on an existing module
+    // must name it. Absent intent (index submissions,
+    // older clients) is today's behaviour, untouched.
+    match req.upload_intent.as_deref() {
+        None | Some("new_enterprise_module") | Some("independent_copy") => {}
+        Some("update_existing_module") | Some("reference_standard_module") => {
+            if req
+                .target_module_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(bad("更新已有/引用标准模块须选择已有的企业模块"));
+            }
+        }
+        Some(_) => return Err(bad("上传方式不受支持")),
     }
     if manifest.commit.entries.is_empty() {
         return Err(bad("提交包没有任何条目"));

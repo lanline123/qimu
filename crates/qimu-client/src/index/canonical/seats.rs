@@ -187,6 +187,7 @@ impl App {
                 index_id: index_id.to_string(),
                 commit_id,
             },
+            upload: None,
             title,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
@@ -197,6 +198,33 @@ impl App {
             supersedes: String::new(),
             supersedes_options,
         });
+    }
+
+    /// The existing-module selector's candidates (line
+    /// B3b): the organization's standing modules, read
+    /// once when a module/version submission dialog arms
+    /// (user-initiated, beside the confirm's own sync
+    /// submission seat — never per frame). A failed read
+    /// (offline, signed out) reports not-loaded so the
+    /// selector says so; the two intents that need no
+    /// existing module stay submittable either way.
+    fn upload_intent_candidates(&self) -> crate::upload_intent::UploadIntentChoice {
+        match self.call("GET", "/v1/modules", None) {
+            Ok(v) => {
+                let candidates = v
+                    .get("modules")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|m| (s(m, "id"), s(m, "name")))
+                            .filter(|(id, _)| !id.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::upload_intent::UploadIntentChoice::new(candidates, true)
+            }
+            Err(_) => crate::upload_intent::UploadIntentChoice::new(Vec::new(), false),
+        }
     }
 
     /// Arm the submission dialog on a MODULE target (line
@@ -220,6 +248,7 @@ impl App {
             target: CanonicalSubmissionTarget::Module {
                 module_id: module_id.to_string(),
             },
+            upload: Some(self.upload_intent_candidates()),
             title,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
@@ -251,6 +280,7 @@ impl App {
                 module_id: module_id.to_string(),
                 version_id: version_id.to_string(),
             },
+            upload: Some(self.upload_intent_candidates()),
             title,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),

@@ -1011,6 +1011,19 @@ impl App {
             self.index.canonical_submission = Some(submission);
             return;
         }
+        // Upload intent (line B3b): update/reference must
+        // name an existing enterprise module before
+        // anything is packaged or sent — the dialog
+        // reopens with the choices intact.
+        if let Some(reason) = submission
+            .upload
+            .as_ref()
+            .and_then(|u| u.block_reason())
+        {
+            self.msg = format!("投稿失败：{reason}");
+            self.index.canonical_submission = Some(submission);
+            return;
+        }
         // The title is the one required word (line T7):
         // refuse a blank one here, before packaging, with
         // the dialog left standing — never a package the
