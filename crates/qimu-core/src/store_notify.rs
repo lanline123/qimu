@@ -1268,8 +1268,7 @@ impl Store {
             // the default （始终最新）, the standing behaviour.
             let strategy = crate::module_model::PublishStrategy::parse(
                 &sub.publish_strategy,
-            )
-            .map_err(db_err)?;
+            )?;
             crate::module_model::set_index_publish_strategy(
                 &self.conn,
                 &index_id,

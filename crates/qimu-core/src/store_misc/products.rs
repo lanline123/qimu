@@ -991,7 +991,6 @@ impl Store {
                     .product_material_canon_entries(material, None)?
                     .unwrap_or_default();
                 {
-                    let entries = &entries;
                     for entry in &entries {
                         let Some(version) = self.get_module_version(&entry.version_id)? else {
                             continue;

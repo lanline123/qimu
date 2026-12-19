@@ -157,7 +157,7 @@ impl NumCheckReport {
             self.summary_zh()
         );
         for d in &self.diffs {
-            out.push_str(&format!("\n", d.kind.label_zh(), d.diff.label_zh()));
+            out.push_str(&format!("\n{} {}", d.kind.label_zh(), d.diff.label_zh()));
             if let Some(s) = &d.source {
                 out.push_str(&format!(
                     "\n 源：{}（{}）…{}…",
