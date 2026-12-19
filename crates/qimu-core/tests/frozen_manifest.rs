@@ -127,7 +127,13 @@ fn frozen_face_ignores_every_source_change_after_publish() {
     );
     // A pageless formal: its entry freezes with no pages
     // and its export binding still records the entry.
+    // Pageless means an empty language group, not no
+    // language at all: the commit gate requires an
+    // entry's language to exist in the referenced
+    // version (commits.rs), and a version with no group
+    // has no actual language for the manifest to record.
     let (mod_c, ver_c, _num_c) = seed_formal(&mut store, "模块丙", &[]);
+    store.ensure_module_language(&ver_c, "zh").unwrap();
 
     let index = store
         .create_module_index_in_group("冻结索引", "g1", "")
@@ -160,6 +166,7 @@ fn frozen_face_ignores_every_source_change_after_publish() {
     assert_eq!(manifest.entries.len(), 3);
     assert_eq!(manifest.entries[0].language, "en", "A landed in en");
     assert_eq!(manifest.entries[1].language, "zh", "B fell back to zh");
+    assert_eq!(manifest.entries[2].language, "zh", "C's empty group is zh");
     assert_eq!(manifest.page_count(), 2);
     assert_eq!(manifest.pages[0].sequence, 0);
     assert_eq!(manifest.pages[0].language, "en");
