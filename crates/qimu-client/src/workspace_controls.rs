@@ -196,7 +196,7 @@ struct WorkspaceMessage {
 
 #[derive(Default)]
 pub(super) struct WorkspaceControls {
-    search_text: String,
+    pub(super) search_text: String,
     focus_search: bool,
     /// The page the current search was run from (line WF):
     /// the results are a content page of their own, and the
@@ -850,7 +850,7 @@ impl App {
         }
     }
 
-    fn run_workspace_search(&mut self) {
+    pub(super) fn run_workspace_search(&mut self) {
         let query = self.workspace_controls.search_text.trim().to_string();
         // The wall-scoped run (line XW, user ruling
         // 2026-12-07 09:21): on one of the four walls the

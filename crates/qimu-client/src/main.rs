@@ -62,6 +62,7 @@ mod remote;
 mod review;
 mod review_mark;
 mod role_visibility;
+mod role_workspace;
 mod select;
 mod seq_thumbs;
 mod server_menu;

@@ -1648,3 +1648,13 @@
 	该修订的内容将成为页面的当前状态，并记录为一条新修订；现有历史全部保留，可再恢复回来。	This revision's content becomes the page's current state, recorded as a new revision. All existing history is kept and can be restored back.
 	发布待发布修订	Publish pending revision
 	待发布修订将立即生效：所有引用该页面的版本都呈现新内容，并记录为一条新修订。	The pending revision takes effect immediately: every version referencing this page presents the new content, recorded as a new revision.
+	工作区	Workspace
+	销售	Sales
+	内容维护	Content maintenance
+	管理员	Administrator
+	管理员工作区需部门管理员或超级管理员账号	The administrator workspace requires a department-admin or super-admin account
+	产品中心	Product center
+	演示大厅	Showroom hall
+	组装演示	Assemble a deck
+	我的收藏	My favorites
+	我的资料更新提醒	My material update reminders

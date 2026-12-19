@@ -84,7 +84,18 @@ impl App {
                         .size(13.0)
                         .color(palette_color(TEXT_WEAK)),
                     );
-                    ui.add_space(28.0);
+                    ui.add_space(20.0);
+                    // 角色工作区（C 入口简化，我方新增）：三档
+                    // 只决定首页卡片呈现，工具栏/底栏/侧栏与
+                    // 各面入口三档原样保留；手动切换记住，
+                    // 超权限上限的档位不可选（role_workspace
+                    // 推导）。搜索框与工具栏同一个（同一状态、
+                    // 同一 run_workspace_search），不新造搜索。
+                    let tier = self.workspace_tier();
+                    self.workspace_switcher_ui(ui, tier);
+                    ui.add_space(12.0);
+                    self.home_search_ui(ui);
+                    ui.add_space(20.0);
                     let mut action = None;
                     let columns = if viewport_width <= 1000.0 { 2 } else { 4 };
                     let width = if viewport_width > 1200.0 {
@@ -93,17 +104,65 @@ impl App {
                         ui.available_width()
                     };
                     let card_width = ((width + 12.0) / columns as f32 - 12.0).floor();
-                    let actions = [
-                        ("new", "新建索引", ChromeIcon::NewIndex),
-                        ("sample", "打开示例项目", ChromeIcon::Showroom),
-                        ("import", "导入素材…", ChromeIcon::Import),
-                    ];
+                    // 销售六项三档全显；内容维护/管理员在此
+                    // 之上保留既有动作（示例/导入）。组装演示
+                    // 即既有新建索引
+                    // 动作（act_new_index），不新造组装面。
+                    let unread = self.workspace_controls.unread;
+                    let updates_label = if unread > 0 {
+                        format!("{} · {unread}", tr("我的资料更新提醒"))
+                    } else {
+                        tr("我的资料更新提醒").to_string()
+                    };
+                    let mut actions: Vec<(&str, String, ChromeIcon)> = Vec::new();
+                    if super::settings_ui::products_enabled() {
+                        actions.push((
+                            "products",
+                            tr("产品中心").to_string(),
+                            ChromeIcon::Product,
+                        ));
+                    }
+                    actions.push((
+                        "showroom",
+                        tr("演示大厅").to_string(),
+                        ChromeIcon::Showroom,
+                    ));
+                    actions.push((
+                        "assemble",
+                        tr("组装演示").to_string(),
+                        ChromeIcon::NewIndex,
+                    ));
+                    actions.push((
+                        "favorites",
+                        tr("我的收藏").to_string(),
+                        ChromeIcon::Star,
+                    ));
+                    actions.push((
+                        "recent",
+                        tr("最近使用").to_string(),
+                        ChromeIcon::History,
+                    ));
+                    actions.push(("updates", updates_label, ChromeIcon::Bell));
+                    if tier >= crate::role_workspace::WorkspaceTier::Content {
+                        actions.push((
+                            "sample",
+                            tr("打开示例项目").to_string(),
+                            ChromeIcon::Showroom,
+                        ));
+                        actions.push((
+                            "import",
+                            tr("导入素材…").to_string(),
+                            ChromeIcon::Import,
+                        ));
+                    }
+                    // 高级入口显隐（模块版本/分支合并/审核/
+                    // 治理）另线施工，本线不做显隐块。
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                     for row in actions.chunks(columns) {
                         ui.horizontal(|ui| {
-                            for &(key, label, icon) in row {
-                                if self.home_action_card(ui, card_width, icon, tr(label)) {
-                                    action = Some(key);
+                            for (key, label, icon) in row {
+                                if self.home_action_card(ui, card_width, *icon, label) {
+                                    action = Some(*key);
                                 }
                             }
                         });
@@ -119,14 +178,105 @@ impl App {
             });
     }
 
+    /// 生效工作区档：手动存档（client-settings
+    /// `role_workspace`）优先并夹回权限上限，无存档按账号
+    /// 角色推导（未登录 = 销售）。纯判定在 role_workspace。
+    pub(super) fn workspace_tier(&self) -> crate::role_workspace::WorkspaceTier {
+        let manual = client_settings()["role_workspace"]
+            .as_str()
+            .and_then(crate::role_workspace::WorkspaceTier::from_str);
+        crate::role_workspace::effective_tier(
+            self.user.is_some(),
+            &self.role(),
+            manual,
+        )
+    }
+
+    /// 工作区切换器：三档分段钮，超权限上限的档置灰并说明
+    /// （管理员档需部门管理员/超级管理员账号）；切换即记住。
+    /// 首页动作卡豁免六能力，切换器同理只是呈现开关。
+    pub(super) fn workspace_switcher_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        tier: crate::role_workspace::WorkspaceTier,
+    ) {
+        use crate::role_workspace::WorkspaceTier;
+        let ceiling =
+            crate::role_workspace::tier_ceiling(self.user.is_some(), &self.role());
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(tr("工作区"))
+                    .size(12.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+            for candidate in WorkspaceTier::ALL {
+                let enabled = candidate <= ceiling;
+                let resp = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        ui.selectable_label(
+                            candidate == tier,
+                            tr(candidate.label()),
+                        )
+                    })
+                    .inner;
+                let resp = if enabled {
+                    resp
+                } else {
+                    resp.on_disabled_hover_text(tr(
+                        "管理员工作区需部门管理员或超级管理员账号",
+                    ))
+                };
+                if resp.clicked() && candidate != tier {
+                    save_client_settings(json!({
+                        "role_workspace": candidate.as_str()
+                    }));
+                }
+            }
+        });
+    }
+
+    /// 销售首页搜索框：与工具栏搜索同一状态、同一执行
+    /// （run_workspace_search），回车进既有搜索结果面。
+    pub(super) fn home_search_ui(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width().min(560.0);
+        let response = ui.add_sized(
+            [width, 34.0],
+            egui::TextEdit::singleline(&mut self.workspace_controls.search_text)
+                .desired_width(width)
+                .align(egui::Align2::LEFT_CENTER)
+                .hint_text(tr("搜索模块、索引、页面…")),
+        );
+        if (response.has_focus() || response.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            self.run_workspace_search();
+        }
+    }
+
     pub(super) fn run_home_action(&mut self, action: Option<&str>) {
         match action {
-            Some("new") => self.act_new_index(),
+            // 组装演示 = 既有新建索引动作；侧栏「新建索引」
+            // 仍走同一 key，入口与动作都不新造。
+            Some("new") | Some("assemble") => self.act_new_index(),
             Some("sample") => self.open_sample_project(),
             Some("import") => {
                 self.page = Page::Content;
                 self.act_import_ppt();
             }
+            // 销售六项：全部跳既有面。产品中心/演示大厅走
+            // navigate_to（产品功能关闭时其既有收口落主页，
+            // 卡片本身也已按 products_enabled 隐藏）。
+            Some("products") => self.navigate_to(Page::Products),
+            Some("showroom") => self.navigate_to(Page::Showroom),
+            // 我的收藏 = 演示厅「我的」库区（收藏组所在面）。
+            Some("favorites") => {
+                self.showroom.zone = "library".to_string();
+                self.navigate_to(Page::Showroom);
+            }
+            // 最近使用就在本页下方：清掉其过滤词，整表呈现。
+            Some("recent") => self.home_recent_query.clear(),
+            // 我的资料更新提醒 = 消息中心（未读数同源）。
+            Some("updates") => self.navigate_to(Page::Messages),
             _ => {}
         }
     }
