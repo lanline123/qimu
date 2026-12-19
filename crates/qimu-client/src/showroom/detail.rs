@@ -358,24 +358,32 @@ impl App {
                                 );
                                 rects.push((index, response.rect));
                                 // 六能力段（第二批线 A，尾巴线
-                                // B 补载荷）：页卡 version:slot
-                                // 经共享解析登记页面引用载荷
-                                // （复制/剪切，弦/底栏同源）；
-                                // 粘贴无落点（个人工作序）置
-                                // 灰；删除走既有工作序移除座
-                                // 位（deck_remove_page，底栏/
-                                // Del 同源）；缝段定位。切换
-                                // 语言视图只读：剪切置灰。
+                                // B 补载荷，旧尾 T1 接粘贴）：
+                                // 页卡 version:slot 经共享解
+                                // 析登记页面引用载荷（复制/
+                                // 剪切，弦/底栏同源）；粘贴落
+                                // 个人工作序（分发表
+                                // DeckWorkingOrder，卡菜单落
+                                // 此卡后、缝段落此卡前，执行
+                                // 经 paste_request 延迟到帧回
+                                // 栈后）；删除走既有工作序移
+                                // 除座位（deck_remove_page，
+                                // 底栏/Del 同源）。切换语言视
+                                // 图只读：剪切/粘贴/删除置灰。
+                                let can_paste = st.view_lang.is_none()
+                                    && self.clip_paste_compatible(
+                                        crate::page_ref_state::PasteFace::ShowroomDetail,
+                                    );
                                 let mut deck_nodes = six_ability_nodes(
                                     0,
                                     SixAbility::new(
                                         Some(true),
                                         Some(st.view_lang.is_none()),
-                                        Some(false),
+                                        Some(can_paste),
                                         Some(st.view_lang.is_none()),
                                     ),
                                 );
-                                deck_nodes.extend(seam_menu_nodes(10, false));
+                                deck_nodes.extend(seam_menu_nodes(10, can_paste));
                                 if let Some(n) = card_context_menu(
                                     &response,
                                     140.0,
@@ -391,11 +399,29 @@ impl App {
                                             n == SIX_CUT,
                                             st.view_lang.is_none(),
                                         );
+                                    } else if n == SIX_PASTE {
+                                        // 卡菜单粘贴落此卡后：激
+                                        // 活卡即落点锚（与点卡顶
+                                        // 缝同一目标），执行延迟
+                                        // 到帧回栈（paste_request）。
+                                        st.selected_page = Some(index);
+                                        self.page_ref.target.activate_card(
+                                            crate::page_ref_state::ListId::deck(
+                                                item["id"]
+                                                    .as_str()
+                                                    .unwrap_or_default(),
+                                            ),
+                                            format!(
+                                                "{}:{}",
+                                                page.version_id, page.slot
+                                            ),
+                                        );
+                                        st.paste_request = true;
                                     } else if n == SIX_DELETE {
                                         st.selected_page = Some(index);
                                         deck_remove_page(st, index);
-                                    } else if seam_menu_pick(Some(n), 10)
-                                        .is_some()
+                                    } else if let Some(pick) =
+                                        seam_menu_pick(Some(n), 10)
                                     {
                                         let page_ids: Vec<String> = pages
                                             .iter()
@@ -419,6 +445,10 @@ impl App {
                                                 page.version_id, page.slot
                                             ),
                                         );
+                                        if pick == SeamMenuPick::Paste {
+                                            st.selected_page = Some(index);
+                                            st.paste_request = true;
+                                        }
                                     }
                                 }
                                 if response.clicked() && st.page_drag.is_none() {

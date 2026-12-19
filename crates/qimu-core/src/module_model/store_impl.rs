@@ -1098,6 +1098,16 @@ impl crate::store::Store {
         snapshot_page_reference(&self.conn,reference_id).map_err(|e|e.to_string())
     }
 
+    /// The (version, language group, position) address one
+    /// page reference stands at; None when it no longer
+    /// exists (see `page_reference_address`).
+    pub fn page_reference_address(
+        &self,
+        reference_id: &str,
+    ) -> Result<Option<(String, String, i64)>, String> {
+        page_reference_address(&self.conn, reference_id).map_err(|e| e.to_string())
+    }
+
     /// Restore page references captured earlier, with their original
     /// IDs, groups and positions, in one transaction (history
     /// undo/redo primitive). See `restore_page_references`.

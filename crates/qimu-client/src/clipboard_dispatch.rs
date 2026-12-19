@@ -24,10 +24,9 @@
 
 use super::*;
 use crate::page_ref_state::{
-    paste_route, ActivationTarget, ClipCard, ClipCardDomain, ClipIndex, ClipLanShare,
-    ClipModule, ClipOp, ClipItem, ClipPayload, ClipPresentation, ListId, PasteFace,
-    PasteOutcome, PasteRoute,
-    WorkspaceKind,
+    deck_paste_seat, deck_slot_collision, paste_route, ActivationTarget, ClipCard,
+    ClipCardDomain, ClipIndex, ClipLanShare, ClipModule, ClipOp, ClipItem, ClipPayload,
+    ClipPresentation, ListId, PasteFace, PasteOutcome, PasteRoute, WorkspaceKind,
 };
 
 /// 一次粘贴的分区落点（见 `App::clip_landing`）。
@@ -847,7 +846,277 @@ impl App {
                 self.clip_paste_materials_to_detail(&clip);
                 true
             }
+            PasteRoute::DeckWorkingOrder => {
+                self.clip_paste_into_deck(&clip);
+                true
+            }
         }
+    }
+
+    /// 一个版本的整段页（演示详情单位载荷的展开，旧尾
+    /// T1）：按语言偏好（条目载荷带其落地语言时用它）
+    /// 读该版本语言组，页序即 position 序，语言戳读解
+    /// 析后的实际组。版本不在本库或组内无页整单失败。
+    fn clip_deck_version_pages(
+        &self,
+        version_id: &str,
+        language: &str,
+    ) -> Result<Vec<ShowroomPage>, String> {
+        let language = if language.is_empty() {
+            self.pref_lang()
+        } else {
+            language.to_string()
+        };
+        let resp = self.call_work(
+            "GET",
+            &format!(
+                "/v1/module-versions/{version_id}/pages?language={}",
+                query_component(&language)
+            ),
+            None,
+        )?;
+        let resolved = s(&resp, "language");
+        let mut rows: Vec<(i64, ShowroomPage)> = resp
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| {
+                let position = i(row, "position");
+                usize::try_from(position).ok().map(|slot| {
+                    (
+                        position,
+                        ShowroomPage {
+                            version_id: version_id.to_string(),
+                            slot,
+                            note: String::new(),
+                            lang: resolved.clone(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        rows.sort_by_key(|(position, _)| *position);
+        let pages: Vec<ShowroomPage> =
+            rows.into_iter().map(|(_, page)| page).collect();
+        if pages.is_empty() {
+            return Err("所粘版本在本库没有可呈现的页面".to_string());
+        }
+        Ok(pages)
+    }
+
+    /// 模块的最新活动正式版（latest 槽的解析版本，与
+    /// #20.1.1 模块粘贴同一读法：正式行取最大号，回收
+    /// 站/已消耗行不进列表）。
+    fn clip_deck_latest_formal(&self, module_id: &str) -> Result<String, String> {
+        let detail = self.call_work("GET", &format!("/v1/modules/{module_id}"), None)?;
+        detail
+            .get("versions")
+            .and_then(Value::as_array)
+            .and_then(|versions| {
+                versions
+                    .iter()
+                    .filter(|v| s(v, "kind") == "formal")
+                    .max_by_key(|v| {
+                        qimu_core::semver::SemVer::parse_lenient(&s(v, "number"))
+                    })
+                    .map(|v| s(v, "id"))
+            })
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "所粘模块没有可引用的正式版".to_string())
+    }
+
+    /// 页引用/版本/条目/模块 → 演示详情个人工作序（分
+    /// 发表 DeckWorkingOrder，旧尾 T1）：与外部片段粘贴
+    /// 同一落点座（deck_paste_seat：定位缝→激活卡后→
+    /// 选中页后→末尾，空 deck 落缝 0）、同一工作序、
+    /// 同一另存通道——原稿钉版永不写。页引用逐页入序
+    /// （引用解析回其站立地址，实体不复制）；版本/条
+    /// 目/模块按（模块，版本）单位整段入序，latest 槽
+    /// 解析到最新正式版、fixed 槽钉所带版本，解析版本
+    /// 已在工作序或载荷内同槽重复时整单失败（不静默
+    /// 覆盖/重复插入，deck_slot_collision）。全部校验
+    /// 在插入前完成，失败时工作序、激活目标与剪贴板
+    /// 一律不变（§7.3）。剪切降级复制（引用型落点，
+    /// §4.5 同理）：来源不删、剪切状态不消费，可重复
+    /// 粘。切换语言视图只读，粘贴站下并说明。
+    fn clip_paste_into_deck(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        let (item_id, switched, selected, order) = match self.showroom.stack.top() {
+            SrFrame::Deck(st) => (
+                s(&st.item, "id"),
+                st.view_lang.is_some(),
+                st.selected_page,
+                deck_display_pages(st),
+            ),
+            SrFrame::Wall => return,
+        };
+        if switched {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            self.msg = "粘贴失败：切换语言视图只读，回到原语言再粘贴".to_string();
+            return;
+        }
+        // 展开载荷为页段 + 单位槽候选；任一失败整单失败。
+        let expanded: Result<
+            (Vec<ShowroomPage>, Vec<(String, String, String)>, &'static str),
+            String,
+        > = (|| {
+            match &clip.payload {
+                ClipPayload::PageRefs(items) => {
+                    let local = self
+                        .local
+                        .clone()
+                        .ok_or_else(|| "本地库不可用".to_string())?;
+                    let mut pages = Vec::new();
+                    for item in items {
+                        let (version_id, lang, slot) = local
+                            .page_reference_address(&item.reference_id)
+                            .ok_or_else(|| {
+                                "所粘页面引用已不在本地库".to_string()
+                            })?;
+                        pages.push(ShowroomPage {
+                            version_id,
+                            slot,
+                            note: String::new(),
+                            lang,
+                        });
+                    }
+                    Ok((pages, Vec::new(), "页"))
+                }
+                ClipPayload::Versions(versions) => {
+                    let mut pages = Vec::new();
+                    let mut candidates = Vec::new();
+                    for v in versions {
+                        pages.extend(self.clip_deck_version_pages(&v.version_id, "")?);
+                        candidates.push((
+                            v.module_id.clone(),
+                            format!("fixed:{}", v.version_id),
+                            v.version_id.clone(),
+                        ));
+                    }
+                    Ok((pages, candidates, "个版本"))
+                }
+                ClipPayload::Entries(entries) => {
+                    let mut pages = Vec::new();
+                    let mut candidates = Vec::new();
+                    for e in entries {
+                        let latest =
+                            qimu_core::module_model::entry_policy_is_latest(
+                                &e.policy_json,
+                            );
+                        let version_id = if latest {
+                            self.clip_deck_latest_formal(&e.module_id)?
+                        } else {
+                            e.version_id.clone()
+                        };
+                        pages.extend(
+                            self.clip_deck_version_pages(&version_id, &e.language)?,
+                        );
+                        candidates.push((
+                            e.module_id.clone(),
+                            if latest {
+                                "latest".to_string()
+                            } else {
+                                format!("fixed:{}", e.version_id)
+                            },
+                            version_id,
+                        ));
+                    }
+                    Ok((pages, candidates, "条条目"))
+                }
+                ClipPayload::Modules(modules) => {
+                    let mut pages = Vec::new();
+                    let mut candidates = Vec::new();
+                    for m in modules {
+                        let version_id =
+                            self.clip_deck_latest_formal(&m.module_id)?;
+                        pages.extend(self.clip_deck_version_pages(&version_id, "")?);
+                        candidates.push((
+                            m.module_id.clone(),
+                            "latest".to_string(),
+                            version_id,
+                        ));
+                    }
+                    Ok((pages, candidates, "个模块"))
+                }
+                _ => Err("这类内容不能粘贴到演示详情".to_string()),
+            }
+        })();
+        let (pages, candidates, noun) = match expanded {
+            Ok(expanded) if !expanded.0.is_empty() => expanded,
+            Ok(_) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = "粘贴失败：剪贴板为空".to_string();
+                return;
+            }
+            Err(e) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = format!("粘贴失败：{e}（工作序未改动，剪贴板保留）");
+                return;
+            }
+        };
+        let mut present: Vec<String> = Vec::new();
+        for page in &order {
+            if !present.contains(&page.version_id) {
+                present.push(page.version_id.clone());
+            }
+        }
+        if deck_slot_collision(&present, &candidates).is_some() {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            self.msg =
+                "粘贴失败：所粘版本已在本演示工作序中（同一版本整段只入一次），未重复插入"
+                    .to_string();
+            return;
+        }
+        let ids: Vec<String> = order
+            .iter()
+            .map(|pg| format!("{}:{}", pg.version_id, pg.slot))
+            .collect();
+        let seat = deck_paste_seat(
+            &ids,
+            self.page_ref.target.current(),
+            &ListId::deck(&item_id),
+            selected,
+        );
+        let count = pages.len();
+        let units = candidates.len();
+        if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+            if s(&st.item, "id") != item_id {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                self.msg = "粘贴失败：演示已切换".to_string();
+                return;
+            }
+            let mut next = deck_display_pages(st);
+            let at = seat.min(next.len());
+            for (k, page) in pages.into_iter().enumerate() {
+                next.insert(at + k, page);
+            }
+            st.reorder = Some(next);
+            st.selected_page = Some(at + count - 1);
+            st.saved_copy = None;
+        }
+        let outcome = if clip.op == ClipOp::Cut {
+            PasteOutcome::CutDowngradedToIndex
+        } else {
+            PasteOutcome::CopySucceeded
+        };
+        self.page_ref.on_paste_outcome(outcome);
+        self.msg = if clip.op == ClipOp::Cut {
+            format!(
+                "已粘贴 {count} 页到工作序（剪切降级为复制：来源保留、剪切状态未消费，可重复粘贴）；点「另存为我的演示」生成新稿，原稿不变"
+            )
+        } else if units > 0 {
+            format!(
+                "已粘贴 {units} {noun}整段 {count} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
+            )
+        } else {
+            format!(
+                "已粘贴 {count} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
+            )
+        };
     }
 
     /// #30 墙的粘贴落点：激活缝（文件夹＋后邻居）或激活卡

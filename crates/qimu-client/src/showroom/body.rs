@@ -70,7 +70,16 @@ impl App {
         // beneath stays exactly as it is while it is open.
         if let SrFrame::Deck(mut deck) = self.showroom.stack.replace_top(SrFrame::Wall) {
             self.showroom_deck(ui, &mut deck);
-            if let Some(index) = deck.preview_request.take() {
+            if deck.paste_request {
+                // Card-menu / seam-menu paste (old-tail
+                // T1): the frame goes back first, then the
+                // internal dispatch lands the payload in
+                // this deck's working order at the anchor
+                // the menu registered.
+                deck.paste_request = false;
+                self.showroom.stack.replace_top(SrFrame::Deck(deck));
+                self.clip_paste_internal();
+            } else if let Some(index) = deck.preview_request.take() {
                 // #406 convergence (user ruling 2026-12-01):
                 // the deck frame goes back first, then the
                 // content-side light opens over it at the

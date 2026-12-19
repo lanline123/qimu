@@ -142,13 +142,13 @@ impl ListId {
         Self::new(WorkspaceKind::Other, format!("showroom:{zone}"))
     }
 
-    /// 演示详情的页墙（个人工作序；分发表登记为无内部
-    /// 落点，见 PasteFace::Registered("showroom-detail")）。
     /// 搜索结果页（命中载荷的来源身份；无缝/卡目标）。
     pub(crate) fn search() -> Self {
         Self::new(WorkspaceKind::Other, "search")
     }
 
+    /// 演示详情的页墙（个人工作序；缝/卡目标与粘贴落点
+    /// 同读此身份，旧尾 T1）。
     pub(crate) fn deck(item_id: &str) -> Self {
         Self::new(WorkspaceKind::Other, format!("deck:{item_id}"))
     }
@@ -282,7 +282,9 @@ pub(crate) enum PasteOutcome {
     CopySucceeded,
     /// 剪切真正移动成功。
     CutMoveSucceeded,
-    /// 剪切粘到 #20、按 §4.5 降级为复制并成功。
+    /// 剪切粘到引用型落点（#20 条目 §4.5、演示详情工作
+    /// 序旧尾 T1）、降级为复制并成功：来源保留、剪切状
+    /// 态不消费，可重复粘。
     CutDowngradedToIndex,
     /// 操作失败（来源、目标、状态一律不变，§7.3）。
     Failed,
@@ -680,10 +682,13 @@ pub(crate) enum PasteFace {
     ShowroomFavorites,
     /// 演示厅其余区（全部/组织/分享/群组）：只登记，不接粘贴。
     ShowroomOther,
-    /// 演示详情页墙（尾巴线 B）：页卡复制/剪切登记页面
-    /// 引用载荷（clipboard_dispatch 解析 version:slot →
-    /// 引用身份）；详情是个人工作序、无粘贴落点，分发表
-    /// 一律不兼容，粘贴回退外部通道。
+    /// 演示详情页墙（尾巴线 B 登记复制/剪切，旧尾 T1 接
+    /// 粘贴）：详情是个人工作序，粘贴落工作序（与外部片
+    /// 段粘贴同一落点、同一另存通道，原稿钉版不动）——
+    /// 页引用逐页入序，版本/条目/模块按（模块，版本）
+    /// 单位整段入序；剪切降级复制（引用型落点，§4.5 同
+    /// 理：工作序未另存前不删来源、不消费剪切状态，可
+    /// 重复粘）。
     ShowroomDetail,
     /// 搜索结果页（尾巴线 B）：命中复制/剪切登记对应载荷
     /// （模块/索引/页面引用），删除走统一解析器；搜索豁免
@@ -736,6 +741,13 @@ pub(crate) enum PasteRoute {
     ProductWallFromCards,
     /// 材料卡 → 产品详情：材料行全字段复制；剪切＝过户移动。
     ProductDetailFromCards,
+    /// 页引用/版本/条目/模块 → 演示详情个人工作序（旧尾
+    /// T1）：落点读激活缝/卡、其次选中页后、末尾兜底
+    /// （deck_paste_seat，外部片段粘贴同座）；单位载荷
+    /// （版本/条目/模块）整段入序，版本已在工作序或载
+    /// 荷内槽位重复时整单失败（deck_slot_collision）；
+    /// 剪切降级复制、不消费剪切状态。
+    DeckWorkingOrder,
     /// 不兼容：内部载荷不落此面，粘贴回退外部通道。
     Incompatible,
 }
@@ -776,8 +788,75 @@ pub(crate) fn paste_route(kind: ClipPayloadKind, face: PasteFace) -> PasteRoute 
         }
         (K::Cards(Product), F::ProductWall) => R::ProductWallFromCards,
         (K::Cards(Material), F::ProductDetail) => R::ProductDetailFromCards,
+        (K::PageRefs, F::ShowroomDetail) => R::DeckWorkingOrder,
+        (K::Versions, F::ShowroomDetail) => R::DeckWorkingOrder,
+        (K::Entries, F::ShowroomDetail) => R::DeckWorkingOrder,
+        (K::Modules, F::ShowroomDetail) => R::DeckWorkingOrder,
         _ => R::Incompatible,
     }
+}
+
+/// 演示详情粘贴落点（旧尾 T1，内部载荷与外部片段共用
+/// 一座）：激活缝在本 deck 页墙上时落缝位（缝线亮着的
+/// 位置就是落点，指示与执行一致；按复制口径解析，单
+/// 侧邻居消失降级、双侧消失才放弃缝）；其次激活卡落
+/// 卡后一位；再其次选中页后一位；都没有落末尾（外部
+/// 片段粘贴的既有口径：选中页后/末尾，paste phase 2）。
+/// 空 deck 恒落 0（空墙缝 0）。`ids` 是工作序的页身份
+/// 序（version:slot，与缝座位登记同形）；下标只活在解
+/// 析瞬间，不是缝的身份（§3.3）。
+pub(crate) fn deck_paste_seat(
+    ids: &[String],
+    target: &ActivationTarget,
+    deck_list: &ListId,
+    selected: Option<usize>,
+) -> usize {
+    match target {
+        ActivationTarget::Seam(anchor) if anchor.list == *deck_list => {
+            match anchor.resolve_for_copy(ids) {
+                AnchorResolution::Exact(at) | AnchorResolution::Degraded(at) => {
+                    return at.min(ids.len());
+                }
+                AnchorResolution::Invalid => {}
+            }
+        }
+        ActivationTarget::Card(card) if card.list == *deck_list => {
+            if let Some(at) = ids.iter().position(|id| *id == card.reference_id) {
+                return at + 1;
+            }
+        }
+        _ => {}
+    }
+    selected
+        .map(|sel| (sel + 1).min(ids.len()))
+        .unwrap_or(ids.len())
+}
+
+/// 演示详情单位载荷的撞槽判定（旧尾 T1）：候选是
+/// （模块，槽，解析版本）——版本载荷槽=fixed:{version}、
+/// 条目按其 policy（latest/fixed:{version}）、模块槽=
+/// latest，与 #20.1.1 同一槽空间。工作序是页序、不存
+/// 条目槽，latest/fixed 之别在工作序与另存副本里都不
+/// 存续（另存按页序组成固定段），故候选的解析版本已
+/// 在工作序中即视为该槽已占；候选彼此同槽（同一模块
+/// 两条 latest、同一版本两条 fixed）同样撞。命中返回
+/// 首个撞槽候选下标，调用方整单失败、不静默覆盖/重
+/// 复插入（§7.2 同理）。页引用载荷是页级重复、合法，
+/// 不走此判定。
+pub(crate) fn deck_slot_collision(
+    present_version_ids: &[String],
+    candidates: &[(String, String, String)],
+) -> Option<usize> {
+    let mut seen_slots: Vec<(&str, &str)> = Vec::new();
+    for (at, (module_id, slot, version_id)) in candidates.iter().enumerate() {
+        if present_version_ids.iter().any(|v| v == version_id)
+            || seen_slots.contains(&(module_id.as_str(), slot.as_str()))
+        {
+            return Some(at);
+        }
+        seen_slots.push((module_id.as_str(), slot.as_str()));
+    }
+    None
 }
 
 /// 应用级单份剪贴板内容（§4.1）。始终至多一份：新复制/新剪切
@@ -1415,6 +1494,11 @@ mod tests {
             paste_route(K::Cards(Material), F::ProductDetail),
             R::ProductDetailFromCards
         );
+        // 演示详情工作序（旧尾 T1）：页引用/版本/条目/模
+        // 块四类落工作序；索引/演示/卡片载荷无落点。
+        for kind in [K::PageRefs, K::Versions, K::Entries, K::Modules] {
+            assert_eq!(paste_route(kind, F::ShowroomDetail), R::DeckWorkingOrder);
+        }
         // 表外一律不兼容（回退外部通道，不报错）：含卡片域错位、
         // 演示粘其余区、已登记未接线面。
         for (kind, face) in [
@@ -1428,7 +1512,10 @@ mod tests {
             (K::LanShares, F::ShowroomOther),
             (K::LanShares, F::ModuleWall),
             (K::LanShares, F::IndexWall),
-            (K::PageRefs, F::ShowroomDetail),
+            (K::LanShares, F::ShowroomDetail),
+            (K::Indexes, F::ShowroomDetail),
+            (K::Presentations, F::ShowroomDetail),
+            (K::Cards(Product), F::ShowroomDetail),
             (K::PageRefs, F::Search),
             (K::Cards(Product), F::ProductDetail),
             (K::Cards(Material), F::ProductWall),
@@ -1438,6 +1525,97 @@ mod tests {
             assert_eq!(paste_route(kind, face), R::Incompatible, "{kind:?} x {face:?}");
             assert!(!paste_route(kind, face).is_compatible());
         }
+    }
+
+    // ---- 旧尾 T1：演示详情粘贴落点与撞槽 ----
+
+    #[test]
+    fn deck_paste_seat_prefers_seam_then_card_then_selected_then_end() {
+        let deck = ListId::deck("d1");
+        let order = ids(&["v1:0", "v1:1", "v2:0"]);
+        let seam_at = |before: Option<&str>, after: Option<&str>| {
+            ActivationTarget::Seam(SeamAnchor {
+                list: deck.clone(),
+                before: before.map(str::to_string),
+                after: after.map(str::to_string),
+            })
+        };
+        // 定位缝就是落点：缝在 v1:1 与 v2:0 之间落 2，
+        // 不被选中页（0）带偏——指示与执行一致。
+        assert_eq!(
+            deck_paste_seat(&order, &seam_at(Some("v1:1"), Some("v2:0")), &deck, Some(0)),
+            2
+        );
+        // 头缝落 0、尾缝落末尾。
+        assert_eq!(deck_paste_seat(&order, &seam_at(None, Some("v1:0")), &deck, None), 0);
+        assert_eq!(
+            deck_paste_seat(&order, &seam_at(Some("v2:0"), None), &deck, None),
+            3
+        );
+        // 缝单侧邻居消失按复制口径降级（落后置之前）。
+        assert_eq!(
+            deck_paste_seat(&order, &seam_at(Some("gone:0"), Some("v2:0")), &deck, None),
+            2
+        );
+        // 缝双侧消失放弃缝，回退选中页后。
+        assert_eq!(
+            deck_paste_seat(&order, &seam_at(Some("gone:0"), Some("gone:1")), &deck, Some(0)),
+            1
+        );
+        // 激活卡落卡后一位。
+        let card = ActivationTarget::Card(CardTarget {
+            list: deck.clone(),
+            reference_id: "v1:0".to_string(),
+        });
+        assert_eq!(deck_paste_seat(&order, &card, &deck, Some(2)), 1);
+        // 别面（别 deck）的缝/卡不算本面落点。
+        let other = ActivationTarget::Seam(SeamAnchor {
+            list: ListId::deck("d2"),
+            before: None,
+            after: Some("v1:0".to_string()),
+        });
+        assert_eq!(deck_paste_seat(&order, &other, &deck, Some(1)), 2);
+        // 无目标：选中页后；无选中：末尾；空 deck：0。
+        assert_eq!(deck_paste_seat(&order, &ActivationTarget::None, &deck, Some(2)), 3);
+        assert_eq!(deck_paste_seat(&order, &ActivationTarget::None, &deck, None), 3);
+        assert_eq!(deck_paste_seat(&[], &ActivationTarget::None, &deck, None), 0);
+        assert_eq!(deck_paste_seat(&[], &seam_at(None, None), &deck, None), 0);
+    }
+
+    #[test]
+    fn deck_slot_collision_fails_whole_on_present_version_or_duplicate_slot() {
+        let present = ids(&["v1", "v2"]);
+        let cand = |m: &str, slot: &str, v: &str| {
+            (m.to_string(), slot.to_string(), v.to_string())
+        };
+        // 解析版本已在工作序：latest 与 fixed 都撞（工作
+        // 序不存槽别，整段重复插入即静默重复）。
+        assert_eq!(
+            deck_slot_collision(&present, &[cand("m1", "latest", "v1")]),
+            Some(0)
+        );
+        assert_eq!(
+            deck_slot_collision(&present, &[cand("m9", "fixed:v2", "v2")]),
+            Some(0)
+        );
+        // 载荷内同槽重复撞（同模块两条 latest）。
+        assert_eq!(
+            deck_slot_collision(
+                &present,
+                &[cand("m3", "latest", "v3"), cand("m3", "latest", "v4")]
+            ),
+            Some(1)
+        );
+        // 同模块 latest 与 fixed 是不同槽、版本也不同：不撞。
+        assert_eq!(
+            deck_slot_collision(
+                &present,
+                &[cand("m3", "latest", "v3"), cand("m3", "fixed:v4", "v4")]
+            ),
+            None
+        );
+        // 空候选不撞。
+        assert_eq!(deck_slot_collision(&present, &[]), None);
     }
 
     #[test]

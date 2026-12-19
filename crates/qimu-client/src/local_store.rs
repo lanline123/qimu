@@ -918,6 +918,23 @@ impl LocalStore {
         Some(fingerprints)
     }
 
+    /// The (version, language group, slot) address one page
+    /// reference stands at in this library; None when the
+    /// reference is not held here (old-tail T1: a
+    /// page-reference payload pasting into a deck working
+    /// order resolves back to page addresses through this).
+    pub fn page_reference_address(
+        &self,
+        reference_id: &str,
+    ) -> Option<(String, String, usize)> {
+        let store = self.store.lock().unwrap();
+        let (version_id, language, position) =
+            store.page_reference_address(reference_id).ok()??;
+        usize::try_from(position)
+            .ok()
+            .map(|slot| (version_id, language, slot))
+    }
+
     /// The canonical save-as of a deck working order (line
     /// SR1-d): materialize an arbitrary page sequence — the
     /// deck wall's working order, addressed as (canonical

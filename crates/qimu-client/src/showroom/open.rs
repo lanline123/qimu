@@ -123,6 +123,7 @@ impl App {
             normal_rail_w: 150.0,
             normal_notes_h: 132.0,
             preview_request: None,
+            paste_request: false,
             closed: false,
             reorder: None,
             saved_copy: None,

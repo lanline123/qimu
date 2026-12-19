@@ -1087,3 +1087,32 @@ pub(crate) fn page_by_reference(conn: &Connection, reference_id: &str) -> rusqli
         }),
     )
 }
+
+/// The address one page reference stands at — (version,
+/// language group, position) — or None when the reference
+/// no longer exists. The inverse of the client's
+/// version:slot registration: a page-reference clipboard
+/// payload landing on a page wall that addresses pages by
+/// (version, slot) (the showroom deck's working order,
+/// old-tail T1) resolves each reference back to its
+/// standing address through this read; the entity itself
+/// is never copied.
+pub(crate) fn page_reference_address(
+    conn: &Connection,
+    reference_id: &str,
+) -> rusqlite::Result<Option<(String, String, i64)>> {
+    conn.query_row(
+        "SELECT l.version_id, l.language, r.position
+         FROM module_page_references r
+         JOIN module_page_groups g ON g.id = r.group_id
+         JOIN module_language_contents l ON l.id = g.language_content_id
+         WHERE r.id = ?1",
+        params![reference_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    })
+}

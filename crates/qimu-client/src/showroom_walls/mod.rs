@@ -1998,24 +1998,45 @@ impl App {
 
     /// Ctrl+V landing on an open deck's page wall (paste
     /// phase 2, plan §3 #211): the fragment's pages join
-    /// the deck's WORKING order after the selected page
-    /// (the end when nothing is selected) — the same
-    /// working order the drag seam rearranges, saved
+    /// the deck's WORKING order at the shared paste seat
+    /// (old-tail T1: the located insertion seam first —
+    /// the lit seam line is the landing — then the
+    /// activated card, then after the selected page, the
+    /// end when nothing is selected; the internal
+    /// payloads land through the very same seat) — the
+    /// same working order the drag seam rearranges, saved
     /// through the same 另存为我的演示 channel, so the
     /// pinned deck itself is never written. (The legacy
     /// deck's own channel — each pasted page first becoming
     /// its own legacy block — retired with the legacy
     /// clipboard domain, line R4; see the body.)
     pub(super) fn paste_into_deck_wall(&mut self, bytes: &[u8]) {
+        // The switched language view is read-only (the
+        // internal paste's gate, old-tail T1): its working
+        // order addresses the switched sequence, never a
+        // landing.
+        if matches!(
+            self.showroom.stack.top(),
+            SrFrame::Deck(st) if st.view_lang.is_some()
+        ) {
+            self.say("粘贴失败：切换语言视图只读，回到原语言再粘贴");
+            return;
+        }
         let Some((seat, item)) = (|| {
             let SrFrame::Deck(st) = self.showroom.stack.top() else {
                 return None;
             };
             let display = deck_display_pages(st);
-            let seat = st
-                .selected_page
-                .map(|sel| (sel + 1).min(display.len()))
-                .unwrap_or(display.len());
+            let ids: Vec<String> = display
+                .iter()
+                .map(|pg| format!("{}:{}", pg.version_id, pg.slot))
+                .collect();
+            let seat = crate::page_ref_state::deck_paste_seat(
+                &ids,
+                self.page_ref.target.current(),
+                &crate::page_ref_state::ListId::deck(&s(&st.item, "id")),
+                st.selected_page,
+            );
             Some((seat, st.item.clone()))
         })() else {
             return;

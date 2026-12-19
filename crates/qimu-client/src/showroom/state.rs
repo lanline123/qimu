@@ -508,6 +508,15 @@ pub(crate) struct DeckState {
     /// wait). Since the 2026-12-01 convergence the target
     /// is the content-side light, not a frame of this stack.
     pub(crate) preview_request: Option<usize>,
+    /// A paste chosen from a page card's menu / seam menu
+    /// (old-tail T1): the landing anchor (activated card /
+    /// located seam) is already registered on the target
+    /// manager; the dispatcher runs the internal paste
+    /// dispatch once this frame is back on the stack (the
+    /// preview_request pattern — during render the frame
+    /// is taken out, so the paste execution, which reads
+    /// the deck frame off the stack, must wait).
+    pub(crate) paste_request: bool,
     /// Set by the detail breadcrumb; the dispatcher pops the frame.
     pub(crate) closed: bool,
     /// N4 personal reorder (user ruling 2026-11-25): the working
