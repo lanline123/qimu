@@ -604,6 +604,37 @@ impl Store {
         manifest: &CanonSubmissionManifest,
         reviewer: &str,
     ) -> SResult<(String, String)> {
+        self.land_submission_inner(id, manifest, reviewer, None)
+    }
+
+    /// Landing with its trail row (A3 review-record
+    /// consistency): the review event is inserted inside the
+    /// landing transaction itself, so the landed content, the
+    /// submission's landed stamp and the audit record commit
+    /// together or not at all. Before this, the endpoint
+    /// landed first (committed) and inserted the event
+    /// afterwards — a crash or insert failure in between left
+    /// published content with no approval record, and the
+    /// already-landed row refused any retry. The review
+    /// endpoint uses this; the bare `land_submission` remains
+    /// for callers that record no decision.
+    pub fn land_submission_with_event(
+        &self,
+        id: &str,
+        manifest: &CanonSubmissionManifest,
+        reviewer: &str,
+        ev: &ReviewEvent,
+    ) -> SResult<(String, String)> {
+        self.land_submission_inner(id, manifest, reviewer, Some(ev))
+    }
+
+    fn land_submission_inner(
+        &self,
+        id: &str,
+        manifest: &CanonSubmissionManifest,
+        reviewer: &str,
+        event: Option<&ReviewEvent>,
+    ) -> SResult<(String, String)> {
         let sub = self
             .get_submission(id)?
             .ok_or_else(|| "提交不存在".to_string())?;
@@ -1081,6 +1112,14 @@ impl Store {
                     params![id, index_id, item_id, reviewer, reviewed_ms],
                 )
                 .map_err(db_err)?;
+            // The trail row rides this same transaction (A3):
+            // an insert failure here rolls the whole landing
+            // back and the submission stays pending, instead
+            // of publishing content whose approval record was
+            // lost after the commit.
+            if let Some(ev) = event {
+                self.insert_review_event(ev)?;
+            }
             Ok((index_id, item_id))
         };
         match attempt() {

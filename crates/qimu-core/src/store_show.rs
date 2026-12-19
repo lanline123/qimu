@@ -906,6 +906,73 @@ impl Store {
         Ok(())
     }
 
+    /// Run one review decision and its trail row in a single
+    /// transaction (A3 review-record consistency): the state
+    /// flip and the `review_events` insert commit together or
+    /// not at all. Before this, the endpoint flipped the state
+    /// first and inserted the event afterwards as a separate
+    /// autocommit statement — a crash or insert failure in
+    /// between left a decided submission with no audit record,
+    /// and the guarded state machine then refused any retry
+    /// that could have re-written it. The COMMIT-failure arm
+    /// closes the manual transaction out best-effort (the F8
+    /// pattern `land_submission` documents), so a failed
+    /// commit never leaves a dangling transaction on the
+    /// connection.
+    pub(crate) fn review_decision_tx<T>(
+        &self,
+        attempt: impl FnOnce() -> SResult<T>,
+    ) -> SResult<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        match attempt() {
+            Ok(v) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(v),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Gate one passed, with its trail row: the
+    /// pending_dept → pending_admin flip and the review event
+    /// are one transaction (see `review_decision_tx`). The
+    /// bare `advance_submission_dept_gate` remains for callers
+    /// that record no decision; the review endpoint uses this.
+    pub fn advance_submission_dept_gate_with_event(
+        &self,
+        id: &str,
+        ev: &ReviewEvent,
+    ) -> SResult<()> {
+        self.review_decision_tx(|| {
+            self.advance_submission_dept_gate(id)?;
+            self.insert_review_event(ev)
+        })
+    }
+
+    /// Rejection, with its trail row: the rejected stamp and
+    /// the review event are one transaction (see
+    /// `review_decision_tx`). The bare
+    /// `set_submission_rejected` remains for callers that
+    /// record no decision; the review endpoint uses this.
+    pub fn set_submission_rejected_with_event(
+        &self,
+        id: &str,
+        note: &str,
+        by: &str,
+        ev: &ReviewEvent,
+    ) -> SResult<()> {
+        self.review_decision_tx(|| {
+            self.set_submission_rejected(id, note, by)?;
+            self.insert_review_event(ev)
+        })
+    }
+
     /// Append one review-trail row (DESIGN §2.4). Events are
     /// write-once: no update or delete path exists.
     pub fn insert_review_event(&self, ev: &ReviewEvent) -> SResult<()> {

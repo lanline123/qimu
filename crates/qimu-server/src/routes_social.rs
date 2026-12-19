@@ -626,9 +626,15 @@ pub(crate) async fn review_submission(
                 // bytes stay exactly where they are, and the
                 // single-slot stamp stays untouched — gate
                 // one is not the row's final decision.
-                store.advance_submission_dept_gate(&id).map_err(bad)?;
+                // State flip + trail row in one transaction
+                // (A3): a failure between them used to advance
+                // the gate with no audit record, unrecoverable
+                // by retry.
                 store
-                    .insert_review_event(&make_event("approved", note))
+                    .advance_submission_dept_gate_with_event(
+                        &id,
+                        &make_event("approved", note),
+                    )
                     .map_err(bad)?;
                 store.notify_supers(
                     "pending_review",
@@ -642,7 +648,16 @@ pub(crate) async fn review_submission(
                 );
                 return Ok(Json(json!({ "ok": true, "stage": "pending_admin" })));
             }
-            match store.land_submission(&id, &manifest, &user.id) {
+            // Landing + trail row in one transaction (A3):
+            // the event is written inside the landing itself,
+            // so published content can never end up without
+            // its approval record.
+            match store.land_submission_with_event(
+                &id,
+                &manifest,
+                &user.id,
+                &make_event("approved", note),
+            ) {
                 Ok((index_id, showroom_id)) => {
                     // F5: the package's bytes now live in the
                     // landed CAS and content tables; the staging
@@ -650,9 +665,6 @@ pub(crate) async fn review_submission(
                     // (Before this fix, landed staging was kept
                     // forever.)
                     store.clear_submission_staging(&id);
-                    store
-                        .insert_review_event(&make_event("approved", note))
-                        .map_err(bad)?;
                     // Message center: the submitter is notified
                     // of the approval + landing. Best-effort —
                     // the landing already committed.
@@ -685,11 +697,15 @@ pub(crate) async fn review_submission(
             // The stamp now stores the reviewer's user id
             // (DESIGN §2.4); list responses resolve it back
             // to the display name for the wire.
+            // Rejected stamp + trail row in one transaction
+            // (A3), same reasoning as the approval arms.
             store
-                .set_submission_rejected(&id, note, &user.id)
-                .map_err(bad)?;
-            store
-                .insert_review_event(&make_event("rejected", note))
+                .set_submission_rejected_with_event(
+                    &id,
+                    note,
+                    &user.id,
+                    &make_event("rejected", note),
+                )
                 .map_err(bad)?;
             // F5: a rejected package never lands, so its staged
             // bytes have no further reader — remove them. The

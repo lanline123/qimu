@@ -257,6 +257,85 @@ fn review_events_roundtrip() {
 }
 
 #[test]
+fn decision_and_event_commit_or_roll_back_together() {
+    // A3: the state flip and its review_events row are one
+    // transaction. A duplicate event id forces the insert to
+    // fail after the flip would have run — the flip must roll
+    // back with it, leaving the submission decidable again.
+    let o = org("atomic");
+    let s = &o.store;
+    let mk = |id: &str, subject: &str, decision: &str| ReviewEvent {
+        id: id.to_string(),
+        subject_kind: "submission".to_string(),
+        subject_id: subject.to_string(),
+        gate: "dept".to_string(),
+        actor_id: o.head_c.id.clone(),
+        actor_name: "经理乙".to_string(),
+        decision: decision.to_string(),
+        note: String::new(),
+        scope: "org_public".to_string(),
+        versions_json: "[]".to_string(),
+        at_ms: 100,
+    };
+    s.insert_submission(
+        &submission("sub1", &o.member_c.id, "pending_dept", "org_public"),
+        &serde_json::to_string(&empty_manifest()).unwrap(),
+    )
+    .unwrap();
+    // Pre-existing row occupying the event id.
+    s.insert_review_event(&mk("ev-dup", "other", "approved"))
+        .unwrap();
+    assert!(s
+        .advance_submission_dept_gate_with_event(
+            "sub1",
+            &mk("ev-dup", "sub1", "approved")
+        )
+        .is_err());
+    assert_eq!(
+        s.get_submission("sub1").unwrap().unwrap().state,
+        "pending_dept",
+        "failed event insert must roll the gate flip back"
+    );
+    // With a fresh event id both halves land.
+    s.advance_submission_dept_gate_with_event(
+        "sub1",
+        &mk("ev-ok", "sub1", "approved"),
+    )
+    .unwrap();
+    assert_eq!(
+        s.get_submission("sub1").unwrap().unwrap().state,
+        "pending_admin"
+    );
+    assert_eq!(s.list_review_events("submission", "sub1").unwrap().len(), 1);
+    // Same for rejection: a failing event insert leaves the
+    // row pending, not rejected-without-a-record.
+    assert!(s
+        .set_submission_rejected_with_event(
+            "sub1",
+            "理由",
+            &o.admin.id,
+            &mk("ev-dup", "sub1", "rejected")
+        )
+        .is_err());
+    assert_eq!(
+        s.get_submission("sub1").unwrap().unwrap().state,
+        "pending_admin"
+    );
+    s.set_submission_rejected_with_event(
+        "sub1",
+        "理由",
+        &o.admin.id,
+        &mk("ev-rej", "sub1", "rejected"),
+    )
+    .unwrap();
+    assert_eq!(
+        s.get_submission("sub1").unwrap().unwrap().state,
+        "rejected"
+    );
+    assert_eq!(s.list_review_events("submission", "sub1").unwrap().len(), 2);
+}
+
+#[test]
 fn stock_pending_rows_migrate_to_pending_admin() {
     let root = temp_root("stock");
     {
