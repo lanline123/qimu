@@ -864,6 +864,10 @@ impl crate::store::Store {
 
     /// Read-only simple-bind probe (line YO): the #30 drop's
     /// eligibility check — writes nothing.
+    pub fn paste_cut_module(&mut self, request: &ModulePasteRequest) -> Result<ModulePasteOutcome, String> {
+        paste_cut_module(&mut self.conn, request).map_err(|e| e.to_string())
+    }
+
     pub fn simple_bind_check(
         &self,
         source_module_id: &str,

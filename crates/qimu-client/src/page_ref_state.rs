@@ -714,6 +714,8 @@ pub(crate) enum PasteRoute {
     /// 版本 → #31 版本区：复制＝新草稿落入；剪切跨模块＝真
     /// 过户（正式脱号变草稿、原模块至少留一正式版守卫）。
     VersionZone,
+    /// Cut module → #31 version list.
+    ModuleIntoVersionZone,
     /// 版本 → #20.1.1：逐版本钉版条目（§4.5，剪切降级复制）。
     IndexEntriesFromVersions,
     /// 条目 → #20.1.1：复制铸新条目、剪切真移动（线 L4 原路）。
@@ -773,6 +775,7 @@ pub(crate) fn paste_route(kind: ClipPayloadKind, face: PasteFace) -> PasteRoute 
         (K::PageRefs, F::ModuleWall) => R::ModuleWallFromPageRefs,
         (K::Versions, F::UnitDetail) => R::VersionZone,
         (K::Versions, F::UnitVersionZone) => R::VersionZone,
+        (K::Modules, F::UnitDetail | F::UnitVersionZone) => R::ModuleIntoVersionZone,
         (K::Versions, F::IndexEntries) => R::IndexEntriesFromVersions,
         (K::Entries, F::IndexEntries) => R::IndexEntriesFromEntries,
         (K::Modules, F::IndexEntries) => R::IndexEntriesFromModules,
@@ -1473,6 +1476,8 @@ mod tests {
         // 分区面，整面 UnitDetail 只供弦路由。
         assert_eq!(paste_route(K::PageRefs, F::UnitPageGroup), R::PageGroup);
         assert_eq!(paste_route(K::Versions, F::UnitVersionZone), R::VersionZone);
+        assert_eq!(paste_route(K::Modules, F::UnitDetail), R::ModuleIntoVersionZone);
+        assert_eq!(paste_route(K::Modules, F::UnitVersionZone), R::ModuleIntoVersionZone);
         assert_eq!(
             paste_route(K::Presentations, F::ShowroomFavorites),
             R::ShowroomFavoritesFromPresentations
@@ -1514,7 +1519,7 @@ mod tests {
             (K::Versions, F::UnitPageGroup),
             (K::PageRefs, F::UnitVersionZone),
             (K::Modules, F::ShowroomFavorites),
-            (K::Modules, F::UnitDetail),
+            (K::Modules, F::UnitPageGroup),
             (K::Indexes, F::IndexEntries),
             (K::Presentations, F::ShowroomOther),
             (K::LanShares, F::ShowroomOther),

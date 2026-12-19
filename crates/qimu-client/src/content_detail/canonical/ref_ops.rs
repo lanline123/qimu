@@ -594,6 +594,16 @@ impl App {
             }
             _ => return,
         };
+        if self.has_cut_module_for_paste() {
+            match self.canonical_paste_cut_module(&unit_id) {
+                Ok(msg) => {
+                    self.say(msg);
+                    self.reload_canonical_frame(&unit_id);
+                }
+                Err(e) => self.say(format!("粘贴失败：{e}")),
+            }
+            return;
+        }
         let is_versions = self
             .page_ref
             .clipboard
@@ -631,6 +641,50 @@ impl App {
                 self.reload_canonical_frame(&unit_id);
             }
             Err(e) => self.say(format!("粘贴失败：{e}")),
+        }
+    }
+
+    pub(crate) fn has_cut_module_for_paste(&self) -> bool {
+        self.page_ref.clipboard.current().is_some_and(|clip| {
+            clip.op == ClipOp::Cut && !clip.modules().is_empty()
+        })
+    }
+
+    pub(crate) fn canonical_paste_cut_module(&mut self, unit_id: &str) -> Result<String, String> {
+        let clip = self.page_ref.clipboard.current()
+            .filter(|clip| clip.op == ClipOp::Cut)
+            .ok_or_else(|| "请先剪切来源模块".to_string())?;
+        let [source] = clip.modules() else {
+            return Err("每次可剪切并粘贴一个模块；模块内的所有版本可以一起迁入".into());
+        };
+        let source_id = source.module_id.clone();
+        let key = format!("versions:{unit_id}");
+        let landing = self.clip_landing(&key).filter(|landing| landing.suffix.is_empty());
+        if landing.is_none() && !matches!(
+            self.page_ref.target.current(), crate::page_ref_state::ActivationTarget::None
+        ) {
+            return Err("请点版本卡或版本之间的缝；模块不能粘进页面卡".into());
+        }
+        let card = landing.as_ref().and_then(|l| l.card.as_deref());
+        let gap = landing.as_ref().filter(|l| l.card.is_none());
+        let outcome = self.call_work("POST", "/v1/modules/paste-cut", Some(json!({
+            "source_module_id": source_id,
+            "target_module_id": unit_id,
+            "target_version_id": card,
+            "at_gap": gap.is_some(),
+            "before_version_id": gap.and_then(|l| l.after.as_deref()),
+            "after_version_id": gap.and_then(|l| l.before.as_deref()),
+        })))?;
+        self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+        self.content.module_wall_cache = None;
+        let outcome = &outcome["outcome"];
+        if outcome["bound_version_id"].is_string() {
+            let languages = outcome["added_languages"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(lang_display_name).collect::<Vec<_>>().join("、");
+            Ok(format!("已绑定{languages}页面集；引用已改绑，来源模块已移除"))
+        } else {
+            let count = outcome["inserted_version_ids"].as_array().map_or(0, Vec::len);
+            Ok(format!("已迁入 {count} 个独立草稿；来源模块已移除"))
         }
     }
 
@@ -805,6 +859,9 @@ impl App {
                     )))
                 }
                 CanonicalRefAct::PasteRefs => {
+                    if self.has_cut_module_for_paste() {
+                        return self.canonical_paste_cut_module(unit_id).map(Some);
+                    }
                     // The dispatch table's VersionZone cell
                     // (line S3): a versions payload pastes
                     // into the version zone, not the page

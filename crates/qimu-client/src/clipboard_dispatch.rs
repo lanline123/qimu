@@ -859,6 +859,11 @@ impl App {
         let route = paste_route(clip.payload.kind(), self.clip_face());
         match route {
             PasteRoute::Incompatible => false,
+            PasteRoute::ModuleIntoVersionZone if clip.op == ClipOp::Cut => {
+                self.canonical_paste_key();
+                true
+            }
+            PasteRoute::ModuleIntoVersionZone => false,
             // #31 的两格执行本体在 ref_ops（页组/版本区）。
             PasteRoute::PageGroup | PasteRoute::VersionZone => {
                 self.canonical_paste_key();

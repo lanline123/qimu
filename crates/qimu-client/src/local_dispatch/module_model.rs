@@ -108,6 +108,12 @@ pub(super) fn dispatch(
             ("POST", ["v1", "modules", module_id, "versions", "copy"]) => post_modules_by_module_id_versions_copy(local, body, module_id),
             ("POST", ["v1", "module-versions", "merge"]) => post_module_versions_merge(local, body),
             ("POST", ["v1", "modules", "merge"]) => post_modules_merge(local, body),
+            ("POST", ["v1", "modules", "paste-cut"]) => {
+                let request = serde_json::from_value(body.clone())
+                    .map_err(|e| format!("模块粘贴请求无效：{e}"))?;
+                let outcome = local.store.lock().unwrap().paste_cut_module(&request)?;
+                Ok(json!({ "outcome": outcome }))
+            }
             ("POST", ["v1", "modules", "simple-bind-check"]) => post_modules_simple_bind_check(local, body),
             ("POST", ["v1", "modules", "merge-simple-bind"]) => post_modules_merge_simple_bind(local, body),
             ("GET", ["v1", "module-indexes"]) => get_module_indexes(local),

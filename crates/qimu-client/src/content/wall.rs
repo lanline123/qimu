@@ -435,110 +435,6 @@ impl App {
         Some((s(cover, "version_id"), s(row, "name"), pages.max(0) as usize))
     }
 
-    /// Run the module-level merge (line M route) from the
-    /// wall: the source module's versions all transfer into
-    /// the target as drafts and the source dissolves. No
-    /// renumber prompt — a module merge never asks (ruling
-    /// 2026-12-05 23:52). Shared by the card menu's two-step
-    /// arm and the card drop, which fires it directly on
-    /// release: no confirmation stands between a drop and
-    /// the merge (user ruling 2026-12-07 13:25, line YK).
-    fn module_merge_into(
-        &mut self,
-        source: &str,
-        target: &str,
-        source_name: &str,
-        target_name: &str,
-    ) {
-        match self.call_work("POST", "/v1/modules/merge", Some(json!({
-            "source_module_id": source, "target_module_id": target
-        }))) {
-            Ok(v) => {
-                let outcome = v.get("outcome").cloned().unwrap_or(Value::Null);
-                let moved = outcome.get("transferred_version_ids")
-                    .and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-                let demoted = outcome.get("demoted_formal_count")
-                    .and_then(Value::as_u64).unwrap_or(0);
-                self.after_module_absorbed(source, target);
-                self.msg = format!("「{source_name}」已合并到「{target_name}」：{moved} 个版本过户为草稿（{demoted} 个正式版脱号），来源模块已消解");
-            }
-            Err(e) => self.msg = format!("模块合并失败：{e}"),
-        }
-    }
-
-    /// The selection fixups every absorb-the-source road
-    /// shares once the source module is gone: the wall's
-    /// selection follows to the target, the source leaves the
-    /// multi-selection, and a two-step merge arming clears.
-    fn after_module_absorbed(&mut self, source: &str, target: &str) {
-        if self.content.module_selected_id.as_deref() == Some(source) {
-            self.content.module_selected_id = Some(target.to_string());
-        }
-        self.content.module_multi.retain(|m| m != source);
-        self.content.module_merge_module_source = None;
-    }
-
-    /// A card dropped onto another card (line YO): probe
-    /// first, then split — no dialog either way. An eligible
-    /// pair simple-binds (the source formal version's page
-    /// groups move into the target's in-use version and the
-    /// source dissolves); an ineligible pair takes the
-    /// ordinary merge and the receipt names the reason it did
-    /// not bind. A probe or bind failure merges nothing and
-    /// says so — no half state, no silent downgrade.
-    fn module_drop_merge(&mut self, source: &str, target: &str, target_name: &str) {
-        let body = json!({
-            "source_module_id": source, "target_module_id": target
-        });
-        let probe =
-            match self.call_work("POST", "/v1/modules/simple-bind-check", Some(body.clone())) {
-                Ok(v) => v.get("probe").cloned().unwrap_or(Value::Null),
-                Err(e) => {
-                    self.msg = format!("简单绑定失败：{e}");
-                    return;
-                }
-            };
-        let reason = if probe["eligible"].as_bool() == Some(true) { None } else { Some(simple_bind_block_reason(&probe).to_string()) };
-        let detail = match self.call_work("GET", &format!("/v1/modules/{source}"), None) {
-            Ok(v) => v,
-            Err(e) => { self.msg = e; return; }
-        };
-        let versions = detail["versions"].as_array().cloned().unwrap_or_default();
-        let formal = versions.iter().filter(|v| s(v,"kind")=="formal").count();
-        let label = format!("{}（{} 个版本，{} 个正式版）", s(&detail["module"],"name"), versions.len(), formal);
-        self.content.merge_review = Some((source.into(), target.into(), label, target_name.into(), reason));
-    }
-
-    fn show_merge_review(&mut self, ui: &mut egui::Ui) {
-        let Some((source,target,from,to,reason)) = self.content.merge_review.clone() else { return };
-        let mut action = 0;
-        let response = egui::Modal::new(egui::Id::new("module-merge-review")).show(ui.ctx(), |ui| {
-            ui.set_max_width(420.0);
-            ui.heading("选择模块处理方式");
-            ui.label(format!("{from} → {to}"));
-            if ui.button("组合成新模块 · 保留两个来源").clicked() { action = 1; }
-            ui.label("每个模块取一个代表版本，共享原页面。");
-            ui.separator();
-            ui.label("以下操作会移除来源模块，迁入的版本将转为草稿。");
-            if let Some(block) = &reason { ui.label(format!("不能合并语言：{block}")); }
-            else if ui.button("合并语言到目标在用版本并迁入来源").clicked() { action = 2; }
-            if ui.button("迁入全部版本为草稿").clicked() { action = 3; }
-            if ui.button("取消").clicked() { action = 4; }
-        });
-        if action == 0 && !response.should_close() { return; }
-        self.content.merge_review = None;
-        match action {
-            1 => match self.call_work("POST","/v1/modules/combine",Some(json!({"module_ids":[target,source]}))) {
-                Ok(_) => self.msg = "已组合为新模块，原模块保留".into(), Err(e) => self.msg = e,
-            },
-            2 => match self.call_work("POST","/v1/modules/merge-simple-bind",Some(json!({"source_module_id":source,"target_module_id":target}))) {
-                Ok(_) => { self.after_module_absorbed(&source,&target); self.msg = format!("已合并语言到 {to}"); },
-                Err(e) => self.msg = e,
-            },
-            3 => self.module_merge_into(&source,&target,&from,&to),
-            _ => {}
-        }
-    }
     /// Re-file a module under another folder (line UF): the
     /// card drop onto a folder section and the card menu's
     /// move-to-folder land on the one canonical filing route —
@@ -675,7 +571,6 @@ impl App {
     /// landings unchanged) — the wall restores the browsing
     /// gestures only (select, double-click drills to #31).
     fn module_workspace_ui(&mut self, ui: &mut egui::Ui) {
-        self.show_merge_review(ui);
         // The list read carries each module's follow-latest card
         // presentation, resolved per language (line A2): the
         // requested language is the global content-language
@@ -801,28 +696,6 @@ impl App {
         // state it binds; this workspace only renders it.
         if self.insert_pick.is_some() {
             self.insert_pick_bar(ui, &modules);
-        }
-
-        // The module-merge arm banner (the two-step gesture's
-        // standing state, completable from any card's menu or
-        // by dropping the source card onto its target).
-        if let Some(source) = self.content.module_merge_module_source.clone() {
-            let source_name = modules.iter().find(|m| s(m, "id") == source)
-                .map(|m| s(m, "name")).filter(|n| !n.is_empty())
-                .unwrap_or(source.clone());
-            egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: 20,
-                    right: 20,
-                    top: 12,
-                    bottom: 0,
-                })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("模块合并来源：{source_name}（点目标模块卡菜单的「合并到此模块」，或把来源卡拖到目标卡上）"));
-                        if ui.small_button("取消").clicked() { self.content.module_merge_module_source = None; }
-                    });
-                });
         }
 
         // The folder sections (gap G-U4): the sidebar seats
@@ -988,8 +861,6 @@ impl App {
                 rows
             }
         };
-        let merge_source_now = self.content.module_merge_module_source.clone();
-        let modules_len = modules.len();
         // The 修订语言 menu's candidates (user ruling
         // 2026-12-06 23:35): the configured content
         // languages — the same universe the translate flow
@@ -1019,9 +890,6 @@ impl App {
             sections: &sections,
             folder_menu: &folder_menu,
             lang_options: &lang_options,
-            merge_source_now: merge_source_now.as_deref(),
-            merge_visible: self.shows_advanced(AdvancedEntry::BranchMerge),
-            modules_len,
             released,
             drag_source: &mut drag_source,
             display_order: &mut display_order,
@@ -1210,32 +1078,6 @@ impl App {
                 }
                 ModuleWallAct::ReviseLanguage(version_id, language) => {
                     self.module_revise_language(&version_id, &language);
-                }
-                ModuleWallAct::MergeSource(id) => {
-                    self.content.module_merge_module_source = Some(id);
-                }
-                ModuleWallAct::MergeInto(target) => {
-                    if let Some(source) = self.content.module_merge_module_source.clone() {
-                        if source != target {
-                            self.module_drop_merge(&source, &target, &name_of(&target));
-                        }
-                    }
-                }
-                ModuleWallAct::CancelMergeSource => {
-                    self.content.module_merge_module_source = None;
-                }
-                ModuleWallAct::DropMerge(source, target) => {
-                    // A card dropped onto another card lands
-                    // on release — no confirmation stands
-                    // between the drop and the landing (user
-                    // ruling 2026-12-07 13:25, line YK). The
-                    // landing itself splits on the simple-bind
-                    // probe (line YO): eligible pairs bind,
-                    // the rest merge ordinarily and the
-                    // receipt says why they did not bind.
-                    if source != target {
-                        self.module_drop_merge(&source, &target, &name_of(&target));
-                    }
                 }
                 ModuleWallAct::DropSeat(ids, folder, before) => {
                     self.module_card_drop_move(
@@ -3066,14 +2908,6 @@ impl App {
                                                         }
                                                     }
                                                     wall_nodes.push(CardMenuNode::Separator);
-                                                    if ctx.merge_source_now == Some(id.as_str()) {
-                                                        wall_nodes.push(CardMenuNode::Label("待合并来源"));
-                                                        wall_nodes.push(CardMenuNode::item(300, "取消合并"));
-                                                    } else if ctx.merge_visible && ctx.merge_source_now.is_some() {
-                                                        wall_nodes.push(CardMenuNode::item(301, "合并到此模块"));
-                                                    } else if ctx.merge_visible && ctx.modules_len > 1 {
-                                                        wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
-                                                    }
                                                     // The six-ability segment
                                                     // (line S6, base 400):
                                                     // copy/cut register the
@@ -3148,15 +2982,6 @@ impl App {
                                                                     ),
                                                                 );
                                                             }
-                                                        }
-                                                        Some(300) => {
-                                                            ctx.acts.push(ModuleWallAct::CancelMergeSource);
-                                                        }
-                                                        Some(301) => {
-                                                            ctx.acts.push(ModuleWallAct::MergeInto(id.clone()));
-                                                        }
-                                                        Some(302) => {
-                                                            ctx.acts.push(ModuleWallAct::MergeSource(id.clone()));
                                                         }
                                                         Some(n) if n == 400 + SIX_COPY => {
                                                             ctx.acts.push(ModuleWallAct::ClipModules {
@@ -3258,23 +3083,7 @@ impl App {
                         }
                     });
             });
-        // The card drag's resolve (line WK): the shared drag
-        // machine's feedback layer and the drop itself,
-        // resolved after the body render when every card
-        // rect is known — the retired wall's card_drag_resolve
-        // shape on this wall's re-judged landings (line UF):
-        // a lone card's centre on another card arms the
-        // module-merge confirmation (the dashed onto frame;
-        // the drop itself never merges), every other seat is
-        // the shared drag_seam_target's — a seat inside the
-        // batch's own group reseats it there, a seat in
-        // another group rehomes + reseats in one drop. The
-        // ghost is the shared transparent title ghost on the
-        // Foreground layer, so it survives the trip over the
-        // fixed sidebar, where the tree paints its own dashed
-        // target frame and takes the drop (folders.rs). The
-        // tree payload rides warm while the drag runs, the
-        // dnd discipline every wall's payload keeps.
+        // A drop on the wall only picks an ordering seam.
         if let Some(drag) = ctx.drag_source.clone().filter(|d| d.seat.armed()) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 *ctx.drag_source = None;
@@ -3290,45 +3099,17 @@ impl App {
                 if let Some(pos) = ui.input(|i| {
                     i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
                 }) {
-                    enum Drop {
-                        Seam(Option<String>, Option<String>),
-                        Merge(String),
-                    }
-                    let mut target: Option<Drop> = None;
-                    // Seam sorts, centre merges (S5
-                    // centre_drop_target): a lone card on
-                    // another card's centre arms the merge;
-                    // a batch never centre-drops.
-                    let centre_cards: Vec<(String, egui::Rect)> = ctx
-                        .card_rects
-                        .iter()
-                        .map(|(id, _, r)| (id.clone(), *r))
-                        .collect();
-                    if let (true, CardDropTarget::Centre(hid)) = (
-                        ctx.merge_visible,
-                        centre_drop_target(&centre_cards, pos, &drag.seat.ids),
-                    ) {
-                        if let Some((_, _, hrect)) =
-                            ctx.card_rects.iter().find(|(id, _, _)| id == &hid)
-                        {
-                            paint_onto_frame(ui.painter(), *hrect);
-                        }
-                        target = Some(Drop::Merge(hid));
-                    }
-                    if target.is_none() {
-                        target = drag_seam_target(
-                            ctx.card_rects,
-                            ctx.block_rects,
-                            pos,
-                            None,
-                        )
-                        .map(|(folder, before)| Drop::Seam(folder, before));
-                    }
+                    let target = drag_seam_target(ctx.card_rects, ctx.block_rects, pos, None)
+                        .filter(|(folder, _)| drag.seat.ids.iter().all(|id| {
+                            ctx.sections.iter().flat_map(|section| &section.rows)
+                                .find(|row| s(row, "id") == *id)
+                                .is_some_and(|row| s(row, "folder_id") == folder.as_deref().unwrap_or(""))
+                        }));
                     // Seam feedback, in the folder drag's
                     // language: a 2pt accent line in the gap
                     // at the seat (the shared
                     // drag::paint_drag_seam).
-                    if let Some(Drop::Seam(folder, before)) = &target {
+                    if let Some((folder, before)) = &target {
                         paint_drag_seam(
                             ui.painter(),
                             ctx.card_rects,
@@ -3361,23 +3142,11 @@ impl App {
                         &drag.seat.title,
                         drag.seat.ids.len(),
                     );
-                    // Perform the drop on release.
                     if ctx.released {
-                        match target {
-                            Some(Drop::Merge(tid)) => {
-                                ctx.acts.push(ModuleWallAct::DropMerge(
-                                    drag.seat.ids[0].clone(),
-                                    tid,
-                                ));
-                            }
-                            Some(Drop::Seam(folder, before)) => {
-                                ctx.acts.push(ModuleWallAct::DropSeat(
-                                    drag.seat.ids.clone(),
-                                    folder,
-                                    before,
-                                ));
-                            }
-                            None => {}
+                        if let Some((folder, before)) = target {
+                            ctx.acts.push(ModuleWallAct::DropSeat(
+                                drag.seat.ids.clone(), folder, before,
+                            ));
                         }
                     }
                 }
@@ -3408,11 +3177,6 @@ struct ModuleWallRenderCtx<'a> {
     sections: &'a [ModuleSection],
     folder_menu: &'a [(String, String)],
     lang_options: &'a [(String, String)],
-    merge_source_now: Option<&'a str>,
-    /// 分支/模块合并发起入口显隐（role_visibility 矩阵）：
-    /// 成员隐发起项与中心拖放合并，取消已武装合并恒显。
-    merge_visible: bool,
-    modules_len: usize,
     released: bool,
     drag_source: &'a mut Option<ModuleCardDrag>,
     display_order: &'a mut Vec<String>,
@@ -3457,10 +3221,6 @@ enum ModuleWallAct {
     Rename(String, String, String),
     MoveFolder(String, String),
     ReviseLanguage(String, String),
-    MergeSource(String),
-    MergeInto(String),
-    CancelMergeSource,
-    DropMerge(String, String),
     /// A card drag's seat drop (line WK): the dragged batch,
     /// its landing group (None = the folder-less root group)
     /// and the seat it lands in front of (None = the group's
@@ -3480,34 +3240,6 @@ enum ModuleWallAct {
     DeleteModules(String),
 }
 
-/// Render the simple-bind probe's block reason for the drop
-/// receipt (line YO): one wording per probe gate, with the
-/// overlap gate naming the colliding languages by NAME, never
-/// by code (the 2026-12-07 names-not-codes rule).
-fn simple_bind_block_reason(probe: &Value) -> String {
-    match probe.get("blocked_code").and_then(Value::as_str) {
-        Some("target_has_no_in_use_version") => "目标模块尚无在用版本".to_string(),
-        Some("language_overlap") => {
-            let names: Vec<String> = probe
-                .get("overlap_languages")
-                .and_then(Value::as_array)
-                .map(|codes| {
-                    codes
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(lang_display_name)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if names.is_empty() {
-                "目标在用版本已有相同语言的页面集".to_string()
-            } else {
-                format!("目标在用版本已有{}页面集", names.join("、"))
-            }
-        }
-        _ => "源模块正式版本不唯一".to_string(),
-    }
-}
 /// Group canonical modules into folder sections for the
 /// wall: the folder-less bucket first (the sidebar tree's
 /// 未分类 seat — user ruling 2026-12-12), then the folder

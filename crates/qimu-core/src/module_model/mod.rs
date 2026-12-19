@@ -24,6 +24,8 @@ mod versions;
 mod pages;
 mod organize;
 mod merge;
+mod paste_module;
+pub use paste_module::{paste_cut_module, ModulePasteOutcome, ModulePasteRequest};
 mod index;
 mod commits;
 mod branch_merge;

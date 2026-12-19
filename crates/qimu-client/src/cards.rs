@@ -1160,8 +1160,11 @@ impl App {
         face: crate::page_ref_state::PasteFace,
     ) -> bool {
         self.page_ref.clipboard.current().is_some_and(|clip| {
-            crate::page_ref_state::paste_route(clip.payload.kind(), face)
-                .is_compatible()
+            use crate::page_ref_state::{ClipOp, PasteRoute, paste_route};
+            match paste_route(clip.payload.kind(), face) {
+                PasteRoute::ModuleIntoVersionZone => clip.op == ClipOp::Cut,
+                route => route.is_compatible(),
+            }
         })
     }
 }

@@ -120,7 +120,7 @@ impl App {
                                 };
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "",
+                                        "{} · {}",
                                         diff.kind.label_zh(),
                                         diff.diff.label_zh()
                                     ))

@@ -169,6 +169,11 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_version_consumptions_survivor
             ON module_version_consumptions(survivor_version_id);
+         -- A formal moved by module paste becomes a draft, but existing
+         -- locked references can still land on that exact identity.
+         CREATE TABLE IF NOT EXISTS module_pasted_formals (
+            version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE CASCADE
+         );
          CREATE TABLE IF NOT EXISTS module_version_trash (
             version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE CASCADE,
             trashed_ms INTEGER NOT NULL,

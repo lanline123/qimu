@@ -250,7 +250,7 @@ fn commit_index_entries_tx_impl(
             // are rejected above for every entry.) Follow-latest entries
             // only need their module to exist, which the version lookup
             // above already establishes.
-            if version.kind != VersionKind::Formal {
+            if version.kind != VersionKind::Formal && !super::paste_module::pasted_formal_identity(conn, &entry.version_id)? {
                 return Err(rusqlite::Error::InvalidParameterName("fixed index entries must reference a formal version".into()));
             }
             if version.trashed_ms.is_some() {

@@ -1985,6 +1985,55 @@
     }
 
     #[test]
+    fn module_merge_preserves_references_it_cannot_reanchor() {
+        for blocked_by in ["frozen index entry", "published pin", "product material"] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            install(&conn).unwrap();
+            simple_bind_fixture(&conn);
+            let index_id = create_index(&mut conn, "Protected index").unwrap();
+            let head = commit_index_entries(
+                &mut conn, &index_id, "main", "tester", "pin B",
+                &[ModuleIndexEntry {
+                    version_id: "b-formal".into(),
+                    language: "en".into(),
+                    policy_json: r#"{"mode":"locked"}"#.into(),
+                    entry_json: "{}".into(),
+                }],
+            ).unwrap();
+
+            match blocked_by {
+                "frozen index entry" => {
+                    set_index_publish_strategy(&conn, &index_id, PublishStrategy::Frozen).unwrap();
+                }
+                "published pin" => {
+                    set_index_pins(&mut conn, &index_id, &head, &[]).unwrap();
+                }
+                "product material" => {
+                    conn.execute_batch(
+                        "CREATE TABLE product_materials(ref_kind TEXT, ref_id TEXT);
+                         INSERT INTO product_materials VALUES('module_version','b-formal');",
+                    ).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let request = ModuleMergeRequest {
+                source_module_id: "mod-b".into(),
+                target_module_id: "mod-a".into(),
+            };
+            assert!(merge_modules(&mut conn, &request).is_err(), "{blocked_by}");
+            assert!(merge_modules_simple_bind(&mut conn, &request).is_err(), "{blocked_by}");
+            assert!(get_module(&conn, "mod-b").unwrap().is_some(), "{blocked_by}");
+            assert_eq!(get_index_branch_head(&conn, &index_id, "main").unwrap(), Some(head));
+            let source = get_version(&conn, "b-formal").unwrap().unwrap();
+            assert_eq!(source.module_id, "mod-b");
+            assert_eq!(source.kind, VersionKind::Formal);
+            assert_eq!(resolve_version_id(&conn, "b-formal").unwrap(), "b-formal");
+            assert_eq!(list_languages(&conn, "b-formal").unwrap().len(), 2);
+        }
+    }
+
+    #[test]
     fn failed_module_merge_rolls_back_everything() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();

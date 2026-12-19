@@ -1231,6 +1231,18 @@ pub(crate) async fn unmerge_module_pages_v2(
     Ok(Json(json!({ "outcome": outcome })))
 }
 
+pub(crate) async fn paste_cut_module_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(request): Json<qimu_core::module_model::ModulePasteRequest>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &request.source_module_id, "publish")?;
+    module_for_access(&st, &user, &request.target_module_id, "publish")?;
+    let outcome = st.store.lock().unwrap().paste_cut_module(&request).map_err(bad)?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
 pub(crate) async fn merge_modules_v2(
     State(st): State<St>,
     headers: HeaderMap,

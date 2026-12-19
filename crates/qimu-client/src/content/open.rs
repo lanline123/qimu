@@ -23,6 +23,9 @@ impl App {
         {
             return;
         }
+        // A card or gap from the previous surface is not a paste target
+        // in this module. Keep the clipboard, clear only the landing.
+        self.page_ref.on_workspace_switch();
         // The wall ring follows the open block when entered from top level.
         if !push {
             if let ContentFrame::Wall(w) = self.content.stack.root_mut() {

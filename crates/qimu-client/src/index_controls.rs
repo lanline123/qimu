@@ -205,7 +205,6 @@ impl App {
         // merges by itself.
         enum MergeSeat {
             Index,
-            Module(String),
             Version {
                 unit_id: String,
                 consumed_id: String,
@@ -221,21 +220,7 @@ impl App {
             }
         } else if self.page == Page::Content {
             match self.content.stack.top() {
-                ContentFrame::Wall(_) => {
-                    if self.build_index.is_some() {
-                        MergeSeat::None("选择会话中暂不可合并")
-                    } else {
-                        let picked: Vec<String> = effective_selection(
-                            &self.content.module_selected_id,
-                            &self.content.module_multi,
-                        );
-                        match picked.len() {
-                            1 => MergeSeat::Module(picked[0].clone()),
-                            0 => MergeSeat::None("先选中一个模块"),
-                            _ => MergeSeat::None("合并一次只选一个来源模块"),
-                        }
-                    }
-                }
+                ContentFrame::Wall(_) => MergeSeat::None("请剪切来源模块，再打开目标模块粘贴"),
                 ContentFrame::Unit(st) => match st
                     .canonical
                     .as_ref()
@@ -268,13 +253,8 @@ impl App {
         } else {
             MergeSeat::None("")
         };
-        let merge_active = match &merge_seat {
-            MergeSeat::Index => self.index.canonical_merge.is_some(),
-            MergeSeat::Module(id) => {
-                self.content.module_merge_module_source.as_deref() == Some(id.as_str())
-            }
-            _ => false,
-        };
+        let merge_active = matches!(&merge_seat, MergeSeat::Index)
+            && self.index.canonical_merge.is_some();
         // 更多操作 seat (toolbar fix 2026-12-12, user
         // ruling: 接通）: the legacy index-detail menu died
         // with its face (line I-2); the seat now carries
@@ -722,20 +702,6 @@ impl App {
                         // standing.
                         if self.index.canonical_merge.is_none() {
                             self.open_canonical_merge_face();
-                        }
-                    }
-                    MergeSeat::Module(id) => {
-                        // Arm / disarm the wall's merge
-                        // source; the wall banner and the
-                        // target card's 合并到此模块 (or a
-                        // card drag) finish the flow.
-                        if self.content.module_merge_module_source.as_deref()
-                            == Some(id.as_str())
-                        {
-                            self.content.module_merge_module_source = None;
-                        } else {
-                            self.content.module_merge_module_source =
-                                Some(id.clone());
                         }
                     }
                     _ => {}

@@ -897,6 +897,7 @@ async fn main() {
         .route("/v1/module-page-references/:reference_id", axum::routing::delete(delete_module_page_reference_v2))
         .route("/v1/module-versions/merge", post(merge_module_versions_v2))
         .route("/v1/modules/merge", post(merge_modules_v2))
+        .route("/v1/modules/paste-cut", post(paste_cut_module_v2))
         .route("/v1/module-pages/merge", post(merge_module_pages_v2))
         .route("/v1/module-pages/merge-preview", post(merge_preview_module_pages_v2))
         .route("/v1/module-pages/suspected-pairs", get(suspected_module_page_pairs_v2))

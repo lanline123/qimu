@@ -201,6 +201,9 @@ impl App {
                     Ok(Some("已创建独立草稿，页面修改不会同步回来源".into()))
                 }
                 CanonicalAct::ClipPaste => {
+                    if self.has_cut_module_for_paste() {
+                        return self.canonical_paste_cut_module(unit_id).map(Some);
+                    }
                     self.clip_paste_internal();
                     Ok(None)
                 }
