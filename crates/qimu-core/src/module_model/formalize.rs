@@ -229,7 +229,12 @@ pub fn formalize_version_in_tx(
 }
 
 /// Reorder a module's active versions. Draft moves have no number side effect;
-/// moving a formal version requires an increment and retains its stable ID.
+/// moving a formal version requires an increment (the tier pick: patch /
+/// minor / major) and renumbers it while retaining its stable ID
+/// (handover §4.5, reaffirmed by the user 2026-12-20: a same-list
+/// drag or cut-paste reseat is a move, never a placement-only keep-number
+/// shuffle). A formal move with `increment: None` refuses whole; dropping
+/// the card back into its original slot is not a move and never renumbers.
 pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id: &str, ordered_version_ids: &[String], increment: Option<Increment>) -> rusqlite::Result<ModuleVersion> {
     let tx = conn.transaction()?;
     let versions = list_versions(&tx, module_id)?;
@@ -267,7 +272,7 @@ pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id
             tx.rollback()?;
             return get_version(conn, moved_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows);
         }
-        (VersionKind::Formal, true, None) => {},
+        (VersionKind::Formal, true, None) => return Err(rusqlite::Error::InvalidParameterName("moving a formal version requires a renumber increment (patch, minor or major)".into())),
         (VersionKind::Formal, true, Some(inc)) => {
             let number = next_module_number(&tx, module_id, inc)?;
             let latest_before = latest_active_formal_version(&tx, module_id)?

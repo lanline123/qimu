@@ -820,6 +820,20 @@ impl CanonicalUnit {
             .filter(|id| self.versions.iter().any(|v| &v.id == *id))
             .cloned()
             .collect();
+        // A formal move's armed tier pick carries over
+        // while its version stands: the same-module cut
+        // paste arms it and its caller reloads the frame
+        // before the dialog renders (§4.5, ruling
+        // 2026-12-20), so dropping it here would eat the
+        // renumber dialog the paste just asked for.
+        self.version_move_pick = match &old.version_move_pick {
+            Some((version_id, order))
+                if self.versions.iter().any(|v| &v.id == version_id) =>
+            {
+                Some((version_id.clone(), order.clone()))
+            }
+            _ => None,
+        };
         // Page-reference selection (line W) carries over
         // verbatim; the draw reconciles it against the shown
         // group and rows (a group switch or a vanished row

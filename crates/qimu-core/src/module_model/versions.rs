@@ -516,7 +516,7 @@ pub struct LanguageLatestResolution {
 }
 
 /// Follow-latest resolved per language (ruling 2026-12-06 00:09,
-/// superseding the \§15.6 "globally greatest number first" reading
+/// superseding the §15.6 "globally greatest number first" reading
 /// for index entries): among the module's active formal versions
 /// that carry a page group in the requested language, the greatest
 /// version number wins — the greatest-number rule applies *inside*
@@ -643,9 +643,14 @@ pub fn entry_policy_is_latest(policy_json: &str) -> bool {
 ///   version: transferring its LAST formal away is refused
 ///   (任一模块至少保留一个正式版) — a draft may always leave;
 /// - the target module must exist and not sit in the bin.
-/// Transferring into the version's own module only changes
-/// placement (the paste reseat reorders the card); the
-/// version keeps its kind and number there. Both modules'
+/// Transferring into the version's own module is not a
+/// transfer: a formal version refuses whole (handover
+/// §4.5, user ruling 2026-12-20 -- a same-list reseat is a
+/// move and renumbers through `reorder_versions` with a
+/// tier increment; it neither demotes silently nor keeps
+/// its number as a placement shuffle), while a draft
+/// lands home unchanged and the paste reseat reorders it
+/// (draft moves carry no number side effect). Both modules'
 /// in-use pins are refreshed in the same transaction (the
 /// source pin may have named the departing version; a
 /// demoted version can no longer stand pinned anywhere).
@@ -675,6 +680,11 @@ pub fn transfer_version(
         ));
     }
     if version.module_id == target_module_id {
+        if version.kind == VersionKind::Formal {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "同模块移动正式版须选改号档位（小修改/大修改/新版本），不能原样放置".into(),
+            ));
+        }
         return Ok(version);
     }
     if version.kind == VersionKind::Formal {

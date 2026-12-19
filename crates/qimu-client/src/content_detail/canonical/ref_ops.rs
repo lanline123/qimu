@@ -692,14 +692,21 @@ impl App {
     /// VersionZone, line S3; user ruling 2026-12-15): a copy
     /// lands as a NEW DRAFT in this module (the standing
     /// versions/copy route — page entities shared, references
-    /// re-minted); a cut is a true transfer (core
-    /// transfer_version: identity survives, a formal arrives
-    /// demoted to a numberless draft, the source module keeps
-    /// at least one formal or the whole paste refuses at that
-    /// version). Consumption follows §5.2: copy retained, a
-    /// completed transfer consumes the cut, a failure keeps
-    /// both sides — versions already landed stay landed and
-    /// the message says so.
+    /// re-minted); a cut across modules is a true transfer
+    /// (core transfer_version: identity survives, a formal
+    /// arrives demoted to a numberless draft, the source
+    /// module keeps at least one formal or the whole paste
+    /// refuses at that version). A cut pasted back into its
+    /// OWN module is a same-list move (handover §4.5, user
+    /// ruling 2026-12-20): a formal version renumbers, so the
+    /// paste arms the tier pick (`version_move_pick`, the
+    /// drag seam's own dialog) instead of placing it
+    /// keep-number, and the clipboard stays unconsumed so a
+    /// multi-card batch reseats one formal per paste; a
+    /// draft reseats directly. Consumption follows §5.2:
+    /// copy retained, a completed transfer consumes the cut,
+    /// a failure keeps both sides — versions already landed
+    /// stay landed and the message says so.
     pub(crate) fn canonical_paste_versions_to_zone(
         &mut self,
         unit_id: &str,
@@ -718,9 +725,108 @@ impl App {
         let landing = self
             .clip_landing(&format!("versions:{unit_id}"))
             .filter(|landing| landing.suffix.is_empty());
+        // Same-module cut paste (§4.5, ruling 2026-12-20):
+        // a formal card reseated inside its own list is a
+        // move and renumbers through the tier pick. Arm the
+        // pick for the first formal the landing would
+        // actually move (single-card order, the shape
+        // reorder_versions accepts) and keep the clipboard;
+        // the pick's MoveVersion act does the reseat. No
+        // landing seat means no move was named, so refuse
+        // rather than report a keep-number placement.
+        if clip.op == ClipOp::Cut
+            && versions.iter().any(|v| v.module_id == unit_id)
+        {
+            let detail = self.call_work(
+                "GET",
+                &format!("/v1/modules/{unit_id}"),
+                None,
+            )?;
+            let rows: Vec<(String, bool)> = detail
+                .get("versions")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| {
+                            (
+                                s(row, "id"),
+                                s(row, "kind") == "formal",
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let order: Vec<String> =
+                rows.iter().map(|(id, _)| id.clone()).collect();
+            let formal_home: Vec<String> = versions
+                .iter()
+                .filter(|v| v.module_id == unit_id)
+                .filter(|v| {
+                    rows.iter()
+                        .any(|(id, formal)| *formal && id == &v.version_id)
+                })
+                .map(|v| v.version_id.clone())
+                .collect();
+            if !formal_home.is_empty() {
+                let Some(landing) = &landing else {
+                    return Err(
+                        "同模块移动正式版须先点落点缝或卡，再选改号档位；未移动"
+                            .to_string(),
+                    );
+                };
+                let before = match (&landing.after, &landing.card) {
+                    (Some(after), _) => Some(after.clone()),
+                    (None, Some(card)) => order
+                        .iter()
+                        .position(|id| id == card)
+                        .and_then(|pos| order.get(pos + 1).cloned()),
+                    (None, None) => None,
+                };
+                for id in &formal_home {
+                    let Some(from) = order.iter().position(|v| v == id)
+                    else {
+                        continue;
+                    };
+                    let mut new_order = order.clone();
+                    new_order.remove(from);
+                    let at = before
+                        .as_ref()
+                        .and_then(|b| {
+                            new_order.iter().position(|v| v == b)
+                        })
+                        .unwrap_or(new_order.len());
+                    new_order.insert(at, id.clone());
+                    if new_order != order {
+                        if let ContentFrame::Unit(st) =
+                            self.content.stack.top_mut()
+                        {
+                            if st.unit_id == unit_id {
+                                if let Some(cu) = &mut st.canonical {
+                                    cu.version_move_pick =
+                                        Some((id.clone(), new_order));
+                                }
+                            }
+                        }
+                        return Ok(
+                            "移动正式版将改号，请选小修改/大修改/新版本；其余版本选完后再粘贴一次"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
         let mut landed = 0usize;
         let mut landed_ids: Vec<String> = Vec::new();
         for version in &versions {
+            if clip.op == ClipOp::Cut && version.module_id == unit_id {
+                // Already home: no transfer call (a formal
+                // there refuses by design, §4.5); the reseat
+                // below moves drafts, and a formal the
+                // landing leaves in place simply stands.
+                landed += 1;
+                landed_ids.push(version.version_id.clone());
+                continue;
+            }
             let result = match clip.op {
                 ClipOp::Copy => self.call_work(
                     "POST",
@@ -789,12 +895,20 @@ impl App {
                         let Some(from) = order.iter().position(|v| v == id) else {
                             continue;
                         };
+                        let prev_order = order.clone();
                         order.remove(from);
                         let at = before
                             .as_ref()
                             .and_then(|b| order.iter().position(|v| v == b))
                             .unwrap_or(order.len());
                         order.insert(at, id.clone());
+                        if order == prev_order {
+                            // Already at the landing seat: not
+                            // a move, so no reorder call (a
+                            // formal standing here must not be
+                            // renumbered, §4.5).
+                            continue;
+                        }
                         if let Err(e) = self.call_work(
                             "POST",
                             &format!("/v1/modules/{unit_id}/versions/reorder"),
@@ -820,7 +934,7 @@ impl App {
         let done = match clip.op {
             ClipOp::Copy => format!("已创建 {landed} 个草稿，页面与来源共享"),
             ClipOp::Cut => {
-                format!("已放置 {landed} 个版本。同模块保留版本号，跨模块转为草稿")
+                format!("已放置 {landed} 个版本。同模块正式版换位走改号弹窗，跨模块转为草稿")
             }
         };
         Ok(match reseat_warning {

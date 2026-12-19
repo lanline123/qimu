@@ -2179,6 +2179,19 @@
         assert_eq!(moved_draft.kind, VersionKind::Draft);
         assert_eq!(moved_draft.number, None);
         assert!(reorder_versions(&mut conn,"m", &draft.id, &draft_order, Some(Increment::Patch)).is_err());
+        // §4.5 (user ruling 2026-12-20): a formal version's
+        // same-list reseat is a move and renumbers through
+        // the tier pick -- without an increment it refuses
+        // whole, order and number untouched (no
+        // placement-only keep-number shuffle).
+        let before = list_versions(&conn,"m").unwrap();
+        let formal_order = vec![draft.id.clone(), formal1.id.clone(), formal2.id.clone()];
+        assert!(reorder_versions(&mut conn,"m", &formal2.id, &formal_order, None).is_err());
+        let after = list_versions(&conn,"m").unwrap();
+        assert_eq!(
+            after.iter().map(|v| (v.id.clone(), v.number.clone())).collect::<Vec<_>>(),
+            before.iter().map(|v| (v.id.clone(), v.number.clone())).collect::<Vec<_>>(),
+        );
     }
 
     #[test]
@@ -5838,6 +5851,23 @@
         assert_eq!(moved.number, None);
         assert_eq!(list_pages(&conn, &moved.id, "zh").unwrap().len(), 1);
         assert_eq!(active_formal_versions(&conn, &source.id).unwrap().len(), 1);
+        // §4.5 (user ruling 2026-12-20): transferring a
+        // formal version into its OWN module refuses whole
+        // -- a same-list reseat renumbers through
+        // reorder_versions with a tier increment, never a
+        // silent demote and never a keep-number placement.
+        // A draft lands home unchanged (its reseat is the
+        // reorder draft shape).
+        let d3 = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let f3 = formalize_version(&mut conn, &d3.id, Increment::Minor).unwrap();
+        assert!(transfer_version(&mut conn, &f3.id, &source.id).is_err());
+        let standing = get_version(&conn, &f3.id).unwrap().unwrap();
+        assert_eq!(standing.kind, VersionKind::Formal);
+        assert_eq!(standing.number, f3.number);
+        let home_draft = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let landed = transfer_version(&mut conn, &home_draft.id, &source.id).unwrap();
+        assert_eq!(landed.id, home_draft.id);
+        assert_eq!(landed.kind, VersionKind::Draft);
     }
 
     #[test]
