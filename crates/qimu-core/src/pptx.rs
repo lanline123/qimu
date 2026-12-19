@@ -259,9 +259,15 @@ pub(crate) fn rels_xml(items: &[(String, String, String, bool)]) -> String {
     w.finish()
 }
 
-/// Slides of the deck in presentation order, with per-page fingerprints
-/// (identity by part + content, never by printed folio — spec §3.1).
-pub fn slides(pkg: &Package) -> PptxResult<Vec<SlideRef>> {
+/// The deck's slide parts in presentation order — (part name,
+/// relationship id) per slide — WITHOUT per-page fingerprints.
+/// Callers that only need a slide's part (the split, the
+/// fragment text/loose fingerprints) take this road: the
+/// fingerprint walk hashes every referenced media/layout/
+/// master/theme part, which is exactly the cost a part-name
+/// lookup must not pay once per page of a large deck
+/// (perf line P4).
+pub fn slide_parts(pkg: &Package) -> PptxResult<Vec<(String, String)>> {
     let pres = pkg.get_text(PRESENTATION)?;
     let root = parse_xml(&pres, PRESENTATION)?;
     let rels = parse_rels(&pkg.get_text(PRESENTATION_RELS)?);
@@ -278,15 +284,81 @@ pub fn slides(pkg: &Package) -> PptxResult<Vec<SlideRef>> {
             .get(rid)
             .ok_or_else(|| format!("sldId references unknown {rid}"))?;
         let part = resolve_target(PRESENTATION, &rel.target);
-        let fp = page_fingerprint(pkg, &part);
-        out.push(SlideRef {
-            index: out.len(),
-            part,
-            rid: rid.to_string(),
-            fingerprint: fp,
-        });
+        out.push((part, rid.to_string()));
     }
     Ok(out)
+}
+
+/// Slides of the deck in presentation order, with per-page fingerprints
+/// (identity by part + content, never by printed folio — spec §3.1).
+///
+/// The fingerprint walk shares one part-content hash cache
+/// across the deck's slides (perf line P4): the layout /
+/// master / theme chain every slide references — and any
+/// media several slides share — is hashed once per deck, not
+/// once per slide. The fingerprint VALUES are unchanged: the
+/// cache only memoizes the same SHA-256 of the same bytes.
+/// A large deck's fingerprints are additionally computed on
+/// scoped worker threads, chunked by slide index; the result
+/// order is the deck order either way, so identity and the
+/// dedup sort keys built on these fingerprints do not move.
+pub fn slides(pkg: &Package) -> PptxResult<Vec<SlideRef>> {
+    let parts = slide_parts(pkg)?;
+    let fingerprints = deck_fingerprints(pkg, &parts);
+    Ok(parts
+        .into_iter()
+        .zip(fingerprints)
+        .enumerate()
+        .map(|(index, ((part, rid), fingerprint))| SlideRef {
+            index,
+            part,
+            rid,
+            fingerprint,
+        })
+        .collect())
+}
+
+/// Per-slide fingerprints for `parts`, in deck order: serial
+/// with a shared hash cache for ordinary decks, chunked over
+/// scoped threads for large ones (each worker keeps its own
+/// cache, so shared scaffolding is hashed once per worker —
+/// still bounded, never once per slide).
+fn deck_fingerprints(pkg: &Package, parts: &[(String, String)]) -> Vec<String> {
+    const PARALLEL_MIN_SLIDES: usize = 64;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    if parts.len() < PARALLEL_MIN_SLIDES || workers < 2 {
+        let mut cache = PartHashCache::new();
+        return parts
+            .iter()
+            .map(|(part, _)| page_fingerprint_cached(pkg, part, &mut cache))
+            .collect();
+    }
+    let chunk = parts.len().div_ceil(workers);
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = parts
+            .chunks(chunk)
+            .map(|slice| {
+                scope.spawn(move || {
+                    let mut cache = PartHashCache::new();
+                    slice
+                        .iter()
+                        .map(|(part, _)| page_fingerprint_cached(pkg, part, &mut cache))
+                        .collect::<Vec<String>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            // A panicked worker would be a bug in the walk
+            // itself; propagate it rather than fabricate
+            // fingerprints.
+            out.extend(handle.join().expect("fingerprint worker panicked"));
+        }
+    });
+    out
 }
 
 /// One PowerPoint section of a deck: its name and the 0-based
@@ -404,12 +476,41 @@ pub fn deck_sections(pkg: &Package) -> PptxResult<Option<Vec<SectionSpan>>> {
     Ok(Some(spans))
 }
 
+/// Memoized part-content hashes for one fingerprint walk
+/// over one package (perf line P4): part name -> SHA-256 hex
+/// of its bytes (empty for a missing part, exactly the
+/// uncached walk's contribution). The cache is only valid
+/// for the package it was filled from — callers scope it to
+/// a single `slides` / fingerprint computation.
+type PartHashCache = std::collections::HashMap<String, String>;
+
+fn part_content_hash(pkg: &Package, name: &str, cache: &mut PartHashCache) -> String {
+    if let Some(hit) = cache.get(name) {
+        return hit.clone();
+    }
+    let hash = pkg
+        .parts
+        .get(name)
+        .map(|b| {
+            let mut hh = Sha256::new();
+            hh.update(b);
+            format!("{:x}", hh.finalize())
+        })
+        .unwrap_or_default();
+    cache.insert(name.to_string(), hash.clone());
+    hash
+}
+
 /// The fingerprint entries of one part's relationships: for every
 /// relationship, its type plus the content hash of its target (or the
 /// target itself for external relationships). Target NAMES are
 /// deliberately not hashed: assembly renames parts when merging
 /// fragments, and a rename must not make a page look "modified".
-fn rel_content_entries(pkg: &Package, part: &str) -> Vec<String> {
+fn rel_content_entries_cached(
+    pkg: &Package,
+    part: &str,
+    cache: &mut PartHashCache,
+) -> Vec<String> {
     let rels_name = rels_part_name(part);
     let Some(bytes) = pkg.parts.get(&rels_name) else {
         return Vec::new();
@@ -423,15 +524,7 @@ fn rel_content_entries(pkg: &Package, part: &str) -> Vec<String> {
                 format!("{ty}|ext|{}", r.target)
             } else {
                 let abs = resolve_target(part, &r.target);
-                let content_hash = pkg
-                    .parts
-                    .get(&abs)
-                    .map(|b| {
-                        let mut hh = Sha256::new();
-                        hh.update(b);
-                        format!("{:x}", hh.finalize())
-                    })
-                    .unwrap_or_default();
+                let content_hash = part_content_hash(pkg, &abs, cache);
                 format!("{ty}|{content_hash}")
             }
         })
@@ -457,6 +550,17 @@ fn rel_targets_of_type(pkg: &Package, part: &str, suffix: &str) -> Vec<String> {
 /// Per-page fingerprint: slide XML plus its relationship table, so a page
 /// whose media/layout links change is a different page.
 pub fn page_fingerprint(pkg: &Package, slide_part: &str) -> String {
+    page_fingerprint_cached(pkg, slide_part, &mut PartHashCache::new())
+}
+
+/// `page_fingerprint` with a caller-scoped part-hash cache
+/// (see `PartHashCache`): identical value, shared-part
+/// hashing paid once per walk instead of once per slide.
+fn page_fingerprint_cached(
+    pkg: &Package,
+    slide_part: &str,
+    cache: &mut PartHashCache,
+) -> String {
     // Fingerprint = slide XML + the CONTENT of everything the slide
     // directly references (by relationship type). It deliberately does
     // not hash relationship target NAMES: assembly renames parts when
@@ -479,13 +583,13 @@ pub fn page_fingerprint(pkg: &Package, slide_part: &str) -> String {
     if let Some(bytes) = pkg.parts.get(slide_part) {
         h.update(bytes);
     }
-    let mut entries = rel_content_entries(pkg, slide_part);
+    let mut entries = rel_content_entries_cached(pkg, slide_part, cache);
     for layout in rel_targets_of_type(pkg, slide_part, "/slideLayout") {
-        for e in rel_content_entries(pkg, &layout) {
+        for e in rel_content_entries_cached(pkg, &layout, cache) {
             entries.push(format!("layout>{e}"));
         }
         for master in rel_targets_of_type(pkg, &layout, "/slideMaster") {
-            for e in rel_content_entries(pkg, &master) {
+            for e in rel_content_entries_cached(pkg, &master, cache) {
                 entries.push(format!("master>{e}"));
             }
         }
@@ -695,47 +799,81 @@ fn rels_part_name(part: &str) -> String {
     craft_opc::rels_path(part)
 }
 
-/// Split a deck into one single-slide fragment per slide (Route B pruning:
-/// shared parts are copied wholesale at POC stage; slide/notes parts of
-/// other slides are dropped and the three bookkeeping parts —
-/// presentation.xml, its .rels, [Content_Types].xml — are pruned).
-pub fn split(pkg: &Package) -> PptxResult<Vec<Package>> {
-    let deck_slides = slides(pkg)?;
+/// A deck prepared for splitting: the parsed bookkeeping
+/// trees and the slide part list, computed ONCE and reused
+/// for every fragment (perf line P4). The lazy import splits
+/// a large deck one page per step; preparing this per page
+/// re-parsed presentation.xml / [Content_Types].xml and —
+/// through the old `slides()` call — re-fingerprinted every
+/// slide of the deck for every single page landed, an
+/// O(pages²) hash walk over all media. The context holds no
+/// part bytes, so keeping it beside the deck package costs
+/// only the two small XML trees. It is valid only for the
+/// package it was prepared from.
+pub struct SplitContext {
+    pres_root: El,
+    ct_root: El,
+    sld_elements: Vec<El>,
+    slide_parts: Vec<String>,
+}
+
+/// Prepare `pkg` for splitting (see `SplitContext`).
+pub fn split_context(pkg: &Package) -> PptxResult<SplitContext> {
+    let parts = slide_parts(pkg)?;
+    split_context_with_parts(pkg, parts)
+}
+
+fn split_context_with_parts(
+    pkg: &Package,
+    parts: Vec<(String, String)>,
+) -> PptxResult<SplitContext> {
     let pres_xml = pkg.get_text(PRESENTATION)?;
     let pres_root = parse_xml(&pres_xml, PRESENTATION)?;
     let sld_elements: Vec<El> = pres_root
         .find(Local("sldIdLst"))
         .map(|lst| lst.children(Local("sldId")).cloned().collect())
         .unwrap_or_default();
-    if sld_elements.len() != deck_slides.len() {
+    if sld_elements.len() != parts.len() {
         return Err("sldId count mismatch while parsing presentation.xml".into());
     }
     let ct_root = parse_xml(&pkg.get_text(CONTENT_TYPES)?, CONTENT_TYPES)?;
+    Ok(SplitContext {
+        pres_root,
+        ct_root,
+        sld_elements,
+        slide_parts: parts.into_iter().map(|(part, _)| part).collect(),
+    })
+}
 
-    // Notes part owned by each slide (via its .rels), if any.
-    let mut notes_of: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for s in &deck_slides {
-        let rels_name = rels_part_name(&s.part);
-        let note = pkg.parts.get(&rels_name).and_then(|bytes| {
-            let text = String::from_utf8_lossy(bytes);
-            parse_rels(&text)
-                .into_iter()
-                .find(|r| r.target.contains("notesSlide"))
-                .map(|r| resolve_target(&s.part, &r.target))
-        });
-        notes_of.insert(s.part.clone(), note);
+impl SplitContext {
+    /// How many slides the prepared deck holds.
+    pub fn slide_count(&self) -> usize {
+        self.slide_parts.len()
     }
-    let _ = &notes_of;
 
-    let mut fragments = Vec::new();
-    for (i, s) in deck_slides.iter().enumerate() {
-        fragments.push(split_slide_at(
+    /// The single-slide fragment for slide `index` — exactly
+    /// the fragment `split` produces at that position.
+    pub fn split_one(&self, pkg: &Package, index: usize) -> PptxResult<Package> {
+        let part = self.slide_parts.get(index).ok_or("拆分目标页位越界")?;
+        split_slide_at(
             pkg,
-            &pres_root,
-            &ct_root,
-            &sld_elements[i],
-            &s.part,
-        )?);
+            &self.pres_root,
+            &self.ct_root,
+            &self.sld_elements[index],
+            part,
+        )
+    }
+}
+
+/// Split a deck into one single-slide fragment per slide (Route B pruning:
+/// shared parts are copied wholesale at POC stage; slide/notes parts of
+/// other slides are dropped and the three bookkeeping parts —
+/// presentation.xml, its .rels, [Content_Types].xml — are pruned).
+pub fn split(pkg: &Package) -> PptxResult<Vec<Package>> {
+    let ctx = split_context(pkg)?;
+    let mut fragments = Vec::with_capacity(ctx.slide_count());
+    for index in 0..ctx.slide_count() {
+        fragments.push(ctx.split_one(pkg, index)?);
     }
     Ok(fragments)
 }
@@ -747,19 +885,11 @@ pub fn split(pkg: &Package) -> PptxResult<Vec<Package>> {
 /// pages split one at a time in priority order, so the split cost
 /// of a page is paid only when that page's turn comes).
 pub fn split_one(pkg: &Package, index: usize) -> PptxResult<Package> {
-    let deck_slides = slides(pkg)?;
-    let slide = deck_slides.get(index).ok_or("拆分目标页位越界")?;
-    let pres_xml = pkg.get_text(PRESENTATION)?;
-    let pres_root = parse_xml(&pres_xml, PRESENTATION)?;
-    let sld_elements: Vec<El> = pres_root
-        .find(Local("sldIdLst"))
-        .map(|lst| lst.children(Local("sldId")).cloned().collect())
-        .unwrap_or_default();
-    if sld_elements.len() != deck_slides.len() {
-        return Err("sldId count mismatch while parsing presentation.xml".into());
+    let parts = slide_parts(pkg)?;
+    if index >= parts.len() {
+        return Err("拆分目标页位越界".into());
     }
-    let ct_root = parse_xml(&pkg.get_text(CONTENT_TYPES)?, CONTENT_TYPES)?;
-    split_slide_at(pkg, &pres_root, &ct_root, &sld_elements[index], &slide.part)
+    split_context_with_parts(pkg, parts)?.split_one(pkg, index)
 }
 
 /// One slide's fragment construction — the per-slide body of
@@ -889,16 +1019,75 @@ pub fn reassemble(fragments: &[Package]) -> PptxResult<Package> {
     if fragments.is_empty() {
         return Err("no fragments to reassemble".into());
     }
-    let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut sld_elements: Vec<El> = Vec::new();
-    let mut pres_rel_by_id: BTreeMap<String, (String, String, String, bool)> = BTreeMap::new();
-    let mut overrides: BTreeMap<String, String> = BTreeMap::new();
-    let mut defaults: BTreeMap<String, String> = BTreeMap::new();
-    let mut pres_template: Option<El> = None;
-
+    let mut acc = ReassembleAcc::default();
     for frag in fragments {
-        let fslides = slides(frag)?;
-        if fslides.len() != 1 {
+        acc.add_bookkeeping(frag)?;
+        for (name, bytes) in &frag.parts {
+            if name == PRESENTATION || name == PRESENTATION_RELS || name == CONTENT_TYPES {
+                continue;
+            }
+            match acc.parts.get(name) {
+                Some(existing) if existing != bytes => {
+                    return Err(format!("fragments disagree on shared part {name}"));
+                }
+                _ => {
+                    acc.parts.insert(name.clone(), bytes.clone());
+                }
+            }
+        }
+    }
+    Ok(acc.finish())
+}
+
+/// `reassemble` consuming the fragments (perf line P4): part
+/// bytes MOVE into the rebuilt deck instead of cloning, and
+/// each fragment's duplicate scaffolding is dropped as it is
+/// consumed — the import open's verify peak no longer holds
+/// source + all fragments + a cloned reassembled deck at
+/// once. The rebuilt package is identical.
+pub fn reassemble_owned(fragments: Vec<Package>) -> PptxResult<Package> {
+    if fragments.is_empty() {
+        return Err("no fragments to reassemble".into());
+    }
+    let mut acc = ReassembleAcc::default();
+    for frag in fragments {
+        acc.add_bookkeeping(&frag)?;
+        for (name, bytes) in frag.parts {
+            if name == PRESENTATION || name == PRESENTATION_RELS || name == CONTENT_TYPES {
+                continue;
+            }
+            match acc.parts.get(&name) {
+                Some(existing) if *existing != bytes => {
+                    return Err(format!("fragments disagree on shared part {name}"));
+                }
+                Some(_) => {}
+                None => {
+                    acc.parts.insert(name, bytes);
+                }
+            }
+        }
+    }
+    Ok(acc.finish())
+}
+
+/// The shared accumulation of both reassemble forms: the
+/// union bookkeeping every fragment contributes.
+#[derive(Default)]
+struct ReassembleAcc {
+    parts: BTreeMap<String, Vec<u8>>,
+    sld_elements: Vec<El>,
+    pres_rel_by_id: BTreeMap<String, (String, String, String, bool)>,
+    overrides: BTreeMap<String, String>,
+    defaults: BTreeMap<String, String>,
+    pres_template: Option<El>,
+}
+
+impl ReassembleAcc {
+    fn add_bookkeeping(&mut self, frag: &Package) -> PptxResult<()> {
+        // Only the slide COUNT is read here, so the part list
+        // suffices — fingerprinting every fragment (hashing
+        // its media) to count to one was pure waste (P4).
+        if slide_parts(frag)?.len() != 1 {
             return Err("fragment does not contain exactly one slide".into());
         }
         let pres_root = parse_xml(&frag.get_text(PRESENTATION)?, PRESENTATION)?;
@@ -906,12 +1095,12 @@ pub fn reassemble(fragments: &[Package]) -> PptxResult<Package> {
             .find(Local("sldIdLst"))
             .and_then(|lst| lst.children(Local("sldId")).next().cloned())
             .ok_or("fragment presentation has no sldId")?;
-        sld_elements.push(first_sld);
-        if pres_template.is_none() {
-            pres_template = Some(pres_root);
+        self.sld_elements.push(first_sld);
+        if self.pres_template.is_none() {
+            self.pres_template = Some(pres_root);
         }
         for rel in parse_rels(&frag.get_text(PRESENTATION_RELS)?) {
-            pres_rel_by_id.entry(rel.id.clone()).or_insert((
+            self.pres_rel_by_id.entry(rel.id.clone()).or_insert((
                 rel.id,
                 rel.ty,
                 rel.target,
@@ -922,64 +1111,58 @@ pub fn reassemble(fragments: &[Package]) -> PptxResult<Package> {
         for el in ct_root.elements() {
             if el.is(Local("Override")) {
                 if let (Some(p), Some(c)) = (el.attr("PartName"), el.attr("ContentType")) {
-                    overrides.entry(p.to_string()).or_insert(c.to_string());
+                    self.overrides
+                        .entry(p.to_string())
+                        .or_insert(c.to_string());
                 }
             } else if el.is(Local("Default")) {
                 if let (Some(e), Some(c)) = (el.attr("Extension"), el.attr("ContentType")) {
-                    defaults.entry(e.to_string()).or_insert(c.to_string());
+                    self.defaults.entry(e.to_string()).or_insert(c.to_string());
                 }
             }
         }
-        for (name, bytes) in &frag.parts {
-            if name == PRESENTATION || name == PRESENTATION_RELS || name == CONTENT_TYPES {
-                continue;
-            }
-            match parts.get(name) {
-                Some(existing) if existing != bytes => {
-                    return Err(format!("fragments disagree on shared part {name}"));
-                }
-                _ => {
-                    parts.insert(name.clone(), bytes.clone());
-                }
-            }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Package {
+        // presentation.xml: template with the full sldIdLst restored in order.
+        let mut pres_root = self.pres_template.take().unwrap();
+        if let Some(lst) = pres_root.child_mut(Local("sldIdLst")) {
+            lst.children = self.sld_elements.into_iter().map(Node::El).collect();
         }
-    }
+        drop_empty_id_lists(&mut pres_root);
+        strip_empty_ref_attrs(&mut pres_root);
+        self.parts
+            .insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
 
-    // presentation.xml: template with the full sldIdLst restored in order.
-    let mut pres_root = pres_template.unwrap();
-    if let Some(lst) = pres_root.child_mut(Local("sldIdLst")) {
-        lst.children = sld_elements.into_iter().map(Node::El).collect();
-    }
-    drop_empty_id_lists(&mut pres_root);
-    strip_empty_ref_attrs(&mut pres_root);
-    parts.insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
+        // presentation rels: the union of the fragments' relationships,
+        // in relationship-id order (the old BTreeMap ordering).
+        let rel_items: Vec<(String, String, String, bool)> =
+            self.pres_rel_by_id.into_values().collect();
+        self.parts.insert(
+            PRESENTATION_RELS.to_string(),
+            rels_xml(&rel_items).into_bytes(),
+        );
 
-    // presentation rels: the union of the fragments' relationships,
-    // in relationship-id order (the old BTreeMap ordering).
-    let rel_items: Vec<(String, String, String, bool)> = pres_rel_by_id.into_values().collect();
-    parts.insert(
-        PRESENTATION_RELS.to_string(),
-        rels_xml(&rel_items).into_bytes(),
-    );
+        // [Content_Types].xml: defaults + union of overrides.
+        let mut w = craft_xml::Writer::document();
+        w.open(
+            "Types",
+            &[(
+                "xmlns",
+                "http://schemas.openxmlformats.org/package/2006/content-types",
+            )],
+        );
+        for (ext, ctype) in &self.defaults {
+            w.empty("Default", &[("Extension", ext), ("ContentType", ctype)]);
+        }
+        for (part, ctype) in &self.overrides {
+            w.empty("Override", &[("PartName", part), ("ContentType", ctype)]);
+        }
+        self.parts.insert(CONTENT_TYPES.to_string(), w.into_bytes());
 
-    // [Content_Types].xml: defaults + union of overrides.
-    let mut w = craft_xml::Writer::document();
-    w.open(
-        "Types",
-        &[(
-            "xmlns",
-            "http://schemas.openxmlformats.org/package/2006/content-types",
-        )],
-    );
-    for (ext, ctype) in &defaults {
-        w.empty("Default", &[("Extension", ext), ("ContentType", ctype)]);
+        Package { parts: self.parts }
     }
-    for (part, ctype) in &overrides {
-        w.empty("Override", &[("PartName", part), ("ContentType", ctype)]);
-    }
-    parts.insert(CONTENT_TYPES.to_string(), w.into_bytes());
-
-    Ok(Package { parts })
 }
 
 /// Structural integrity: every non-external relationship target exists,
@@ -1139,7 +1322,7 @@ pub struct VerifyReport {
 /// fragments alone, and compare page-by-page against the source.
 pub fn split_reassemble_verify(source: &Package) -> PptxResult<VerifyReport> {
     let fragments = split(source)?;
-    verify_from_singles(source, &fragments)
+    verify_from_singles_owned(source, fragments)
 }
 
 /// The §3.1 check itself, run over fragments the caller already
@@ -1152,14 +1335,31 @@ pub fn verify_from_singles(
     source: &Package,
     fragments: &[Package],
 ) -> PptxResult<VerifyReport> {
-    let src_slides = slides(source)?;
     let reassembled = reassemble(fragments)?;
-    let re_slides = slides(&reassembled)?;
+    verify_reassembled(source, &reassembled)
+}
+
+/// `verify_from_singles` consuming the fragments (perf line
+/// P4): the reassembly moves part bytes instead of cloning
+/// them, so verifying a large deck's split does not peak at
+/// source + fragments + cloned deck. Same report, same
+/// verdict — the §3.1 check itself is untouched.
+pub fn verify_from_singles_owned(
+    source: &Package,
+    fragments: Vec<Package>,
+) -> PptxResult<VerifyReport> {
+    let reassembled = reassemble_owned(fragments)?;
+    verify_reassembled(source, &reassembled)
+}
+
+fn verify_reassembled(source: &Package, reassembled: &Package) -> PptxResult<VerifyReport> {
+    let src_slides = slides(source)?;
+    let re_slides = slides(reassembled)?;
 
     let source_fps: Vec<String> = src_slides.iter().map(|s| s.fingerprint.clone()).collect();
     let re_fps: Vec<String> = re_slides.iter().map(|s| s.fingerprint.clone()).collect();
     let fingerprints_match = source_fps == re_fps;
-    let mut errs = structural_errors(&reassembled);
+    let mut errs = structural_errors(reassembled);
     if src_slides.len() != re_slides.len() {
         errs.push(format!(
             "slide count changed: {} -> {}",

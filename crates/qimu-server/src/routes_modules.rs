@@ -201,6 +201,11 @@ pub(crate) struct ModuleImportOpenLazyReq {
 pub(crate) struct ModuleImportSplitReq {
     #[serde(default)]
     index: Option<usize>,
+    /// Batched split budget (perf line P4): land pages in
+    /// deck order until it elapses, deck loaded once.
+    /// Absent = the standing single step.
+    #[serde(default)]
+    batch_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1502,9 +1507,17 @@ pub(crate) async fn split_module_import_page_v2(
     let user = auth(&st, &headers)?;
     module_import_pending_gate(&st, &user, &pending_id)?;
     let mut store = st.store.lock().unwrap();
-    let outcome = store
-        .split_module_import_page(&pending_id, req.index, &user.display_name)
-        .map_err(bad)?;
+    // The budget is clamped so one call can never hold the
+    // store lock unboundedly (the local dispatch's rule).
+    let outcome = match (req.index, req.batch_ms) {
+        (None, Some(ms)) => store.split_module_import_batch(
+            &pending_id,
+            &user.display_name,
+            std::time::Duration::from_millis(ms.min(5_000)),
+        ),
+        _ => store.split_module_import_page(&pending_id, req.index, &user.display_name),
+    }
+    .map_err(bad)?;
     Ok(Json(
         serde_json::to_value(outcome).map_err(|e| bad(format!("懒拆结果序列化失败：{e}")))?,
     ))

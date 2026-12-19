@@ -2262,14 +2262,30 @@ fn post_module_imports_by_pending_id_split(local: &LocalStore, body: &Value, pen
     // page; without, the first page still pending.
     // Each landing is its own transaction; the
     // completing step builds the auto-index and
-    // deletes the record.
+    // deletes the record. With `batch_ms` (perf line
+    // P4) the step instead lands pages in deck order
+    // until the budget elapses, the deck loaded once
+    // for the batch — the client's large-deck road,
+    // regaining control per batch for progress. The
+    // budget is clamped so one call can never hold
+    // the store lock unboundedly.
     let index = body
         .get("index")
         .and_then(Value::as_u64)
         .map(|i| i as usize);
+    let batch_ms = body
+        .get("batch_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| ms.min(5_000));
     let mut store = local.store.lock().unwrap();
-    let outcome =
-        store.split_module_import_page(pending_id, index, &local.owner.display_name)?;
+    let outcome = match (index, batch_ms) {
+        (None, Some(ms)) => store.split_module_import_batch(
+            pending_id,
+            &local.owner.display_name,
+            std::time::Duration::from_millis(ms),
+        )?,
+        _ => store.split_module_import_page(pending_id, index, &local.owner.display_name)?,
+    };
     Ok(
         serde_json::to_value(outcome)
             .map_err(|e| format!("懒拆结果序列化失败：{e}"))?,

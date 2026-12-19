@@ -22,6 +22,16 @@ pub(super) enum ImportEvent {
     /// filters the after-import suspected-duplicate hint by
     /// that module set.
     Done(u64, Result<(String, Vec<String>), String>),
+    /// A lazy import batch landed (perf line P4): pages
+    /// resolved so far / total pages. The drain turns it
+    /// into the standing progress wording; `importing`
+    /// stays set — only `Done` clears it.
+    Progress(u64, usize, usize),
+    /// The import failed before anything was opened or
+    /// written (the deck file could not be read on the
+    /// worker thread): plain wording, no landed-part
+    /// suffix — nothing landed.
+    Failed(u64, String),
     /// A canonical module import opened a deck whose plan
     /// splits it into several blocks (line P5-3): nothing has
     /// been written yet and `importing` stays set while the
@@ -499,6 +509,7 @@ fn module_import_lazy_call(
     bytes: &[u8],
     opened_value: &Value,
     plan_json: Option<Value>,
+    progress: Option<&(std::sync::mpsc::Sender<ImportEvent>, u64)>,
 ) -> Result<(String, Vec<String>), String> {
     let plan = plan_json.unwrap_or_else(|| {
         opened_value
@@ -549,9 +560,15 @@ fn module_import_lazy_call(
         .get("slide_count")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    // One split step per page, plus slack for re-driven
-    // completion jumps; the loop's real exits are the
-    // outcome's done/failed flags.
+    // Batched split steps (perf line P4): each call lands
+    // pages in deck order for up to the budget, the deck
+    // loaded once per batch instead of once per page, and
+    // this loop regains control between batches — the
+    // progress beat below, and the checkpoint a future
+    // cancel would take. The bound stays one iteration
+    // per page plus slack (a batch always lands at least
+    // one page); the loop's real exits are the outcome's
+    // done/failed flags.
     let split_path = format!("/v1/module-imports/{pending_id}/split");
     let mut last = Value::Null;
     for _ in 0..(slide_count + 16) {
@@ -561,9 +578,20 @@ fn module_import_lazy_call(
             token,
             "POST",
             &split_path,
-            Some(json!({})),
+            Some(json!({ "batch_ms": 250 })),
         )?;
         last = outcome;
+        if let Some((tx, gen)) = progress {
+            let split_count = last
+                .get("split_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let total = last
+                .get("slide_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(slide_count as u64) as usize;
+            let _ = tx.send(ImportEvent::Progress(*gen, split_count, total));
+        }
         if last.get("failed").and_then(Value::as_bool).unwrap_or(false) {
             let error = s(&last, "error");
             return Err(if error.is_empty() {
@@ -658,7 +686,7 @@ pub(super) fn module_import_bytes_thread(
         .map(|a| a.len())
         .unwrap_or(0);
     if module_import_uses_lazy(page_count) {
-        module_import_lazy_call(local, server, token, target, name, bytes, &value, None)
+        module_import_lazy_call(local, server, token, target, name, bytes, &value, None, None)
     } else {
         module_import_commit_call(local, server, token, target, name, bytes, &value, None)
     }
@@ -738,7 +766,9 @@ impl App {
                             token.as_deref(),
                             "POST",
                             &split_path,
-                            Some(json!({})),
+                            // Batched steps (P4), as the
+                            // foreground lazy road drives.
+                            Some(json!({ "batch_ms": 250 })),
                         ) {
                             Ok(outcome) => {
                                 if outcome
@@ -859,13 +889,6 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "导入.pptx".to_string());
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.msg = format!("读取 PPT 失败：{error}");
-                return;
-            }
-        };
         let (local, server, token, tx) = (
             self.local.clone(),
             self.server.clone(),
@@ -877,6 +900,24 @@ impl App {
         self.importing = Some(name.clone());
         self.msg = format!("{busy_label}「{name}」…");
         std::thread::spawn(move || {
+            // The deck is read on the worker (perf line P4):
+            // a large file's read no longer freezes the UI
+            // thread before the import even starts. A read
+            // failure is the plain Failed beat — nothing was
+            // opened or written.
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = tx.send(ImportEvent::Failed(
+                        gen,
+                        format!("读取 PPT 失败：{error}"),
+                    ));
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+            };
             let mut body = json!({ "filename": name, "data_base64": b64e(&bytes) });
             if let Some(l) = &lang {
                 body["language"] = json!(l);
@@ -973,6 +1014,7 @@ impl App {
                                 &bytes,
                                 &value,
                                 plan_json,
+                                Some(&(tx.clone(), gen)),
                             ))
                         } else {
                             Some(module_import_commit_call(
@@ -1016,15 +1058,6 @@ impl App {
         // prompt there — runs the same calls over HTTP
         // against the server's canonical import routes.
         let local = self.local.clone();
-        let bytes = match std::fs::read(&prompt.path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.importing = None;
-                self.canonical_import_insert_abandon();
-                self.msg = format!("读取 PPT 失败：{error}");
-                return;
-            }
-        };
         let (server, token, tx) = (
             self.server.clone(),
             self.token.clone(),
@@ -1037,6 +1070,23 @@ impl App {
         let opened_value = json!({ "opened": prompt.opened });
         self.msg = format!("正在按计划导入「{}」…", prompt.filename);
         std::thread::spawn(move || {
+            // Re-read on the worker (P4), as the direct
+            // flow reads: the Failed beat clears `importing`
+            // and abandons the insert ticket in the drain,
+            // exactly the old read-failure arm's effects.
+            let bytes = match std::fs::read(&prompt.path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = tx.send(ImportEvent::Failed(
+                        gen,
+                        format!("读取 PPT 失败：{error}"),
+                    ));
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+            };
             let done = if module_import_uses_lazy(page_count) {
                 module_import_lazy_call(
                     &local,
@@ -1047,6 +1097,7 @@ impl App {
                     &bytes,
                     &opened_value,
                     Some(plan_json),
+                    Some(&(tx.clone(), gen)),
                 )
             } else {
                 module_import_commit_call(
@@ -1622,6 +1673,7 @@ impl App {
                             &d.bytes,
                             &d.open_value,
                             plan_json,
+                            Some(&(tx.clone(), gen)),
                         )
                     } else {
                         module_import_commit_call(

@@ -2803,6 +2803,30 @@ impl eframe::App for App {
                     // 待保存 entry for a retry (lan_share.rs).
                     self.lan_on_import_failed(g);
                 }
+                ImportEvent::Progress(g, split_count, slide_count) => {
+                    // Lazy-import batch beat (perf line P4):
+                    // pages landed so far, in the standing
+                    // message seat; `importing` stays set
+                    // until the terminal Done.
+                    if g == self.import_gen {
+                        self.msg = format!(
+                            "正在导入…已落地 {split_count}/{slide_count} 页"
+                        );
+                    }
+                }
+                ImportEvent::Failed(g, m) => {
+                    // Pre-open failure (the deck file could
+                    // not be read): nothing landed, so the
+                    // plain wording stands alone.
+                    if g == self.import_gen {
+                        self.importing = None;
+                        self.open_refresh_pending = false;
+                        self.import_open_units.clear();
+                        self.canonical_import_insert_abandon();
+                        self.say(m);
+                    }
+                    self.lan_on_import_failed(g);
+                }
                 ImportEvent::ModulePlan(g, prompt) => {
                     // Canonical import plan prompt (line P5-3):
                     // the deck opened with a multi-block plan and

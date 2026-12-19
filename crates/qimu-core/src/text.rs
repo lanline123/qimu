@@ -53,6 +53,37 @@ pub fn slide_desc(slide_xml: &str) -> String {
         return String::new();
     };
     let title = slide_title(slide_xml);
+    slide_desc_from(&root, &title)
+}
+
+/// Title + desc + full text of one slide from a SINGLE parse
+/// (perf line P4): the import open reads all three per page,
+/// and the separate entry points parsed the slide XML three
+/// times (title and full text each re-extracting every run,
+/// desc parsing again and re-deriving the title). Values are
+/// exactly `slide_title` / `slide_desc` / `slide_full_text`
+/// of the same XML, malformed XML included (no title run ->
+/// the standing placeholder, empty desc and full text).
+pub fn slide_text_bundle(slide_xml: &str) -> (String, String, String) {
+    let Ok(root) = crate::pptx::parse_xml(slide_xml, "slide part") else {
+        return ("(无标题)".to_string(), String::new(), String::new());
+    };
+    let runs: Vec<String> = root
+        .find_all(craft_xml::Local("t"))
+        .map(|el| el.text().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let title = runs
+        .first()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "(无标题)".to_string());
+    let desc = slide_desc_from(&root, &title);
+    let full = runs.join(" ");
+    (title, desc, full)
+}
+
+fn slide_desc_from(root: &craft_xml::El, title: &str) -> String {
     let mut paras: Vec<String> = Vec::new();
     for p in root.find_all(craft_xml::Local("p")) {
         let raw: String = p
@@ -69,7 +100,7 @@ pub fn slide_desc(slide_xml: &str) -> String {
     // paragraph that is not just the title repeated (footers and
     // master furniture repeat it).
     for (i, para) in paras.iter().enumerate() {
-        if i == 0 || para == &title || para == &paras[0] {
+        if i == 0 || para.as_str() == title || para == &paras[0] {
             continue;
         }
         let capped: String = para.chars().take(60).collect();

@@ -282,6 +282,66 @@ fn lazy_split_lands_all_pages_and_builds_auto_index() {
     std::fs::remove_dir_all(&root2).unwrap();
 }
 
+/// Perf line P4: the batched split road lands the identical
+/// import as the single-step drive — one generous-budget
+/// call completes the whole deck (auto-index, formalized
+/// placeholders, record deleted), and a zero budget is
+/// exactly one page, the progress checkpoint boundary.
+#[test]
+fn lazy_split_batch_completes_and_zero_budget_lands_one_page() {
+    let _guard = fault_lock();
+    let root = temp_root("batch");
+    let mut store = Store::open(&root).unwrap();
+    let deck = sectioned_deck();
+    let lazy = open_lazy_new(&mut store, &deck, "批稿", true);
+
+    // Zero budget: exactly the first page lands.
+    let one = store
+        .split_module_import_batch(&lazy.pending_id, "tester", std::time::Duration::ZERO)
+        .unwrap();
+    assert!(!one.done && !one.failed, "one page only: {one:?}");
+    assert_eq!(one.split_count, 1);
+    assert_eq!(one.slide_count, 5);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_references"), 1);
+
+    // A generous budget finishes the rest in one call.
+    let outcome = store
+        .split_module_import_batch(
+            &lazy.pending_id,
+            "tester",
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(outcome.done, "the batch completes the import: {outcome:?}");
+    assert_eq!(outcome.split_count, 5);
+    let index_id = outcome.index_id.clone().expect("completion builds the auto-index");
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_pending_imports"), 0);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_contents"), 5);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_references"), 5);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions WHERE kind='draft'"), 0);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions WHERE kind='formal'"), 2);
+
+    // The batched landing presents the same page sequences
+    // as the one-shot road (deck order, block grouping).
+    let root2 = temp_root("batch-oneshot");
+    let mut store2 = Store::open(&root2).unwrap();
+    let opened2 = store2.open_module_import(&deck, Some("zh"), "批稿").unwrap();
+    let landed = store2
+        .commit_module_import_new_modules(&opened2, &opened2.plan.clone(), &deck, "批稿", "grp-a", "")
+        .unwrap();
+    let outcome2 = store2.build_import_auto_index(&landed, "批稿.pptx", "批稿", "tester", "grp-a", "");
+    let index2 = outcome2.index_id.clone().unwrap();
+    assert_eq!(
+        index_entry_fingerprints(&root, &store, &index_id),
+        index_entry_fingerprints(&root2, &store2, &index2),
+        "batched and one-shot landings present identical page sequences"
+    );
+    drop(store);
+    drop(store2);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&root2).unwrap();
+}
+
 #[test]
 fn lazy_split_out_of_order_preserves_deck_order() {
     let _guard = fault_lock();

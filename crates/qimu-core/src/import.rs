@@ -20,6 +20,90 @@ use crate::store::Store;
 use crate::SemVer;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Stage timing for the import pipeline (perf line P4),
+/// opt-in via `QIMU_IMPORT_TIMING=1` in the environment:
+/// one `[qimu-import]` line per stage on stderr, so a large
+/// deck's open / commit / lazy-split cost can be attributed
+/// on a real machine without a profiler. Off by default —
+/// the check is one env lookup per import stage entry, and
+/// nothing is printed or allocated per page.
+struct ImportTimer {
+    label: &'static str,
+    start: std::time::Instant,
+    last: std::time::Instant,
+    enabled: bool,
+}
+
+impl ImportTimer {
+    fn new(label: &'static str) -> Self {
+        let now = std::time::Instant::now();
+        ImportTimer {
+            label,
+            start: now,
+            last: now,
+            enabled: std::env::var_os("QIMU_IMPORT_TIMING").is_some(),
+        }
+    }
+
+    fn lap(&mut self, stage: &str) {
+        if self.enabled {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[qimu-import] {} {}={}ms total={}ms",
+                self.label,
+                stage,
+                now.duration_since(self.last).as_millis(),
+                now.duration_since(self.start).as_millis()
+            );
+            self.last = now;
+        }
+    }
+}
+
+/// The text fingerprint of an already-split single-page
+/// fragment (perf line P4): exactly `store::page_text_fp`
+/// of the fragment's bytes, computed from the in-memory
+/// package — the byte form re-unzipped the fragment and
+/// re-fingerprinted its slide (hashing its media) just to
+/// read its text, once per page per import.
+fn fragment_text_fp(single: &Package) -> String {
+    let Ok(parts) = pptx::slide_parts(single) else {
+        return String::new();
+    };
+    let Some((part, _)) = parts.first() else {
+        return String::new();
+    };
+    let Ok(xml) = single.get_text(part) else {
+        return String::new();
+    };
+    let text = crate::text::slide_full_text(&xml);
+    let normalized: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(normalized.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// The loose fingerprint of an already-split fragment:
+/// exactly `store::page_loose_fp` of its bytes, from the
+/// in-memory package (see `fragment_text_fp`).
+fn fragment_loose_fp(single: &Package) -> String {
+    let Ok(parts) = pptx::slide_parts(single) else {
+        return String::new();
+    };
+    let Some((part, _)) = parts.first() else {
+        return String::new();
+    };
+    pptx::page_loose_fingerprint(single, part)
+}
 
 /// One block of an import request: the pages of the source deck
 /// that become one content unit (the server's `ImportBlock` wire
@@ -676,6 +760,33 @@ enum LazyFragment {
     GateFailed,
 }
 
+/// A lazy import's deck, loaded and split-prepared ONCE for
+/// a batch of split steps (perf line P4). The single-step
+/// road re-read the whole deck from the file store,
+/// re-unzipped it, and re-fingerprinted every slide for
+/// EVERY page landed — O(pages × deck) I/O and hashing that
+/// made a large deck's lazy import quadratic. The batch
+/// road (`split_module_import_batch`) loads this once and
+/// lands pages against it until its time budget runs out;
+/// each page still commits in its own transaction with the
+/// standing crash points, in deck order, so batching
+/// changes no landing semantics — only how often the deck
+/// is read. `hash` is the pending record's deck hash the
+/// package was loaded under; a step whose record names a
+/// different hash never touches this package.
+struct LazyDeck {
+    hash: String,
+    package: Package,
+    ctx: pptx::SplitContext,
+}
+
+/// The pending record's parsed opened state + plan, cached
+/// across a batch's steps (P4): both are immutable for the
+/// life of the record, and re-parsing the opened JSON (one
+/// plan entry per page) for every page landed was another
+/// O(pages²) term. Keyed by pending id.
+type LazyOpenedCache = Option<(String, ModuleImportOpened, Vec<ImportBlockSpec>)>;
+
 /// The outcome of one lazy split step: the running progress,
 /// whether the import finished with this step (its record is
 /// deleted; the auto-index outcome rides along) or failed
@@ -813,18 +924,22 @@ impl Store {
         explicit_language: Option<&str>,
         stem: &str,
     ) -> Result<ModuleImportOpened, String> {
+        let mut timer = ImportTimer::new("open");
         let deck_hash = self.file_put(bytes)?;
+        timer.lap("file_put");
         let package = Package::load(bytes)?;
+        timer.lap("package_load");
         let slide_refs = pptx::slides(&package)?;
+        timer.lap("slides_fingerprint");
         if slide_refs.is_empty() {
             return Err("PPT 中没有可导入的幻灯片".to_string());
         }
         let mut plans = Vec::with_capacity(slide_refs.len());
         for slide in &slide_refs {
             let xml = package.get_text(&slide.part)?;
-            let title = crate::text::slide_title(&xml);
-            let description = crate::text::slide_desc(&xml);
-            let full_text = crate::text::slide_full_text(&xml);
+            // One parse for title/desc/full text (P4); the
+            // values are the three separate reads' exactly.
+            let (title, description, full_text) = crate::text::slide_text_bundle(&xml);
             let language = explicit_language
                 .map(str::to_string)
                 .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
@@ -846,6 +961,7 @@ impl Store {
                 known_page_id,
             });
         }
+        timer.lap("page_plans");
         let all_known = plans.iter().all(|p| p.known_page_id.is_some());
         let mut verified = false;
         if all_known {
@@ -868,24 +984,31 @@ impl Store {
                 }
             }
             if usable {
+                // Owned verify (P4): the stored singles are
+                // consumed by the reassembly, part bytes
+                // moving instead of cloning.
                 verified = matches!(
-                    pptx::verify_from_singles(&package, &singles),
+                    pptx::verify_from_singles_owned(&package, singles),
                     Ok(report) if report.ok
                 );
             }
         }
         if !verified {
             let singles = pptx::split(&package)?;
+            timer.lap("split");
             if singles.len() != slide_refs.len() {
                 return Err("拆分页数与幻灯片数不符".to_string());
             }
-            let report = pptx::verify_from_singles(&package, &singles)?;
+            let report = pptx::verify_from_singles_owned(&package, singles)?;
+            timer.lap("verify");
             if !report.ok {
                 return Err(format!(
                     "PPT 页面完整性校验失败：{}",
                     report.structural_errors.join("; ")
                 ));
             }
+        } else {
+            timer.lap("verify_known");
         }
         // The default plan (design §3): the deck's sections
         // become the blocks; a sectionless deck plans as one
@@ -921,8 +1044,11 @@ impl Store {
         opened: &ModuleImportOpened,
         bytes: &[u8],
     ) -> Result<Vec<(String, String, String)>, String> {
+        let mut timer = ImportTimer::new("commit_prepare");
         let package = Package::load(bytes)?;
+        timer.lap("package_load");
         let slide_refs = pptx::slides(&package)?;
+        timer.lap("slides_fingerprint");
         if slide_refs.len() != opened.pages.len() {
             return Err("提交的页面数与打开时不一致".to_string());
         }
@@ -931,18 +1057,29 @@ impl Store {
                 return Err("提交的页面指纹与打开时不一致".to_string());
             }
         }
-        let singles = pptx::split(&package)?;
-        if singles.len() != slide_refs.len() {
+        // Stream the split (perf line P4): one fragment at a
+        // time through a prepared context, stored and
+        // fingerprinted from memory, then dropped — the
+        // whole deck's fragments (each carrying a cloned
+        // copy of the shared scaffolding) are never resident
+        // together beside the source package. A mid-stream
+        // failure leaves the earlier fragments as
+        // content-addressed blobs for the file GC, exactly
+        // like a rolled-back commit always did.
+        let ctx = pptx::split_context(&package)?;
+        if ctx.slide_count() != slide_refs.len() {
             return Err("拆分页数与幻灯片数不符".to_string());
         }
-        let mut fragments = Vec::with_capacity(singles.len());
-        for single in &singles {
+        let mut fragments = Vec::with_capacity(ctx.slide_count());
+        for index in 0..ctx.slide_count() {
+            let single = ctx.split_one(&package, index)?;
             let fragment = single.to_bytes()?;
             let hash = self.file_put(&fragment)?;
-            let text_fp = crate::store::page_text_fp(&fragment);
-            let loose_fp = crate::store::page_loose_fp(&fragment);
+            let text_fp = fragment_text_fp(&single);
+            let loose_fp = fragment_loose_fp(&single);
             fragments.push((hash, text_fp, loose_fp));
         }
+        timer.lap("split_store_fragments");
         Ok(fragments)
     }
 
@@ -1000,8 +1137,8 @@ impl Store {
         }
         let single = singles[0].to_bytes()?;
         let hash = self.file_put(&single)?;
-        let text_fp = crate::store::page_text_fp(&single);
-        let loose_fp = crate::store::page_loose_fp(&single);
+        let text_fp = fragment_text_fp(&singles[0]);
+        let loose_fp = fragment_loose_fp(&singles[0]);
         let xml = package.get_text(&slide.part)?;
         let plan = ModuleImportPagePlan {
             index: 0,
@@ -1136,8 +1273,8 @@ impl Store {
         for single in &singles {
             let fragment = single.to_bytes()?;
             let hash = self.file_put(&fragment)?;
-            let text_fp = crate::store::page_text_fp(&fragment);
-            let loose_fp = crate::store::page_loose_fp(&fragment);
+            let text_fp = fragment_text_fp(single);
+            let loose_fp = fragment_loose_fp(single);
             fragments.push((hash, text_fp, loose_fp));
         }
         let opened = ModuleImportOpened {
@@ -1827,6 +1964,91 @@ impl Store {
         index: Option<usize>,
         author: &str,
     ) -> Result<ModuleLazySplitOutcome, String> {
+        self.split_module_import_page_inner(pending_id, index, author, None, &mut None)
+    }
+
+    /// Land lazy-import pages in deck order until `budget`
+    /// elapses (perf line P4) — the batched form of
+    /// `split_module_import_page`, and the road the client
+    /// drives for a large deck. The deck package and its
+    /// split context are loaded once for the whole batch
+    /// (see `LazyDeck`); every page still lands through the
+    /// identical single-step body — its own transaction,
+    /// crash points, fingerprint gate, failure marking — so
+    /// the batch is purely a read-amortization and a
+    /// progress/cancel checkpoint boundary: the caller
+    /// regains control at least every `budget`, with the
+    /// outcome's split_count as the progress fact. At least
+    /// one step always runs, so a zero budget is exactly the
+    /// single step. A step error (a crash-point fault, a
+    /// vanished record) aborts the batch with that error,
+    /// exactly as the caller's step loop would stop.
+    pub fn split_module_import_batch(
+        &mut self,
+        pending_id: &str,
+        author: &str,
+        budget: std::time::Duration,
+    ) -> Result<ModuleLazySplitOutcome, String> {
+        let mut timer = ImportTimer::new("lazy_batch");
+        // Preload the deck when the record stands in the
+        // splitting state. Any preload failure falls back to
+        // the unpreloaded step, which reproduces the
+        // standing per-page failure marking (a deck blob
+        // that cannot be read fails its page, never the
+        // batch call itself).
+        let deck = crate::module_model::get_pending_import(&self.conn, pending_id)
+            .ok()
+            .flatten()
+            .filter(|rec| rec.state == "splitting")
+            .and_then(|rec| {
+                let bytes = self.file_get(&rec.deck_hash).ok()?;
+                let package = Package::load(&bytes).ok()?;
+                let ctx = pptx::split_context(&package).ok()?;
+                Some(LazyDeck {
+                    hash: rec.deck_hash,
+                    package,
+                    ctx,
+                })
+            });
+        timer.lap("deck_load");
+        let mut cache: LazyOpenedCache = None;
+        let started = std::time::Instant::now();
+        let mut steps = 0usize;
+        loop {
+            let outcome = self.split_module_import_page_inner(
+                pending_id,
+                None,
+                author,
+                deck.as_ref(),
+                &mut cache,
+            )?;
+            steps += 1;
+            if outcome.done
+                || outcome.failed
+                || outcome.state != "splitting"
+                || started.elapsed() >= budget
+                || steps > outcome.slide_count + 16
+            {
+                if timer.enabled {
+                    eprintln!(
+                        "[qimu-import] lazy_batch steps={steps} split={}/{} done={}",
+                        outcome.split_count, outcome.slide_count, outcome.done
+                    );
+                }
+                timer.lap("pages");
+                return Ok(outcome);
+            }
+        }
+    }
+
+    fn split_module_import_page_inner(
+        &mut self,
+        pending_id: &str,
+        index: Option<usize>,
+        author: &str,
+        deck: Option<&LazyDeck>,
+        opened_cache: &mut LazyOpenedCache,
+    ) -> Result<ModuleLazySplitOutcome, String> {
         let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "待拆分记录不存在".to_string())?;
@@ -1911,13 +2133,59 @@ impl Store {
         // doc): the page is marked failed and the import
         // moves on — except the fingerprint gate, which is
         // terminal for the whole import.
-        let deck_bytes = match self.file_get(&rec.deck_hash) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return self.lazy_fail_page(&rec, &target, &error, author);
+        // The batch road hands in the deck loaded once (P4);
+        // the single step loads it here. Either way the
+        // fragment is built from the package the record's
+        // deck hash names — a preloaded deck under a
+        // different hash is never used.
+        let owned_deck;
+        let deck_ref = match deck {
+            Some(preloaded) if preloaded.hash == rec.deck_hash => preloaded,
+            _ => {
+                let deck_bytes = match self.file_get(&rec.deck_hash) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return self.lazy_fail_page(&rec, &target, &error, author);
+                    }
+                };
+                let package = match Package::load(&deck_bytes) {
+                    Ok(package) => package,
+                    Err(error) => {
+                        return self.lazy_fail_page(&rec, &target, &error, author);
+                    }
+                };
+                // The standing out-of-range verdict precedes
+                // any bookkeeping-parse failure, as the old
+                // split_one ordered it.
+                match pptx::slide_parts(&package) {
+                    Ok(parts) if (target.slide_index as usize) < parts.len() => {}
+                    Ok(_) => {
+                        return self.lazy_fail_page(
+                            &rec,
+                            &target,
+                            "拆分目标页位越界",
+                            author,
+                        );
+                    }
+                    Err(error) => {
+                        return self.lazy_fail_page(&rec, &target, &error, author);
+                    }
+                }
+                let ctx = match pptx::split_context(&package) {
+                    Ok(ctx) => ctx,
+                    Err(error) => {
+                        return self.lazy_fail_page(&rec, &target, &error, author);
+                    }
+                };
+                owned_deck = LazyDeck {
+                    hash: rec.deck_hash.clone(),
+                    package,
+                    ctx,
+                };
+                &owned_deck
             }
         };
-        let fragment = match self.lazy_page_fragment(&deck_bytes, &target) {
+        let fragment = match self.lazy_page_fragment(deck_ref, &target) {
             Ok(LazyFragment::Ready(fragment)) => fragment,
             Ok(LazyFragment::GateFailed) => {
                 let error = "拆分校验未通过：单页片段与源页不一致".to_string();
@@ -1937,10 +2205,21 @@ impl Store {
                 return self.lazy_fail_page(&rec, &target, &error, author);
             }
         };
-        let opened: ModuleImportOpened = serde_json::from_str(&rec.opened_json)
-            .map_err(|e| format!("导入打开状态无效：{e}"))?;
-        let plan: Vec<ImportBlockSpec> = serde_json::from_str(&rec.plan_json)
-            .map_err(|e| format!("导入计划无效：{e}"))?;
+        // Parsed once per batch, not once per page (P4):
+        // the record's opened state and plan never change
+        // while it splits.
+        if opened_cache
+            .as_ref()
+            .map(|(id, _, _)| id.as_str())
+            != Some(pending_id)
+        {
+            let opened: ModuleImportOpened = serde_json::from_str(&rec.opened_json)
+                .map_err(|e| format!("导入打开状态无效：{e}"))?;
+            let plan: Vec<ImportBlockSpec> = serde_json::from_str(&rec.plan_json)
+                .map_err(|e| format!("导入计划无效：{e}"))?;
+            *opened_cache = Some((pending_id.to_string(), opened, plan));
+        }
+        let (_, opened, plan) = opened_cache.as_ref().expect("cache just filled");
         let block_lang = plan
             .get(target.block_ordinal as usize)
             .and_then(|block| block.lang.as_deref());
@@ -1968,7 +2247,7 @@ impl Store {
         let (landing_language, page_id, reference_id) = land_one_page_tx(
             &tx,
             &target.version_id,
-            &opened,
+            opened,
             target.slide_index as usize,
             &fragment,
             block_lang,
@@ -2026,29 +2305,33 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Build one page's fragment from the deck bytes (the
-    /// split side of the per-page gate): `split_one` isolates
-    /// the slide, and the fragment is admitted only if it is
-    /// a one-slide package whose slide fingerprint is exactly
-    /// the one the open recorded for this position. The
-    /// fragment bytes are stored content-addressed BEFORE the
-    /// landing transaction (idempotent; a rolled-back landing
+    /// Build one page's fragment from the loaded deck (the
+    /// split side of the per-page gate): the prepared split
+    /// context isolates the slide, and the fragment is
+    /// admitted only if it is a one-slide package whose
+    /// slide fingerprint is exactly the one the open
+    /// recorded for this position. The fragment bytes are
+    /// stored content-addressed BEFORE the landing
+    /// transaction (idempotent; a rolled-back landing
     /// leaves only a blob for the file GC — design V2 §4.5).
     fn lazy_page_fragment(
         &mut self,
-        deck_bytes: &[u8],
+        deck: &LazyDeck,
         target: &crate::module_model::ModulePendingImportPage,
     ) -> Result<LazyFragment, String> {
-        let package = Package::load(deck_bytes)?;
-        let single = pptx::split_one(&package, target.slide_index as usize)?;
-        let singles = pptx::slides(&single)?;
-        if singles.len() != 1 || singles[0].fingerprint != target.fingerprint {
+        let single = deck
+            .ctx
+            .split_one(&deck.package, target.slide_index as usize)?;
+        let parts = pptx::slide_parts(&single)?;
+        if parts.len() != 1
+            || pptx::page_fingerprint(&single, &parts[0].0) != target.fingerprint
+        {
             return Ok(LazyFragment::GateFailed);
         }
         let fragment_bytes = single.to_bytes()?;
         let hash = self.file_put(&fragment_bytes)?;
-        let text_fp = crate::store::page_text_fp(&fragment_bytes);
-        let loose_fp = crate::store::page_loose_fp(&fragment_bytes);
+        let text_fp = fragment_text_fp(&single);
+        let loose_fp = fragment_loose_fp(&single);
         Ok(LazyFragment::Ready((hash, text_fp, loose_fp)))
     }
 
