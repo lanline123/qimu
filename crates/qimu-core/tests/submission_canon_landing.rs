@@ -359,19 +359,41 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(item.state, "live");
 
     // The item's canonical presentation reads the pin board
-    // (SR1-a): the frozen reviewed set, never a live
-    // re-resolution. Asked for English, the follow-latest
-    // entry still presents its frozen 1.1 bundle -- with the
-    // language fallen back to zh, the only group that bundle
-    // carries -- and the locked entries present their pins.
+    // through the publish strategy the submission carried
+    // (line B2/B2c): this submission named no tier beyond
+    // the default 始终最新 (Latest), so the published face
+    // shares the working face's resolution chain — a
+    // follow-latest pin resolves per language at read time
+    // (保持最新按语言各自找最新: the newest active formal
+    // carrying the requested language), while the board row
+    // itself keeps recording the frozen reviewed identity
+    // (asserted above: pins[0] is still the 1.1 bundle).
+    // Asked for English, the follow-latest entry therefore
+    // lands on the 1.0 bundle — the newest formal carrying
+    // an en group, since 1.1 is zh-only — and reports en;
+    // the locked entries present their pins. Asked for zh,
+    // the same entry presents the reviewed 1.1 bundle. Only
+    // 跟随审核版 / 完全冻结 stand on the frozen board
+    // verbatim; this landing is neither.
     let presented = store
         .read_showroom_canon_entries(&index_id, Some(&head), Some("en"))
         .unwrap();
     assert_eq!(presented.len(), 3);
-    assert_eq!(presented[0].version_id, bundle11);
-    assert_eq!(presented[0].language, "zh");
+    assert_eq!(presented[0].version_id, bundle10);
+    assert_eq!(presented[0].language, "en");
     assert_eq!(presented[1].version_id, bundle10);
     assert_eq!(presented[2].version_id, b20_id);
+    let presented_zh = store
+        .read_showroom_canon_entries(&index_id, Some(&head), Some("zh"))
+        .unwrap();
+    assert_eq!(presented_zh.len(), 3);
+    assert_eq!(presented_zh[0].version_id, bundle11);
+    assert_eq!(presented_zh[0].language, "zh");
+    assert_eq!(presented_zh[1].version_id, bundle10);
+    assert_eq!(presented_zh[2].version_id, b20_id);
+    // Read-time following never rewrites the frozen board.
+    let board_after = store.list_module_index_pins(&index_id).unwrap().unwrap();
+    assert_eq!(board_after.pins[0].version_id, bundle11);
 
     // R14: the legacy showroom_pins table itself is retired —
     // a canonical landing runs against a schema without it.
