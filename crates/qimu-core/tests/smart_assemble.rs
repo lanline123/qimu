@@ -3,6 +3,7 @@
 mod common;
 use common::temp_root;
 use qimu_core::module_model::VersionKind;
+use qimu_core::Increment;
 use qimu_core::smart_assemble::*;
 use qimu_core::store::Store;
 use qimu_core::translate::AiSettings;
@@ -10,13 +11,14 @@ use qimu_core::translate::AiSettings;
 fn seed_module(store: &mut Store, name: &str, desc: &str, titles: &[&str]) -> String {
     let module = store.create_module_record(name, desc).unwrap();
     let version = store
-        .create_module_version(&module.id, VersionKind::Formal, Some("1"))
+        .create_module_version(&module.id, VersionKind::Draft, None)
         .unwrap();
     for (i, t) in titles.iter().enumerate() {
         store
             .append_module_page(&version.id, "zh", &format!("hash-{name}-{i}"), t, "")
             .unwrap();
     }
+    store.formalize_module_version(&version.id, Increment::Patch).unwrap();
     module.id
 }
 
