@@ -32,6 +32,7 @@ pub mod store_misc;
 pub mod store_names;
 pub mod store_notify;
 pub mod store_org;
+pub mod store_params;
 pub mod store_show;
 pub mod store_stats;
 pub mod store_units;

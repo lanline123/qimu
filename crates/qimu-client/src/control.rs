@@ -412,6 +412,7 @@ impl App {
             Page::Messages => "messages",
             Page::Media => "media",
             Page::Search => "search",
+            Page::Params => "params",
         };
         let detail = match self.page {
             Page::Index => self

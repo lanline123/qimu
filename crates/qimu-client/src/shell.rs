@@ -25,6 +25,7 @@ impl Page {
             Self::Messages => "消息中心",
             Self::Media => "媒体压缩",
             Self::Search => "搜索结果",
+            Self::Params => "产品参数库",
         }
     }
 
@@ -52,6 +53,7 @@ impl Page {
             // page chip); the search body itself carries
             // no title row, so no face renders it today.
             Self::Search => ChromeIcon::Search,
+            Self::Params => ChromeIcon::Clipboard,
         }
     }
 }
@@ -182,6 +184,7 @@ impl App {
                         Page::Messages => self.page_messages(ui),
                         Page::Media => self.media_body(ui),
                         Page::Search => self.search_body(ui),
+                        Page::Params => self.params_body(ui),
                     }
                 });
                 // Toolbar divider, central segment (plan B,
@@ -870,6 +873,15 @@ impl App {
                 // the next free slot in the 90 segment, after
                 // 消息中心 93.
                 PageIdentity::new(Some("94"), "搜索结果".into(), vec!["搜索结果".into()])
+            }
+            Page::Params => {
+                // 产品参数库 108（我方新增 2026-12-19）：
+                // 产品页左栏入口跳入，独立视图段顺延 107。
+                PageIdentity::new(
+                    Some("108"),
+                    "产品参数库".into(),
+                    vec!["产品".into(), "产品参数库".into()],
+                )
             }
         }
     }

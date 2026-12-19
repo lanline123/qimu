@@ -485,6 +485,13 @@ impl App {
         let anchor = self.products.folder_filter.clone();
         let gestures = self.folder_tree(ui, &mut sel, true, "products", anchor.as_deref());
         self.tree_click_landing(TreeDomain::Products, &gestures, sel);
+        // 产品参数库入口（#108，我方新增 2026-12-19）：
+        // 左栏文件夹树下方的整行按钮，跳参数库页维护
+        // 参数实体与绑定记录；返回走底栏最右返回产品。
+        ui.add_space(14.0);
+        if btn_default(ui, tr("产品参数库")).clicked() {
+            self.open_params_page();
+        }
     }
 
     // ---------------- body ----------------

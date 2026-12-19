@@ -1195,6 +1195,9 @@ CREATE TABLE IF NOT EXISTS client_installs(install_id TEXT PRIMARY KEY, first_se
 CREATE INDEX IF NOT EXISTS idx_client_installs_last_seen ON client_installs(last_seen_ms);
 CREATE TABLE IF NOT EXISTS client_install_ips(install_id TEXT NOT NULL, ip TEXT NOT NULL, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (install_id, ip));
 CREATE TABLE IF NOT EXISTS object_names(kind TEXT NOT NULL, object_id TEXT NOT NULL, lang TEXT NOT NULL, name TEXT NOT NULL, updated_ms INTEGER NOT NULL, PRIMARY KEY(kind, object_id, lang));
+CREATE TABLE IF NOT EXISTS product_params(id TEXT PRIMARY KEY, name TEXT NOT NULL, value TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '', product_id TEXT, maintainer TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS param_bindings(id TEXT PRIMARY KEY, param_id TEXT NOT NULL, kind TEXT NOT NULL, page_id TEXT NOT NULL DEFAULT '', anchor_text TEXT NOT NULL DEFAULT '', material_id TEXT NOT NULL DEFAULT '', material_kind TEXT NOT NULL DEFAULT '', locator TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_param_bindings_param ON param_bindings(param_id);
 ";
 
 pub struct Store {

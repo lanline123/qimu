@@ -37,6 +37,7 @@ mod index;
 mod index_controls;
 mod local_env;
 mod media_ui;
+mod params_ui;
 mod menu_bar;
 mod messages;
 mod migration;
@@ -250,6 +251,10 @@ enum Page {
     /// （同 Messages/Media 的挂法），从来处页进入，底栏
     /// 返回回到来处。
     Search,
+    /// 产品参数库（#108，我方新增 2026-12-19）：产品页
+    /// 左栏入口跳入的独立页，不进工具栏模块列（同
+    /// Messages/Media 的挂法），底栏返回回到产品页。
+    Params,
 }
 
 /// === Drill-down navigation stack (PageHost, prototype A9) =======
@@ -959,6 +964,8 @@ struct App {
     settings: SettingsState,
     /// 媒体压缩页（#107）的全部状态（media_ui.rs）。
     media: MediaState,
+    /// 产品参数库页（#108）的全部状态（params_ui.rs）。
+    params: params_ui::ParamsState,
     frames: u64,
     screenshot_path: Option<String>,
     screenshot_done: bool,
@@ -1456,6 +1463,7 @@ impl App {
                 ..Default::default()
             },
             media: MediaState::new(),
+            params: params_ui::ParamsState::new(),
             frames: 0,
             screenshot_path: std::env::var("QIMU_SCREENSHOT").ok(),
             screenshot_done: false,
@@ -2089,6 +2097,7 @@ impl App {
             Page::Messages => ("93", "page"),
             Page::Media => ("107", "page"),
             Page::Search => ("94", "page"),
+            Page::Params => ("108", "page"),
         }
     }
 }

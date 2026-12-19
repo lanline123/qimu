@@ -194,6 +194,8 @@ impl App {
             // there, worded by its destination like the
             // other drill returns.
             Page::Media => Some("返回设置"),
+            // 产品参数库的唯一入口在产品页左栏：返回产品。
+            Page::Params => Some("返回产品"),
             // The search results page (user ruling
             // 2026-12-07, line WF): a drill-in from the page
             // the toolbar search was run on — back returns
@@ -210,6 +212,7 @@ impl App {
                 Some(Page::Settings) => Some("返回设置"),
                 Some(Page::Messages) => Some("返回消息中心"),
                 Some(Page::Media) => Some("返回媒体压缩"),
+                Some(Page::Params) => Some("返回参数库"),
                 Some(Page::Search) | None => None,
             },
         }
@@ -459,6 +462,10 @@ impl App {
             // lands back on 高级功能与备份).
             Page::Media => {
                 self.navigate_to(Page::Settings);
+            }
+            // 产品参数库的唯一返回路径：回产品页（底栏最右）。
+            Page::Params => {
+                self.navigate_to(Page::Products);
             }
             // The search page's one back path: return to
             // the page the search was run from, restored

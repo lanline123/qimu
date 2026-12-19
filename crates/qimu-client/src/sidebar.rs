@@ -89,6 +89,7 @@ impl App {
                     // Search results page (line WF): no bottom
                     // action slot either.
                     Page::Search => 0.0,
+                    Page::Params => 0.0,
                 };
                 if action_height > 0.0 {
                     egui::Panel::bottom("sidebar_actions")
@@ -137,6 +138,7 @@ impl App {
                                 // is the toolbar search box it was
                                 // launched from.
                                 Page::Search => {}
+                                Page::Params => self.params_nav_body(ui),
                             }
                         });
                 });

@@ -118,6 +118,7 @@ impl App {
             Page::Messages => PasteFace::Registered("messages"),
             Page::Media => PasteFace::Registered("media"),
             Page::Search => PasteFace::Search,
+            Page::Params => PasteFace::Registered("params"),
         }
     }
 
