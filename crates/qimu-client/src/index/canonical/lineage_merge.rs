@@ -22,6 +22,15 @@ impl App {
         actions: &mut Vec<CanonicalAction>,
     ) {
         let _ = actions;
+        // The create entry (line T7): this face read the
+        // ledger only; creating starts here too — the
+        // picker chooses the index or presentation, the
+        // standing dialog takes the rest. The toolbar
+        // seat remains for a face selection.
+        if ui.button("新建投稿").clicked() {
+            self.canonical_open_submission_pick();
+        }
+        ui.add_space(6.0);
         let mine = self.call("GET", "/v1/submissions?mine=1", None);
         let items = match &mine {
             Ok(v) => v
@@ -54,7 +63,7 @@ impl App {
                     return;
                 }
                 if rows.is_empty() {
-                    empty_note(ui, "这个索引还没有投稿记录。从顶部工具栏的投稿图标提交后，记录会留在这里。");
+                    empty_note(ui, "这个索引还没有投稿记录。点「新建投稿」或顶部工具栏的投稿图标提交后，记录会留在这里。");
                     return;
                 }
                 for item in &rows {

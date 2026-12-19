@@ -767,18 +767,31 @@ impl App {
             // YH: an index, a presentation, a module, or one
             // version of a module) to the organization for
             // review.
-            let submit = if submit_ready || !on_submit_face {
-                icons.tool(ui, ChromeIcon::Publish, "投稿", submit_ready, false, true)
+            // With no face selection the seat opens the
+            // create picker instead of standing grey (line
+            // T7): choosing the index or presentation is
+            // part of creating, not a precondition for the
+            // entry. Off the submission faces it stands
+            // down as before; no seat is added or removed.
+            let submit_tip = if submit_ready {
+                "投稿当前选中的对象".to_string()
+            } else if submit_reason.is_empty() {
+                "新建投稿：选择要投稿的索引或演示".to_string()
             } else {
+                format!("新建投稿：选择要投稿的索引或演示（{submit_reason}）")
+            };
+            let submit = if on_submit_face {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Publish,
                     "投稿",
-                    submit_reason,
-                    false,
+                    &submit_tip,
+                    true,
                     false,
                     true,
                 )
+            } else {
+                icons.tool(ui, ChromeIcon::Publish, "投稿", false, false, true)
             }
             .clicked();
             // The local-fix seat (line YN, user ruling
@@ -1031,7 +1044,13 @@ impl App {
                                 title.clone(),
                             );
                         }
-                        None => {}
+                        None => {
+                            // Nothing selected (line T7):
+                            // the create picker chooses the
+                            // index or presentation first,
+                            // then the same dialog arms.
+                            self.canonical_open_submission_pick();
+                        }
                     }
                 }
             }

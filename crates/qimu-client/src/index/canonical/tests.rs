@@ -158,6 +158,8 @@
             scope: "org_public".to_string(),
             intro: String::new(),
             note: String::new(),
+            supersedes: String::new(),
+            supersedes_options: Vec::new(),
         }
     }
 
@@ -240,6 +242,87 @@
         };
         let body = canonical_submission_body(&submission, &manifest, &files);
         assert!(body.get("source_index_id").is_none());
+    }
+
+    #[test]
+    fn submission_body_carries_title_trim_and_supersedes() {
+        // Line T7: the dialog's editable title rides
+        // trimmed, a picked resubmission target rides as
+        // supersedes, and a fresh submission sends no
+        // supersedes field at all (the CLI's absent flag).
+        let manifest = json!({ "format": 2 });
+        let files = json!({});
+        let mut submission = submission_fixture();
+        submission.title = "  新标题  ".to_string();
+        submission.supersedes = "sub-old".to_string();
+        let body = canonical_submission_body(&submission, &manifest, &files);
+        assert_eq!(body["title"], "新标题");
+        assert_eq!(body["supersedes"], "sub-old");
+        let bare = canonical_submission_body(&submission_fixture(), &manifest, &files);
+        assert!(bare.get("supersedes").is_none());
+    }
+
+    #[test]
+    fn submission_title_must_be_non_blank() {
+        // Line T7: confirm refuses a blank title before
+        // packaging; any real word passes.
+        assert!(!canonical_submission_title_ok(""));
+        assert!(!canonical_submission_title_ok("   "));
+        assert!(canonical_submission_title_ok(" 演示 "));
+    }
+
+    #[test]
+    fn supersedes_options_offer_only_replaceable_rows() {
+        // Line T7: only my rejected/expired rows are
+        // offerable (the server's own rule), narrowed to
+        // the same source index when the target names one.
+        let items = vec![
+            json!({ "id": "sub-1", "title": "甲", "state": "rejected", "source_index_id": "midx-1" }),
+            json!({ "id": "sub-2", "title": "乙", "state": "expired", "source_index_id": "midx-1" }),
+            json!({ "id": "sub-3", "title": "丙", "state": "pending_dept", "source_index_id": "midx-1" }),
+            json!({ "id": "sub-4", "title": "丁", "state": "rejected", "source_index_id": "midx-2" }),
+            json!({ "id": "", "title": "戊", "state": "rejected", "source_index_id": "midx-1" }),
+        ];
+        let scoped = canonical_supersedes_options(&items, Some("midx-1"));
+        assert_eq!(
+            scoped,
+            vec![
+                ("sub-1".to_string(), "甲（已驳回）".to_string()),
+                ("sub-2".to_string(), "乙（已过期）".to_string()),
+            ]
+        );
+        let unscoped = canonical_supersedes_options(&items, None);
+        assert_eq!(unscoped.len(), 3);
+        assert_eq!(unscoped[2].0, "sub-4");
+    }
+
+    #[test]
+    fn submission_pick_rows_list_indexes_and_held_presentations() {
+        // Line T7: the create picker offers every local
+        // index (freeze left to core) and every local
+        // presentation whose anchored index this library
+        // holds (frozen at its anchored commit); an
+        // unheld or unanchored presentation never stands.
+        let indexes = vec![
+            json!({ "id": "midx-1", "name": "索引甲" }),
+            json!({ "id": "", "name": "无名" }),
+        ];
+        let showroom = vec![
+            json!({ "title": "演示甲", "canon_index_id": "midx-1", "canon_commit_id": "c-9" }),
+            json!({ "title": "演示乙", "canon_index_id": "midx-9", "canon_commit_id": "c-1" }),
+            json!({ "title": "演示丙", "canon_index_id": "", "canon_commit_id": "" }),
+            json!({ "name": "演示丁", "canon_index_id": "midx-1", "canon_commit_id": "" }),
+        ];
+        let rows = canonical_submission_pick_rows(&indexes, &showroom, &|id| id == "midx-1");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].label, "索引甲");
+        assert!(!rows[0].presentation);
+        assert_eq!(rows[0].commit_id, None);
+        assert_eq!(rows[1].label, "演示甲");
+        assert!(rows[1].presentation);
+        assert_eq!(rows[1].commit_id.as_deref(), Some("c-9"));
+        assert_eq!(rows[2].label, "演示丁");
+        assert_eq!(rows[2].commit_id, None);
     }
 
     #[test]

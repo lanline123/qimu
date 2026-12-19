@@ -725,11 +725,55 @@ pub(super) enum CanonicalSubmissionTarget {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CanonicalSubmission {
     pub(super) target: CanonicalSubmissionTarget,
+    /// Editable in the dialog (line T7): seeded from the
+    /// object's own name, but the submitter may retitle the
+    /// package — the CLI's --title, in the dialog. An empty
+    /// title refuses at confirm, before any packaging.
     pub(super) title: String,
     pub(super) folder_id: String,
     pub(super) scope: String,
     pub(super) intro: String,
     pub(super) note: String,
+    /// The rejected/expired submission of mine this one
+    /// replaces (line T7; the CLI's --supersedes): "" = a
+    /// fresh submission. The server refuses any other
+    /// target, so the dialog only offers rows the server
+    /// accepts (see canonical_supersedes_options).
+    pub(super) supersedes: String,
+    /// (id, label) rows the supersedes selector offers,
+    /// read once when the dialog arms.
+    pub(super) supersedes_options: Vec<(String, String)>,
+}
+
+/// One row of the submission create picker (line T7): a
+/// local index, or a local presentation anchored on one.
+/// Both land on the same index target — a presentation
+/// row names its anchored commit, an index row leaves the
+/// freeze to core's standing choice (pin board first).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalSubmissionPickRow {
+    pub(super) label: String,
+    pub(super) presentation: bool,
+    pub(super) index_id: String,
+    pub(super) commit_id: Option<String>,
+}
+
+/// The submission create picker (line T7): choosing WHAT
+/// to submit when no face selection names it — the entry
+/// the toolbar seat opens with nothing selected, and the
+/// submissions face's own create button. A selection
+/// session: click selects, double-click or the confirm
+/// button arms the submission dialog on the pick.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub(super) struct CanonicalSubmissionPick {
+    /// The offerable rows, read once when the picker
+    /// opens — the render never re-reads the lists.
+    pub(super) rows: Vec<CanonicalSubmissionPickRow>,
+    pub(super) search: String,
+    /// (presentation, index_id, commit_id) of the selected
+    /// row — keyed, not indexed, so a re-read list never
+    /// moves the selection onto a different object.
+    pub(super) selected: Option<(bool, String, Option<String>)>,
 }
 
 /// The branch-merge face state (line YU): the source
@@ -916,6 +960,10 @@ pub(super) struct IndexState {
     /// choices ride with the package, frozen at submission
     /// time (publish retired, user ruling 2026-12-07).
     pub(super) canonical_submission: Option<CanonicalSubmission>,
+    /// The submission create picker (line T7), when it
+    /// stands: pick an index or a local presentation,
+    /// then the submission dialog arms on the pick.
+    pub(super) canonical_submission_pick: Option<CanonicalSubmissionPick>,
     /// The branch-merge face state (line YU), when the
     /// merge face stands on the canonical surface.
     pub(super) canonical_merge: Option<CanonicalIndexMerge>,
@@ -1021,6 +1069,7 @@ impl Default for IndexState {
             canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
             canonical_submission: None,
+            canonical_submission_pick: None,
             canonical_merge: None,
             canonical_branch_create: None,
             canonical_wall_facts: std::collections::HashMap::new(),
@@ -1068,6 +1117,7 @@ impl IndexState {
         self.canonical_import_insert = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
+        self.canonical_submission_pick = None;
         self.canonical_merge = None;
         self.canonical_branch_create = None;
         // The drags (line WJ) are interaction state over
@@ -1112,6 +1162,7 @@ impl IndexState {
         self.canonical_exports_open = false;
         self.canonical_lineage_open = false;
         self.canonical_pick_open = false;
+        self.canonical_submission_pick = None;
         self.canonical_branch_create = None;
         // The seam import-insert ticket (line ZA) names a
         // seam of the branch it was armed on — it may not
@@ -1156,7 +1207,10 @@ mod canonical_pick_session_tests {
                 scope: "dept".to_string(),
                 intro: "投稿说明草稿".to_string(),
                 note: String::new(),
+                supersedes: String::new(),
+                supersedes_options: Vec::new(),
             }),
+            canonical_submission_pick: Some(CanonicalSubmissionPick::default()),
             ..Default::default()
         };
         st.clear_canonical_pick_session();
@@ -1169,6 +1223,7 @@ mod canonical_pick_session_tests {
         // too (line XM1): folder, scope and intro are drafts
         // over the old display set, not identity state.
         assert!(st.canonical_submission.is_none());
+        assert!(st.canonical_submission_pick.is_none());
         // Identity state is not interaction state.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
     }

@@ -272,7 +272,7 @@ pub(in crate::index) fn canonical_submission_body(
     files: &Value,
 ) -> Value {
     let mut body = json!({
-        "title": submission.title,
+        "title": submission.title.trim(),
         "scope": submission.scope,
         "manifest": manifest,
         "files": files,
@@ -296,7 +296,106 @@ pub(in crate::index) fn canonical_submission_body(
     if !note.is_empty() {
         body["note"] = json!(note);
     }
+    // Resubmission link (line T7): only a picked
+    // rejected/expired row rides; a fresh submission
+    // sends nothing, exactly as the CLI's absent flag.
+    let supersedes = submission.supersedes.trim();
+    if !supersedes.is_empty() {
+        body["supersedes"] = json!(supersedes);
+    }
     body
+}
+
+/// Whether a submission dialog may confirm (line T7):
+/// the title is the one required word — the server's
+/// SubmissionReq takes it as a plain String and the
+/// review queues name the package by it, so a blank
+/// title refuses here, before packaging, with the dialog
+/// left standing.
+pub(in crate::index) fn canonical_submission_title_ok(title: &str) -> bool {
+    !title.trim().is_empty()
+}
+
+/// The rows the supersedes selector may offer (line T7):
+/// my own rejected or expired submissions — the only
+/// rows the server's create door accepts as a
+/// resubmission target — narrowed to the same source
+/// index when the target names one, so the picker never
+/// offers a link the server would refuse. Labels carry
+/// the state so a rejected and an expired row of the
+/// same title stay tellable apart.
+pub(in crate::index) fn canonical_supersedes_options(
+    items: &[Value],
+    source_index_id: Option<&str>,
+) -> Vec<(String, String)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let state = s(item, "state");
+            if state != "rejected" && state != "expired" {
+                return None;
+            }
+            if let Some(src) = source_index_id {
+                if s(item, "source_index_id") != src {
+                    return None;
+                }
+            }
+            let id = s(item, "id");
+            if id.is_empty() {
+                return None;
+            }
+            let state_label = if state == "rejected" { "已驳回" } else { "已过期" };
+            Some((id, format!("{}（{state_label}）", s(item, "title"))))
+        })
+        .collect()
+}
+
+/// The create picker's rows (line T7): every local index,
+/// then every local presentation whose anchored index
+/// this library holds — the same hold rule the toolbar
+/// seat applies on the showroom wall, because the
+/// package builds from the local library and an
+/// organization deck this machine does not hold has
+/// nothing to package. A presentation row freezes at
+/// its anchored commit; an index row leaves the freeze
+/// to core's standing choice. Rows without an id name
+/// nothing submittable and never stand.
+pub(in crate::index) fn canonical_submission_pick_rows(
+    indexes: &[Value],
+    local_showroom: &[Value],
+    holds: &dyn Fn(&str) -> bool,
+) -> Vec<CanonicalSubmissionPickRow> {
+    let mut rows: Vec<CanonicalSubmissionPickRow> = indexes
+        .iter()
+        .filter_map(|ix| {
+            let index_id = s(ix, "id");
+            if index_id.is_empty() {
+                return None;
+            }
+            Some(CanonicalSubmissionPickRow {
+                label: s(ix, "name"),
+                presentation: false,
+                index_id,
+                commit_id: None,
+            })
+        })
+        .collect();
+    for item in local_showroom {
+        let index_id = s(item, "canon_index_id");
+        if index_id.is_empty() || !holds(&index_id) {
+            continue;
+        }
+        let title = s(item, "title");
+        let label = if title.is_empty() { s(item, "name") } else { title };
+        let commit_id = s(item, "canon_commit_id");
+        rows.push(CanonicalSubmissionPickRow {
+            label,
+            presentation: true,
+            index_id,
+            commit_id: if commit_id.is_empty() { None } else { Some(commit_id) },
+        });
+    }
+    rows
 }
 
 /// The wire shape of a submission package's file set:

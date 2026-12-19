@@ -212,11 +212,20 @@ impl App {
         };
         let mut keep = true;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(panel_title_text(format!(
-                "投稿 · {}",
-                submission.title
-            )));
+            ui.label(panel_title_text("投稿".to_string()));
             ui.add_space(4.0);
+            // ── The title (line T7) ──
+            // Seeded from the object's own name and
+            // editable here — the CLI's --title. The
+            // review queues name the package by it, so
+            // confirm refuses a blank one (actions.rs).
+            ui.label("投稿标题");
+            ui.add(
+                egui::TextEdit::singleline(&mut submission.title)
+                    .hint_text("审批队列里显示的标题")
+                    .desired_width(320.0),
+            );
+            ui.add_space(6.0);
             // ── Where it lands ──
             ui.label("落地到文件夹");
             let priority = self.lang_priority_codes();
@@ -300,6 +309,29 @@ impl App {
                     .desired_width(320.0)
                     .desired_rows(2),
             );
+            // ── Resubmission (line T7) ──
+            // Only when a rejected/expired row of mine
+            // stands to be replaced; otherwise the
+            // selector never shows and the package is a
+            // fresh submission, as before.
+            if !submission.supersedes_options.is_empty() {
+                ui.add_space(6.0);
+                ui.label("重提指向");
+                if ui
+                    .selectable_label(submission.supersedes.is_empty(), "新投稿（不指向旧投稿）")
+                    .clicked()
+                {
+                    submission.supersedes = String::new();
+                }
+                for (id, label) in submission.supersedes_options.clone() {
+                    if ui
+                        .selectable_label(submission.supersedes == id, label.as_str())
+                        .clicked()
+                    {
+                        submission.supersedes = id;
+                    }
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("确认投稿").clicked() {

@@ -181,6 +181,7 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|x| s(x, "name"))
             .unwrap_or_default();
+        let supersedes_options = self.submission_supersedes_options(Some(index_id));
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Index {
                 index_id: index_id.to_string(),
@@ -191,6 +192,8 @@ impl App {
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             intro: String::new(),
             note: String::new(),
+            supersedes: String::new(),
+            supersedes_options,
         });
     }
 
@@ -210,6 +213,7 @@ impl App {
             .find(|m| s(m, "id") == module_id)
             .map(|m| s(m, "name"))
             .unwrap_or_default();
+        let supersedes_options = self.submission_supersedes_options(None);
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Module {
                 module_id: module_id.to_string(),
@@ -219,6 +223,8 @@ impl App {
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             intro: String::new(),
             note: String::new(),
+            supersedes: String::new(),
+            supersedes_options,
         });
     }
 
@@ -235,6 +241,7 @@ impl App {
         version_id: &str,
         title: String,
     ) {
+        let supersedes_options = self.submission_supersedes_options(None);
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Version {
                 module_id: module_id.to_string(),
@@ -245,7 +252,157 @@ impl App {
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             intro: String::new(),
             note: String::new(),
+            supersedes: String::new(),
+            supersedes_options,
         });
+    }
+
+    /// My rejected/expired submissions the dialog's
+    /// supersedes selector may offer (line T7), read once
+    /// at arm time from the same ledger the submissions
+    /// face reads. A failed read offers nothing — the
+    /// fresh-submission road never depends on it.
+    fn submission_supersedes_options(
+        &mut self,
+        source_index_id: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let items = self
+            .call("GET", "/v1/submissions?mine=1", None)
+            .ok()
+            .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        canonical_supersedes_options(&items, source_index_id)
+    }
+
+    /// Open the submission create picker (line T7): the
+    /// entry for starting a submission with no face
+    /// selection naming the object — the toolbar seat
+    /// with nothing selected, and the submissions face's
+    /// create button. The org gates stand at the entry,
+    /// in the toolbar seat's posture: they speak through
+    /// msg and only a gated-through click opens the
+    /// picker, so the pick never ends at a dead confirm.
+    pub(crate) fn canonical_open_submission_pick(&mut self) {
+        if self.require_org_online("投稿") && self.need_identity("投稿") {
+            let indexes = self
+                .call_work("GET", "/v1/module-indexes", None)
+                .ok()
+                .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let local = self.local.clone();
+            let rows =
+                canonical_submission_pick_rows(&indexes, &self.local_showroom, &|id| {
+                    local
+                        .as_ref()
+                        .map(|l| l.holds_module_index(id))
+                        .unwrap_or(false)
+                });
+            self.index.canonical_submission_pick = Some(CanonicalSubmissionPick {
+                rows,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The create picker itself (line T7): local indexes
+    /// and local presentations, one selection session —
+    /// click selects, double-click or 选择并投稿 arms the
+    /// standing submission dialog on the pick (the same
+    /// dialog, the same package road, the same review
+    /// chain; this face only chooses the object). The
+    /// search narrows by name in place.
+    pub(crate) fn canonical_submission_pick_panel(&mut self, ctx: &egui::Context) {
+        let Some(mut pick) = self.index.canonical_submission_pick.take() else {
+            return;
+        };
+        let rows = pick.rows.clone();
+        let term = pick.search.trim().to_lowercase();
+        let mut chosen: Option<CanonicalSubmissionPickRow> = None;
+        let mut cancel = false;
+        let dialog = crate::modal_kit::show(
+            ctx,
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("canonical-submission-pick"),
+                "新建投稿",
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(420.0),
+            |ui| {
+                ui.label("选择要投稿的索引或演示，提交后进入审批。");
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut pick.search)
+                        .hint_text("按名称搜索")
+                        .desired_width(360.0),
+                );
+                ui.add_space(6.0);
+                let visible: Vec<&CanonicalSubmissionPickRow> = rows
+                    .iter()
+                    .filter(|row| {
+                        term.is_empty() || row.label.to_lowercase().contains(&term)
+                    })
+                    .collect();
+                if visible.is_empty() {
+                    ui.label("本地库里没有可投稿的索引或演示。");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for row in visible {
+                                let key = (
+                                    row.presentation,
+                                    row.index_id.clone(),
+                                    row.commit_id.clone(),
+                                );
+                                let kind = if row.presentation { "演示" } else { "索引" };
+                                let resp = ui.selectable_label(
+                                    pick.selected.as_ref() == Some(&key),
+                                    format!("{kind} · {}", row.label),
+                                );
+                                if resp.clicked() {
+                                    pick.selected = Some(key.clone());
+                                }
+                                if resp.double_clicked() {
+                                    chosen = Some(row.clone());
+                                }
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let picked = rows.iter().find(|row| {
+                        pick.selected.as_ref()
+                            == Some(&(
+                                row.presentation,
+                                row.index_id.clone(),
+                                row.commit_id.clone(),
+                            ))
+                    });
+                    if ui
+                        .add_enabled(picked.is_some(), egui::Button::new("选择并投稿"))
+                        .clicked()
+                    {
+                        chosen = picked.cloned();
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            },
+        );
+        if dialog.should_close() && chosen.is_none() {
+            cancel = true;
+        }
+        if let Some(row) = chosen {
+            // The dialog arms on the pick through the
+            // standing index seat: a presentation row's
+            // anchored commit rides, an index row leaves
+            // the freeze to core's standing choice.
+            self.canonical_open_submission(&row.index_id, row.commit_id.clone());
+        } else if !cancel {
+            self.index.canonical_submission_pick = Some(pick);
+        }
     }
 
     /// Render the armed submission dialog on a face OTHER
@@ -262,6 +419,10 @@ impl App {
     /// page the face itself renders the panel — this seat
     /// stands down there.
     pub(crate) fn canonical_submission_overlay_ui(&mut self, ctx: &egui::Context) {
+        // The create picker (line T7) is a modal on every
+        // face, the index page included — it arms the
+        // dialog, which then renders by the rule below.
+        self.canonical_submission_pick_panel(ctx);
         if self.page == Page::Index || self.index.canonical_submission.is_none() {
             return;
         }

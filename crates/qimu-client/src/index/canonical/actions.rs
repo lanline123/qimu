@@ -1010,6 +1010,15 @@ impl App {
             self.index.canonical_submission = Some(submission);
             return;
         }
+        // The title is the one required word (line T7):
+        // refuse a blank one here, before packaging, with
+        // the dialog left standing — never a package the
+        // review queues cannot name.
+        if !canonical_submission_title_ok(&submission.title) {
+            self.msg = "投稿失败：请填写投稿标题".to_string();
+            self.index.canonical_submission = Some(submission);
+            return;
+        }
         // Build the package from the local library
         // through the LocalStore seat, by target
         // (line YH): an index/presentation target
