@@ -232,6 +232,8 @@ pub(crate) async fn get_product_material_presentation_h(
             "all_in_language": pres.all_in_language,
             "mark": pres.mark_source,
             "languages": pres.languages,
+            "ref_status": pres.ref_status,
+            "ref_title": pres.ref_title,
         }))),
         None => Ok(Json(json!({ "canonical": false }))),
     }
@@ -458,10 +460,10 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
         "ppt" => {
             if !matches!(
                 req.ref_kind.as_str(),
-                "module_index" | "module_version"
+                "module_index" | "module_version" | "showroom"
             ) || req.ref_id.trim().is_empty()
             {
-                return Err(bad("PPT 材料必须指向一个索引或模块版本"));
+                return Err(bad("PPT 材料必须指向一个索引、模块版本或已发布演示"));
             }
         }
         "pdf" | "video" | "word" | "excel" | "model3d" | "photo" => {
@@ -527,6 +529,13 @@ fn validate_material_ref_access(
             if !store.can_see_group(user, &module.group_id).map_err(bad)? {
                 return Err(not_found());
             }
+        }
+        // Line C-demo: only a currently published demo
+        // may be referenced anew.
+        "showroom" => {
+            store
+                .validate_showroom_material_ref(req.ref_id.trim())
+                .map_err(bad)?;
         }
         _ => {}
     }

@@ -1159,6 +1159,8 @@ impl LocalStore {
                             "all_in_language": pres.all_in_language,
                             "mark": pres.mark_source,
                             "languages": pres.languages,
+                            "ref_status": pres.ref_status,
+                            "ref_title": pres.ref_title,
                         })),
                         None => Ok(json!({ "canonical": false })),
                     }
@@ -1534,6 +1536,14 @@ impl LocalStore {
                         if f.product_id != *id {
                             return Err(NOT_FOUND.to_string());
                         }
+                    // Line C-demo: a showroom reference may
+                    // only be created against a currently
+                    // published demo in THIS library (the
+                    // holder the material row lands in).
+                    if str_field(&body, "ref_kind").as_deref() == Some("showroom") {
+                        store.validate_showroom_material_ref(
+                            &str_field(&body, "ref_id").unwrap_or_default(),
+                        )?;
                     }
                     let m = store.add_product_material_body(
                         id,

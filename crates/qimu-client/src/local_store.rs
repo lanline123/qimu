@@ -1385,6 +1385,13 @@ impl LocalStore {
             "module_version" => {
                 matches!(store.get_module_version(ref_id), Ok(Some(_)))
             }
+            // Line C-demo: a published-demo reference
+            // held locally assembles through the same
+            // canonical export (an invalid reference
+            // exports no pages and refuses in its words).
+            "showroom" => {
+                matches!(store.get_showroom(ref_id), Ok(Some(_)))
+            }
             _ => return None,
         };
         if !held {

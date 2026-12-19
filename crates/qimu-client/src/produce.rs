@@ -1442,7 +1442,7 @@ async fn acquire_subject_unchecked(
                     // from the canonical export snapshot —
                     // before this leg they were silently
                     // skipped and the product shared short.
-                    "module_index" | "module_version" => {
+                    "module_index" | "module_version" | "showroom" => {
                         share_canonical_material_bytes(
                             client,
                             snap,

@@ -17,6 +17,16 @@ use rusqlite::params;
 /// reader keeps recognizing all four forms.
 pub const PRODUCT_REF_MODULE_INDEX: &str = "module_index";
 pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
+/// A published showroom item referenced directly as a
+/// product material (line C-demo, 我方新增): ref_id is
+/// the showroom entry id, the row copies nothing of the
+/// deck — presentation re-reads the item's canonical
+/// anchor on every read, so a re-published / re-pinned
+/// demo is followed, and a demo that leaves `live`
+/// (down / rejected / trashed / deleted) resolves to
+/// an empty sequence wearing the invalid-reference
+/// status instead of silently presenting stale pages.
+pub const PRODUCT_REF_SHOWROOM: &str = "showroom";
 
 /// File materials (video / PDF / Word / Excel / 3D / photo)
 /// travel by blob, not by machine path (product snapshot
@@ -175,6 +185,20 @@ pub struct ProductMaterialPresentation {
     pub all_in_language: bool,
     pub mark_source: Option<String>,
     pub languages: Vec<String>,
+    /// For a showroom-reference material (line C-demo):
+    /// the referenced demo's standing status — "live"
+    /// while it presents, otherwise the reason it does
+    /// not ("down" / "pending_dept" / "pending_admin" /
+    /// "rejected" / "missing" / "legacy_anchor"). Empty
+    /// for the other canonical forms. The faces wear
+    /// any non-live value as the 引用已失效 hint.
+    pub ref_status: String,
+    /// The referenced demo's CURRENT title (showroom
+    /// form only; empty otherwise): the reference
+    /// follows the demo's rename / re-publish retitle,
+    /// the material row's own title stays the add-time
+    /// snapshot the other forms present by.
+    pub ref_title: String,
 }
 
 impl Store {
@@ -631,6 +655,61 @@ impl Store {
         self.get_product_material(&id)
     }
 
+    /// The standing status of a showroom entry as a
+    /// product-material reference target (line C-demo):
+    /// "live" only for a published, untrashed,
+    /// canon-anchored item — the one shape the selector
+    /// lists and the add gates accept. A trashed or
+    /// absent row is "missing" (list_showroom's trash
+    /// overlay is the read, so a trashed demo never
+    /// presents); a live row without a canonical anchor
+    /// is "legacy_anchor" (its presentation chain was
+    /// retired, it cannot be referenced anew); any
+    /// other state stands verbatim ("down" /
+    /// "pending_dept" / "pending_admin" / "rejected").
+    pub fn showroom_material_ref_status(&self, showroom_id: &str) -> SResult<&'static str> {
+        let Some(item) = self.get_showroom(showroom_id)? else {
+            return Ok("missing");
+        };
+        Ok(match item.state.as_str() {
+            "live" if item.canon_index_id.is_some() => "live",
+            "live" => "legacy_anchor",
+            "down" => "down",
+            "pending_dept" => "pending_dept",
+            "pending_admin" => "pending_admin",
+            "rejected" => "rejected",
+            _ => "missing",
+        })
+    }
+
+    /// The add gate for a showroom-reference material
+    /// (line C-demo), shared by the local dispatch and
+    /// the server handlers: only a currently published
+    /// demo may be referenced anew. Stock rows are
+    /// never re-gated — a demo that later leaves `live`
+    /// keeps its material row and wears the invalid
+    /// hint (see `showroom_material_ref_status`).
+    pub fn validate_showroom_material_ref(&self, showroom_id: &str) -> SResult<()> {
+        match self.showroom_material_ref_status(showroom_id)? {
+            "live" => Ok(()),
+            "missing" => Err("所选演示不存在或已删除".into()),
+            "legacy_anchor" => Err("所选演示不是新版索引发布，不能作为产品材料".into()),
+            _ => Err("只能添加已发布的演示".into()),
+        }
+    }
+
+    /// The selector's source list (line C-demo): exactly
+    /// the published demos a material may reference —
+    /// `live`, untrashed, canon-anchored. Pending /
+    /// rejected / down / legacy rows never list.
+    pub fn list_published_showroom_for_material(&self) -> SResult<Vec<ShowroomRec>> {
+        Ok(self
+            .list_showroom(Some("live"))?
+            .into_iter()
+            .filter(|item| item.canon_index_id.is_some())
+            .collect())
+    }
+
     /// The presentation page sequence of a canonical ppt
     /// material, taken through the unified resolution chain
     /// — the same chain the canonical index face reads
@@ -661,19 +740,16 @@ impl Store {
         language: Option<&str>,
     ) -> SResult<Option<Vec<ProductMaterialPage>>> {
         match material.ref_kind.as_str() {
-            PRODUCT_REF_MODULE_INDEX => {
-                let Some(head) =
-                    self.get_module_index_branch_head(&material.ref_id, "main")?
+            PRODUCT_REF_MODULE_INDEX | PRODUCT_REF_SHOWROOM => {
+                // A showroom reference flattens exactly the
+                // entries its published face presents
+                // (canon_entries below re-reads the anchor
+                // per read — updates are followed, an
+                // invalid reference flattens to nothing).
+                let Some(entries) = self.product_material_canon_entries(material, language)?
                 else {
                     return Ok(Some(Vec::new()));
                 };
-                // Line B2c: 产品引用 honours the publish strategy.
-                let entries = self.read_module_index_entries_resolved_for_surface(
-                    &material.ref_id,
-                    &head,
-                    crate::module_model::StrategySurface::ProductRef,
-                    language,
-                )?;
                 let mut pages = Vec::new();
                 for entry in &entries {
                     let group_pages =
@@ -749,6 +825,31 @@ impl Store {
                     &material.ref_id,
                     &head,
                     crate::module_model::StrategySurface::ProductRef,
+                    language,
+                )?;
+                Ok(Some(entries))
+            }
+            PRODUCT_REF_SHOWROOM => {
+                // Reference, never a copy (line C-demo):
+                // the demo row is re-read on every
+                // presentation, so a re-publish (anchor
+                // commit + pin board re-frozen) and the
+                // unified chain's follow-latest are both
+                // followed; a demo no longer live yields
+                // the empty sequence and the presentation
+                // status names the invalid reference.
+                if self.showroom_material_ref_status(&material.ref_id)? != "live" {
+                    return Ok(Some(Vec::new()));
+                }
+                let Some(item) = self.get_showroom(&material.ref_id)? else {
+                    return Ok(Some(Vec::new()));
+                };
+                let Some(index_id) = item.canon_index_id.as_deref() else {
+                    return Ok(Some(Vec::new()));
+                };
+                let entries = self.read_showroom_canon_entries(
+                    index_id,
+                    item.canon_commit_id.as_deref(),
                     language,
                 )?;
                 Ok(Some(entries))
@@ -839,6 +940,19 @@ impl Store {
                     .all(|p| p.language.eq_ignore_ascii_case(requested.as_deref().unwrap_or(""))),
             mark_source,
             languages: self.product_material_presentable_languages(material)?,
+            ref_status: if material.ref_kind == PRODUCT_REF_SHOWROOM {
+                self.showroom_material_ref_status(&material.ref_id)?
+                    .to_string()
+            } else {
+                String::new()
+            },
+            ref_title: if material.ref_kind == PRODUCT_REF_SHOWROOM {
+                self.get_showroom(&material.ref_id)?
+                    .map(|item| item.title)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
         }))
     }
 
@@ -872,16 +986,12 @@ impl Store {
                     }
                 }
             }
-            PRODUCT_REF_MODULE_INDEX => {
-                if let Some(head) =
-                    self.get_module_index_branch_head(&material.ref_id, "main")?
+            PRODUCT_REF_MODULE_INDEX | PRODUCT_REF_SHOWROOM => {
+                let entries = self
+                    .product_material_canon_entries(material, None)?
+                    .unwrap_or_default();
                 {
-                    let entries = self.read_module_index_entries_resolved_for_surface(
-                        &material.ref_id,
-                        &head,
-                        crate::module_model::StrategySurface::ProductRef,
-                        None,
-                    )?;
+                    let entries = &entries;
                     for entry in &entries {
                         let Some(version) = self.get_module_version(&entry.version_id)? else {
                             continue;

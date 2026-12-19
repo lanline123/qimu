@@ -2312,7 +2312,7 @@ Err(error) => {
                 // canonical export snapshot — before this
                 // leg they were silently skipped and the
                 // product shared short.
-                "module_index" | "module_version" => self.share_canonical_material_bytes(
+                "module_index" | "module_version" | "showroom" => self.share_canonical_material_bytes(
                     product_id,
                     &s(m, "id"),
                     &s(m, "ref_kind"),

@@ -379,6 +379,7 @@ impl App {
                 mat_press: None,
                 canonical_indexes: None,
                 canonical_modules: None,
+                published_showroom: None,
                 canon_present: None,
                 lang_canon_langs: Vec::new(),
                 view_lang: None,
@@ -2052,6 +2053,7 @@ impl App {
         st.lang_probe_started = false;
         st.canonical_indexes = None;
         st.canonical_modules = None;
+        st.published_showroom = None;
         st.canon_present = None;
         st.lang_canon_langs = Vec::new();
         self.products.stale = true;
@@ -2136,6 +2138,23 @@ impl App {
                 "module_version" => {
                     let ref_id = s(m, "ref_id");
                     self.pd_open_canonical_version(&ref_id);
+                }
+                "showroom" => {
+                    // Line C-demo: an invalid reference
+                    // says so instead of opening stale
+                    // pages; a live one opens through the
+                    // shared showroom deck seat.
+                    let status = self
+                        .pd_canon_present(st, m)
+                        .map(|v| s(&v, "ref_status"))
+                        .unwrap_or_default();
+                    if !status.is_empty() && status != "live" {
+                        self.msg = tr("引用演示已失效（已下架、删除或未发布），材料保留可删除").to_string();
+                    } else {
+                        let ref_id = s(m, "ref_id");
+                        let title = s(m, "title");
+                        self.open_deck_for_ref("showroom", &ref_id, &title);
+                    }
                 }
                 _ => {}
             },
@@ -2224,6 +2243,38 @@ impl App {
             st.canonical_modules = Some(rows);
         }
         st.canonical_modules.as_deref().unwrap_or(&[])
+    }
+
+    /// The published demos the add-material selector
+    /// offers (line C-demo): ONLY currently published
+    /// (`live`), canon-anchored items — pending /
+    /// rejected / down / legacy rows never list, on
+    /// either holder. A local product reads this
+    /// library's showroom rows; a server-held product
+    /// reads the organization's live list. Cached per
+    /// detail session like the canonical lists.
+    fn pd_published_showroom<'a>(&mut self, st: &'a mut ProductDetailState) -> &'a [Value] {
+        if st.published_showroom.is_none() {
+            let rows = if st.detail["local"] == true {
+                self.local
+                    .as_ref()
+                    .map(|local| local.list_local_showroom(None))
+                    .unwrap_or_default()
+            } else {
+                self.call("GET", "/v1/showroom?state=live", None)
+                    .ok()
+                    .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+                    .unwrap_or_default()
+            };
+            st.published_showroom = Some(
+                rows.into_iter()
+                    .filter(|it| {
+                        s(it, "state") == "live" && !s(it, "canon_index_id").is_empty()
+                    })
+                    .collect(),
+            );
+        }
+        st.published_showroom.as_deref().unwrap_or(&[])
     }
 
     /// Open a module_index material: land the canonical
@@ -2430,7 +2481,7 @@ impl App {
                 continue;
             }
             match s(m, "ref_kind").as_str() {
-                "module_index" | "module_version" => {
+                "module_index" | "module_version" | "showroom" => {
                     // Canonical materials (SR2-a) never
                     // ride the legacy counterpart switch -
                     // no /v1/lang-resolve items, ever. Since
@@ -4066,7 +4117,7 @@ impl App {
                             .unwrap_or_else(|| s(m, "ref_id"));
                         (name.clone(), name)
                     }
-                    "module_version" => {
+                    "module_version" | "showroom" => {
                         let t = s(m, "title");
                         let name = if t.is_empty() { s(m, "ref_id") } else { t };
                         (name.clone(), name)
@@ -4099,7 +4150,7 @@ impl App {
         // The presented cover version + borrowed review
         // mark (the standing SR2-b read; under a switched
         // view the switch's presentation carries both).
-        let (cover_vid, mat_mark) = if kind == "photo" {
+        let (cover_vid, mat_mark, mat_ref_status, mat_ref_title) = if kind == "photo" {
             // The photo itself is the standard card's
             // cover (img:<hash> form, line C); the
             // product cover_ref is never touched.
@@ -4107,12 +4158,14 @@ impl App {
                 qimu_core::store_misc::product_photo_cover_ref(&s(m, "path"))
                     .unwrap_or_default(),
                 None,
+                String::new(),
+                String::new(),
             )
         } else if kind == "ppt" {
             match s(m, "ref_kind").as_str() {
-                "module_index" | "module_version" => {
+                "module_index" | "module_version" | "showroom" => {
                     if let Some(p) = &present {
-                        (p.cover_vid.clone(), p.review.clone())
+                        (p.cover_vid.clone(), p.review.clone(), String::new(), String::new())
                     } else {
                         match self.pd_canon_present(st, m) {
                             Some(v) => (
@@ -4120,8 +4173,10 @@ impl App {
                                 v.get("mark")
                                     .and_then(Value::as_str)
                                     .map(str::to_string),
+                                s(&v, "ref_status"),
+                                s(&v, "ref_title"),
                             ),
-                            None => (String::new(), None),
+                            None => (String::new(), None, String::new(), String::new()),
                         }
                     }
                 }
@@ -4136,12 +4191,23 @@ impl App {
                     } else {
                         self.review_mark_source(&vid)
                     };
-                    (vid, mark)
+                    (vid, mark, String::new(), String::new())
                 }
             }
         } else {
-            (String::new(), None)
+            (String::new(), None, String::new(), String::new())
         };
+        // Line C-demo: a showroom reference presents by
+        // the demo's current title (rename / re-publish
+        // followed); the add-time snapshot stands only
+        // when the demo no longer answers.
+        let title = if mat_ref_title.is_empty() {
+            title
+        } else {
+            mat_ref_title.clone()
+        };
+        let ref_invalid =
+            !mat_ref_status.is_empty() && mat_ref_status != "live";
         let kind_label = match kind.as_str() {
             "ppt" => tr("演示"),
             "intro" => tr("产品介绍"),
@@ -4188,6 +4254,14 @@ impl App {
                     );
                     if let Some(src) = &mat_mark {
                         Self::paint_review_chip(ui, src);
+                    }
+                    if ref_invalid {
+                        chip(
+                            ui,
+                            tr("引用已失效"),
+                            egui::Color32::WHITE,
+                            CHIP_RED_BG,
+                        );
                     }
                     if let Some(p) = &present {
                         match p.mark {
@@ -4717,6 +4791,43 @@ impl App {
         // module_version forms below. Stock legacy rows keep
         // reading through the standing read paths until line
         // R7b removes those arms.
+        // Line C-demo: published demos first — adding
+        // one references it (nothing is copied), its
+        // updates are followed, and only `live` demos
+        // list (pd_published_showroom filters both
+        // holders).
+        ui.label(
+            mini_title_text(tr("已发布演示（点一行添加，引用跟随更新）")),
+        );
+        ui.add_space(4.0);
+        let published = self.pd_published_showroom(st).to_vec();
+        if published.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("暂无已发布演示"))
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+        }
+        for it in &published {
+            let name = s(it, "title");
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new(format!("＋ {name}")).size(12.0),
+                ))
+                .clicked()
+            {
+                self.pd_add_material(
+                    st,
+                    json!({
+                        "kind": "ppt",
+                        "ref_kind": "showroom",
+                        "ref_id": s(it, "id"),
+                        "title": name,
+                    }),
+                );
+            }
+        }
+        ui.add_space(10.0);
         ui.label(
             mini_title_text(tr("新索引（点一行添加）")),
         );
@@ -5204,6 +5315,11 @@ pub(super) struct ProductDetailState {
     /// session state.
     pub(super) canonical_indexes: Option<Vec<Value>>,
     pub(super) canonical_modules: Option<Vec<Value>>,
+    /// Published demos the add-material selector offers
+    /// (line C-demo): live + canon-anchored only, read
+    /// once per detail session from the product's holder
+    /// (local library / organization server).
+    pub(super) published_showroom: Option<Vec<Value>>,
     /// Canonical materials' standing presentation facts
     /// (line SR2-b): material id -> the presentation read
     /// (cover version / landed language / page count /
