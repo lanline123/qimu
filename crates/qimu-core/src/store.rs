@@ -2736,7 +2736,7 @@ mod product_tests {
         assert_eq!(rows.iter().filter(|m| m["kind"] == "excel").count(), 2);
         // Landing into a fresh store keeps the kind and
         // the bytes; a material copy carries the row whole.
-        let (store2, root2) = self::store();
+        let (mut store2, root2) = self::store();
         let blob_bytes: Vec<(String, Vec<u8>)> = blobs
             .iter()
             .map(|h| (h.clone(), store.file_get(h).unwrap()))
