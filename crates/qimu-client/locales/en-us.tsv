@@ -1578,3 +1578,43 @@
 	按模块统计	By module
 	按成员统计	By member
 	暂无统计数据	No statistics yet
+# Q4 i18n line batch 2 (2026-12-19): keys landed by parallel
+# lines during batch 1, plus the batch-1 set (already-present
+# keys are skipped). English for every tr() key that
+# was missing from this catalog, plus pre-registered strings
+# for the B/C feature lines under construction (page revision,
+# publishing policy, enterprise modules, product Excel /
+# multi-image / customer showcase / visit checks, pending
+# translation updates, health check, role workspaces, AI
+# assembly, parameter library, statistics). Source-keyed:
+# construction lines get these by passing the Chinese source
+# verbatim to tr(). Register: qimu-quality-q4/I18N-KEYS.md.
+	AI 快速组装	AI quick assembly
+	修复材料引用	Repair material references
+	关键词降级	Keyword fallback
+	只读	Read-only
+	填拜访需求, 从本地已审核模块中选编排成新索引; AI 只选不编造, 生成后可人工调整。未登录/未配 AI 渠道时降级关键词检索。	Describe the visit need and modules are picked from locally reviewed modules and arranged into a new index; the AI only selects, never invents, and you can adjust the result by hand. When signed out or no AI channel is configured, it falls back to keyword search.
+	如: PACK 产线安全	e.g. PACK line safety
+	如: 某电池厂	e.g. a battery plant
+	如: 锂电池	e.g. lithium batteries
+	客户	Customer
+	展开	Expand
+	已生成索引, 可在索引面人工调整	Index generated; adjust it by hand on the Indexes page
+	恢复默认策略	Restore default policy
+	拜访	Visit
+	拜访演示	Visit deck
+	收起	Collapse
+	时长(分钟)	Duration (minutes)
+	本地库未打开, 无法生成	The local library is not open; cannot generate
+	本地库未打开, 无法组装	The local library is not open; cannot assemble
+	没有选到模块: 换个关键词, 或先导入/正式化模块。	No module was selected: try another keyword, or import / promote modules first.
+	治理策略	Governance policy
+	生成索引	Generate index
+	生成索引失败	Could not generate the index
+	留空自动命名	Leave blank for an automatic name
+	索引名	Index name
+	组装失败: 后台任务中断	Assembly failed: the background task was interrupted
+	组装计划	Assembly plan
+	行业	Industry
+	重点	Focus
+	默认（沿现行为）	Default (current behavior)
