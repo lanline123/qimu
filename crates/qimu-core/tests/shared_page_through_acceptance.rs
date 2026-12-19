@@ -60,6 +60,9 @@ struct Seed {
     b2: String,
     /// The shared page entity, referenced by every surface.
     p: String,
+    /// P's real content fingerprint (computed from its
+    /// seed bytes, see `real_fingerprint`).
+    p_fingerprint: String,
     q: String,
     r: String,
     index1: String,
@@ -71,6 +74,27 @@ struct Seed {
     material_index: ProductMaterialRec,
     material_version: ProductMaterialRec,
     share_id: String,
+}
+
+/// The fingerprint the landing validation recomputes from
+/// a single-page package's bytes. `append_module_page_content`
+/// records the caller-supplied fingerprint verbatim (its
+/// contract also covers opaque, unparseable stock), while
+/// `land_page_package_into_version` refuses a package whose
+/// slide fingerprint differs from the manifest's declared
+/// one — and the fetch manifest declares the stored
+/// fingerprint. A seed that invents fingerprint strings
+/// therefore builds a bundle
+/// that can never land: the offline/reconnect case failed
+/// with 提交包页面指纹与清单不一致. Seed pages that travel
+/// through fetch/landing must carry the real fingerprint
+/// of their exact bytes, exactly as the import and
+/// translation channels compute it.
+fn real_fingerprint(bytes: &[u8]) -> String {
+    let package = qimu_core::pptx::Package::load(bytes).unwrap();
+    let slides = qimu_core::pptx::slides(&package).unwrap();
+    assert_eq!(slides.len(), 1, "seed decks are single-page packages");
+    slides[0].fingerprint.clone()
 }
 
 fn entry(version_id: &str, module_id: &str, mode: &str, entry_id: &str) -> ModuleIndexEntry {
@@ -112,22 +136,18 @@ fn seed(tag: &str, pin: bool) -> Seed {
     let a1d = store
         .create_module_version(&module_a.id, VersionKind::Draft, None)
         .unwrap();
+    let p_bytes = deck_bytes(&[P_OLD], None);
+    let p_fingerprint = real_fingerprint(&p_bytes);
     let p = store
-        .append_module_page_content(
-            &a1d.id,
-            "zh",
-            &deck_bytes(&[P_OLD], None),
-            "fp-shared-v1",
-            P_OLD,
-            "",
-        )
+        .append_module_page_content(&a1d.id, "zh", &p_bytes, &p_fingerprint, P_OLD, "")
         .unwrap();
+    let q_bytes = deck_bytes(&[Q_TITLE], None);
     let q = store
         .append_module_page_content(
             &a1d.id,
             "zh",
-            &deck_bytes(&[Q_TITLE], None),
-            "fp-q",
+            &q_bytes,
+            &real_fingerprint(&q_bytes),
             Q_TITLE,
             "",
         )
@@ -161,12 +181,13 @@ fn seed(tag: &str, pin: bool) -> Seed {
         .create_module_version(&module_b.id, VersionKind::Draft, None)
         .unwrap();
     store.reference_module_page(&b1d.id, "zh", &p.id).unwrap();
+    let r_bytes = deck_bytes(&[R_TITLE], None);
     let r = store
         .append_module_page_content(
             &b1d.id,
             "zh",
-            &deck_bytes(&[R_TITLE], None),
-            "fp-r",
+            &r_bytes,
+            &real_fingerprint(&r_bytes),
             R_TITLE,
             "",
         )
@@ -253,6 +274,7 @@ fn seed(tag: &str, pin: bool) -> Seed {
         b1,
         b2,
         p: p.id,
+        p_fingerprint,
         q: q.id,
         r: r.id,
         index1: index1.id,
@@ -379,7 +401,7 @@ fn shared_page_edit_propagates_to_every_referencing_surface() {
         for page in s.store.list_module_pages(version, language).unwrap() {
             if page.id == s.p {
                 assert_eq!(page.content_hash, new_hash);
-                assert_ne!(page.fingerprint, "fp-shared-v1");
+                assert_ne!(page.fingerprint, s.p_fingerprint);
                 assert!(!page.fingerprint.is_empty());
             }
         }
@@ -438,7 +460,7 @@ fn shared_page_edit_propagates_to_every_referencing_surface() {
     // fingerprint no longer resolves to P, the new one does.
     let conn = Connection::open(s.root.join("qimu.db")).unwrap();
     assert_eq!(
-        find_page_id_by_fingerprint(&conn, "fp-shared-v1").unwrap(),
+        find_page_id_by_fingerprint(&conn, &s.p_fingerprint).unwrap(),
         None,
         "a stale fingerprint must not keep resolving to the edited page"
     );
@@ -590,7 +612,7 @@ fn page_merge_repoints_every_surface_and_unmerge_restores_them() {
     // The loser's fingerprint now resolves to the winner.
     let conn = Connection::open(s.root.join("qimu.db")).unwrap();
     assert_eq!(
-        find_page_id_by_fingerprint(&conn, "fp-shared-v1").unwrap(),
+        find_page_id_by_fingerprint(&conn, &s.p_fingerprint).unwrap(),
         Some(s.q.clone())
     );
 
