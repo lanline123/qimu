@@ -838,9 +838,13 @@ impl crate::store::Store {
         duplicate_module(&mut self.conn, source_module_id, folder_id).map_err(|e| e.to_string())
     }
 
-    /// Version transfer (line S3): identity survives, a formal
-    /// arrives demoted to a numberless draft, the source keeps
-    /// at least one formal. See `transfer_version`.
+    pub fn transfer_module_versions(&mut self, target: &str, request: &VersionTransferBatch) -> Result<bool, String> {
+        for id in &request.version_ids {
+            self.ensure_version_not_org_cache(id, None)?;
+        }
+        transfer_versions(&mut self.conn, target, request).map_err(|e| e.to_string())
+    }
+
     pub fn transfer_module_version(&mut self, version_id: &str, target_module_id: &str) -> Result<ModuleVersion, String> {
         self.ensure_version_not_org_cache(version_id, None)?;
         transfer_version(&mut self.conn, version_id, target_module_id).map_err(|e| e.to_string())
@@ -938,6 +942,61 @@ impl crate::store::Store {
     ) -> Result<ModuleIndexExport, String> {
         record_index_export(&self.conn, index_id, kind, file_name, byte_count)
             .map_err(|e| e.to_string())
+    }
+
+    /// Store the version list captured during assembly, even when rendering
+    /// finishes after a branch switch. Old records have no snapshot.
+    pub fn record_index_export_snapshot(
+        &mut self,
+        index_id: &str,
+        kind: &str,
+        file_name: &str,
+        byte_count: i64,
+        snapshot: &serde_json::Value,
+    ) -> Result<ModuleIndexExport, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS module_index_export_snapshots (
+                export_id TEXT PRIMARY KEY REFERENCES module_index_exports(id) ON DELETE CASCADE,
+                snapshot_json TEXT NOT NULL
+            );",
+        ).map_err(|e| e.to_string())?;
+        let row = record_index_export(&tx, index_id, kind, file_name, byte_count)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO module_index_export_snapshots(export_id,snapshot_json) VALUES(?1,?2)",
+            rusqlite::params![row.id, snapshot.to_string()],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    pub fn index_export_snapshots(
+        &self,
+        index_id: &str,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+        let mut snapshots = std::collections::HashMap::new();
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                AND name='module_index_export_snapshots')",
+            [], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if exists {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.export_id,s.snapshot_json FROM module_index_export_snapshots s
+                 JOIN module_index_exports e ON e.id=s.export_id WHERE e.index_id=?1",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([index_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }).map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, data) = row.map_err(|e| e.to_string())?;
+                if let Ok(snapshot) = serde_json::from_str(&data) {
+                    snapshots.insert(id, snapshot);
+                }
+            }
+        }
+        Ok(snapshots)
     }
 
     pub fn list_module_index_exports(
@@ -1677,6 +1736,27 @@ impl crate::store::Store {
         get_index_commit(&self.conn, commit_id).map_err(|e| e.to_string())
     }
 
+    pub fn module_index_commit_graph(&self, index_id: &str) -> Result<serde_json::Value, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id,c.branch,c.parent_commit_id,m.source_commit_id,c.author,c.message,c.created_ms
+             FROM module_index_commits c LEFT JOIN module_index_merge_parents m ON m.commit_id=c.id
+             WHERE c.index_id=?1 ORDER BY c.created_ms DESC,c.rowid DESC"
+        ).map_err(|e| e.to_string())?;
+        let commits = stmt.query_map([index_id], |r| Ok(serde_json::json!({
+            "id": r.get::<_, String>(0)?, "branch": r.get::<_, String>(1)?,
+            "parent_commit_id": r.get::<_, Option<String>>(2)?,
+            "merge_parent_id": r.get::<_, Option<String>>(3)?,
+            "author": r.get::<_, String>(4)?, "message": r.get::<_, String>(5)?,
+            "created_ms": r.get::<_, i64>(6)?,
+        }))).map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "branches": self.list_module_index_branches(index_id)?,
+            "commits": commits,
+            "published": self.list_module_index_pins(index_id)?.map(|pins| pins.commit_id),
+        }))
+    }
+
     pub fn list_module_index_commits(&self, index_id: &str, branch: &str) -> Result<Vec<ModuleIndexCommit>, String> {
         list_index_commits(&self.conn, index_id, branch).map_err(|e| e.to_string())
     }
@@ -1727,6 +1807,20 @@ impl crate::store::Store {
     /// (line YU): see `merge_index_branches`. All-or-nothing:
     /// an unresolved conflict or a refused commit leaves
     /// both heads untouched.
+    pub fn merge_module_index_branches_checked(
+        &mut self,
+        index_id: &str,
+        target_branch: &str,
+        source_branch: &str,
+        author: &str,
+        message: &str,
+        resolutions: &[IndexMergeResolution],
+        expected_heads: Option<[Option<String>; 2]>,
+    ) -> Result<IndexBranchMergeOutcome, String> {
+        super::branch_merge::merge_index_branches_checked(&mut self.conn, index_id, target_branch,
+            source_branch, author, message, resolutions, expected_heads).map_err(|e| e.to_string())
+    }
+
     pub fn merge_module_index_branches(
         &mut self,
         index_id: &str,

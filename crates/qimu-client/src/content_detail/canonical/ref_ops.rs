@@ -688,25 +688,8 @@ impl App {
         }
     }
 
-    /// Versions → the #31 version zone (dispatch table
-    /// VersionZone, line S3; user ruling 2026-12-15): a copy
-    /// lands as a NEW DRAFT in this module (the standing
-    /// versions/copy route — page entities shared, references
-    /// re-minted); a cut across modules is a true transfer
-    /// (core transfer_version: identity survives, a formal
-    /// arrives demoted to a numberless draft, the source
-    /// module keeps at least one formal or the whole paste
-    /// refuses at that version). A cut pasted back into its
-    /// OWN module is a same-list move (handover §4.5, user
-    /// ruling 2026-12-20): a formal version renumbers, so the
-    /// paste arms the tier pick (`version_move_pick`, the
-    /// drag seam's own dialog) instead of placing it
-    /// keep-number, and the clipboard stays unconsumed so a
-    /// multi-card batch reseats one formal per paste; a
-    /// draft reseats directly. Consumption follows §5.2:
-    /// copy retained, a completed transfer consumes the cut,
-    /// a failure keeps both sides — versions already landed
-    /// stay landed and the message says so.
+    /// Cross-module cuts commit as a block. Removing the last formal
+    /// absorbs the source; same-module formal reseats still require a tier.
     pub(crate) fn canonical_paste_versions_to_zone(
         &mut self,
         unit_id: &str,
@@ -725,6 +708,39 @@ impl App {
         let landing = self
             .clip_landing(&format!("versions:{unit_id}"))
             .filter(|landing| landing.suffix.is_empty());
+        if clip.op == ClipOp::Cut {
+            let source = &versions[0].module_id;
+            if versions.iter().any(|v| &v.module_id != source) {
+                return Err("请从同一个模块剪切版本".into());
+            }
+            if source != unit_id {
+                let result = self.call_work(
+                    "POST",
+                    &format!("/v1/modules/{unit_id}/versions/transfer-batch"),
+                    Some(json!({
+                        "source_module_id": source,
+                        "version_ids": versions.iter().map(|v| &v.version_id).collect::<Vec<_>>(),
+                        "card": landing.as_ref().and_then(|l| l.card.as_ref()),
+                        "before": landing.as_ref().and_then(|l| l.before.as_ref()),
+                        "after": landing.as_ref().and_then(|l| l.after.as_ref()),
+                        "at_gap": landing.as_ref().is_some_and(|l| l.card.is_none()),
+                    })),
+                );
+                let response = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                        return Err(error);
+                    }
+                };
+                self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+                return Ok(if response.get("merged").and_then(Value::as_bool) == Some(true) {
+                    "来源模块已整体合并，正式版和草稿均已保留，共同跟随的同语言条目已锁定".into()
+                } else {
+                    format!("已移动 {} 个版本，移入后为草稿", versions.len())
+                });
+            }
+        }
         // Same-module cut paste (§4.5, ruling 2026-12-20):
         // a formal card reseated inside its own list is a
         // move and renumbers through the tier pick. Arm the
@@ -758,6 +774,9 @@ impl App {
                 .unwrap_or_default();
             let order: Vec<String> =
                 rows.iter().map(|(id, _)| id.clone()).collect();
+            if versions.iter().any(|v| !order.contains(&v.version_id)) {
+                return Err("版本归属已变化，请重新剪切".into());
+            }
             let formal_home: Vec<String> = versions
                 .iter()
                 .filter(|v| v.module_id == unit_id)
@@ -827,18 +846,11 @@ impl App {
                 landed_ids.push(version.version_id.clone());
                 continue;
             }
-            let result = match clip.op {
-                ClipOp::Copy => self.call_work(
-                    "POST",
-                    &format!("/v1/modules/{unit_id}/versions/copy"),
-                    Some(json!({ "source_version_id": version.version_id })),
-                ),
-                ClipOp::Cut => self.call_work(
-                    "POST",
-                    &format!("/v1/module-versions/{}/transfer", version.version_id),
-                    Some(json!({ "target_module_id": unit_id })),
-                ),
-            };
+            let result = self.call_work(
+                "POST",
+                &format!("/v1/modules/{unit_id}/versions/copy"),
+                Some(json!({ "source_version_id": version.version_id })),
+            );
             match result {
                 Ok(v) => {
                     landed += 1;
@@ -888,7 +900,7 @@ impl App {
                         (None, Some(card)) => order
                             .iter()
                             .position(|id| id == card)
-                            .and_then(|pos| order.get(pos + 1).cloned()),
+                            .and_then(|pos| order.iter().skip(pos + 1).find(|id| !landed_ids.contains(id)).cloned()),
                         (None, None) => None,
                     };
                     for id in &landed_ids {
@@ -934,7 +946,7 @@ impl App {
         let done = match clip.op {
             ClipOp::Copy => format!("已创建 {landed} 个草稿，页面与来源共享"),
             ClipOp::Cut => {
-                format!("已放置 {landed} 个版本。同模块正式版换位走改号弹窗，跨模块转为草稿")
+                format!("已在当前模块放置 {landed} 个版本")
             }
         };
         Ok(match reseat_warning {

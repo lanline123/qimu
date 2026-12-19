@@ -4,25 +4,139 @@ use super::*;
 
 impl App {
     pub(in crate::index) fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
-        let branch = self.index.canonical_branch.clone();
-        // The resolved half answers in the presentation language
-        // (the global preference, line L2), so acts that read it
-        // — the policy toggle above all — act on what
-        // the user actually sees (ruling 2026-12-06 00:18).
+        self.canonical_read_head(index_id).unwrap_or_default()
+    }
+
+    pub(super) fn canonical_detail_rows(
+        &self, ui: &mut egui::Ui, path: &str, field: &str, title: &str,
+    ) -> Option<Vec<Value>> {
+        match self.call_work("GET", path, None) {
+            Ok(mut v) if v[field].is_array() => {
+                let Value::Array(rows) = v[field].take() else { return None };
+                Some(rows)
+            }
+            Ok(_) => {
+                index_notice(ui, title, "未收到完整的数据，请稍后重试。");
+                None
+            }
+            Err(e) => {
+                index_notice(ui, title, &e);
+                None
+            }
+        }
+    }
+
+    pub(super) fn canonical_read_head(&self, index_id: &str) -> Result<(Vec<Value>, Vec<Value>), String> {
+        let branch = if self.index.canonical_selected_id.as_deref() == Some(index_id) {
+            self.index.canonical_branch.as_str()
+        } else {
+            "main"
+        };
         let lang = self.pref_lang();
         let mut path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
         if !lang.is_empty() {
             path.push_str(&format!("?language={lang}"));
         }
-        let head = self.call_work("GET", &path, None).ok();
-        (
-            head.as_ref()
-                .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
-                .unwrap_or_default(),
-            head.as_ref()
-                .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
-                .unwrap_or_default(),
-        )
+        let head = self.call_work("GET", &path, None)?;
+        let stored = head["stored_entries"].as_array().ok_or("缺少原始条目")?;
+        let resolved = head["entries"].as_array().ok_or("缺少解析条目")?;
+        Ok((stored.clone(), resolved.clone()))
+    }
+
+    // Preview, playback and both export formats must use the same sequence.
+    // A failed snapshot read must never silently substitute the main branch.
+    fn canonical_view_entries(&self, index_id: &str) -> Result<Vec<Value>, String> {
+        let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
+        let mut path = if detail && self.index.canonical_pins_open {
+            format!("/v1/module-indexes/{index_id}/pins")
+        } else if detail && self.index.canonical_history.is_some() {
+            let commit = self.index.canonical_history.as_deref().unwrap_or_default();
+            if commit.is_empty() || self.index.canonical_compare.is_some() {
+                return Err("请先打开一个历史版本".to_string());
+            }
+            format!("/v1/module-indexes/{index_id}/commits/{commit}")
+        } else {
+            return self.canonical_read_head(index_id).map(|(_, entries)| entries);
+        };
+        let lang = self.pref_lang();
+        if !lang.is_empty() {
+            path.push_str(&format!("?language={lang}"));
+        }
+        self.call_work("GET", &path, None)?["entries"]
+            .as_array().cloned().ok_or_else(|| "未能读取索引条目".to_string())
+    }
+
+    pub(crate) fn canonical_index_deck(&self, index_id: &str) -> Result<(Vec<u8>, i64), String> {
+        self.canonical_index_deck_with_snapshot(index_id)
+            .map(|(bytes, count, _)| (bytes, count))
+    }
+
+    pub(crate) fn canonical_index_deck_with_snapshot(
+        &self, index_id: &str,
+    ) -> Result<(Vec<u8>, i64, Value), String> {
+        let local = self.local.as_ref().ok_or("本地库未打开")?;
+        let lang = self.pref_lang();
+        let requested = (!lang.is_empty()).then_some(lang.as_str());
+        let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
+        let pins = detail && self.index.canonical_pins_open;
+        // Read the commit and its material together. A later branch change while
+        // the user picks a file must not change the export ledger's attribution.
+        let (packages, scripts, snapshot) = {
+            let store = local.lock_timed("canonical_index_deck");
+            let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
+            let commit_id = if pins {
+                store.list_module_index_pins(index_id)?.ok_or("尚未发布到钉板")?.commit_id
+            } else if detail && self.index.canonical_history.is_some() {
+                let id = self.index.canonical_history.clone().unwrap_or_default();
+                if id.is_empty() || self.index.canonical_compare.is_some() {
+                    return Err("请先打开一个历史版本".to_string());
+                }
+                id
+            } else {
+                store.get_module_index_branch_head(index_id, branch)?.ok_or("当前分支还没有提交")?
+            };
+            let commit = store.get_module_index_commit(&commit_id)?
+                .filter(|c| c.index_id == index_id).ok_or("找不到此索引的提交")?;
+            let entries = if pins {
+                store.read_module_index_pins_resolved_for_surface(
+                    index_id, qimu_core::module_model::StrategySurface::Showroom, requested,
+                )?
+            } else {
+                store.read_module_index_entries_resolved_for_language(&commit_id, requested)?
+            };
+            let (packages, bindings, scripts) = if pins {
+                store.strategy_export_material(index_id, &entries)?
+            } else {
+                store.canon_export_material(&entries)?
+            };
+            let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
+                "module_id": binding.unit_id,
+                "module_name": store.get_module_record(&binding.unit_id)
+                    .ok().flatten().map(|m| m.name).unwrap_or_default(),
+                "version_id": binding.version_id,
+                "number": binding.version_semver,
+                "language": entries.get(i).map(|e| e.language.as_str()).unwrap_or_default(),
+                "page_count": binding.page_fps.len(),
+            })).collect();
+            let snapshot = json!({
+                "branch": if pins || (detail && self.index.canonical_history.is_some()) {
+                    commit.branch.as_str()
+                } else { branch },
+                "commit_id": commit_id,
+                "entries": rows,
+            });
+            (packages, scripts, snapshot)
+        };
+        if packages.is_empty() {
+            return Err("没有可导出的页面".to_string());
+        }
+        let mut deck = qimu_core::assemble::assemble(&packages)?;
+        for (slot, script) in scripts.iter().flatten().enumerate() {
+            if !script.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut deck, slot, script);
+            }
+        }
+        Ok((deck.to_bytes()?, packages.len() as i64, snapshot))
     }
 
     /// The bottom bar's view target over one index (line
@@ -60,33 +174,24 @@ impl App {
         if name.is_empty() {
             return None;
         }
-        let pref = self.pref_lang();
-        let (stored, resolved) = self.canonical_head_entries(index_id);
+        let resolved = self.canonical_view_entries(index_id).ok()?;
         let mut pages: Vec<crate::ShowroomPage> = Vec::new();
         let mut titles: Vec<String> = Vec::new();
         let mut canon_notes: std::collections::HashMap<
             (String, usize),
             crate::CanonNoteRef,
         > = std::collections::HashMap::new();
-        for (_, resolved_entry) in canonical_pair_entries(&stored, &resolved) {
+        for resolved_entry in resolved {
             let version_id = s(&resolved_entry, "version_id");
             if version_id.is_empty() {
                 continue;
             }
-            let presentation = if pref.is_empty() {
-                s(&resolved_entry, "language")
-            } else {
-                pref.clone()
-            };
-            let Ok(resp) = self.call_work(
+            let presentation = s(&resolved_entry, "language");
+            let resp = self.call_work(
                 "GET",
-                &format!(
-                    "/v1/module-versions/{version_id}/pages?language={presentation}"
-                ),
+                &format!("/v1/module-versions/{version_id}/pages?language={presentation}"),
                 None,
-            ) else {
-                continue;
-            };
+            ).ok()?;
             let (resolved_lang, _, entry_pages) =
                 crate::content_detail::canonical_pages_from(&resp);
             for (slot, p) in entry_pages.into_iter().enumerate() {
@@ -121,7 +226,7 @@ impl App {
     /// version is the cheap form; the click constructions
     /// re-verify against the real page reads.
     pub(crate) fn canonical_index_has_pages(&self, index_id: &str) -> bool {
-        let (_, resolved) = self.canonical_head_entries(index_id);
+        let resolved = self.canonical_view_entries(index_id).unwrap_or_default();
         resolved.iter().any(|e| !s(e, "version_id").is_empty())
     }
 
@@ -143,18 +248,11 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|ix| s(ix, "name"))
             .unwrap_or_default();
-        match self.local.as_ref().and_then(|l| {
-            l.assemble_product_material_deck("module_index", index_id)
-        }) {
-            Some(Ok((bytes, count))) => {
+        match self.canonical_index_deck(index_id) {
+            Ok((bytes, count)) => {
                 self.open_deck_views(&name, &bytes, count, mode, 0);
             }
-            Some(Err(e)) => {
-                self.say(format!("{}：{e}", tr("演示失败")));
-            }
-            None => {
-                self.say(tr("本地库未打开，无法演示"));
-            }
+            Err(e) => self.say(format!("{}：{e}", tr("演示失败"))),
         }
     }
 
@@ -585,7 +683,7 @@ impl App {
     /// no target while either stands. Returns
     /// (is_version, id).
     pub(crate) fn canonical_review_target(&self) -> Option<(bool, String)> {
-        if self.index.canonical_history.is_some() || self.index.canonical_pins_open {
+        if self.index.canonical_selected_id.is_some() && !self.canonical_entry_wall_active() {
             return None;
         }
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
@@ -624,7 +722,7 @@ impl App {
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return Vec::new();
         };
-        if self.index.canonical_history.is_some() || self.index.canonical_pins_open {
+        if self.index.canonical_selected_id.is_some() && !self.canonical_entry_wall_active() {
             return Vec::new();
         }
         let (stored, resolved) = self.canonical_head_entries(&index_id);
@@ -776,6 +874,7 @@ impl App {
     /// seat (toolbar fix 2026-12-12) — one clearing list,
     /// no drift.
     pub(crate) fn open_canonical_merge_face(&mut self) {
+        self.canonical_leave_entry_wall();
         self.index.canonical_merge = Some(CanonicalIndexMerge {
             source_branch: String::new(),
             plan: None,

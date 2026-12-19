@@ -810,7 +810,7 @@ impl App {
                 if cut {
                     self.page_ref.clipboard.set_cut_versions(versions, source);
                     self.msg = format!(
-                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                        "已剪切 {count} 个版本：移走最后一个正式版会合并整个模块（含剩余草稿），粘贴到索引只添加引用"
                     );
                 } else {
                     self.page_ref.clipboard.set_copy_versions(versions, source);

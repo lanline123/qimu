@@ -57,6 +57,9 @@ impl App {
     /// (the bottom bar's count chip): 0 when no card of
     /// this face is active.
     pub(crate) fn canonical_entry_batch_len(&self) -> usize {
+        if !self.canonical_entry_wall_active() {
+            return 0;
+        }
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return 0;
         };
@@ -122,6 +125,9 @@ impl App {
     /// footer count chip gate on it; the spend itself
     /// stays with the service copy / cut above.
     pub(crate) fn canonical_entry_clip_ready(&self) -> bool {
+        if !self.canonical_entry_wall_active() {
+            return false;
+        }
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return false;
         };
@@ -171,6 +177,9 @@ impl App {
     fn canonical_active_clip_entries(
         &mut self,
     ) -> Vec<crate::page_ref_state::ClipEntry> {
+        if !self.canonical_entry_wall_active() {
+            return Vec::new();
+        }
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return Vec::new();
         };
@@ -196,6 +205,10 @@ impl App {
     /// keyed on the legacy index stack).
     pub(crate) fn canonical_service_paste(&mut self) {
         use crate::page_ref_state::ClipPayload;
+        if !self.canonical_entry_wall_active() {
+            self.msg = "请回到条目图墙选择粘贴位置".to_string();
+            return;
+        }
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return;
         };
@@ -213,7 +226,13 @@ impl App {
             self.msg = "粘贴失败：剪贴板为空".to_string();
             return;
         };
-        let (stored, _) = self.canonical_head_entries(&index_id);
+        let (stored, _) = match self.canonical_read_head(&index_id) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.msg = format!("无法读取当前条目，未粘贴：{e}");
+                return;
+            }
+        };
         let list_id = self.canonical_list_id();
         let Some(at) =
             canonical_paste_position(&stored, self.page_ref.target.current(), &list_id)

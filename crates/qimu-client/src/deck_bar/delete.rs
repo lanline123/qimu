@@ -163,6 +163,9 @@ impl App {
                 }
             },
             Page::Index => {
+                if self.index.canonical_selected_id.is_some() && !self.canonical_entry_wall_active() {
+                    return Vec::new();
+                }
                 // An active entry card deletes the ENTRY
                 // (it leaves the index; the module stays),
                 // ahead of the index itself — the menu's

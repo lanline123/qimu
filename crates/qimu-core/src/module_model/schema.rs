@@ -435,6 +435,10 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             message TEXT NOT NULL,
             created_ms INTEGER NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS module_index_merge_parents (
+            commit_id TEXT PRIMARY KEY REFERENCES module_index_commits(id) ON DELETE CASCADE,
+            source_commit_id TEXT NOT NULL REFERENCES module_index_commits(id) ON DELETE CASCADE
+         );
          CREATE INDEX IF NOT EXISTS module_index_commits_branch
             ON module_index_commits(index_id,branch,created_ms);
          CREATE TABLE IF NOT EXISTS module_index_entries (

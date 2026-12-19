@@ -388,7 +388,18 @@ pub fn read_index_entries_resolved_for_language(
                     resolved_language = Some(resolution.language);
                     resolution.version.id
                 }
-                None => resolve_version_id(conn, &version_id)?,
+                None => {
+                    if let Some(formal) = latest_active_formal_version(conn, &module_id)? {
+                        resolved_language = list_languages(conn, &formal.id)?.into_iter().next().map(|g| g.language);
+                        formal.id
+                    } else {
+                        let id = resolve_version_id(conn, &version_id)?;
+                        if !get_version(conn, &id)?.is_some_and(|v| v.module_id == module_id && v.trashed_ms.is_none()) {
+                            return Err(rusqlite::Error::InvalidParameterName("索引引用已失效，请重新选择版本".into()));
+                        }
+                        id
+                    }
+                },
             }
         } else {
             resolve_version_id(conn, &version_id)?
@@ -886,6 +897,14 @@ pub fn read_index_pins_resolved_for_surface(
         };
         let (resolved_id, resolved_language) = match followed {
             Some(resolution) => (resolution.version.id, resolution.language),
+            None if tier == PublishStrategyTier::Latest && entry_policy_is_latest(&pin.policy_json) => {
+                let formal = latest_active_formal_version(conn, &pin.module_id)?
+                    .ok_or_else(|| rusqlite::Error::InvalidParameterName(
+                        "演示引用的模块没有可用正式版，请重新选择版本".into()))?;
+                let language = list_languages(conn, &formal.id)?.into_iter().next()
+                    .map(|group| group.language).unwrap_or_else(|| pin.language.clone());
+                (formal.id, language)
+            }
             None => {
                 let directive =
                     strategy_directive(tier, surface, Some(&pin.version_id));
@@ -1202,7 +1221,10 @@ pub(crate) fn reanchor_index_branch_heads(
                             chosen_language = formal.language;
                         }
                     }
-                    if resolve_language(tx, &anchor, &chosen_language, &[])?.is_none() {
+                    if entry_policy_is_latest(&policy_json) {
+                        // A temporary fallback must not change the saved language.
+                        chosen_language = language.clone();
+                    } else if resolve_language(tx, &anchor, &chosen_language, &[])?.is_none() {
                         if let Some(group) = list_languages(tx, &anchor)?.into_iter().next() {
                             chosen_language = group.language;
                         }

@@ -21,7 +21,18 @@ impl App {
         index_id: &str,
         actions: &mut Vec<CanonicalAction>,
     ) {
-        let _ = actions;
+        let key = ui.id().with(("commit-graph-ledger", index_id));
+        let mut ledger = ui.data_mut(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut ledger, false, "分支与提交");
+            ui.selectable_value(&mut ledger, true, "我的组织投稿");
+        });
+        ui.data_mut(|d| d.insert_temp(key, ledger));
+        ui.separator();
+        if !ledger {
+            self.canonical_commit_graph(ui, index_id, actions);
+            return;
+        }
         // The create entry (line T7): this face read the
         // ledger only; creating starts here too — the
         // picker chooses the index or presentation, the
@@ -31,15 +42,19 @@ impl App {
             self.canonical_open_submission_pick();
         }
         ui.add_space(6.0);
-        let mine = self.call("GET", "/v1/submissions?mine=1", None);
-        let items = match &mine {
-            Ok(v) => v
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        let key = egui::Id::new((&self.server, &self.token, self.active, index_id, self.org_online()));
+        let refresh = btn_default(ui, "刷新投稿记录").clicked();
+        if refresh || !self.index.submission_ledger.as_ref().is_some_and(|(scope, when, _)| {
+            *scope == key && when.elapsed() < std::time::Duration::from_secs(30)
+        }) {
+            let result = self.call("GET", "/v1/submissions?mine=1", None);
+            self.index.submission_ledger = Some((key, std::time::Instant::now(), result));
+        }
+        let Some((_, _, mine)) = &self.index.submission_ledger else { return };
+        let items = mine.as_ref().ok()
+            .and_then(|v| v["items"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let rows: Vec<&Value> = items
             .iter()
             .filter(|item| {
@@ -200,16 +215,41 @@ impl App {
         index_id: &str,
         actions: &mut Vec<CanonicalAction>,
     ) {
-        let _ = actions;
-        let rows = self
-            .call_work(
-                "GET",
-                &format!("/v1/module-indexes/{index_id}/exports"),
-                None,
-            )
-            .ok()
-            .and_then(|v| v.get("exports").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        let Some(rows) = self.canonical_detail_rows(
+            ui, &format!("/v1/module-indexes/{index_id}/exports"),
+            "exports", "导出记录读取失败",
+        ) else { return };
+        let (pdf, pptx) = self.single_export_in_flight();
+        let busy = self.export_batch.is_some() || pdf || pptx;
+        let ready = !busy && self.canonical_index_has_pages(index_id);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("当前分支 · {}", self.index.canonical_branch));
+            for (kind, label) in [("pptx", "导出 PPTX"), ("pdf", "导出 PDF")] {
+                if btn_default_enabled(ui, ready, label).clicked() {
+                    self.export_canon_seat(
+                        kind, &None, &None, &None, &[], &Some(index_id.to_owned()), &None,
+                    );
+                }
+            }
+            if !ready {
+                ui.label(if busy { "正在导出…" } else { "当前分支没有可导出的条目" });
+            }
+        });
+        let filter_id = ui.id().with(("index-exports-filter", index_id));
+        let mut filter = ui.data_mut(|d| d.get_temp::<String>(filter_id)).unwrap_or_default();
+        if !rows.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("全部分支 · {} 条记录", rows.len()));
+                ui.add(egui::TextEdit::singleline(&mut filter)
+                    .desired_width(190.0).hint_text("搜索文件名、格式或分支"));
+                if !filter.is_empty() && ui.small_button("清除").clicked() {
+                    filter.clear();
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+        }
+        let query = filter.trim().to_lowercase();
+        ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .id_salt("canonical-exports")
             .content_margin(egui::Margin {
@@ -220,10 +260,18 @@ impl App {
             })
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    empty_note(ui, "这个索引还没有导出记录。用底栏对它导出 PPTX 或 PDF 后，记录会留在这里。");
+                    index_notice(ui, "还没有导出记录", "将当前分支保存为 PPTX 或 PDF 后，这里会显示文件名、保存时间和大小。");
                     return;
                 }
+                let mut matched = false;
                 for row in &rows {
+                    if !s(row, "file_name").to_lowercase().contains(&query)
+                        && !s(row, "kind").to_lowercase().contains(&query)
+                        && !s(&row["snapshot"], "branch").to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    matched = true;
                     let created = row
                         .get("created_ms")
                         .and_then(Value::as_i64)
@@ -240,9 +288,6 @@ impl App {
                     } else {
                         format!("{bytes} B")
                     };
-                    // C17 记录行（原型 .rec，线 YZ2）：panel 底、
-                    // line 边、radius 6、padding 10/12；时间贴右
-                    // （.sp 占位），行间距 8。
                     egui::Frame::new()
                         .inner_margin(egui::Margin {
                             left: 12,
@@ -255,25 +300,53 @@ impl App {
                         .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(kind).strong());
-                                ui.label(s(row, "file_name"));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} · {}",
-                                                fmt_time(created),
-                                                size
-                                            ))
-                                            .color(palette_color(TEXT_WEAK)),
-                                        );
-                                    },
-                                );
+                                let name = s(row, "file_name");
+                                ui.label(&name);
+                                if ui.small_button("复制文件名").clicked() {
+                                    ui.ctx().copy_text(name);
+                                }
                             });
+                            ui.label(egui::RichText::new(format!("{} · {}", fmt_time(created), size))
+                                .color(palette_color(TEXT_WEAK)));
+                            let snapshot = &row["snapshot"];
+                            if let Some(entries) = snapshot["entries"].as_array() {
+                                let commit = s(snapshot, "commit_id");
+                                let title = format!("版本快照 · {} · {} · {} 个条目",
+                                    s(snapshot, "branch"), commit.chars().take(8).collect::<String>(),
+                                    entries.len());
+                                egui::CollapsingHeader::new(title)
+                                    .id_salt(("export-snapshot", s(row, "id")))
+                                    .show(ui, |ui| {
+                                        for (position, entry) in entries.iter().enumerate() {
+                                            let number = s(entry, "number");
+                                            let version = s(entry, "version_id");
+                                            let module = s(entry, "module_id");
+                                            let name = if s(entry, "module_name").is_empty() {
+                                                module.clone()
+                                            } else {
+                                                s(entry, "module_name")
+                                            };
+                                            ui.label(format!("{}. {} · {} · {} · {} 页",
+                                                position + 1, name,
+                                                if number.is_empty() { &version } else { &number },
+                                                s(entry, "language"), i(entry, "page_count")))
+                                                .on_hover_text(format!("模块 {module} · 版本 {version}"));
+                                        }
+                                        if !commit.is_empty() && btn_default(ui, "查看原提交").clicked() {
+                                            actions.push(CanonicalAction::OpenHistoryList);
+                                            actions.push(CanonicalAction::OpenHistory(commit.clone()));
+                                        }
+                                    });
+                            } else {
+                                empty_note(ui, "这条记录没有保存版本快照。");
+                            }
                         });
                     ui.add_space(8.0);
+                }
+                if !matched {
+                    empty_note(ui, "没有匹配的导出记录，请修改或清除搜索条件。");
                 }
             });
     }
@@ -288,23 +361,44 @@ impl App {
         index_id: &str,
         actions: &mut Vec<CanonicalAction>,
     ) {
-        let lineage = self
-            .call_work(
-                "GET",
-                &format!("/v1/module-indexes/{index_id}/lineage"),
-                None,
-            )
-            .ok()
-            .and_then(|v| v.get("lineage").cloned())
-            .unwrap_or(Value::Null);
+        let lineage = match self.call_work(
+            "GET", &format!("/v1/module-indexes/{index_id}/lineage"), None,
+        ) {
+            Ok(v) if v["lineage"].is_object() => v["lineage"].clone(),
+            Ok(_) => {
+                index_notice(ui, "派生关系读取失败", "未收到完整的派生数据，请稍后重试。");
+                return;
+            }
+            Err(e) => {
+                index_notice(ui, "派生关系读取失败", &e);
+                return;
+            }
+        };
         let source = lineage.get("source").cloned().unwrap_or(Value::Null);
         let derived = lineage
             .get("derived")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if btn_default(ui, "以主分支为模板新建索引").clicked() {
+                match self.call_work("GET", &format!("/v1/module-indexes/{index_id}"), None) {
+                    Ok(data) if s(&data["index"], "id") == index_id => {
+                        self.canonical_open_template_session(&data["index"]);
+                    }
+                    _ => self.msg = "无法读取来源索引，请重新打开后再试。".to_owned(),
+                }
+            }
+            if btn_default(ui, "将主分支固定到本机演示").clicked() {
+                self.fix_index_local_presentation(index_id);
+            }
+        });
+        ui.add_space(6.0);
+        let graph = self.call_work(
+            "GET", &format!("/v1/module-indexes/{index_id}/commit-graph"), None,
+        );
         egui::ScrollArea::vertical()
-            .id_salt("canonical-lineage")
+            .id_salt(("canonical-lineage", index_id))
             .content_margin(egui::Margin {
                 left: 0,
                 right: 10,
@@ -312,8 +406,14 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
+                match &graph {
+                    Ok(data) => index_branch_tree(
+                        ui, index_id, &self.index.canonical_branch, data, actions,
+                    ),
+                    Err(e) => empty_note(ui, &format!("分支图读取失败：{e}")),
+                }
                 if source.is_null() && derived.is_empty() {
-                    empty_note(ui, "这个索引没有来源记录，也还没有派生出其他索引。用「固定到演示」把它固定成本机演示时，会在这里留下来源与派生记录。");
+                    index_notice(ui, "还没有从此索引派生的其他索引", "通过模板创建新索引，或将主分支固定到本机演示后，可以在这里查看并打开派生索引。");
                     return;
                 }
                 // C28 仓库关系图（原型 .repo-graph，线 YZ2）：
@@ -387,6 +487,9 @@ impl App {
                             .get("exists")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        if !source.is_null() && !src_exists {
+                            empty_note(ui, "来源索引已不可用，仅保留派生时的名称。");
+                        }
                         if let Some(node_rect) = source_node_rect {
                             let src_id = s(&source, "index_id");
                             if src_exists {
@@ -406,6 +509,7 @@ impl App {
                         if !source.is_null() {
                             let kind_label = match s(&source, "kind").as_str() {
                                 "frozen" => "固定到演示（本地固定）",
+                                "template" => "从模板创建",
                                 _ => "派生",
                             };
                             let created = source
@@ -463,6 +567,7 @@ impl App {
                                             }
                                             let kind_label = match s(child, "kind").as_str() {
                                                 "frozen" => "固定到演示（本地固定）",
+                                                "template" => "从模板创建",
                                                 _ => "派生",
                                             };
                                             let created = child
@@ -607,11 +712,10 @@ impl App {
         }
         let target_branch = self.index.canonical_branch.clone();
         ui.label(panel_title_text(format!("合并分支到「{target_branch}」")));
-        let branches = self
-            .call_work("GET", &format!("/v1/module-indexes/{index_id}/branches"), None)
-            .ok()
-            .and_then(|v| v.get("branches").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        let Some(branches) = self.canonical_detail_rows(
+            ui, &format!("/v1/module-indexes/{index_id}/branches"),
+            "branches", "分支列表读取失败",
+        ) else { return };
         let others: Vec<String> = branches
             .iter()
             .filter_map(|b| b.get(0).and_then(Value::as_str).map(str::to_string))
@@ -764,4 +868,102 @@ impl App {
                 });
             });
     }
+}
+
+/// Derive the fork tree from first parents. A merge parent contributes
+/// history, but does not change where the receiving branch forked.
+fn index_branch_tree(
+    ui: &mut egui::Ui,
+    index_id: &str,
+    current: &str,
+    graph: &Value,
+    actions: &mut Vec<CanonicalAction>,
+) {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let heads: BTreeMap<&str, &str> = graph["branches"].as_array().into_iter().flatten()
+        .filter_map(|pair| Some((pair[0].as_str()?, pair[1].as_str().unwrap_or_default())))
+        .collect();
+    let commits: HashMap<&str, &Value> = graph["commits"].as_array().into_iter().flatten()
+        .filter_map(|row| Some((row["id"].as_str()?, row))).collect();
+    let mut parents = HashMap::new();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (&branch, &head) in &heads {
+        let mut id = head;
+        let mut visited = HashSet::new();
+        while let Some(row) = commits.get(id) {
+            if !visited.insert(id) { break; }
+            let owner = row["branch"].as_str().unwrap_or_default();
+            if owner != branch && heads.contains_key(owner) {
+                parents.insert(branch, owner);
+                children.entry(owner).or_default().push(branch);
+                break;
+            }
+            id = row["parent_commit_id"].as_str().unwrap_or_default();
+        }
+    }
+    let mut active = HashSet::new();
+    let mut ancestor = current;
+    while active.insert(ancestor) {
+        let Some(parent) = parents.get(ancestor) else { break };
+        ancestor = parent;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("索引分支 · {}", heads.len()));
+        if ui.small_button("新建分支").clicked() {
+            actions.push(CanonicalAction::OpenBranchCreate {
+                existing: heads.keys().map(|name| name.to_string()).collect(),
+            });
+        }
+    });
+    let focus = ui.id().with(("branch-tree-focus", index_id));
+    let reposition = ui.data_mut(|d| d.get_temp::<String>(focus)).as_deref() != Some(current);
+    let mut seen = HashSet::new();
+    let mut nodes: HashMap<&str, egui::Pos2> = HashMap::new();
+    let mut stack = Vec::new();
+    for root in heads.keys().copied().filter(|name| !parents.contains_key(name))
+        .chain(heads.keys().copied())
+    {
+        stack.push((root, 0usize));
+        while let Some((name, depth)) = stack.pop() {
+            if !seen.insert(name) { continue; }
+            if let Some(subs) = children.get(name) {
+                stack.extend(subs.iter().rev().map(|child| (*child, depth + 1)));
+            }
+            let head = heads[name];
+            let is_current = name == current;
+            let tint = palette_color(if active.contains(name) { ACCENT } else { LINE_34 });
+            let indent = (depth as f32 * 22.0).min(ui.available_width() * 0.4);
+            let (dot, response) = ui.horizontal(|ui| {
+                ui.add_space(indent);
+                let dot = ui.allocate_space(egui::vec2(14.0, 14.0)).1.center();
+                let label = if is_current { format!("{name}  ·  当前") } else { name.to_owned() };
+                let response = ui.selectable_label(is_current, label);
+                if response.clicked() && !is_current {
+                    actions.push(CanonicalAction::SwitchBranch(name.to_owned()));
+                    actions.push(CanonicalAction::OpenLineageFace);
+                }
+                if head.is_empty() {
+                    ui.weak("暂无提交");
+                } else if ui.small_button(head.chars().take(8).collect::<String>())
+                    .on_hover_text("查看分支最新提交").clicked() {
+                    actions.push(CanonicalAction::OpenHistoryList);
+                    actions.push(CanonicalAction::OpenHistory(head.to_owned()));
+                }
+                (dot, response)
+            }).inner;
+            if let Some(&parent) = parents.get(name).and_then(|p| nodes.get(*p)) {
+                let bend = egui::pos2(parent.x, dot.y);
+                let stroke = egui::Stroke::new(1.5, tint);
+                ui.painter().line_segment([parent, bend], stroke);
+                ui.painter().line_segment([bend, dot], stroke);
+            }
+            ui.painter().circle_filled(dot, if is_current { 6.0 } else { 4.0 }, tint);
+            nodes.insert(name, dot);
+            if is_current && reposition {
+                response.scroll_to_me(Some(egui::Align::Center));
+                ui.data_mut(|d| d.insert_temp(focus, current.to_owned()));
+            }
+        }
+    }
+    ui.separator();
 }

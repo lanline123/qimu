@@ -2385,7 +2385,7 @@ impl App {
     /// when a canonical posture stood — success or honest
     /// failure alike — so the standing contexts below
     /// never also fire on the same click.
-    fn export_canon_seat(
+    pub(crate) fn export_canon_seat(
         &mut self,
         kind: &str,
         light: &Option<(String, String)>,
@@ -2395,6 +2395,9 @@ impl App {
         index: &Option<String>,
         trash: &Option<(String, String)>,
     ) -> bool {
+        // Only the index seat owns a ledger. A cover or page selection may
+        // take precedence even when a background index is still selected.
+        let mut ledger = None;
         let job: Option<Result<(Vec<u8>, String), String>> =
             if let Some((version_id, stem)) = light {
                 Some(
@@ -2457,8 +2460,11 @@ impl App {
                     name
                 };
                 Some(
-                    self.share_module_index_bytes(index_id)
-                        .map(|bytes| (bytes, stem)),
+                    self.canonical_index_deck_with_snapshot(index_id)
+                        .map(|(bytes, _, snapshot)| {
+                            ledger = Some((index_id.clone(), snapshot));
+                            (bytes, stem)
+                        }),
                 )
             } else {
                 None
@@ -2468,30 +2474,10 @@ impl App {
         };
         match job {
             Ok((bytes, stem)) => {
-                let byte_count = bytes.len() as i64;
-                // The ledger rides the PDF production to its
-                // landing (line YZ): it records only after
-                // the file is actually written — never at
-                // render-job acceptance.
-                let ledger = index
-                    .as_ref()
-                    .map(|index_id| (index_id.clone(), byte_count));
-                let landed = if kind == "pdf" {
-                    self.export_canon_bytes_pdf(bytes, &stem, ledger)
+                if kind == "pdf" {
+                    self.export_canon_bytes_pdf(bytes, &stem, ledger);
                 } else {
-                    self.export_canon_bytes_pptx(&bytes, &stem)
-                };
-                // The canonical export ledger's write point
-                // (line YQ, timing line YZ): an export OF AN
-                // INDEX that produced a file leaves its trace
-                // in the index's ledger — PPTX after the
-                // synchronous write, right here; PDF only at
-                // the render landing's write. Other postures
-                // (versions, walls) have no ledger.
-                if landed && kind != "pdf" {
-                    if let Some(index_id) = index {
-                        self.record_canon_export(index_id, kind, &stem, byte_count);
-                    }
+                    self.export_canon_pptx_with_ledger(&bytes, &stem, ledger);
                 }
             }
             Err(e) => {
@@ -2526,7 +2512,7 @@ impl App {
                         .clipboard
                         .set_cut_versions(versions.clone(), source.clone());
                     self.msg = format!(
-                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                        "已剪切 {count} 个版本：移走最后一个正式版会合并整个模块（含剩余草稿），粘贴到索引只添加引用"
                     );
                 } else {
                     self.page_ref

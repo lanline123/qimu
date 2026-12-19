@@ -38,6 +38,7 @@ mod panels;
 mod work_face;
 mod faces;
 mod lineage_merge;
+mod commit_graph;
 mod seats;
 mod actions;
 mod pasteboard;

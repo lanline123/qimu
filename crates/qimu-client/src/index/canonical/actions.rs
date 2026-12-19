@@ -53,7 +53,10 @@ impl App {
                 CanonicalAction::ToggleComparePick(commit_id) => self.canonical_action_toggle_compare_pick(commit_id),
                 CanonicalAction::OpenCompare => self.canonical_action_open_compare(),
                 CanonicalAction::CloseCompare => self.canonical_action_close_compare(),
-                CanonicalAction::PublishPins(commit_id) => self.canonical_action_publish_pins(commit_id),
+                CanonicalAction::PublishPins(commit_id) => self.canonical_action_publish_pins(commit_id, None),
+                CanonicalAction::PublishPinsWithStrategy { commit_id, strategy } => {
+                    self.canonical_action_publish_pins(commit_id, Some(strategy));
+                }
                 CanonicalAction::ClearPins => self.canonical_action_clear_pins(),
                 CanonicalAction::ConfirmSubmission => self.canonical_action_confirm_submission(),
                 CanonicalAction::CancelSubmission => self.canonical_action_cancel_submission(),
@@ -77,18 +80,8 @@ impl App {
             // drill header, and the standing
             // branch may not even exist on the
             // index just opened.
-            self.index.canonical_branch = "main".to_string();
-            self.index.canonical_branch_create = None;
-            self.page_ref.target.leave_workspace();
-            self.index.canonical_history = None;
-            self.index.canonical_pins_open = false;
-            self.index.canonical_submissions_open = false;
-            self.index.canonical_exports_open = false;
-            self.index.canonical_lineage_open = false;
-            self.index.canonical_merge = None;
-            self.index.canonical_compare = None;
-            self.index.canonical_compare_picks.clear();
-            self.index.canonical_pick_open = false;
+            self.index.canonical_enter_branch("main".to_string());
+            self.canonical_leave_entry_wall();
             self.change_version = None;
         }
     }
@@ -118,6 +111,27 @@ impl App {
         );
     }
 
+    pub(super) fn canonical_leave_entry_wall(&mut self) {
+        self.page_ref.target.leave_workspace();
+        self.index.canonical_entry_anchor = None;
+        self.index.canonical_entry_multi.clear();
+        self.index.canonical_entry_press = None;
+        self.index.canonical_pick_open = false;
+        self.index.canonical_pick_selection.clear();
+    }
+
+    pub(crate) fn canonical_entry_wall_active(&self) -> bool {
+        canonical_detail_face(
+            self.index.canonical_pins_open,
+            self.index.canonical_compare.is_some(),
+            self.index.canonical_history.is_some(),
+            self.index.canonical_submissions_open,
+            self.index.canonical_exports_open,
+            self.index.canonical_lineage_open,
+            self.index.canonical_merge.is_some(),
+        ) == CanonicalDetailFace::Work
+    }
+
     fn canonical_action_open_work_face(&mut self) {
         self.index.canonical_history = None;
         self.index.canonical_pins_open = false;
@@ -130,6 +144,7 @@ impl App {
     }
 
     fn canonical_action_open_history_list(&mut self) {
+        self.canonical_leave_entry_wall();
         self.index.canonical_history = Some(String::new());
         self.index.canonical_pins_open = false;
         self.index.canonical_submissions_open = false;
@@ -141,6 +156,7 @@ impl App {
     }
 
     fn canonical_action_open_pins_face(&mut self) {
+        self.canonical_leave_entry_wall();
         self.index.canonical_pins_open = true;
         self.index.canonical_history = None;
         self.index.canonical_submissions_open = false;
@@ -152,6 +168,8 @@ impl App {
     }
 
     fn canonical_action_open_submissions_face(&mut self) {
+        self.canonical_leave_entry_wall();
+        self.index.submission_ledger = None;
         self.index.canonical_submissions_open = true;
         self.index.canonical_history = None;
         self.index.canonical_pins_open = false;
@@ -163,6 +181,7 @@ impl App {
     }
 
     fn canonical_action_open_exports_face(&mut self) {
+        self.canonical_leave_entry_wall();
         self.index.canonical_exports_open = true;
         self.index.canonical_history = None;
         self.index.canonical_pins_open = false;
@@ -174,6 +193,7 @@ impl App {
     }
 
     fn canonical_action_open_lineage_face(&mut self) {
+        self.canonical_leave_entry_wall();
         self.index.canonical_lineage_open = true;
         self.index.canonical_history = None;
         self.index.canonical_pins_open = false;
@@ -208,6 +228,33 @@ impl App {
         if merge.source_branch.is_empty() {
             return;
         }
+        // Conflict choices are only valid for the heads shown in the preview.
+        let fresh = match self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/merge-plan"),
+            Some(json!({
+                "target_branch": self.index.canonical_branch,
+                "source_branch": merge.source_branch,
+            })),
+        ) {
+            Ok(v) if v["plan"].is_object() => v["plan"].clone(),
+            Ok(_) => {
+                self.msg = "无法读取合并预览，请重新选择来源分支".to_string();
+                return;
+            }
+            Err(e) => {
+                self.msg = format!("无法确认分支状态，未执行合并：{e}");
+                return;
+            }
+        };
+        if merge.plan.as_ref() != Some(&fresh) {
+            if let Some(current) = &mut self.index.canonical_merge {
+                current.plan = Some(fresh);
+                current.resolutions.clear();
+            }
+            self.msg = "分支内容已变更，已更新预览，请重新确认合并".to_string();
+            return;
+        }
         let resolutions: Vec<Value> = merge
             .resolutions
             .iter()
@@ -223,6 +270,7 @@ impl App {
                 "target_branch": target,
                 "source_branch": merge.source_branch,
                 "resolutions": resolutions,
+                "expected_heads": [fresh["target_head"], fresh["source_head"]],
             })),
         ) {
             Ok(v) => {
@@ -269,19 +317,20 @@ impl App {
             self.msg = "已有选页会话进行中，请先完成或取消它".to_string();
             return;
         }
-        let (stored, _resolved) = self.canonical_head_entries(&index_id);
+        let stored = match self.canonical_read_head(&index_id) {
+            Ok((stored, _)) => stored,
+            Err(e) => {
+                self.msg = format!("无法读取当前条目，未开始重选：{e}");
+                return;
+            }
+        };
         let index_name = indexes
             .iter()
             .find(|ix| s(ix, "id") == index_id)
             .map(|ix| s(ix, "name"))
             .unwrap_or_default();
-        self.index.canonical_history = None;
-        self.index.canonical_pins_open = false;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_lineage_open = false;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
+        self.canonical_action_open_work_face();
+        self.canonical_leave_entry_wall();
         self.change_version = None;
         self.insert_pick = None;
         self.index.canonical_pick_open = false;
@@ -449,7 +498,7 @@ impl App {
         // its rows name the old branch's entries.
         if self.index.canonical_branch != name {
             self.index.canonical_enter_branch(name);
-            self.page_ref.target.leave_workspace();
+            self.canonical_leave_entry_wall();
         }
     }
 
@@ -468,6 +517,12 @@ impl App {
         let name = dialog.name.trim().to_string();
         if name.is_empty() {
             self.msg = "分支名称不能为空".to_string();
+            self.index.canonical_branch_create = Some(dialog);
+            return;
+        }
+        // Branch names are used as a single path segment in the local router.
+        if name.chars().any(|c| matches!(c, '/' | '?' | '#') || c.is_control()) {
+            self.msg = "分支名称不能包含 /、?、# 或控制字符".to_string();
             self.index.canonical_branch_create = Some(dialog);
             return;
         }
@@ -490,7 +545,7 @@ impl App {
                 // standing on the new branch, and
                 // the next commit lands there.
                 self.index.canonical_enter_branch(name.clone());
-                self.page_ref.target.leave_workspace();
+                self.canonical_leave_entry_wall();
                 self.msg = format!("已创建分支「{name}」");
             }
             Err(e) => {
@@ -945,31 +1000,27 @@ impl App {
     fn canonical_action_open_compare(&mut self) {
         if self.index.canonical_compare_picks.len() == 2 {
             let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
-            let branch = self.index.canonical_branch.clone();
-            // The pair ordered by commit time:
-            // the older commit is the comparison's
-            // base, whichever was picked first. A
-            // failed list read falls back to pick
-            // order rather than blocking the face.
-            let commits = self
-                .call_work(
-                    "GET",
-                    &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
-                    None,
-                )
-                .ok()
-                .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
-            let stamp = |id: &str| {
-                commits
-                    .iter()
-                    .find(|commit| s(commit, "id") == id)
-                    .and_then(|commit| commit.get("created_ms").and_then(Value::as_i64))
-                    .unwrap_or(i64::MAX)
+            // The graph includes both merge parents, newest first. Its row
+            // order breaks ties for commits made in the same millisecond.
+            let graph = match self.call_work(
+                "GET", &format!("/v1/module-indexes/{index_id}/commit-graph"), None,
+            ) {
+                Ok(graph) => graph,
+                Err(e) => {
+                    self.msg = format!("无法读取提交顺序：{e}");
+                    return;
+                }
             };
             let first = self.index.canonical_compare_picks[0].clone();
             let second = self.index.canonical_compare_picks[1].clone();
-            self.index.canonical_compare = Some(if stamp(&first) <= stamp(&second) {
+            let position = |id: &str| {
+                graph["commits"].as_array()?.iter().position(|c| c["id"].as_str() == Some(id))
+            };
+            let (Some(a), Some(b)) = (position(&first), position(&second)) else {
+                self.msg = "找不到所选提交，请重新选择".to_string();
+                return;
+            };
+            self.index.canonical_compare = Some(if a > b {
                 (first, second)
             } else {
                 (second, first)
@@ -981,12 +1032,16 @@ impl App {
         self.index.canonical_compare = None;
     }
 
-    fn canonical_action_publish_pins(&mut self, commit_id: String) {
+    fn canonical_action_publish_pins(&mut self, commit_id: String, strategy: Option<String>) {
+        let mut body = json!({ "commit_id": commit_id });
+        if let Some(strategy) = strategy {
+            body["publish_strategy"] = Value::String(strategy);
+        }
         let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
         match self.call_work(
             "POST",
             &format!("/v1/module-indexes/{index_id}/pins"),
-            Some(json!({ "commit_id": commit_id })),
+            Some(body),
         ) {
             Ok(_) => self.msg = "已发布到钉板".to_string(),
             Err(e) => self.msg = format!("发布失败：{e}"),
@@ -1096,6 +1151,7 @@ impl App {
         // straight to the server's submission door.
         match self.call("POST", "/v1/submissions", Some(body)) {
             Ok(v) => {
+                self.index.submission_ledger = None;
                 // Pending cache conversion (line C): the
                 // server now holds this package under its
                 // submission id; when the my-submissions

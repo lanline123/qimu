@@ -298,3 +298,18 @@ pub(super) fn paint_repo_node(
     );
     col_rect
 }
+
+/// Keep the next action visible even when the index has no rows yet.
+pub(super) fn index_notice(ui: &mut egui::Ui, title: &str, detail: &str) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(16))
+        .corner_radius(10)
+        .fill(palette_color(PANEL_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(title).size(15.0).strong());
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(detail).size(13.0).color(palette_color(TEXT_WEAK)));
+        });
+}

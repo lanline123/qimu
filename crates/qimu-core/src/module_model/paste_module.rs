@@ -54,7 +54,7 @@ pub(super) fn rebind_references(
     let mut stmt = tx.prepare(
         "SELECT DISTINCT b.index_id,b.name,b.head_commit_id
          FROM module_index_branches b JOIN module_index_entries e ON e.commit_id=b.head_commit_id
-         WHERE e.module_id=?1 OR e.version_id IN (SELECT id FROM module_versions WHERE module_id=?1)
+         WHERE e.module_id=?1
          ORDER BY b.index_id,b.name",
     )?;
     let heads = stmt.query_map([source], |r| {
@@ -79,18 +79,34 @@ pub(super) fn rebind_references(
              VALUES(?1,?2,?3,?4,'system','剪切粘贴：迁移模块引用',?5)",
             params![commit_id, index, branch, head, crate::auth::now_ms()],
         )?;
-        for (position, mut module, mut version, language, policy, mut entry) in rows {
-            if let Some(landed) = mapping.get(&version) {
-                module = target.into();
-                version = landed.clone();
+        let shared = shared_languages(rows.iter().map(|r| (r.1.as_str(),r.3.as_str(),r.4.as_str())),
+            source, target);
+        for (position, mut module, mut version, language, mut policy, mut entry) in rows {
+            let lock = (module == source || module == target)
+                && entry_policy_is_latest(&policy) && shared.contains(&language.to_ascii_lowercase());
+            if lock {
+                if let Some(hit) = latest_active_formal_version_for_language(tx, &module, &language, &[])? {
+                    version = hit.version.id;
+                } else if module != source || !mapping.get(&version).is_some_and(|id| id != &version) {
+                    return Err(invalid("两个模块在同一索引跟随最新，缺少可锁定的同语言正式版，请先调整引用"));
+                }
+                policy = LOCKED.into();
+            }
+            if module == source || lock {
+                if module == source {
+                    version = match mapping.get(&version) {
+                        Some(id) => id.clone(),
+                        None if entry_policy_is_latest(&policy) => standing_id(tx, source, &language)?,
+                        None => return Err(invalid("有索引引用无法找到对应版本，未移动来源模块")),
+                    };
+                    module = target.into();
+                }
                 let mut value: serde_json::Value = serde_json::from_str(&entry)
                     .map_err(|_| invalid("索引条目无效，无法安全改绑"))?;
                 let object = value.as_object_mut().ok_or_else(|| invalid("索引条目无效，无法安全改绑"))?;
                 object.insert("module_id".into(), serde_json::Value::String(module.clone()));
                 object.insert("version_id".into(), serde_json::Value::String(version.clone()));
                 entry = value.to_string();
-            } else if module == source {
-                return Err(invalid("有索引引用无法找到对应版本，未移动来源模块"));
             }
             tx.execute(
                 "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
@@ -104,6 +120,7 @@ pub(super) fn rebind_references(
         )?;
     }
 
+    update_latest_pins(tx, source, Some(target))?;
     let has_products = table_exists(tx, "product_materials")?;
     for (from, to) in mapping {
         // A legacy frozen publication without captured pages cannot be
@@ -119,10 +136,10 @@ pub(super) fn rebind_references(
             return Err(invalid("旧冻结演示没有页面快照，本次未合并"));
         }
         tx.execute(
-            "UPDATE module_index_pins SET module_id=?2,version_id=?3 WHERE version_id=?1
+            "UPDATE module_index_pins SET module_id=?2,version_id=?3 WHERE version_id=?1 AND module_id=?4
              AND NOT EXISTS(SELECT 1 FROM module_index_publish_policy pol
                 WHERE pol.index_id=module_index_pins.index_id AND pol.strategy='frozen')",
-            params![from, target, to],
+            params![from, target, to, source],
         )?;
         if has_products && from != to {
             tx.execute(
@@ -217,7 +234,15 @@ pub(super) fn move_module_versions(
             .map(key).collect();
     let mut numbers = Vec::with_capacity(versions.len());
     let mut collisions = Vec::new();
-    for (i, (_, number)) in versions.iter().enumerate() {
+    let active: std::collections::HashSet<String> = list_versions(tx, source)?
+        .into_iter().map(|v| v.id).collect();
+    let mut hidden = Vec::new();
+    for (i, (id, number)) in versions.iter().enumerate() {
+        if !active.contains(id) {
+            if let Some(label) = number.as_deref() { hidden.push((i, label)); }
+            numbers.push(number.clone());
+            continue;
+        }
         if let Some(value) = number.as_deref() {
             if !used.insert(key(value)) {
                 collisions.push((i, value));
@@ -225,7 +250,10 @@ pub(super) fn move_module_versions(
         }
         numbers.push(number.clone());
     }
-    for (i, number) in collisions {
+    // SQLite checks the destination number even for a hidden row being moved.
+    // Allocate hidden collisions last so they never displace a visible card.
+    for (i, number) in collisions.into_iter().chain(hidden) {
+        if !active.contains(&versions[i].0) && used.insert(key(number)) { continue; }
         let mut next = SemVer::parse_lenient(number).unwrap_or(SemVer::new(1, 0, 0));
         loop {
             next.patch = next.patch.checked_add(1)
@@ -308,6 +336,7 @@ pub fn paste_cut_module(
             && !incoming_groups.is_empty()
             && incoming_groups.iter().all(|g| destination_groups.iter().all(|d| d.language != g.language))
         {
+            guard_binding_target(&tx, &destination.id)?;
             for group in incoming_groups {
                 tx.execute("UPDATE module_language_contents SET version_id=?2 WHERE id=?1",
                     params![group.id, destination.id])?;
@@ -536,4 +565,99 @@ mod tests {
         assert_eq!(get_index_branch_head(&conn, &index, "main").unwrap().as_deref(), Some(head.as_str()));
         assert_eq!(list_index_pins(&conn, &index).unwrap().unwrap().pins[0].module_id, "s");
     }
+}
+
+pub(super) fn guard_cached_source(tx: &Connection, module: &str) -> rusqlite::Result<()> {
+    if table_exists(tx, "org_cache_versions")? && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM org_cache_versions WHERE module_id=?1)", [module],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(invalid(crate::store_org_cache::ORG_CACHE_READONLY));
+    }
+    Ok(())
+}
+
+pub(super) fn guard_binding_target(tx: &Connection, version: &str) -> rusqlite::Result<()> {
+    if table_exists(tx, "org_cache_versions")? && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM org_cache_versions WHERE version_id=?1)", [version],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(invalid(crate::store_org_cache::ORG_CACHE_READONLY));
+    }
+    Ok(())
+}
+
+const LOCKED: &str = r#"{"mode":"locked"}"#;
+
+fn standing_id(tx: &Connection, module: &str, language: &str) -> rusqlite::Result<String> {
+    if let Some(hit) = latest_active_formal_version_for_language(tx, module, language, &[])? {
+        return Ok(hit.version.id);
+    }
+    latest_active_formal_version(tx, module)?.map(|v| v.id)
+        .ok_or_else(|| invalid("跟随最新的索引缺少可用正式版，请先调整索引引用"))
+}
+
+// Only a shared latest slot needs locking. Keep both positions and the
+// versions each module displayed before their number spaces are combined.
+fn shared_languages<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a str)>, source: &str, target: &str,
+) -> std::collections::HashSet<String> {
+    let mut left = std::collections::HashSet::new();
+    let mut right = std::collections::HashSet::new();
+    for (module, language, policy) in rows {
+        if !entry_policy_is_latest(policy) { continue; }
+        if module == source { left.insert(language.to_ascii_lowercase()); }
+        if module == target { right.insert(language.to_ascii_lowercase()); }
+    }
+    left.intersection(&right).cloned().collect()
+}
+
+pub(super) fn refresh_latest_pins(tx: &Connection, source: &str) -> rusqlite::Result<()> {
+    update_latest_pins(tx, source, None)
+}
+
+fn update_latest_pins(tx: &Connection, source: &str, merging_into: Option<&str>) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare("SELECT DISTINCT index_id FROM module_index_pins WHERE module_id=?1")?;
+    let indexes = stmt.query_map([source], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for index in indexes {
+        if index_publish_strategy_tier(tx, &index)? != PublishStrategyTier::Latest { continue; }
+        let mut stmt = tx.prepare("SELECT position,module_id,version_id,language,policy_json
+            FROM module_index_pins WHERE index_id=?1 AND module_id IN (?2,?3)")?;
+        let rows = stmt.query_map(params![index, source, merging_into], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?
+        )))?.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let shared = shared_languages(rows.iter().map(|r| (r.1.as_str(),r.3.as_str(),r.4.as_str())),
+            source, merging_into.unwrap_or_default());
+        for (position, module, version, language, policy) in rows {
+            if !entry_policy_is_latest(&policy) { continue; }
+            let lock = shared.contains(&language.to_ascii_lowercase());
+            let current = get_version(tx, &resolve_version_id(tx, &version)?)?;
+            let valid = current.is_some_and(|v| v.module_id == module
+                && v.kind == VersionKind::Formal && v.trashed_ms.is_none());
+            if !lock && (module != source || valid) { continue; }
+            let id = match standing_id(tx, &module, &language) {
+                Ok(id) => id,
+                Err(_) if module == source && merging_into.is_some() => {
+                    // Language binding already consumed the source formal.
+                    let id = resolve_version_id(tx, &version)?;
+                    let v = get_version(tx, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                    if Some(v.module_id.as_str()) != merging_into || v.kind != VersionKind::Formal
+                        || v.trashed_ms.is_some() {
+                        return Err(invalid("演示缺少对应正式版，请先调整发布引用"));
+                    }
+                    id
+                }
+                Err(e) => return Err(e),
+            };
+            let home = if module == source { merging_into.unwrap_or(source) } else { &module };
+            tx.execute("UPDATE module_index_pins SET module_id=?3,version_id=?4,policy_json=?5
+                WHERE index_id=?1 AND position=?2",
+                params![index, position, home, id, if lock { LOCKED } else { policy.as_str() }])?;
+        }
+    }
+    Ok(())
 }

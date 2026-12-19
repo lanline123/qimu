@@ -266,7 +266,7 @@ fn commit_index_entries_tx_impl(
             params![entry.version_id, language],
             |r| r.get(0),
         )?;
-        if !has_language {
+        if !has_language && !is_latest {
             return Err(rusqlite::Error::InvalidParameterName("index entry language does not exist in the referenced version".into()));
         }
         let mut payload: serde_json::Value = serde_json::from_str(&entry.entry_json)

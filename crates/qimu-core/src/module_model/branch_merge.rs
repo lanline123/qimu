@@ -208,27 +208,26 @@ fn index_merge_views_equal(a: &IndexMergeEntryView, b: &IndexMergeEntryView) -> 
         && as_value(&a.entry_json) == as_value(&b.entry_json)
 }
 
-/// The ancestor chain of one commit, head first (line YU).
-/// Commit parents form a single chain (every commit names
-/// the head it was written on), so ancestry is a walk, not
-/// a graph search; the visited set only guards against a
-/// corrupt cycle.
+/// Visit both parents, nearest first. Old single-parent commits still work.
 fn index_commit_ancestor_chain(
     conn: &Connection,
     head: &str,
 ) -> rusqlite::Result<Vec<String>> {
     let mut chain = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut cursor = Some(head.to_string());
-    while let Some(id) = cursor {
-        if !seen.insert(id.clone()) {
-            break;
+    let mut queue = std::collections::VecDeque::from([head.to_owned()]);
+    let mut parents = conn.prepare(
+        "SELECT c.parent_commit_id,m.source_commit_id FROM module_index_commits c
+         LEFT JOIN module_index_merge_parents m ON m.commit_id=c.id WHERE c.id=?1")?;
+    while let Some(id) = queue.pop_front() {
+        if !seen.insert(id.clone()) { continue; }
+        if let Some((first, second)) = parents.query_row([&id], |r|
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        ).optional()? {
+            queue.extend(first);
+            queue.extend(second);
         }
-        chain.push(id.clone());
-        cursor = match get_index_commit(conn, &id)? {
-            Some(commit) => commit.parent_commit_id,
-            None => None,
-        };
+        chain.push(id);
     }
     Ok(chain)
 }
@@ -626,9 +625,29 @@ pub fn merge_index_branches(
     message: &str,
     resolutions: &[IndexMergeResolution],
 ) -> rusqlite::Result<IndexBranchMergeOutcome> {
+    merge_index_branches_checked(conn, index_id, target_branch, source_branch,
+        author, message, resolutions, None)
+}
+
+pub(super) fn merge_index_branches_checked(
+    conn: &mut Connection,
+    index_id: &str,
+    target_branch: &str,
+    source_branch: &str,
+    author: &str,
+    message: &str,
+    resolutions: &[IndexMergeResolution],
+    expected_heads: Option<[Option<String>; 2]>,
+) -> rusqlite::Result<IndexBranchMergeOutcome> {
     let tx = conn.transaction()?;
     let computation = compute_index_branch_merge(&tx, index_id, target_branch, source_branch)?;
     let plan = computation.plan;
+    if let Some([target, source]) = expected_heads {
+        if target != plan.target_head || source != plan.source_head {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "分支在预览后发生变化，请重新查看合并结果".into()));
+        }
+    }
     if plan.up_to_date {
         return Ok(IndexBranchMergeOutcome {
             commit_id: plan.target_head.clone(),
@@ -784,6 +803,10 @@ pub fn merge_index_branches(
         &entries,
         &honored,
     )?;
+    if let Some(source) = &plan.source_head {
+        tx.execute("INSERT INTO module_index_merge_parents(commit_id,source_commit_id) VALUES(?1,?2)",
+            params![commit_id, source])?;
+    }
     tx.commit()?;
     Ok(IndexBranchMergeOutcome {
         commit_id: Some(commit_id),

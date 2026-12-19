@@ -210,6 +210,7 @@ pub(in crate::index) enum CanonicalAction {
     },
     OpenHistory(String),
     PublishPins(String),
+    PublishPinsWithStrategy { commit_id: String, strategy: String },
     ClearPins,
     /// Confirm the open submission dialog: build the
     /// format-2 package from the local library and POST it

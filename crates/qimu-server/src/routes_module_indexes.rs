@@ -151,6 +151,17 @@ pub(crate) async fn create_module_index_branch_v2(
     Ok(Json(json!({ "ok": true })))
 }
 
+pub(crate) async fn module_index_commit_graph_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let graph = st.store.lock().unwrap().module_index_commit_graph(&index_id).map_err(bad)?;
+    Ok(Json(graph))
+}
+
 pub(crate) async fn list_module_index_branches_v2(
     State(st): State<St>,
     headers: HeaderMap,
@@ -258,6 +269,8 @@ pub(crate) async fn move_index_entries_v2(
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexMergeReq {
+    #[serde(default)]
+    expected_heads: Option<[Option<String>; 2]>,
     target_branch: String,
     source_branch: String,
     #[serde(default)]
@@ -298,13 +311,14 @@ pub(crate) async fn merge_module_index_branches_v2(
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
     let outcome = st.store.lock().unwrap()
-        .merge_module_index_branches(
+        .merge_module_index_branches_checked(
             &index_id,
             &req.target_branch,
             &req.source_branch,
             &user.display_name,
             &req.message,
             &req.resolutions,
+            req.expected_heads,
         )
         .map_err(bad)?;
     Ok(Json(json!({ "outcome": outcome })))
@@ -404,6 +418,8 @@ pub(crate) async fn clear_module_index_pins_v2(
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexExportReq {
+    #[serde(default)]
+    snapshot: Option<Value>,
     kind: String,
     #[serde(default)]
     file_name: String,
@@ -420,7 +436,16 @@ pub(crate) async fn list_module_index_exports_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "read")?;
-    let exports = st.store.lock().unwrap().list_module_index_exports(&index_id).map_err(bad)?;
+    let store = st.store.lock().unwrap();
+    let mut snapshots = store.index_export_snapshots(&index_id).map_err(bad)?;
+    let exports: Vec<Value> = store.list_module_index_exports(&index_id).map_err(bad)?
+        .into_iter().map(|row| {
+            let mut value = json!(row);
+            if let Some(snapshot) = snapshots.remove(&row.id) {
+                value["snapshot"] = snapshot;
+            }
+            value
+        }).collect();
     Ok(Json(json!({ "exports": exports })))
 }
 
@@ -434,9 +459,12 @@ pub(crate) async fn record_module_index_export_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
-    let row = st.store.lock().unwrap()
-        .record_module_index_export(&index_id, &req.kind, &req.file_name, req.byte_count)
-        .map_err(bad)?;
+    let mut store = st.store.lock().unwrap();
+    let row = match req.snapshot.as_ref().filter(|v| v.is_object()) {
+        Some(snapshot) => store.record_index_export_snapshot(
+            &index_id, &req.kind, &req.file_name, req.byte_count, snapshot),
+        None => store.record_module_index_export(&index_id, &req.kind, &req.file_name, req.byte_count),
+    }.map_err(bad)?;
     Ok(Json(json!({ "export": row })))
 }
 

@@ -170,7 +170,7 @@ pub fn merge_modules(
 
 /// Shared legacy landing for both whole-module moves and explicit language
 /// binding. The clipboard path calls the same move and reference helpers.
-fn dissolve_module_into_tx(
+pub(super) fn dissolve_module_into_tx(
     tx: &rusqlite::Transaction<'_>,
     source_module_id: &str,
     target_module_id: &str,
@@ -311,6 +311,7 @@ pub fn merge_modules_simple_bind(
     // Move the page groups: a language content row carries its
     // page group and every reference with it, so re-homing the
     // row lands the whole group under the anchor version.
+    super::paste_module::guard_binding_target(&tx, &anchor_version_id)?;
     let contents = list_languages(&tx, &source_formal_version_id)?;
     let mut moved_page_count = 0usize;
     for content in &contents {

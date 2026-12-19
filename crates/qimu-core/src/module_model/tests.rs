@@ -5831,9 +5831,6 @@
         let d1 = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
         append_page(&mut conn, &d1.id, "zh", "hash-a", "P1", "").unwrap();
         let f1 = formalize_version(&mut conn, &d1.id, Increment::Minor).unwrap();
-        // The last formal never leaves.
-        assert!(transfer_version(&mut conn, &f1.id, &target.id).is_err());
-        assert_eq!(get_version(&conn, &f1.id).unwrap().unwrap().module_id, source.id);
         // A draft always may.
         let draft = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
         let moved_draft = transfer_version(&mut conn, &draft.id, &target.id).unwrap();
@@ -5868,6 +5865,14 @@
         let landed = transfer_version(&mut conn, &home_draft.id, &source.id).unwrap();
         assert_eq!(landed.id, home_draft.id);
         assert_eq!(landed.kind, VersionKind::Draft);
+        let last = create_module(&conn, "Last", "").unwrap();
+        let only = create_version(&conn, &last.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &only.id, "zh", "hash-only", "Only", "").unwrap();
+        let formal = formalize_version(&mut conn, &only.id, Increment::Minor).unwrap();
+        let moved = transfer_version(&mut conn, &formal.id, &target.id).unwrap();
+        assert_eq!(moved.kind, VersionKind::Formal);
+        assert_eq!(moved.module_id, target.id);
+        assert!(get_module(&conn, &last.id).unwrap().is_none());
     }
 
     #[test]

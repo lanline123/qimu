@@ -219,6 +219,15 @@ impl App {
     /// trace keys on this — a cancelled dialog or a failed
     /// write leaves no record).
     pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: &[u8], stem: &str) -> bool {
+        self.export_canon_pptx_with_ledger(bytes, stem, None)
+    }
+
+    pub(crate) fn export_canon_pptx_with_ledger(
+        &mut self,
+        bytes: &[u8],
+        stem: &str,
+        ledger: Option<(String, Value)>,
+    ) -> bool {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&format!("{stem}.pptx"))
             .add_filter("PowerPoint", &["pptx"])
@@ -229,6 +238,11 @@ impl App {
         match std::fs::write(&path, bytes) {
             Ok(()) => {
                 self.msg = format!("{} {}", tr("已保存"), path.display());
+                if let Some((id, snapshot)) = ledger {
+                    if let Err(e) = self.record_canon_export(&id, "pptx", &path, bytes.len() as i64, snapshot) {
+                        self.msg.push_str(&format!("，但未能写入导出记录：{e}"));
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -250,16 +264,20 @@ impl App {
         &mut self,
         index_id: &str,
         kind: &str,
-        stem: &str,
+        path: &std::path::Path,
         byte_count: i64,
-    ) {
-        if let Some(body) = Self::canon_export_ledger_body(kind, stem, byte_count, true) {
-            let _ = self.call_work(
-                "POST",
-                &format!("/v1/module-indexes/{index_id}/exports"),
-                Some(body),
-            );
-        }
+        snapshot: Value,
+    ) -> Result<(), String> {
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut body = Self::canon_export_ledger_body(kind, "", byte_count, true)
+            .ok_or_else(|| "未保存导出文件".to_string())?;
+        body["file_name"] = json!(file_name);
+        body["snapshot"] = snapshot;
+        self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/exports"),
+            Some(body),
+        ).map(|_| ())
     }
 
     /// Line YZ: the export ledger's write gate, as a pure
@@ -301,7 +319,7 @@ impl App {
         &mut self,
         bytes: Vec<u8>,
         stem: &str,
-        ledger: Option<(String, i64)>,
+        ledger: Option<(String, Value)>,
     ) -> bool {
         match self.submit_produce(
             RemoteKind::ProduceShowroomPdf,

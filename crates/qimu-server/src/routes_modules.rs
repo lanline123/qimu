@@ -427,19 +427,19 @@ pub(crate) async fn duplicate_module_v2(
     Ok(Json(json!({ "module": module })))
 }
 
-/// Transfer a version into another module (line E, user
-/// ruling 2026-12-15: 版本剪切跨模块真过户，正式脱号变草
-/// 稿；the local dispatch's POST
-/// /v1/module-versions/:version_id/transfer twin): the
-/// version identity survives — same id, language groups,
-/// page references and card name — a formal arrives demoted
-/// to a numberless draft, and the source module keeps at
-/// least one active formal or the whole transfer refuses
-/// (core `transfer_version`, one transaction; consumed and
-/// recycle-bin versions never transfer, both in-use pins
-/// refresh). The version leaves one module and lands in
-/// another, so publish on BOTH modules gates the write,
-/// mirroring the module merge's per-module checks.
+pub(crate) async fn transfer_module_versions_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    Json(req): Json<qimu_core::module_model::VersionTransferBatch>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &req.source_module_id, "publish")?;
+    module_for_access(&st, &user, &target, "publish")?;
+    let merged = st.store.lock().unwrap().transfer_module_versions(&target, &req).map_err(bad)?;
+    Ok(Json(json!({ "merged": merged })))
+}
+
 pub(crate) async fn transfer_module_version_v2(
     State(st): State<St>,
     headers: HeaderMap,
@@ -457,6 +457,10 @@ pub(crate) async fn transfer_module_version_v2(
     module_for_access(&st, &user, &version.module_id, "publish")?;
     module_for_access(&st, &user, &req.target_module_id, "publish")?;
     let mut store = st.store.lock().unwrap();
+    let current = store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?;
+    if current.module_id != version.module_id {
+        return Err(bad("版本归属已变化，请重新剪切"));
+    }
     let version = store
         .transfer_module_version(&version_id, &req.target_module_id)
         .map_err(bad)?;

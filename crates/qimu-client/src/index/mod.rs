@@ -888,6 +888,8 @@ pub(super) struct IndexState {
     /// face (line YQ): this index's records in the new
     /// submission system, the restored 提交图 tab.
     pub(super) canonical_submissions_open: bool,
+    // Session-scoped, short-lived ledger. Never store the server token in this cache.
+    pub(super) submission_ledger: Option<(egui::Id, std::time::Instant, Result<Value, String>)>,
     /// Whether the canonical surface shows the export
     /// ledger face (line YQ): the restored 导出记录 tab,
     /// reading the canonical export ledger (schema 18).
@@ -1075,6 +1077,7 @@ impl Default for IndexState {
             canonical_history: None,
             canonical_pins_open: false,
             canonical_submissions_open: false,
+            submission_ledger: None,
             canonical_exports_open: false,
             canonical_lineage_open: false,
             canonical_template_pick_open: false,

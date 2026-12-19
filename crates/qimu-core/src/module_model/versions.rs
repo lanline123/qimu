@@ -628,107 +628,106 @@ pub fn entry_policy_is_latest(policy_json: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Transfer a version to another module (line S3, user
-/// ruling 2026-12-15: 版本剪切跨模块真过户，正式脱号变草
-/// 稿): the version identity survives — same id, language
-/// groups, page references and card name — only its home
-/// module changes, and a formal version arrives as a DRAFT
-/// with its number stripped (the number was the source
-/// module's business label; the target formalizes it afresh
-/// when the user says so). Guards, all refusing whole before
-/// anything moves:
-/// - a consumed tombstone or a version in the recycle bin
-///   never transfers;
-/// - the source module keeps at least one active formal
-///   version: transferring its LAST formal away is refused
-///   (任一模块至少保留一个正式版) — a draft may always leave;
-/// - the target module must exist and not sit in the bin.
-/// Transferring into the version's own module is not a
-/// transfer: a formal version refuses whole (handover
-/// §4.5, user ruling 2026-12-20 -- a same-list reseat is a
-/// move and renumbers through `reorder_versions` with a
-/// tier increment; it neither demotes silently nor keeps
-/// its number as a placement shuffle), while a draft
-/// lands home unchanged and the paste reseat reorders it
-/// (draft moves carry no number side effect). Both modules'
-/// in-use pins are refreshed in the same transaction (the
-/// source pin may have named the departing version; a
-/// demoted version can no longer stand pinned anywhere).
-/// Follow-latest continues on the source module. Exact references
-/// need an explicit replacement before the version can be moved.
+#[derive(Debug, Deserialize)]
+pub struct VersionTransferBatch {
+    pub source_module_id: String,
+    pub version_ids: Vec<String>,
+    pub card: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    #[serde(default)]
+    pub at_gap: bool,
+}
+
 pub fn transfer_version(
     conn: &mut Connection,
     version_id: &str,
-    target_module_id: &str,
+    target: &str,
 ) -> rusqlite::Result<ModuleVersion> {
-    let tx = conn.transaction()?;
-    if resolve_version_id(&tx, version_id)? != version_id {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "cannot transfer a consumed version".into(),
-        ));
-    }
-    let version = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if version.trashed_ms.is_some() {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "cannot transfer a version in the recycle bin".into(),
-        ));
-    }
-    get_module(&tx, target_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if is_module_trashed(&tx, target_module_id)? {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "cannot transfer a version into a module in the recycle bin".into(),
-        ));
-    }
-    if version.module_id == target_module_id {
-        if version.kind == VersionKind::Formal {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "同模块移动正式版须选改号档位（小修改/大修改/新版本），不能原样放置".into(),
-            ));
+    let version = get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if version.module_id == target {
+        if version.kind == VersionKind::Formal || version.trashed_ms.is_some()
+            || resolve_version_id(conn, version_id)? != version_id || is_module_trashed(conn, target)?
+        {
+            return Err(rusqlite::Error::InvalidParameterName("同模块正式版移动请使用改号排序".into()));
         }
         return Ok(version);
     }
-    if version.kind == VersionKind::Formal {
-        let remaining = active_formal_versions(&tx, &version.module_id)?
-            .iter()
-            .filter(|v| v.id != version_id)
-            .count();
-        if remaining == 0 {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "原模块至少保留一个正式版，不能移走最后一个正式版".into(),
-            ));
-        }
-    }
-    super::paste_module::guard_exact_departure(&tx, version_id)?;
-    let position: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
-        params![target_module_id],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "UPDATE module_versions SET module_id=?2,kind='draft',number=NULL,position=?3 WHERE id=?1",
-        params![version_id, target_module_id, position],
-    )?;
-    refresh_in_use_pin_tx(&tx, &version.module_id)?;
-    refresh_in_use_pin_tx(&tx, target_module_id)?;
-    let remaining = match latest_active_formal_version(&tx, &version.module_id)? {
-        Some(version) => Some(version),
-        None => list_versions(&tx, &version.module_id)?.into_iter().last(),
+    let request = VersionTransferBatch {
+        source_module_id: version.module_id, version_ids: vec![version_id.into()],
+        card: None, before: None, after: None, at_gap: false,
     };
-    if let Some(anchor) = remaining {
-        reanchor_index_branch_heads(&tx, &anchor.id, &version.module_id, &[version.id.clone()])?;
-    } else {
-        let used: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM module_index_entries e
-             JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1)",
-            [version_id], |r| r.get(0),
-        )?;
-        if used {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "原模块仍有索引引用，且没有剩余版本可跟随".into(),
-            ));
+    transfer_versions(conn, target, &request)?;
+    get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Resolve the insertion point against the original target. Ownership, references,
+/// numbering and the final block order commit together.
+pub fn transfer_versions(
+    conn: &mut Connection,
+    target: &str,
+    request: &VersionTransferBatch,
+) -> rusqlite::Result<bool> {
+    let invalid = |message: &str| rusqlite::Error::InvalidParameterName(message.into());
+    let source = request.source_module_id.as_str();
+    let ids = &request.version_ids;
+    if source == target || ids.is_empty() {
+        return Err(invalid("请选择其他模块中的版本"));
+    }
+    let tx = conn.transaction()?;
+    for module in [source, target] {
+        get_module(&tx, module)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if is_module_trashed(&tx, module)? {
+            return Err(invalid("不能移动回收站模块中的版本"));
         }
     }
-    let moved = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let original = list_versions(&tx, source)?;
+    let selected: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+    let remaining: Vec<_> = original.iter().filter(|v| !selected.contains(v.id.as_str())).collect();
+    if original.len() - remaining.len() != ids.len() {
+        return Err(invalid("剪贴板已失效，版本已移动、合并或删除，请重新剪切"));
+    }
+    let mut order: Vec<_> = list_versions(&tx, target)?.into_iter().map(|v| v.id).collect();
+    let locate = |id: &String| order.iter().position(|v| v == id)
+        .ok_or_else(|| invalid("目标版本已变化，请重新选择落点"));
+    let at = if let Some(card) = &request.card {
+        locate(card)? + 1
+    } else if request.at_gap {
+        let at = request.after.as_ref().map(locate).transpose()?.unwrap_or(order.len());
+        if order.get(at.wrapping_sub(1)) != request.before.as_ref() {
+            return Err(invalid("插入位置已变化，请重新选择"));
+        }
+        at
+    } else {
+        order.len()
+    };
+    let merge = remaining.is_empty() || (original.iter().any(|v| v.kind == VersionKind::Formal)
+        && !remaining.iter().any(|v| v.kind == VersionKind::Formal));
+    let mut incoming = ids.clone();
+    if merge {
+        super::paste_module::guard_cached_source(&tx, source)?;
+        super::merge::dissolve_module_into_tx(&tx, source, target)?;
+        incoming.extend(remaining.iter().map(|v| v.id.clone()));
+    } else {
+        for id in ids {
+            super::paste_module::guard_exact_departure(&tx, id)?;
+        }
+        for id in ids {
+            tx.execute("UPDATE module_versions SET module_id=?2,kind='draft',number=NULL WHERE id=?1 AND module_id=?3",
+                params![id, target, source])?;
+        }
+        refresh_in_use_pin_tx(&tx, source)?;
+        let anchor = latest_active_formal_version(&tx, source)?
+            .map(|v| v.id).unwrap_or_else(|| remaining[0].id.clone());
+        reanchor_index_branch_heads(&tx, &anchor, source, ids)?;
+        super::paste_module::refresh_latest_pins(&tx, source)?;
+    }
+    order.splice(at..at, incoming);
+    for (position, id) in order.iter().enumerate() {
+        tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3",
+            params![id, position as i64, target])?;
+    }
+    refresh_in_use_pin_tx(&tx, target)?;
     tx.commit()?;
-    Ok(moved)
+    Ok(merge)
 }

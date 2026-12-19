@@ -409,7 +409,7 @@ enum ConfirmAction {
         /// The export ledger's carry (line YZ): recorded
         /// only after this fallback's file is actually
         /// written. None for every non-ledger seat.
-        ledger: Option<(String, i64)>,
+        ledger: Option<(String, Value)>,
     },
     /// Library discovery (2026-11-25): the post-relocation prompt's
     /// affirmative answer — delete the source library a verified
@@ -3531,15 +3531,20 @@ impl App {
                                 .set_file_name(format!("{stem}.pdf"))
                                 .save_file()
                             {
-                                self.msg = match std::fs::write(path, bytes) {
+                                self.msg = match std::fs::write(&path, &bytes) {
                                     Ok(()) => {
                                         // Line YZ: the export
                                         // ledger records only
                                         // now — the fallback's
                                         // file is actually on
                                         // disk.
-                                        if let Some((index_id, byte_count)) = ledger {
-                                            self.record_canon_export(&index_id, "pdf", &stem, byte_count);
+                                        if let Some((index_id, snapshot)) = ledger {
+                                            if let Err(e) = self.record_canon_export(
+                                                &index_id, "pdf", &path, bytes.len() as i64, snapshot,
+                                            ) {
+                                                self.msg = format!("文件已保存，但未能写入导出记录：{e}");
+                                                return None;
+                                            }
                                         }
                                         "已保存（纯图片版：文字不可搜索、复制）".into()
                                     }

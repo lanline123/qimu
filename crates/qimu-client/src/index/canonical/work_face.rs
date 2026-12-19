@@ -27,6 +27,11 @@ impl App {
             head_path.push_str(&format!("?language={lang}"));
         }
         let head = self.call_work("GET", &head_path, None).ok();
+        if head.is_none() {
+            self.index.canonical_entry_press = None;
+            index_notice(ui, "无法读取索引条目", "请检查当前分支是否仍然存在，或稍后重新打开索引。");
+            return;
+        }
         let stored_entries = head
             .as_ref()
             .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
@@ -440,7 +445,15 @@ impl App {
                     ui.add_space(4.0);
                 }
                 if cards.is_empty() {
-                    empty_note(ui, "暂无条目：点击任意插入缝上的 ＋ 选择模块加入。");
+                    index_notice(ui, "从第一个模块开始", "选择模块组成索引，也可以右键上方插入线，导入 PPT 或粘贴条目。");
+                    ui.add_space(6.0);
+                    if q_primary_button(ui, "从页面库选择模块").clicked() {
+                        actions.push(CanonicalAction::ActivateSeam {
+                            before: None,
+                            after: None,
+                        });
+                        actions.push(CanonicalAction::OpenPick);
+                    }
                 }
             });
         // A fresh primary press on a card starts the entry

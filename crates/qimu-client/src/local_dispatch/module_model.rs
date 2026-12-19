@@ -107,6 +107,20 @@ pub(super) fn dispatch(
             ("GET", ["v1", "module-pages", "organize-report"]) => get_module_pages_organize_report(local, query),
             ("GET", ["v1", "modules", module_id, "trashed-versions"]) => get_modules_by_module_id_trashed_versions(local, module_id),
             ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => post_modules_by_module_id_versions_reorder(local, body, module_id),
+            ("POST", ["v1", "modules", target, "versions", "transfer-batch"]) => {
+                let req: qimu_core::module_model::VersionTransferBatch =
+                    serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                let mut store = local.store.lock().unwrap();
+                match (store.get_module_record(&req.source_module_id)?.is_some(),
+                       store.get_module_record(target)?.is_some()) {
+                    (false, false) => Err(UNHANDLED.to_string()),
+                    (true, true) => {
+                        let merged = store.transfer_module_versions(target, &req)?;
+                        Ok(json!({ "merged": merged }))
+                    }
+                    _ => Err("不能跨本地库与组织库移动版本".into()),
+                }
+            }
             ("POST", ["v1", "modules", module_id, "versions", "copy"]) => post_modules_by_module_id_versions_copy(local, body, module_id),
             ("POST", ["v1", "module-versions", "merge"]) => post_module_versions_merge(local, body),
             ("POST", ["v1", "modules", "merge"]) => post_modules_merge(local, body),
@@ -124,6 +138,13 @@ pub(super) fn dispatch(
             ("GET", ["v1", "module-indexes", index_id]) => get_module_indexes_by_index_id(local, index_id),
             ("PUT", ["v1", "module-indexes", index_id]) => put_module_indexes_by_index_id(local, body, index_id),
             ("DELETE", ["v1", "module-indexes", index_id]) => delete_module_indexes_by_index_id(local, index_id),
+            ("GET", ["v1", "module-indexes", index_id, "commit-graph"]) => {
+                let store = local.store.lock().unwrap();
+                if store.get_module_index(index_id)?.is_none() {
+                    return Err(UNHANDLED.to_string());
+                }
+                store.module_index_commit_graph(index_id)
+            }
             ("GET", ["v1", "module-indexes", index_id, "branches"]) => get_module_indexes_by_index_id_branches(local, index_id),
             ("POST", ["v1", "module-indexes", index_id, "branches"]) => post_module_indexes_by_index_id_branches(local, body, index_id),
             ("GET", ["v1", "module-indexes", index_id, "branches", branch]) => get_module_indexes_by_index_id_branches_by_branch(local, query, index_id, branch),
@@ -1041,9 +1062,6 @@ fn post_modules_by_id_duplicate(local: &LocalStore, body: &Value, id: &str) -> R
     Ok(json!({ "module": module }))
 }
 
-// Version transfer (line S3): the version cut's true move —
-// identity survives, a formal arrives demoted to a draft,
-// the source module keeps at least one formal (core guard).
 fn post_module_versions_by_version_id_transfer(local: &LocalStore, body: &Value, version_id: &str) -> Result<Value, String> {
     let target = body
         .get("target_module_id")
@@ -1602,7 +1620,18 @@ fn get_module_indexes_by_index_id_exports(local: &LocalStore, index_id: &str) ->
     // The canonical export ledger (line YQ): the
     // index detail's 导出记录 tab.
     let store = local.store.lock().unwrap();
-    Ok(json!({ "exports": store.list_module_index_exports(index_id)? }))
+    if store.get_module_index(index_id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
+    let mut snapshots = store.index_export_snapshots(index_id)?;
+    let exports: Vec<Value> = store.list_module_index_exports(index_id)?.into_iter().map(|row| {
+        let mut value = json!(row);
+        if let Some(snapshot) = snapshots.remove(&row.id) {
+            value["snapshot"] = snapshot;
+        }
+        value
+    }).collect();
+    Ok(json!({ "exports": exports }))
 }
 
 fn post_module_indexes_by_index_id_exports(local: &LocalStore, body: &Value, index_id: &str) -> Result<Value, String> {
@@ -1617,9 +1646,14 @@ fn post_module_indexes_by_index_id_exports(local: &LocalStore, body: &Value, ind
         .get("byte_count")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    let store = local.store.lock().unwrap();
-    let row =
-        store.record_module_index_export(index_id, kind, file_name, byte_count)?;
+    let mut store = local.store.lock().unwrap();
+    if store.get_module_index(index_id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
+    let row = match body.get("snapshot").filter(|v| v.is_object()) {
+        Some(snapshot) => store.record_index_export_snapshot(index_id, kind, file_name, byte_count, snapshot)?,
+        None => store.record_module_index_export(index_id, kind, file_name, byte_count)?,
+    };
     Ok(json!({ "export": row }))
 }
 
@@ -1627,6 +1661,9 @@ fn get_module_indexes_by_index_id_lineage(local: &LocalStore, index_id: &str) ->
     // The canonical index lineage (line YQ): the
     // index detail's 派生关系 tab.
     let store = local.store.lock().unwrap();
+    if store.get_module_index(index_id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
     Ok(json!({ "lineage": store.module_index_lineage(index_id)? }))
 }
 
@@ -1703,13 +1740,16 @@ fn post_module_indexes_by_index_id_branches_merge(local: &LocalStore, body: &Val
         }
     }
     let mut store = local.store.lock().unwrap();
-    let outcome = store.merge_module_index_branches(
+    let expected = body.get("expected_heads").cloned()
+        .map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
+    let outcome = store.merge_module_index_branches_checked(
         index_id,
         target,
         source,
         &local.owner.display_name,
         message,
         &resolutions,
+        expected,
     )?;
     Ok(json!({ "outcome": outcome }))
 }

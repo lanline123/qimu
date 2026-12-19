@@ -110,10 +110,10 @@ pub(super) enum ProduceCtx {
         form: String,
         page: Option<usize>,
         /// The export ledger's carry (line YZ): (index_id,
-        /// source byte count) for a canonical index export
+        /// version snapshot) for a canonical index export
         /// — recorded at the landing, only after the file is
         /// actually written. None for every other seat.
-        ledger: Option<(String, i64)>,
+        ledger: Option<(String, Value)>,
     },
     BatchStep {
         item: crate::deck_bar::WallExportItem,
@@ -416,7 +416,7 @@ impl App {
         text_layer: bool,
         form: &str,
         page: Option<usize>,
-        ledger: Option<(String, i64)>,
+        ledger: Option<(String, Value)>,
     ) {
         // Q8：错误座位先读——此前 render 缺失时落进
         // `_ => {}`，导出失败被静默吞掉。
@@ -438,15 +438,20 @@ impl App {
                     .set_file_name(format!("{stem}.pdf"))
                     .save_file()
                 {
-                    self.msg = match std::fs::write(path, bytes) {
+                    self.msg = match std::fs::write(&path, &bytes) {
                         Ok(()) => {
                             // Line YZ: the export ledger
                             // records only now — the file is
                             // actually on disk (a cancelled
                             // dialog leaves no record, the
                             // PPTX seat's caliber).
-                            if let Some((index_id, byte_count)) = ledger {
-                                self.record_canon_export(&index_id, "pdf", stem, byte_count);
+                            if let Some((index_id, snapshot)) = ledger {
+                                if let Err(e) = self.record_canon_export(
+                                    &index_id, "pdf", &path, bytes.len() as i64, snapshot,
+                                ) {
+                                    self.msg = format!("文件已保存，但未能写入导出记录：{e}");
+                                    return;
+                                }
                             }
                             if text_layer {
                                 "已保存".into()

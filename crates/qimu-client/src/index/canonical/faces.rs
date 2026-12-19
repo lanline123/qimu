@@ -39,15 +39,11 @@ impl App {
         let lang = self.pref_lang();
         let open = self.index.canonical_history.clone().unwrap_or_default();
         if open.is_empty() {
-            let commits = self
-                .call_work(
-                    "GET",
-                    &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
-                    None,
-                )
-                .ok()
-                .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
+            let Some(commits) = self.canonical_detail_rows(
+                ui,
+                &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+                "commits", "历史版本读取失败",
+            ) else { return };
             // The two-commit comparison's pick bar (line
             // YV): each card below carries a pick toggle;
             // with two commits picked, this bar opens the
@@ -300,15 +296,14 @@ impl App {
         if !lang.is_empty() {
             path.push_str(&format!("?language={lang}"));
         }
-        let entries = self
-            .call_work("GET", &path, None)
-            .ok()
-            .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        // The open commit's entries render as read-only
-        // entry cards (line YD — the original snapshot
-        // wall's form), their facts read ahead of the
-        // render like the working face's.
+        let Some(entries) = self.canonical_detail_rows(
+            ui, &path, "entries", "历史条目读取失败",
+        ) else {
+            if btn_default(ui, "返回历史版本").clicked() {
+                actions.push(CanonicalAction::OpenHistoryList);
+            }
+            return;
+        };
         let mut rows: Vec<(String, String, String, bool, usize)> = Vec::new();
         for entry in &entries {
             let module_id = canonical_entry_module_id(entry);
@@ -386,7 +381,7 @@ impl App {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            if btn_default(ui, "发布此提交到钉板").clicked() {
+                            if btn_default_enabled(ui, !rows.is_empty(), "发布此提交到钉板").clicked() {
                                 actions.push(CanonicalAction::PublishPins(open.clone()));
                             }
                         },
@@ -442,11 +437,10 @@ impl App {
         let Some((from_id, to_id)) = self.index.canonical_compare.clone() else {
             return;
         };
-        let branch = self.index.canonical_branch.clone();
         let commits = self
             .call_work(
                 "GET",
-                &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+                &format!("/v1/module-indexes/{index_id}/commit-graph"),
                 None,
             )
             .ok()
@@ -458,7 +452,8 @@ impl App {
                 .find(|commit| s(commit, "id") == commit_id)
                 .map(|commit| {
                     format!(
-                        "{} · {} · {}",
+                        "{} · {} · {} · {}",
+                        s(commit, "branch"),
                         s(commit, "message"),
                         &commit_id[..commit_id.len().min(8)],
                         fmt_time(
@@ -652,7 +647,17 @@ impl App {
         if !lang.is_empty() {
             path.push_str(&format!("?language={lang}"));
         }
-        let pins = self.call_work("GET", &path, None).ok();
+        let pins = match self.call_work("GET", &path, None) {
+            Ok(v) if v.get("pin_set").is_some() && v["entries"].is_array() => Some(v),
+            Ok(_) => {
+                index_notice(ui, "钉板读取失败", "未收到完整的钉板数据，请稍后重试。");
+                return;
+            }
+            Err(e) => {
+                index_notice(ui, "钉板读取失败", &e);
+                return;
+            }
+        };
         let pin_set = pins
             .as_ref()
             .and_then(|p| p.get("pin_set").cloned())
@@ -661,30 +666,70 @@ impl App {
             .as_ref()
             .and_then(|p| p.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
+        let branch = self.index.canonical_branch.clone();
+        let head = self.call_work(
+            "GET",
+            &format!("/v1/module-indexes/{index_id}/branches/{branch}"),
+            None,
+        );
+        let current = s(&pin_set, "commit_id");
+        let strategy = pins.as_ref().map(|v| s(v, "publish_strategy")).unwrap_or_default();
+        let strategy_label = match strategy.as_str() {
+            "reviewed" => "跟随审核版",
+            "frozen" => "完全冻结",
+            _ => "始终最新",
+        };
         if pin_set.is_null() {
-            ui.label(egui::RichText::new("尚未发布到钉板。").color(palette_color(TEXT_WEAK)));
-            let branch = self.index.canonical_branch.clone();
-            let head_commit_id = self
-                .call_work(
-                    "GET",
-                    &format!("/v1/module-indexes/{index_id}/branches/{branch}"),
-                    None,
-                )
-                .ok()
-                .and_then(|h| h.get("head").map(|c| s(c, "id")))
-                .unwrap_or_default();
-            if !head_commit_id.is_empty() && btn_default(ui, "发布当前头部").clicked() {
-                actions.push(CanonicalAction::PublishPins(head_commit_id.clone()));
-            }
-            return;
+            index_notice(ui, "尚未发布到钉板", "选择当前分支的发布策略，或从历史版本中选择要发布的提交。");
+        } else {
+            ui.label(format!("钉板提交 {} · {} · {} 个条目",
+                current.chars().take(8).collect::<String>(), strategy_label, entries.len()));
         }
-        ui.horizontal(|ui| {
-            let commit_id = s(&pin_set, "commit_id");
-            ui.label(format!("钉板提交 {}", &commit_id[..commit_id.len().min(8)]));
-            if btn_default(ui, "清除钉板").clicked() {
-                actions.push(CanonicalAction::ClearPins);
+        ui.horizontal_wrapped(|ui| {
+            match &head {
+                Ok(value) if value["entries"].as_array().is_some_and(|rows| !rows.is_empty())
+                    && !s(&value["head"], "id").is_empty() => {
+                    let commit = s(&value["head"], "id");
+                    let label = if current.is_empty() { "发布当前分支" } else { "更新钉板" };
+                    ui.menu_button(label, |ui| {
+                        ui.label(format!("分支 {branch} · {}", commit.chars().take(8).collect::<String>()));
+                        if !current.is_empty() {
+                            ui.label("选择策略后将替换现有钉板。");
+                        }
+                        for (key, title) in [
+                            ("latest", "始终最新 · 保留条目的版本锁定"),
+                            ("reviewed", "跟随审核版 · 按已发布版本展示"),
+                            ("frozen", "完全冻结 · 保留发布时的快照"),
+                        ] {
+                            if ui.button(title).clicked() {
+                                actions.push(CanonicalAction::PublishPinsWithStrategy {
+                                    commit_id: commit.clone(),
+                                    strategy: key.to_owned(),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                Ok(_) => { ui.label("当前分支还没有可发布的内容。"); }
+                Err(_) => { ui.label("当前分支读取失败，暂时无法发布。"); }
+            }
+            if btn_default(ui, "选择历史版本").clicked() {
+                actions.push(CanonicalAction::OpenHistoryList);
+            }
+            if !current.is_empty() {
+                ui.menu_button("清除钉板", |ui| {
+                    ui.label("清除钉板及其冻结快照？索引条目和提交历史会保留。");
+                    if btn_danger(ui, "确认清除").clicked() {
+                        actions.push(CanonicalAction::ClearPins);
+                        ui.close();
+                    }
+                });
             }
         });
+        if pin_set.is_null() {
+            return;
+        }
         ui.add_space(10.0);
         let frozen = pin_set
             .get("pins")
@@ -736,7 +781,7 @@ impl App {
             let note = if frozen_id == version_id {
                 None
             } else {
-                Some("已随解析链漂移：当前呈现的版本与钉板冻结的版本不一致".to_string())
+                Some("当前展示的版本已不同于发布时的版本".to_string())
             };
             rows.push((
                 name,
