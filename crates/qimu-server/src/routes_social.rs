@@ -25,6 +25,10 @@ pub(crate) struct SubmissionReq {
     /// The submitter-side local index id (provenance for the
     /// submitter's own client; never resolved server-side).
     source_index_id: Option<String>,
+    /// The source server/library the package's modules came
+    /// from (line B3 source mapping); absent/empty = the
+    /// submitter's own local library.
+    source_server: Option<String>,
     /// Showroom folder to file the landed item under.
     folder_id: Option<String>,
     /// The folder NAME the content lived under on the
@@ -263,6 +267,12 @@ pub(crate) async fn create_submission(
         created_ms: qimu_core::auth::now_ms(),
         supersedes: req.supersedes.clone(),
         source_index_id: req.source_index_id.clone(),
+        source_server: req
+            .source_server
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
         landed_index_id: None,
         landed_showroom_id: None,
         entry_count: manifest.commit.entries.len() as i64,

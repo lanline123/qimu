@@ -92,6 +92,7 @@ fn submission(id: &str, submitter: &str, state: &str, scope: &str) -> Submission
         folder_id: None,
         scope: scope.to_string(),
         folder_name: String::new(),
+        source_server: String::new(),
     }
 }
 

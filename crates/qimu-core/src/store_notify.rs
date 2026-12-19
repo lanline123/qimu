@@ -801,65 +801,310 @@ impl Store {
             };
             // ---- canonical build (line SR3-a manifest refactor) ----
             // The manifest is already canonical, so the build
-            // consumes it natively: one module per manifest
-            // module, one formal version per manifest version
-            // (each language group's pages land one by one
-            // through the import kernel's per-page step), and
-            // the entries committed exactly as carried. No
+            // consumes it natively: one enterprise module per
+            // manifest module, one formal version per manifest
+            // version (each language group's pages land one by
+            // one through the import kernel's per-page step),
+            // and the entries committed exactly as carried. No
             // legacy translation remains in this path.
+            //
+            // Stable enterprise identity (line B3): a manifest
+            // module is adopted under its source identity
+            // (submitter + source server + source module id,
+            // see store_org_source). A source a previous
+            // landing already adopted reuses that enterprise
+            // module and its version chain — a re-submission
+            // adds the new versions to the standing module
+            // instead of minting a duplicate module set (the
+            // 2 -> 4 duplicate landing). Only a source the
+            // organization has never adopted mints a module,
+            // and the adoption is recorded in the source
+            // mapping inside this same transaction.
+            let source_server = sub.source_server.trim().to_string();
             let mut module_map: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            // Per source module: whether its landed module
+            // had to be recreated (the mapped module was
+            // deleted since the last adoption).
+            let mut module_recreated: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
             for m in &manifest.modules {
-                let module = crate::module_model::create_module_in_group(
-                    &self.conn,
-                    &m.name,
-                    &m.description,
-                    &group_id,
-                    "",
-                )
-                .map_err(db_err)?;
-                module_map.insert(m.id.clone(), module.id);
+                let prior = self.org_source_mapping(
+                    &sub.submitter_id,
+                    &source_server,
+                    &m.id,
+                )?;
+                let standing = match &prior {
+                    Some(rec) => crate::module_model::get_module(
+                        &self.conn,
+                        &rec.landed_module_id,
+                    )
+                    .map_err(db_err)?,
+                    None => None,
+                };
+                let (landed_id, recreated) = match standing {
+                    Some(module) => {
+                        // The enterprise module keeps its
+                        // group and folder; its name and
+                        // description follow the newly
+                        // approved package (the index-name
+                        // rule below, applied to modules).
+                        self.conn
+                            .execute(
+                                "UPDATE modules SET name=?2, description=?3 WHERE id=?1",
+                                params![module.id, m.name, m.description],
+                            )
+                            .map_err(db_err)?;
+                        (module.id, false)
+                    }
+                    None => {
+                        let module =
+                            crate::module_model::create_module_in_group(
+                                &self.conn,
+                                &m.name,
+                                &m.description,
+                                &group_id,
+                                "",
+                            )
+                            .map_err(db_err)?;
+                        (module.id, prior.is_some())
+                    }
+                };
+                module_recreated.insert(m.id.clone(), recreated);
+                module_map.insert(m.id.clone(), landed_id);
             }
             let mut version_map: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            // Per source module, the newest revision this
+            // package adopts (the mapping's adopted_revision).
+            let mut adopted: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
             for v in &manifest.versions {
                 let module_id = module_map[v.module_id.as_str()].clone();
-                let draft = crate::module_model::create_version(
-                    &self.conn,
-                    &module_id,
-                    crate::module_model::VersionKind::Draft,
-                    None,
-                )
-                .map_err(db_err)?;
-                for g in &v.groups {
-                    let language = g.language.trim().to_ascii_lowercase();
-                    for pg in &g.pages {
-                        let bytes = self.staged_file_get(id, &pg.content_hash)?;
-                        self.land_page_package_into_version(
-                            &draft.id,
-                            &language,
-                            &bytes,
-                            &pg.fingerprint,
-                            &pg.notes_text,
-                        )?;
+                let normalized =
+                    crate::store_org_source::normalize_formal_number(&v.number);
+                if let Some(number) = &normalized {
+                    let slot = adopted
+                        .entry(v.module_id.clone())
+                        .or_insert_with(|| number.clone());
+                    if let (Ok(cur), Ok(new)) = (
+                        crate::SemVer::parse(slot),
+                        crate::SemVer::parse(number),
+                    ) {
+                        if new > cur {
+                            *slot = number.clone();
+                        }
                     }
                 }
-                crate::module_model::formalize_version_with_number(
-                    &self.conn,
-                    &draft.id,
-                    &v.number,
-                )
-                .map_err(db_err)?;
-                // The version's birth stamp is the one the
-                // package carried (for a bundled version, its
-                // earliest member's — the packaging's rule).
-                self.conn
-                    .execute(
-                        "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
-                        params![draft.id, v.created_ms],
+                // Version-chain reuse: a formal version with
+                // this number already standing on the reused
+                // module IS this package version's landed
+                // counterpart. Identical page sequences reuse
+                // it untouched; a changed sequence is the
+                // formal version edited in place at the
+                // source, so its language groups are replaced
+                // in place under the same version id (formal
+                // versions are editable in place — the id is
+                // the identity, the number the business
+                // label). Page entities are never deleted by
+                // the replacement: the cascade drops only
+                // this version's references, and re-landing
+                // reuses entities by fingerprint.
+                let standing_version = match &normalized {
+                    Some(number) => crate::module_model::list_versions(
+                        &self.conn,
+                        &module_id,
                     )
-                    .map_err(db_err)?;
-                version_map.insert(v.id.clone(), draft.id);
+                    .map_err(db_err)?
+                    .into_iter()
+                    .find(|sv| {
+                        sv.kind == crate::module_model::VersionKind::Formal
+                            && sv.trashed_ms.is_none()
+                            && sv.number.as_deref() == Some(number.as_str())
+                    }),
+                    None => None,
+                };
+                let landed_version_id = match standing_version {
+                    Some(sv) => {
+                        let mut identical = true;
+                        let standing_langs: Vec<String> = self
+                            .list_module_languages(&sv.id)?
+                            .into_iter()
+                            .map(|c| c.language)
+                            .collect();
+                        if standing_langs.len() != v.groups.len() {
+                            identical = false;
+                        }
+                        if identical {
+                            for g in &v.groups {
+                                let language =
+                                    g.language.trim().to_ascii_lowercase();
+                                let standing_pages =
+                                    self.list_module_pages(&sv.id, &language)?;
+                                let standing_seq: Vec<(&str, &str)> =
+                                    standing_pages
+                                        .iter()
+                                        .map(|pg| {
+                                            (
+                                                pg.fingerprint.as_str(),
+                                                pg.notes_text.as_str(),
+                                            )
+                                        })
+                                        .collect();
+                                let package_seq: Vec<(&str, &str)> = g
+                                    .pages
+                                    .iter()
+                                    .map(|pg| {
+                                        (
+                                            pg.fingerprint.as_str(),
+                                            pg.notes_text.as_str(),
+                                        )
+                                    })
+                                    .collect();
+                                if standing_seq != package_seq {
+                                    identical = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !identical {
+                            self.conn
+                                .execute(
+                                    "DELETE FROM module_language_contents WHERE version_id=?1",
+                                    params![sv.id],
+                                )
+                                .map_err(db_err)?;
+                            for g in &v.groups {
+                                let language =
+                                    g.language.trim().to_ascii_lowercase();
+                                for pg in &g.pages {
+                                    let bytes = self
+                                        .staged_file_get(id, &pg.content_hash)?;
+                                    let landed_page_id = self
+                                        .land_page_package_into_version(
+                                            &sv.id,
+                                            &language,
+                                            &bytes,
+                                            &pg.fingerprint,
+                                            &pg.notes_text,
+                                        )?;
+                                    self.org_source_record_page(
+                                        &sub.submitter_id,
+                                        &source_server,
+                                        &v.module_id,
+                                        &v.id,
+                                        &pg.source_page_id,
+                                        &language,
+                                        &module_id,
+                                        &sv.id,
+                                        &landed_page_id,
+                                        normalized.as_deref().unwrap_or_default(),
+                                    )?;
+                                }
+                            }
+                        } else {
+                            // Identical re-adoption: still
+                            // refresh the page mapping onto
+                            // the standing entities.
+                            for g in &v.groups {
+                                let language =
+                                    g.language.trim().to_ascii_lowercase();
+                                let standing_pages =
+                                    self.list_module_pages(&sv.id, &language)?;
+                                for (pg, standing) in
+                                    g.pages.iter().zip(standing_pages.iter())
+                                {
+                                    self.org_source_record_page(
+                                        &sub.submitter_id,
+                                        &source_server,
+                                        &v.module_id,
+                                        &v.id,
+                                        &pg.source_page_id,
+                                        &language,
+                                        &module_id,
+                                        &sv.id,
+                                        &standing.id,
+                                        normalized.as_deref().unwrap_or_default(),
+                                    )?;
+                                }
+                            }
+                        }
+                        sv.id
+                    }
+                    None => {
+                        let draft = crate::module_model::create_version(
+                            &self.conn,
+                            &module_id,
+                            crate::module_model::VersionKind::Draft,
+                            None,
+                        )
+                        .map_err(db_err)?;
+                        for g in &v.groups {
+                            let language =
+                                g.language.trim().to_ascii_lowercase();
+                            for pg in &g.pages {
+                                let bytes =
+                                    self.staged_file_get(id, &pg.content_hash)?;
+                                let landed_page_id = self
+                                    .land_page_package_into_version(
+                                        &draft.id,
+                                        &language,
+                                        &bytes,
+                                        &pg.fingerprint,
+                                        &pg.notes_text,
+                                    )?;
+                                self.org_source_record_page(
+                                    &sub.submitter_id,
+                                    &source_server,
+                                    &v.module_id,
+                                    &v.id,
+                                    &pg.source_page_id,
+                                    &language,
+                                    &module_id,
+                                    &draft.id,
+                                    &landed_page_id,
+                                    normalized.as_deref().unwrap_or_default(),
+                                )?;
+                            }
+                        }
+                        crate::module_model::formalize_version_with_number(
+                            &self.conn,
+                            &draft.id,
+                            &v.number,
+                        )
+                        .map_err(db_err)?;
+                        // The version's birth stamp is the one
+                        // the package carried (for a bundled
+                        // version, its earliest member's — the
+                        // packaging's rule).
+                        self.conn
+                            .execute(
+                                "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
+                                params![draft.id, v.created_ms],
+                            )
+                            .map_err(db_err)?;
+                        draft.id
+                    }
+                };
+                version_map.insert(v.id.clone(), landed_version_id);
+            }
+            // The source mapping itself, recorded in the
+            // landing transaction: every adopted module
+            // leaves with its source identity, adopted
+            // revision and sync state on record.
+            for m in &manifest.modules {
+                self.org_source_record(
+                    &sub.submitter_id,
+                    &source_server,
+                    &m.id,
+                    &module_map[m.id.as_str()],
+                    adopted.get(&m.id).map(|s| s.as_str()).unwrap_or_default(),
+                    if module_recreated.get(&m.id).copied().unwrap_or(false) {
+                        "recreated"
+                    } else {
+                        "synced"
+                    },
+                )?;
             }
             // Entries, in manifest order, committed as carried
             // (their policy and payload are already the

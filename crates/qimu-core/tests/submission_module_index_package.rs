@@ -307,6 +307,7 @@ fn package_lands_through_the_submission_chain() {
         folder_id: None,
         folder_name: String::new(),
         scope: "dept".to_string(),
+        source_server: String::new(),
     };
     for (hash, bytes) in &files {
         target.stage_submission_file(&rec.id, hash, bytes).unwrap();

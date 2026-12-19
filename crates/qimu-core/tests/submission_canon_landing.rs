@@ -8,8 +8,11 @@
 //! no legacy object tables at all (retired in retire
 //! batch 5). A
 //! repeat landing of the same source reuses the canonical
-//! index and the one showroom entry (new commit, re-frozen
-//! board), and the state machine's refusals (rejected /
+//! index, the one showroom entry (new commit, re-frozen
+//! board) AND the enterprise modules with their version
+//! chains (line B3 source mapping — a re-submission no
+//! longer mints a duplicate module set), and the state
+//! machine's refusals (rejected /
 //! expired / gate skip / in-transaction drift) leave the
 //! submission pending and the store untouched. The package's
 //! numbers use the two-component business form ("1.0");
@@ -49,11 +52,21 @@ fn table_count(root: &Path, table: &str) -> i64 {
 }
 
 fn submission(id: &str, state: &str, scope: &str, source: Option<&str>) -> SubmissionRec {
+    submission_by(id, "user-1", state, scope, source)
+}
+
+fn submission_by(
+    id: &str,
+    submitter: &str,
+    state: &str,
+    scope: &str,
+    source: Option<&str>,
+) -> SubmissionRec {
     SubmissionRec {
         id: id.to_string(),
         title: "投稿演示".to_string(),
         intro: String::new(),
-        submitter_id: "user-1".to_string(),
+        submitter_id: submitter.to_string(),
         submitter_name: "成员丙".to_string(),
         state: state.to_string(),
         note: String::new(),
@@ -71,6 +84,7 @@ fn submission(id: &str, state: &str, scope: &str, source: Option<&str>) -> Submi
         folder_id: None,
         folder_name: String::new(),
         scope: scope.to_string(),
+        source_server: String::new(),
     }
 }
 
@@ -115,6 +129,7 @@ fn build_package(
                     files.push((content_hash.clone(), single));
                 }
                 pages.push(CanonSubmissionPage {
+                    source_page_id: format!("src-page-{text}"),
                     fingerprint: slide_refs[0].fingerprint.clone(),
                     content_hash,
                     notes_text: scripts
@@ -371,8 +386,14 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     // Package 2 adds 甲 zh 1.2; the follow-latest entry now
     // reviews at 1.2. The landing must reuse the canonical
     // index and the one showroom entry (new commit, re-frozen
-    // board) while minting fresh modules, as the legacy build
-    // minted fresh units.
+    // board). Line B3 changed the module expectation below:
+    // this test used to assert the module count grew 2 -> 4
+    // (every landing minted fresh modules, as the legacy
+    // build minted fresh units). That duplicate landing is
+    // the defect the source mapping fixes — the same source
+    // modules now reuse the standing enterprise modules and
+    // their version chains, so the count stays 2 and 1.2
+    // joins 甲's chain beside the standing 1.0/1.1.
     let a12 = VSpec {
         id: "v-a12",
         module: "m-a",
@@ -396,7 +417,47 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(index_id2, index_id);
     assert_eq!(item_id2, item_id);
     assert_eq!(store.list_module_indexes().unwrap().len(), 1);
-    assert_eq!(store.list_module_records().unwrap().len(), 4);
+    // B3: same-source re-landing reuses the enterprise
+    // modules — the count does NOT grow (was 4 before the
+    // source mapping; see the comment above).
+    assert_eq!(store.list_module_records().unwrap().len(), 2);
+    // 甲's version chain grew in place: 1.0 and 1.1 keep
+    // their landed ids, 1.2 joins the same module; 乙 still
+    // holds only its standing 2.0 under its original id.
+    let a_versions2 = store.list_module_versions(&mod_a.id).unwrap();
+    let mut a_numbers2: Vec<String> = a_versions2
+        .iter()
+        .map(|v| v.number.clone().unwrap_or_default())
+        .collect();
+    a_numbers2.sort();
+    assert_eq!(a_numbers2, vec!["1.0.0", "1.1.0", "1.2.0"]);
+    assert!(a_versions2.iter().any(|v| v.id == bundle10));
+    assert!(a_versions2.iter().any(|v| v.id == bundle11));
+    let b_versions2 = store.list_module_versions(&mod_b.id).unwrap();
+    assert_eq!(b_versions2.len(), 1);
+    assert_eq!(b_versions2[0].id, b20_id);
+    // The source mapping records both adoptions: source
+    // module -> landed enterprise module, adopted revision
+    // advanced to the newest package revision, synced.
+    let mappings = store.list_org_source_mappings("user-1").unwrap();
+    assert_eq!(mappings.len(), 2);
+    let map_a = mappings
+        .iter()
+        .find(|m| m.source_module_id == "m-a")
+        .unwrap();
+    assert_eq!(map_a.landed_module_id, mod_a.id);
+    assert_eq!(map_a.source_server, "");
+    assert_eq!(map_a.adopted_revision, "1.2.0");
+    assert_eq!(map_a.sync_state, "synced");
+    let map_b = mappings
+        .iter()
+        .find(|m| m.source_module_id == "m-b")
+        .unwrap();
+    assert_eq!(map_b.landed_module_id, mod_b.id);
+    assert_eq!(map_b.adopted_revision, "2.0.0");
+    // The page half of the mapping: source pages recorded
+    // against landed page entities.
+    assert!(table_count(&root, "org_module_source_pages") > 0);
     let head2 = store
         .get_module_index_branch_head(&index_id, "main")
         .unwrap()
@@ -544,6 +605,81 @@ fn format_one_package_is_refused_by_name() {
         "pending_admin"
     );
     assert_eq!(table_count(&root, "modules"), 0);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn same_source_changed_formal_version_updates_in_place_and_other_submitter_is_isolated() {
+    // Line B3: a third package from the same source whose
+    // standing formal version changed content at the source
+    // (same number, different pages) updates that version
+    // in place — same module, same version id, new pages —
+    // and the module count never grows. The same source
+    // module ids from a DIFFERENT submitter are a different
+    // source identity and adopt as their own modules.
+    let root = temp_root("b3-inplace");
+    let store = Store::open(&root).unwrap();
+    let (manifest, files) = build_package(
+        vec![a10(), b20()],
+        vec![("v-a10", false, "zh"), ("v-b20", false, "zh")],
+    );
+    let rec = submission("sub-b3-1", "pending_dept", "dept", Some("src-b3"));
+    stage_and_insert(&store, &rec, &manifest, &files);
+    store
+        .land_submission("sub-b3-1", &manifest, "admin-1")
+        .unwrap();
+    assert_eq!(store.list_module_records().unwrap().len(), 2);
+    let mod_a = store
+        .list_module_records()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.name == "模块甲")
+        .unwrap();
+    let a10_id = store.list_module_versions(&mod_a.id).unwrap()[0].id.clone();
+
+    // Same source, 甲 1.0 content changed at the source.
+    let a10_changed = VSpec {
+        id: "v-a10",
+        module: "m-a",
+        number: "1.0",
+        groups: vec![("zh", vec!["甲一·原位改", "甲二"], vec![])],
+        created_ms: 90,
+    };
+    let (manifest2, files2) = build_package(
+        vec![a10_changed, b20()],
+        vec![("v-a10", false, "zh"), ("v-b20", false, "zh")],
+    );
+    let rec2 = submission("sub-b3-2", "pending_dept", "dept", Some("src-b3"));
+    stage_and_insert(&store, &rec2, &manifest2, &files2);
+    store
+        .land_submission("sub-b3-2", &manifest2, "admin-1")
+        .unwrap();
+    assert_eq!(store.list_module_records().unwrap().len(), 2);
+    let a_versions = store.list_module_versions(&mod_a.id).unwrap();
+    assert_eq!(a_versions.len(), 1);
+    assert_eq!(a_versions[0].id, a10_id);
+    let zh_pages = store.list_module_pages(&a10_id, "zh").unwrap();
+    assert_eq!(zh_pages.len(), 2);
+    assert_eq!(zh_pages[0].title, "甲一·原位改");
+
+    // A different submitter with the same local module ids
+    // is a different source: fresh enterprise modules, its
+    // own mapping rows, the first submitter's untouched.
+    let rec3 = submission_by(
+        "sub-b3-3",
+        "user-2",
+        "pending_dept",
+        "dept",
+        Some("src-b3"),
+    );
+    stage_and_insert(&store, &rec3, &manifest, &files);
+    store
+        .land_submission("sub-b3-3", &manifest, "admin-1")
+        .unwrap();
+    assert_eq!(store.list_module_records().unwrap().len(), 4);
+    assert_eq!(store.list_org_source_mappings("user-1").unwrap().len(), 2);
+    assert_eq!(store.list_org_source_mappings("user-2").unwrap().len(), 2);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

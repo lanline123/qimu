@@ -412,6 +412,7 @@ impl Store {
                         files.push((content_hash.clone(), bytes));
                     }
                     pages.push(crate::store::CanonSubmissionPage {
+                        source_page_id: page.page_id.clone(),
                         fingerprint: page.fingerprint.clone(),
                         content_hash,
                         notes_text: page.notes_text.clone(),
@@ -644,6 +645,7 @@ impl Store {
                     files.push((content_hash.clone(), bytes));
                 }
                 group_pages.push(crate::store::CanonSubmissionPage {
+                    source_page_id: page.id.clone(),
                     fingerprint: page.fingerprint.clone(),
                     content_hash,
                     notes_text: page.notes_text.clone(),
