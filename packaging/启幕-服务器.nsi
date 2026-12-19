@@ -79,36 +79,12 @@ Function QimuDetectRunning
 FunctionEnd
 
 Function QimuEnsureClosed
+  QimuWaitForExit:
   Call QimuDetectRunning
   ${If} $R8 == 0
     Return
   ${EndIf}
-  MessageBox MB_YESNO|MB_ICONQUESTION "检测到启幕服务端正在运行，需要先关闭才能继续安装。$\r$\n$\r$\n关闭期间，局域网内的启幕将暂时无法连接服务端。$\r$\n$\r$\n是否立即关闭并继续安装？选「否」将取消安装。" IDYES QimuCloseYes
-  Abort
-  QimuCloseYes:
-  ; 温和关闭: taskkill 不带 /F; 服务器是控制台进程, 此步多半无效,
-  ; 靠下面的强杀兜底 (用户已在弹框中同意关闭)。先关服务器再关
-  ; 渲染器, 顺序不可反。
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM qimu-server.exe'
-  Pop $R0
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM deckcraft-cli.exe'
-  Pop $R0
-  Sleep 2000
-  Call QimuDetectRunning
-  ${If} $R8 == 0
-    Return
-  ${EndIf}
-  ; 温和关闭未生效 → 强杀后最后复检
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM qimu-server.exe'
-  Pop $R0
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM deckcraft-cli.exe'
-  Pop $R0
-  Sleep 1000
-  Call QimuDetectRunning
-  ${If} $R8 == 0
-    Return
-  ${EndIf}
-  MessageBox MB_OK|MB_ICONEXCLAMATION "无法自动关闭启幕服务端，请手动关闭启幕服务端后，重新运行安装程序。"
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先通知用户、等待任务完成并正常关闭启幕服务器，再点击重试。取消可稍后继续安装。" IDRETRY QimuWaitForExit
   Abort
 FunctionEnd
 

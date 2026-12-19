@@ -69,36 +69,12 @@ Function QimuDetectRunning
 FunctionEnd
 
 Function QimuEnsureClosed
+  QimuWaitForExit:
   Call QimuDetectRunning
   ${If} $R8 == 0
     Return
   ${EndIf}
-  MessageBox MB_YESNO|MB_ICONQUESTION "检测到启幕正在运行，需要先关闭才能继续安装。$\r$\n$\r$\n是否立即关闭并继续安装？选「否」将取消安装。" IDYES QimuCloseYes
-  Abort
-  QimuCloseYes:
-  ; 温和关闭: taskkill 不带 /F 对 GUI 程序发 WM_CLOSE 关闭消息,
-  ; 客户端可走正常退出路径; qimu.exe 是控制台程序、无窗口, 此步
-  ; 对它无效, 靠下面的强杀兜底 (用户已在弹框中同意关闭)。
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM qimu-client.exe'
-  Pop $R0
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM qimu.exe'
-  Pop $R0
-  Sleep 2000
-  Call QimuDetectRunning
-  ${If} $R8 == 0
-    Return
-  ${EndIf}
-  ; 温和关闭未生效 → 强杀后最后复检
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM qimu-client.exe'
-  Pop $R0
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM qimu.exe'
-  Pop $R0
-  Sleep 1000
-  Call QimuDetectRunning
-  ${If} $R8 == 0
-    Return
-  ${EndIf}
-  MessageBox MB_OK|MB_ICONEXCLAMATION "无法自动关闭启幕，请手动关闭启幕后，重新运行安装程序。"
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先保存编辑并退出启幕客户端及相关任务，再点击重试。取消可稍后继续安装。" IDRETRY QimuWaitForExit
   Abort
 FunctionEnd
 

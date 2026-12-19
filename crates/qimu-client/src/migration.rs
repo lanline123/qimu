@@ -990,73 +990,74 @@ pub(super) fn mig_target_worker(
 /// as `qimu.db.pre-migration` until the next successful start
 /// (retired by the marker check below). Returns (applied,
 /// notice).
-pub(super) fn mig_apply_staged_swap() -> (bool, Option<String>) {
+pub(super) fn mig_apply_staged_swap() -> Result<bool, String> {
     let root = local_store::library_dir();
     let stage = root.join("migration-incoming");
-    let marker = root.join("migration-applied.marker");
-    let pre = root.join("qimu.db.pre-migration");
-    if !(stage.join("qimu.db").exists() && stage.join("READY").exists()) {
-        if marker.exists() && pre.exists() {
-            let _ = std::fs::remove_file(&pre);
-            let _ = std::fs::remove_file(&marker);
-        }
-        return (false, None);
-    }
     let db = root.join("qimu.db");
-    if pre.exists() {
-        let _ = std::fs::remove_file(&pre);
+    let pre = root.join("qimu.db.pre-migration");
+    let pending = root.join("migration-pending.marker");
+    if pending.exists() {
+        return Err(format!("上次迁移未完成，已停止自动打开。请从 {} 中的原库或备份恢复。", root.display()));
     }
-    if db.exists() {
+    if !stage.join("READY").exists() || !stage.join("qimu.db").is_file() {
+        if !db.exists() && pre.exists() {
+            return Err(format!("现行库缺失，已阻止创建空库。请恢复 {}", pre.display()));
+        }
+        return Ok(false);
+    }
+    if pre.exists() {
+        if !db.exists() { return Err(format!("请先恢复原库 {}", pre.display())); }
+        let archived = root.join(format!("qimu.db.pre-migration-{}", std::process::id()));
+        if archived.exists() { return Err("上次迁移备份仍在，请先归档".into()); }
+        std::fs::rename(&pre, archived).map_err(|e| format!("无法保留上次备份：{e}"))?;
+    }
+    let had_db = db.exists();
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&pending)
+        .map_err(|e| format!("无法记录迁移状态：{e}"))?;
+    if had_db {
         if let Err(e) = std::fs::rename(&db, &pre) {
-            eprintln!("[qimu] 迁移落地失败：现行库改名失败：{e}");
-            return (
-                false,
-                Some(format!("迁移落地失败（现行库改名失败：{e}），原库未动")),
-            );
+            std::fs::remove_file(&pending).map_err(|err| format!("原库未动，无法清理迁移标记：{err}"))?;
+            return Err(format!("原库被占用或无法移动：{e}"));
         }
     }
     if let Err(e) = std::fs::rename(stage.join("qimu.db"), &db) {
-        eprintln!("[qimu] 迁移落地失败：新库就位失败：{e}");
-        let _ = std::fs::rename(&pre, &db);
-        return (
-            false,
-            Some(format!("迁移落地失败（新库就位失败：{e}），已回滚原库")),
-        );
+        if had_db {
+            std::fs::rename(&pre, &db).map_err(|r| format!("新库就位失败：{e}，原库还原失败：{r}。备份 {}", pre.display()))?;
+        }
+        std::fs::remove_file(&pending).map_err(|err| err.to_string())?;
+        return Err(format!("新库就位失败：{e}。请检查磁盘后重试。"));
     }
+    Ok(true)
+}
+
+// Apply profile files only after the incoming database has opened.
+pub(super) fn mig_finish_swap() -> Result<(), String> {
+    let root = local_store::library_dir();
+    let stage = root.join("migration-incoming");
+    let mut errors = Vec::new();
     for name in ["client-settings.json", "servers.json"] {
         let src = stage.join(name);
         if src.exists() {
-            if let Ok(bytes) = std::fs::read(&src) {
-                let _ = craft_atomic::atomic_write(&qimu_home().join(name), &bytes);
-            }
+            let result = std::fs::read(&src).map_err(|e| e.to_string())
+                .and_then(|bytes| craft_atomic::atomic_write(&qimu_home().join(name), &bytes).map_err(|e| e.to_string()));
+            if let Err(e) = result { errors.push(format!("{name}：{e}")); }
         }
     }
-    let _ = std::fs::write(&marker, b"ok");
-    let _ = std::fs::remove_dir_all(&stage);
-    (
-        true,
-        Some(
-            "本地迁移已落地：本机库已替换为迁入的库（旧库保留为 qimu.db.pre-migration，下次成功启动后自动清理；迁入前的完整备份在库目录旁的 backups/ 中）。"
-                .to_string(),
-        ),
-    )
+    std::fs::remove_file(root.join("migration-pending.marker")).map_err(|e| format!("无法结束迁移：{e}"))?;
+    if !errors.is_empty() { return Err(format!("配置未全部写入，已保留 {}：{}", stage.display(), errors.join("，"))); }
+    std::fs::remove_dir_all(&stage).map_err(|e| format!("暂存目录未清理：{e}"))
 }
 
-/// Roll a just-applied swap back after the migrated database
-/// failed to open (design §6: a failed landing never strands
-/// the user library-less). The failed database is kept beside
-/// the library as `qimu.db.migration-failed` for diagnosis.
-pub(super) fn mig_rollback_swap() {
+pub(super) fn mig_rollback_swap() -> Result<(), String> {
     let root = local_store::library_dir();
     let db = root.join("qimu.db");
     let pre = root.join("qimu.db.pre-migration");
-    if pre.exists() {
-        let failed = root.join("qimu.db.migration-failed");
-        let _ = std::fs::remove_file(&failed);
-        let _ = std::fs::rename(&db, &failed);
-        let _ = std::fs::rename(&pre, &db);
-    }
-    let _ = std::fs::remove_file(root.join("migration-applied.marker"));
+    if !pre.is_file() { return Err("缺少迁移前数据库，请从 backups 恢复".into()); }
+    let failed = root.join(format!("qimu.db.migration-failed-{}", std::process::id()));
+    if failed.exists() { return Err(format!("请先归档 {}", failed.display())); }
+    std::fs::rename(&db, &failed).map_err(|e| format!("无法保留迁入库：{e}"))?;
+    std::fs::rename(&pre, &db).map_err(|e| format!("还原失败：{e}，原库位于 {}", pre.display()))?;
+    std::fs::remove_file(root.join("migration-pending.marker")).map_err(|e| e.to_string())
 }
 impl App {
     /// Start a migration as the source (enterprise phase 2): the

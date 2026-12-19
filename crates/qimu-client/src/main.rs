@@ -1320,7 +1320,11 @@ impl App {
         // the thread, at the one moment no store handle
         // exists, exactly as the serial order had it.
         let library_open = std::thread::spawn(|| {
-            let (mig_applied, mig_swap_notice) = mig_apply_staged_swap();
+            let mig_applied = match mig_apply_staged_swap() {
+                Ok(applied) => applied,
+                Err(e) => return (false, Some(e.clone()), None, Some(e)),
+            };
+            let mig_swap_notice: Option<String> = None;
             // A panic inside the open must not lose the
             // swap facts: the rollback decision below needs
             // `mig_applied`, so the open is caught and
@@ -1390,17 +1394,31 @@ impl App {
         // order read the pre-swap file; the migrated
         // profile's own cache setting is the one that
         // should govern its cache).
-        migrate_cache_dir_once();
         let (local, local_open_error) = if mig_applied && local.is_none() {
-            mig_rollback_swap();
-            mig_swap_notice = Some(
-                "迁入的本地库打开失败，已回滚到迁移前的本地库，数据未受影响（失败的库保留为 qimu.db.migration-failed 供排查）。"
-                    .to_string(),
-            );
-            local_store::LocalStore::open_library()
+            match mig_rollback_swap() {
+                Ok(()) => {
+                    let pair = local_store::LocalStore::open_library();
+                    mig_swap_notice = Some(if pair.0.is_some() {
+                        "迁入失败，已重新打开原库。迁入文件保留在库目录。".to_string()
+                    } else { "原库已归位但打开失败，请从备份恢复。".to_string() });
+                    pair
+                }
+                Err(e) => {
+                    let message = format!("迁入失败，未能完成恢复：{e}");
+                    mig_swap_notice = Some(message.clone());
+                    (None, Some(message))
+                }
+            }
         } else {
+            if mig_applied {
+                mig_swap_notice = Some(match mig_finish_swap() {
+                    Ok(()) => "迁入库已打开，配置已写入。原库如有则保留为 qimu.db.pre-migration。".into(),
+                    Err(e) => format!("迁入库已打开，但迁移未全部完成：{e}"),
+                });
+            }
             (local, local_open_error)
         };
+        if local.is_some() { migrate_cache_dir_once(); }
         let local = local.map(std::sync::Arc::new);
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         let (stage_tx, stage_rx) = std::sync::mpsc::channel();
