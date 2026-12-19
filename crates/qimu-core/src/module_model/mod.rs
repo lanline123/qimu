@@ -25,6 +25,7 @@ mod pages;
 mod organize;
 mod merge;
 mod paste_module;
+mod paste_undo;
 pub use paste_module::{paste_cut_module, ModulePasteOutcome, ModulePasteRequest};
 mod index;
 mod commits;

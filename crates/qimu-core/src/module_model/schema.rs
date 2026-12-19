@@ -624,6 +624,10 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          "
     )?;
     conn.execute_batch(FROZEN_MANIFEST_DDL)?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS module_paste_undo (
+        id TEXT NOT NULL UNIQUE, target_id TEXT PRIMARY KEY REFERENCES modules(id) ON DELETE CASCADE,
+        inverse_json TEXT NOT NULL, digest TEXT NOT NULL
+    );")?;
     conn.execute(
         "INSERT INTO module_model_meta(key,value) VALUES('schema_version',?1)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",

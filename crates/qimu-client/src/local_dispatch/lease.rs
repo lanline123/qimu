@@ -87,7 +87,7 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
     matches!(
         (method, seg.as_slice()),
         ("POST", ["v1", "modules"])
-            | ("POST", ["v1", "modules", "paste-cut"])
+            | ("POST", ["v1", "modules", "paste-cut" | "paste-cut-undo"])
             | ("PUT", ["v1", "modules", _])
             | ("POST", ["v1", "modules", _, "versions"])
             | ("POST", ["v1", "modules", _, "import-pptx"])

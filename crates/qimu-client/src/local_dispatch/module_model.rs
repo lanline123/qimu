@@ -111,8 +111,16 @@ pub(super) fn dispatch(
             ("POST", ["v1", "modules", "paste-cut"]) => {
                 let request = serde_json::from_value(body.clone())
                     .map_err(|e| format!("模块粘贴请求无效：{e}"))?;
-                let outcome = local.store.lock().unwrap().paste_cut_module(&request)?;
+                let outcome = local.store.lock().unwrap().paste_cut_module_recorded(&request)?;
                 Ok(json!({ "outcome": outcome }))
+            }
+            ("POST", ["v1", "modules", "paste-cut-undo"]) => {
+                let target = body.get("target_module_id").and_then(Value::as_str)
+                    .ok_or_else(|| "缺少要撤销合并的目标模块".to_owned())?;
+                let token = body.get("undo_id").and_then(Value::as_str)
+                    .ok_or_else(|| "缺少合并撤销记录".to_owned())?;
+                let name = local.store.lock().unwrap().undo_module_paste(target, token)?;
+                Ok(json!({ "source_name": name }))
             }
             ("POST", ["v1", "modules", "simple-bind-check"]) => post_modules_simple_bind_check(local, body),
             ("POST", ["v1", "modules", "merge-simple-bind"]) => post_modules_merge_simple_bind(local, body),
@@ -2015,6 +2023,10 @@ fn get_modules_by_id(local: &LocalStore, id: &str) -> Result<Value, String> {
         .get_module_record(id)?
         .ok_or_else(|| "模块不存在".to_string())?;
     let versions = store.list_module_versions(id)?;
+    let mut module = json!(module);
+    if let Some(id) = store.module_paste_undo_id(id)? {
+        module["paste_undo_id"] = json!(id);
+    }
     Ok(json!({ "module": module, "versions": versions }))
 }
 

@@ -207,6 +207,13 @@ impl App {
                     self.clip_paste_internal();
                     Ok(None)
                 }
+                CanonicalAct::UndoModulePaste(token) => {
+                    let outcome = self.call_work("POST", "/v1/modules/paste-cut-undo", Some(json!({
+                        "target_module_id": unit_id, "undo_id": token,
+                    })))?;
+                    self.content.module_wall_cache = None;
+                    Ok(Some(format!("已撤销合并，来源模块「{}」已恢复", s(&outcome, "source_name"))))
+                }
                 CanonicalAct::TrashVersion(version_id) => {
                     self.call_work(
                         "DELETE",

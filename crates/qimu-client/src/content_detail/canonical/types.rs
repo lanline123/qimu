@@ -261,6 +261,7 @@ pub(crate) enum CanonicalAct {
     /// page group).
     IndependentDraft(String),
     ClipPaste,
+    UndoModulePaste(String),
     TrashVersion(String),
     RestoreVersion(String),
     PurgeVersion(String),

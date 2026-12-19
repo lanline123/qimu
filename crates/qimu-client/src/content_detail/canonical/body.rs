@@ -26,6 +26,29 @@ impl App {
             return;
         }
 
+        if let Some(token) = cu.module["paste_undo_id"].as_str() {
+            let key = egui::Id::new(("undo-module-paste", token));
+            if ui.button(tr("撤销最近一次模块合并")).clicked() {
+                ui.data_mut(|d| d.insert_temp(key, true));
+            }
+            if ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+                use crate::modal_kit::{ConfirmOutcome, ConfirmSpec, confirm};
+                match confirm(ui.ctx(), key, ConfirmSpec::danger(
+                    tr("撤销模块合并"),
+                    tr("还原来源模块、版本和引用。如果后来有人改过，撤销不会覆盖他们的改动。"),
+                    tr("撤销合并"),
+                )) {
+                    ConfirmOutcome::Pending => {}
+                    outcome => {
+                        ui.data_mut(|d| d.remove::<bool>(key));
+                        if matches!(outcome, ConfirmOutcome::Confirmed) {
+                            acts.push(CanonicalAct::UndoModulePaste(token.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
         // Esc cancels the pending clipboard (spec §4.2/
         // §4.5) — including a version cut registered on
         // this very wall. Overlays own Esc while any is

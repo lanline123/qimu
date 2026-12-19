@@ -864,6 +864,21 @@ impl crate::store::Store {
 
     /// Read-only simple-bind probe (line YO): the #30 drop's
     /// eligibility check — writes nothing.
+    pub fn paste_cut_module_recorded(&mut self, request: &ModulePasteRequest) -> Result<ModulePasteOutcome, String> {
+        super::paste_module::paste_cut_module_recorded(&mut self.conn, request).map_err(|e| e.to_string())
+    }
+
+    pub fn module_paste_undo_id(&self, target: &str) -> Result<Option<String>, String> {
+        self.conn.query_row(
+            "SELECT id FROM module_paste_undo WHERE target_id=?1",
+            [target], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())
+    }
+
+    pub fn undo_module_paste(&mut self, target: &str, undo_id: &str) -> Result<String, String> {
+        super::paste_undo::undo_module_paste(&mut self.conn, target, undo_id).map_err(|e| e.to_string())
+    }
+
     pub fn paste_cut_module(&mut self, request: &ModulePasteRequest) -> Result<ModulePasteOutcome, String> {
         paste_cut_module(&mut self.conn, request).map_err(|e| e.to_string())
     }

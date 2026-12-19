@@ -1860,3 +1860,7 @@
 	当前使用在线材料。外出前请在产品列表准备离线副本。	Online materials in use. Prepare an offline copy from the product list before going out.
 	已发布的本地演示 · 添加当前放映快照	Published local decks · add a snapshot of the current presentation
 	保留本次放映的页面与讲稿，不随原索引后续发布改变；页面与原页共享，之后改原页会同步到这份副本。	Keeps this presentation's pages and speaker notes; later publishes of the source index do not move it. Pages stay shared with the originals, so editing an original page updates this copy too.
+	撤销最近一次模块合并	Undo last module merge
+	撤销模块合并	Undo module merge
+	还原来源模块、版本和引用。如果后来有人改过，撤销不会覆盖他们的改动。	Restore the original module, versions and references. Undo will not overwrite later edits.
+	撤销合并	Undo merge

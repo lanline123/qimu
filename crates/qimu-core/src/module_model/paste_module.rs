@@ -21,6 +21,9 @@ pub struct ModulePasteOutcome {
     pub bound_version_id: Option<String>,
     pub added_languages: Vec<String>,
     pub inserted_version_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<String>,
+    pub rebound_index_branches: usize,
 }
 
 fn invalid(message: &str) -> rusqlite::Error {
@@ -261,6 +264,18 @@ pub fn paste_cut_module(
     conn: &mut Connection,
     request: &ModulePasteRequest,
 ) -> rusqlite::Result<ModulePasteOutcome> {
+    paste_cut_module_impl(conn, request, false)
+}
+
+pub(super) fn paste_cut_module_recorded(
+    conn: &mut Connection, request: &ModulePasteRequest,
+) -> rusqlite::Result<ModulePasteOutcome> {
+    paste_cut_module_impl(conn, request, true)
+}
+
+fn paste_cut_module_impl(
+    conn: &mut Connection, request: &ModulePasteRequest, record: bool,
+) -> rusqlite::Result<ModulePasteOutcome> {
     let source = &request.source_module_id;
     let target = &request.target_module_id;
     if source == target {
@@ -283,6 +298,9 @@ pub fn paste_cut_module(
             .ok_or_else(|| invalid("目标版本已变化，请重新选择"))
     }).transpose()?;
 
+    let mut inverse = if record {
+        Some(super::paste_undo::Inverse::capture(&tx, source, target)?)
+    } else { None };
     let mut bound_version_id = None;
     let mut added_languages = Vec::new();
     if let (false, [incoming], Some(destination)) =
@@ -296,6 +314,9 @@ pub fn paste_cut_module(
             && !incoming_groups.is_empty()
             && incoming_groups.iter().all(|g| destination_groups.iter().all(|d| d.language != g.language))
         {
+            if let Some(inverse) = &mut inverse {
+                inverse.track_binding(&tx, &incoming.id, &destination.id)?;
+            }
             for group in incoming_groups {
                 tx.execute("UPDATE module_language_contents SET version_id=?2 WHERE id=?1",
                     params![group.id, destination.id])?;
@@ -313,7 +334,7 @@ pub fn paste_cut_module(
     }
 
     let mapping = module_reference_map(&tx, source)?;
-    rebind_references(&tx, source, target, &mapping)?;
+    let rebound_index_branches = rebind_references(&tx, source, target, &mapping)?;
     move_module_versions(&tx, source, target)?;
     tx.execute("DELETE FROM modules WHERE id=?1", [source])?;
 
@@ -338,8 +359,11 @@ pub fn paste_cut_module(
             tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1", params![id, i as i64])?;
         }
     }
+    let undo_id = inverse.map(|record| record.save(&tx)).transpose()?;
     tx.commit()?;
     Ok(ModulePasteOutcome {
+        undo_id,
+        rebound_index_branches,
         bound_version_id,
         added_languages,
         inserted_version_ids: inserted.into_iter().map(|v| v.id).collect(),
@@ -485,4 +509,99 @@ mod tests {
         assert_eq!(get_index_branch_head(&conn, &index, "main").unwrap().as_deref(), Some(head.as_str()));
         assert_eq!(list_index_pins(&conn, &index).unwrap().unwrap().pins[0].module_id, "s");
     }
+    #[test]
+    fn paste_module_undo_restores_formals_and_compensates_index_history() {
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 30, 4, "en");
+        version(&conn, "t", "t1", "1.0.0", 10, 8, "zh");
+        conn.execute("UPDATE modules SET folder_id='source-folder',seat=12 WHERE id='s'", []).unwrap();
+        let (index, prior) = lock_source(&mut conn, "s1");
+        let req = request(None);
+        let receipt = paste_cut_module_recorded(&mut conn, &req).unwrap();
+        assert_eq!(receipt.rebound_index_branches, 1);
+        let merged_head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
+        assert_ne!(prior, merged_head);
+        assert_eq!(get_version(&conn, "s1").unwrap().unwrap().number.as_deref(), Some("1.0.1"));
+        let token = receipt.undo_id.unwrap();
+        super::super::paste_undo::undo_module_paste(&mut conn,"t",&token).unwrap();
+        assert!(super::super::paste_undo::undo_module_paste(&mut conn,"t",&token).is_err());
+        let original = get_module(&conn,"s").unwrap().unwrap();
+        assert_eq!((original.folder_id.as_str(), original.seat), ("source-folder", 12));
+        let restored = get_version(&conn,"s1").unwrap().unwrap();
+        assert_eq!((restored.module_id.as_str(),restored.number.as_deref(),restored.position), ("s",Some("1.0.0"),4));
+        assert_eq!(get_version(&conn,"t1").unwrap().unwrap().position,8);
+        let head = get_index_branch_head(&conn,&index,"main").unwrap().unwrap();
+        assert_ne!(head,prior);
+        assert_ne!(head,merged_head);
+        assert_eq!(get_index_commit(&conn,&head).unwrap().unwrap().parent_commit_id.as_deref(),Some(merged_head.as_str()));
+        assert!(get_index_commit(&conn,&prior).unwrap().is_some());
+        assert_eq!(read_index_entries(&conn,&head).unwrap(),read_index_entries(&conn,&prior).unwrap());
+        assert_eq!(list_index_pins(&conn,&index).unwrap().unwrap().pins[0].module_id,"s");
+    }
+
+    #[test]
+    fn paste_module_undo_splits_bound_language_and_restores_product_link() {
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 30, 0, "en");
+        version(&conn, "t", "t1", "2.0.0", 10, 0, "zh");
+        conn.execute_batch("CREATE TABLE product_materials(id TEXT PRIMARY KEY, ref_kind TEXT, ref_id TEXT);
+            INSERT INTO product_materials VALUES('material','module_version','s1');").unwrap();
+        let original_group = list_languages(&conn,"s1").unwrap().remove(0);
+        let receipt = paste_cut_module_recorded(&mut conn, &request(Some("t1"))).unwrap();
+        assert_eq!(resolve_version_id(&conn,"s1").unwrap(),"t1");
+        let ref_id = |db: &Connection| db.query_row("SELECT ref_id FROM product_materials WHERE id='material'",[],|r| r.get::<_,String>(0)).unwrap();
+        assert_eq!(ref_id(&conn),"t1");
+        super::super::paste_undo::undo_module_paste(&mut conn,"t",&receipt.undo_id.unwrap()).unwrap();
+        assert_eq!(resolve_version_id(&conn,"s1").unwrap(),"s1");
+        assert_eq!(list_languages(&conn,"s1").unwrap(),vec![original_group]);
+        assert_eq!(list_languages(&conn,"t1").unwrap().len(),1);
+        assert_eq!(ref_id(&conn),"s1");
+    }
+
+    #[test]
+    fn paste_module_undo_refuses_conflicting_page_edit_or_index_commit() {
+        for update_page in [true,false] {
+            let mut conn = setup();
+            version(&conn, "s", "s1", "1.0.0", 30, 0, "en");
+            version(&conn, "t", "t1", "2.0.0", 10, 0, "zh");
+            let page = append_page(&mut conn,"s1","en","hash","before","").unwrap();
+            let (index, _) = lock_source(&mut conn, "s1");
+            let receipt = paste_cut_module_recorded(&mut conn, &request(Some("t1"))).unwrap();
+            if update_page {
+                conn.execute("UPDATE module_pages SET title='after' WHERE id=?1",[&page.id]).unwrap();
+            } else {
+                let head = get_index_branch_head(&conn,&index,"main").unwrap().unwrap();
+                let entries = read_index_entries(&conn,&head).unwrap();
+                commit_index_entries(&mut conn,&index,"main","other","new change",&entries).unwrap();
+            }
+            assert!(super::super::paste_undo::undo_module_paste(&mut conn,"t",&receipt.undo_id.unwrap()).is_err());
+            assert!(get_module(&conn,"s").unwrap().is_none());
+            assert_eq!(resolve_version_id(&conn,"s1").unwrap(),"t1");
+        }
+    }
+
+    #[test]
+    fn paste_module_undo_does_not_touch_frozen_snapshots() {
+        let mut conn = setup();
+        version(&conn,"s","s1","1.0.0",30,0,"en");
+        version(&conn,"t","t1","2.0.0",10,0,"zh");
+        let (index, original) = lock_source(&mut conn, "s1");
+        conn.execute("INSERT INTO module_index_frozen_manifests(index_id,commit_id,created_ms) VALUES(?1,?2,1)",
+            params![index,original]).unwrap();
+        conn.execute("INSERT INTO module_index_frozen_entries(index_id,position,module_id,version_id) VALUES(?1,0,'s','s1')",
+            [&index]).unwrap();
+        conn.execute("INSERT INTO module_index_frozen_pages(index_id,sequence,entry_position,page_position,page_id,title)
+            VALUES(?1,0,0,0,'page','snapshot text')",[&index]).unwrap();
+        set_index_publish_strategy(&conn,&index,PublishStrategy::Frozen).unwrap();
+
+        let receipt = paste_cut_module_recorded(&mut conn,&request(Some("t1"))).unwrap();
+        super::super::paste_undo::undo_module_paste(&mut conn,"t",&receipt.undo_id.unwrap()).unwrap();
+        let frozen: (String,String,String) = conn.query_row(
+            "SELECT e.module_id,e.version_id,p.title FROM module_index_frozen_entries e
+             JOIN module_index_frozen_pages p ON p.index_id=e.index_id WHERE e.index_id=?1",
+             [&index],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(frozen,("s".into(),"s1".into(),"snapshot text".into()));
+        assert_eq!(list_index_pins(&conn,&index).unwrap().unwrap().pins[0].version_id,"s1");
+    }
+
 }

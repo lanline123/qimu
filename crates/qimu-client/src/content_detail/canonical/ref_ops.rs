@@ -678,13 +678,17 @@ impl App {
         self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
         self.content.module_wall_cache = None;
         let outcome = &outcome["outcome"];
+        let branches = outcome["rebound_index_branches"].as_u64().unwrap_or(0);
+        let receipt = if outcome["undo_id"].is_string() {
+            format!("；已改绑 {branches} 个索引分支，可在本模块撤销")
+        } else { String::new() };
         if outcome["bound_version_id"].is_string() {
             let languages = outcome["added_languages"].as_array().into_iter().flatten()
                 .filter_map(Value::as_str).map(lang_display_name).collect::<Vec<_>>().join("、");
-            Ok(format!("已绑定{languages}页面集；引用已改绑，来源模块已移除"))
+            Ok(format!("已绑定{languages}页面集；引用已改绑，来源模块已移除{receipt}"))
         } else {
             let count = outcome["inserted_version_ids"].as_array().map_or(0, Vec::len);
-            Ok(format!("已迁入 {count} 个独立版本，保留正式版和草稿身份；来源模块已移除"))
+            Ok(format!("已迁入 {count} 个独立版本，保留正式版和草稿身份；来源模块已移除{receipt}"))
         }
     }
 
