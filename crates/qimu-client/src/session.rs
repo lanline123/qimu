@@ -138,6 +138,29 @@ impl App {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, CallFail> {
+        // Zero-access knock gate (user ruling 2026-12-02,
+        // Q2 audit): this seat knocks on the active
+        // connection's server, so it may run only while
+        // that connection stands in a live named or
+        // explicitly-entered anonymous session
+        // (`session_may_knock`). A logged-out, failed or
+        // absent connection refuses here without a knock —
+        // surfaces that forgot their own org-online gate
+        // can no longer leak an unauthenticated request.
+        // The one exemption is the login POST itself: it
+        // is the user-initiated gesture that ESTABLISHES
+        // the session, and do_login rides this seat.
+        let establishing = method == "POST" && path == "/v1/auth/login";
+        if !establishing
+            && !self
+                .active
+                .and_then(|i| self.conns.get(i))
+                .is_some_and(|c| session_may_knock(c.status))
+        {
+            return Err(CallFail::Http(
+                tr("未登录：本次操作不会访问服务器，请先登录").to_string(),
+            ));
+        }
         // Transport backoff gate for reads (dead-server third
         // mouth, 2026-12-03): while the patrol backoff is
         // running, a GET does not knock at all — it returns the
@@ -177,7 +200,7 @@ impl App {
             false,
         );
         match &r {
-            Ok(_) | Err(CallFail::Http(_)) => {
+            Ok(_) | Err(CallFail::Http(_)) | Err(CallFail::Unauthorized(_)) => {
                 self.org_unreachable.set(false);
                 // An answered call also ends any transport
                 // backoff (dead-server freeze fix, 2026-12-02):
@@ -468,6 +491,8 @@ impl App {
             Some(t) => match raw_call(&url, Some(&t), "GET", "/v1/me", None, true) {
                 Ok(v) => {
                     self.conns[i].status = ConnStatus::Connected;
+                    note_server_instance(&v);
+                    self.note_must_change(&v);
                     v.get("user").cloned()
                 }
                 Err(_) => {
@@ -577,40 +602,36 @@ impl App {
             self.refresh_all();
             return;
         }
-        for i in 0..self.conns.len() {
-            self.validate_conn(i);
-        }
-        // Validation may have re-issued guest sessions (G1); keep
-        // the fresh tokens across restarts.
-        self.persist_conns();
+        // Zero-access startup (user ruling 2026-12-02, Q2
+        // audit 2026-12-19): the restore used to validate
+        // EVERY saved connection — probing anonymous
+        // connections (and silently re-issuing their guest
+        // sessions) and knocking on non-active named
+        // servers before the user had logged into anything
+        // this launch. Now exactly one connection may be
+        // validated: the remembered active one, and only
+        // when it is a named session carrying a token —
+        // that is the user staying logged in, not a new
+        // access. An anonymous, logged-out or non-active
+        // connection is never probed at startup; activating
+        // it later is the user's gesture and validates
+        // then (activate / activate_anonymous).
         let saved = client_settings()
             .get("active_server")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let pick = saved
-            .as_deref()
-            .and_then(|u| {
-                self.conns.iter().position(|c| {
-                    c.url == u
-                        && (c.status == ConnStatus::Connected || c.status == ConnStatus::Anonymous)
-                })
-            })
-            .or_else(|| {
-                self.conns
-                    .iter()
-                    .position(|c| c.status == ConnStatus::Connected)
-            })
-            .or(Some(0));
+        let meta: Vec<(String, bool, bool)> = self
+            .conns
+            .iter()
+            .map(|c| (c.url.clone(), c.anon, c.token.is_some()))
+            .collect();
+        let (pick, validate) = restore_plan(&meta, saved.as_deref());
+        if let Some(i) = validate {
+            self.user = self.validate_conn(i);
+        }
+        self.persist_conns();
         if let Some(i) = pick {
             self.active = Some(i);
-            if self.conns[i].status == ConnStatus::Connected {
-                let (url, token) = (self.conns[i].url.clone(), self.conns[i].token.clone());
-                if let Ok(v) = raw_call(&url, token.as_deref(), "GET", "/v1/me", None, true) {
-                    note_server_instance(&v);
-                    self.user = v.get("user").cloned();
-                    self.note_must_change(&v);
-                }
-            }
             self.sync_from_active();
             if self.conns[i].status == ConnStatus::Connected {
                 self.refresh_all();
@@ -1082,6 +1103,34 @@ impl App {
         self.refresh_guest();
     }
 
+    /// Session expiry landing (Q2 audit 2026-12-19): a 401
+    /// verdict against the active connection means the
+    /// session itself is dead (expired / revoked token,
+    /// guest session gone). Retire it on the spot — status
+    /// to LoggedOut, token dropped, account state cleared
+    /// through the one funnel — so the patrol, the message
+    /// long-poll and every other knock stop with it
+    /// (zero-access rule) instead of sweeping a corpse
+    /// token until the next restart. Re-login is the
+    /// user's gesture; nothing retries automatically.
+    pub(super) fn expire_active_session(&mut self) {
+        if !self.org_attached() {
+            return;
+        }
+        if let Some(i) = self.active {
+            if let Some(c) = self.conns.get_mut(i) {
+                c.token = None;
+                c.status = ConnStatus::LoggedOut;
+            }
+        }
+        self.token = None;
+        self.user = None;
+        self.clear_account_state();
+        self.persist_conns();
+        self.msg = "登录已过期，已停止访问服务器，请重新登录".into();
+        self.refresh_guest();
+    }
+
     /// Identity gate — anonymous connections only (user rulings
     /// 2026-11-23). Standalone/local use never trips it: with a
     /// named session, or with no anonymous connection active (the
@@ -1443,9 +1492,7 @@ impl App {
     pub(super) fn org_attached(&self) -> bool {
         self.active
             .and_then(|i| self.conns.get(i))
-            .is_some_and(|c| {
-                matches!(c.status, ConnStatus::Connected | ConnStatus::Anonymous)
-            })
+            .is_some_and(|c| session_may_knock(c.status))
     }
 
     pub(super) fn org_online(&self) -> bool {
@@ -1834,5 +1881,81 @@ impl App {
                 }
             }
         }
+    }
+}
+
+/// Startup restore plan (zero-access rule, Q2 audit
+/// 2026-12-19): given the saved connections as
+/// (url, anon, has_token) and the remembered active
+/// server url, decide which connection becomes active
+/// and which ONE may be validated against its server.
+/// Validation is lawful only for the remembered active
+/// connection when it is a named session with a token
+/// (the user staying logged in). Anonymous, logged-out
+/// and non-active connections are never probed at
+/// startup. Pure, so the rule is testable without a
+/// server.
+pub(super) fn restore_plan(
+    conns: &[(String, bool, bool)],
+    saved_active: Option<&str>,
+) -> (Option<usize>, Option<usize>) {
+    if conns.is_empty() {
+        return (None, None);
+    }
+    let pick = saved_active
+        .and_then(|u| conns.iter().position(|c| c.0 == u))
+        .unwrap_or(0);
+    let (_, anon, has_token) = &conns[pick];
+    let remembered = saved_active == Some(conns[pick].0.as_str());
+    let validate = if remembered && !anon && *has_token {
+        Some(pick)
+    } else {
+        None
+    };
+    (Some(pick), validate)
+}
+
+#[cfg(test)]
+mod q2_restore_tests {
+    use super::restore_plan;
+
+    fn meta(rows: &[(&str, bool, bool)]) -> Vec<(String, bool, bool)> {
+        rows.iter()
+            .map(|(u, a, t)| (u.to_string(), *a, *t))
+            .collect()
+    }
+
+    #[test]
+    fn only_remembered_named_session_validates_at_startup() {
+        // Remembered named session with a token: validate it.
+        let conns = meta(&[("http://a:8730", false, true), ("http://b:8730", false, true)]);
+        assert_eq!(
+            restore_plan(&conns, Some("http://a:8730")),
+            (Some(0), Some(0))
+        );
+        // The other named server is never probed.
+        assert_eq!(
+            restore_plan(&conns, Some("http://b:8730")),
+            (Some(1), Some(1))
+        );
+        // Remembered anonymous connection: picked, never probed
+        // (no guest re-issue at startup).
+        let conns = meta(&[("http://a:8730", true, true)]);
+        assert_eq!(
+            restore_plan(&conns, Some("http://a:8730")),
+            (Some(0), None)
+        );
+        // Remembered but logged out (no token): no probe.
+        let conns = meta(&[("http://a:8730", false, false)]);
+        assert_eq!(
+            restore_plan(&conns, Some("http://a:8730")),
+            (Some(0), None)
+        );
+        // Nothing remembered: first connection stands active
+        // for display, but nothing is validated.
+        let conns = meta(&[("http://a:8730", false, true)]);
+        assert_eq!(restore_plan(&conns, None), (Some(0), None));
+        // Empty: nothing.
+        assert_eq!(restore_plan(&[], Some("http://a:8730")), (None, None));
     }
 }

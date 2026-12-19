@@ -658,6 +658,17 @@ impl App {
         if item_id.is_empty() {
             return None;
         }
+        // Zero-access gate (Q2 audit 2026-12-19): this is
+        // a server fetch driven by painting a card — the
+        // org-floor cards that survive a failed startup
+        // validation would otherwise knock (and re-knock
+        // on the 30 s retry) while not logged in. No live
+        // named / anonymous session, no fetch, and no
+        // Loading entry either, so the first paint after
+        // login fetches at once.
+        if !self.org_attached() {
+            return None;
+        }
         // The language rides the key: the same flattened
         // slot paints a different page under a deck's
         // language switch than under the preference.
@@ -999,6 +1010,10 @@ impl App {
         page: usize,
     ) -> Option<egui::TextureHandle> {
         if hash.is_empty() {
+            return None;
+        }
+        // Zero-access gate, same seat as presentation_thumb.
+        if !self.org_attached() {
             return None;
         }
         let key = format!("sub:{hash}:{page}");

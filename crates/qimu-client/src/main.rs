@@ -1704,8 +1704,15 @@ impl App {
             // each token); with none saved, the client simply runs
             // on its local library — no server is started for it.
             app.restore_connections();
+            // Screenshot/test hook: run one LAN scan up
+            // front. Debug builds only (Q2 audit
+            // 2026-12-19): a shipped client must not
+            // broadcast on the LAN at startup because an
+            // environment variable happens to be set — the
+            // same compile-time elimination the autologin
+            // seed already has.
+            #[cfg(debug_assertions)]
             if std::env::var("QIMU_DISCOVER").is_ok() {
-                // Screenshot/test hook: run one LAN scan up front.
                 app.discovered = discover_servers();
             }
         }

@@ -72,6 +72,17 @@ pub(super) struct RouteSnap {
     /// violation V1). Chain submissions clear the flag on
     /// their snapshot (chains are gateless, P3 discipline).
     pub(super) cooldown_active: bool,
+    /// Zero-access knock permission captured at submission
+    /// (user ruling 2026-12-02, Q2 audit): true only while
+    /// the active connection stands in a live named or
+    /// explicitly-entered anonymous session
+    /// (`session_may_knock`). The worker seats consult it
+    /// at the knock point — a Rest leg, or a Work leg's
+    /// REST fallthrough, with no lawful session refuses
+    /// without knocking; a locally answered Work leg is
+    /// untouched. The Probe door (typed address) is the
+    /// user's connect gesture and never consults it.
+    pub(super) may_knock: bool,
 }
 
 /// What a TM task executes on the worker.
@@ -555,9 +566,16 @@ impl RemoteClient {
                     // A body that dies mid-read degrades to the
                     // empty body here — ureq's arm does the same
                     // (`into_string().unwrap_or_default()`), and
-                    // the verdict stays Http either way.
+                    // the verdict stays Http either way. A 401
+                    // is the session-death verdict both engines
+                    // split out identically (Q2 audit).
+                    let status = r.status();
                     let text = r.text().await.unwrap_or_default();
-                    Err(CallFail::Http(http_error_text(&text)))
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        Err(CallFail::Unauthorized(http_error_text(&text)))
+                    } else {
+                        Err(CallFail::Http(http_error_text(&text)))
+                    }
                 }
             }
             Err(e) => Err(CallFail::Transport(format!("请求失败: {e}"))),
@@ -682,6 +700,20 @@ pub(super) async fn exec_work_once(
             ))),
         );
     }
+    // Zero-access gate at the same knock point (Q2
+    // audit): local dispatch above already had its say;
+    // the REST fallthrough may knock only under a live
+    // named / anonymous session captured at submission.
+    // knocked=false: nothing was knocked, nothing feeds
+    // the ladder.
+    if !snap.may_knock {
+        return (
+            false,
+            Err(CallFail::Http(
+                tr("未登录：本次操作不会访问服务器，请先登录").to_string(),
+            )),
+        );
+    }
     let r = client
         .call(&snap.server, snap.token.as_deref(), method, path, body.cloned())
         .await;
@@ -697,6 +729,17 @@ async fn exec_on_worker(
 ) -> (bool, Result<Value, CallFail>) {
     match req {
         CallReq::Rest { method, path, body } => {
+            // Zero-access gate (Q2 audit): a pure-REST leg
+            // has no local dispatch to answer it, so with
+            // no live session it refuses without knocking.
+            if !snap.may_knock {
+                return (
+                    false,
+                    Err(CallFail::Http(
+                        tr("未登录：本次操作不会访问服务器，请先登录").to_string(),
+                    )),
+                );
+            }
             let r = client
                 .call(&snap.server, snap.token.as_deref(), &method, &path, body)
                 .await;
@@ -902,6 +945,7 @@ impl App {
             token: self.token.clone(),
             session_gen: self.session_gen,
             cooldown_active: self.org_cooldown_active(),
+            may_knock: self.org_attached(),
         }
     }
 
@@ -1667,9 +1711,24 @@ impl App {
             self.on_org_write_superseded(org_ctx);
             return;
         }
+        // Session-death landing (Q2 audit): a knocked 401
+        // retires the active session before any fill-in
+        // runs — the patrol and the message long-poll stop
+        // with it, and this event's own fill-in (which
+        // would re-arm the pull or re-mark slices) never
+        // runs against the dead identity. The typed-address
+        // probe is exempt: its 401 says nothing about the
+        // active session.
+        if ev.knocked
+            && ev.kind != RemoteKind::ServerNameProbe
+            && matches!(ev.outcome, Err(CallFail::Unauthorized(_)))
+        {
+            self.expire_active_session();
+            return;
+        }
         if ev.knocked {
             match &ev.outcome {
-                Ok(_) | Err(CallFail::Http(_)) => {
+                Ok(_) | Err(CallFail::Http(_)) | Err(CallFail::Unauthorized(_)) => {
                     self.org_unreachable.set(false);
                     self.org_cooldown_until.set(None);
                     self.org_cooldown_strikes.set(0);
@@ -1728,6 +1787,7 @@ impl App {
             match &ev.outcome {
                 Ok(_) => "ok",
                 Err(CallFail::Http(_)) => "http",
+                Err(CallFail::Unauthorized(_)) => "unauthorized",
                 Err(CallFail::Transport(_)) => "transport",
             }
         ));
@@ -1859,6 +1919,9 @@ mod tests {
         assert_eq!(http.into_string(), "服务器忙");
         let transport = CallFail::Transport("请求失败: boom".to_string());
         assert_ne!(transport.into_string(), "请求失败: boom");
+        // The 401 kind keeps the server's wording, like Http.
+        let unauth = CallFail::Unauthorized("未登录".to_string());
+        assert_eq!(unauth.into_string(), "未登录");
     }
 
     fn queued_write(
@@ -1872,6 +1935,7 @@ mod tests {
             token: None,
             session_gen: gen,
             cooldown_active: false,
+            may_knock: true,
         };
         let req = if rest {
             CallReq::Rest {
@@ -2024,6 +2088,15 @@ mod tests {
             token: None,
             session_gen: 0,
             cooldown_active,
+            may_knock: true,
+        };
+        let snap_no_session = RouteSnap {
+            local: Some(local.clone()),
+            server: server.clone(),
+            token: None,
+            session_gen: 0,
+            cooldown_active: false,
+            may_knock: false,
         };
         let client = RemoteClient::new();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2109,6 +2182,45 @@ mod tests {
         ));
         assert!(knocked, "disarmed, the fallthrough must knock");
         expect_ok(&outcome, "stub read");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // (e) Zero-access gate (Q2 audit 2026-12-19): no
+        // live session in the snapshot and no cooldown —
+        // the same fallthrough read refuses WITHOUT a
+        // knock (the counter does not move), while a
+        // locally held read still answers locally.
+        let (knocked, outcome) = rt.block_on(exec_work_once(
+            &client,
+            &snap_no_session,
+            "GET",
+            "/v1/presentations/not-held-here",
+            None,
+        ));
+        assert!(!knocked, "no session must mean no knock");
+        match outcome {
+            Err(CallFail::Http(_)) => {}
+            Err(CallFail::Transport(msg)) => {
+                panic!("expected the zero-access Http refusal, got Transport: {msg}")
+            }
+            Err(CallFail::Unauthorized(e)) => {
+                panic!("expected the zero-access Http refusal, got Unauthorized: {e}")
+            }
+            Ok(_) => panic!("expected the zero-access refusal, got Ok"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the zero-access gate let a knock through"
+        );
+        let (knocked, outcome) = rt.block_on(exec_work_once(
+            &client,
+            &snap_no_session,
+            "GET",
+            &format!("/v1/module-indexes/{index_id}"),
+            None,
+        ));
+        assert!(!knocked, "a locally held index must not knock");
+        expect_ok(&outcome, "local index read without a session");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         stop.store(true, Ordering::SeqCst);

@@ -6,7 +6,7 @@ use super::*;
 
 // ---------------- server connections (multi-server) -----------------
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ConnStatus {
     Connected,
     Failed,
@@ -58,6 +58,25 @@ pub(super) struct Conn {
     pub(super) api_version: Option<u32>,
     pub(super) caps: Option<Value>,
     pub(super) min_client_api: Option<u32>,
+}
+
+/// Zero-access knock predicate (user ruling 2026-12-02:
+/// while not logged in — anonymous included — the client
+/// makes no server access and every background patrol
+/// stops; the sole exception is the install/licence
+/// statistics handshake in stats_hello.rs). A connection
+/// may knock on its organization server only while it
+/// stands in a live session the user established: a named
+/// login (Connected) or an explicitly entered anonymous
+/// guest session (Anonymous). LoggedOut and Failed
+/// connections never knock — not for the patrol, not for
+/// a surface's first read, not for a thumbnail. The
+/// connect actions themselves (login, anonymous entry,
+/// add-server probe, LAN discovery, manual update check)
+/// are the user's own explicit gestures and ride raw_call
+/// / their own channels, never this predicate's seats.
+pub(super) fn session_may_knock(status: ConnStatus) -> bool {
+    matches!(status, ConnStatus::Connected | ConnStatus::Anonymous)
 }
 
 pub(super) fn normalize_url(u: &str) -> String {
@@ -233,12 +252,21 @@ pub(super) fn issue_guest_token(url: &str) -> Option<String> {
 pub(super) enum CallFail {
     Http(String),
     Transport(String),
+    /// HTTP 401: the server answered and refused the
+    /// session itself (expired / revoked token, guest
+    /// session gone). Split from Http so the landing
+    /// points can retire the dead session — patrol and
+    /// every other knock stop with it (zero-access rule)
+    /// instead of sweeping a corpse token forever. The
+    /// carried string is the server's verdict text,
+    /// exactly as Http carries it.
+    Unauthorized(String),
 }
 
 impl CallFail {
     pub(super) fn into_string(self) -> String {
         match self {
-            CallFail::Http(s) => s,
+            CallFail::Http(s) | CallFail::Unauthorized(s) => s,
             // A transport failure's raw text is the ureq
             // rendering — full URL, OS error and all. That
             // text is for logs, never for the user's screen
@@ -397,6 +425,10 @@ pub(super) fn raw_call_k_impl(
     };
     match resp {
         Ok(r) => r.into_json::<Value>().map_err(|e| CallFail::Http(e.to_string())),
+        Err(ureq::Error::Status(401, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Err(CallFail::Unauthorized(http_error_text(&text)))
+        }
         Err(ureq::Error::Status(_, r)) => {
             let text = r.into_string().unwrap_or_default();
             Err(CallFail::Http(http_error_text(&text)))
@@ -443,5 +475,31 @@ pub(super) fn work_call_thread(
         // open is refused here, never sent to the server.
         return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
     }
+    // Zero-access gate (Q2 audit 2026-12-19): this worker
+    // seat carries no connection record, so the token is
+    // its session evidence — a live named or anonymous
+    // (guest-token) session always presents one. A
+    // tokenless fallthrough is a logged-out client and
+    // must not knock; local dispatch above already had
+    // its say.
+    if token.is_none() {
+        return Err(tr("未登录：本次操作不会访问服务器，请先登录").to_string());
+    }
     raw_call(server, token, method, path, body, false)
+}
+
+#[cfg(test)]
+mod q2_tests {
+    use super::*;
+
+    /// The zero-access knock table (user ruling
+    /// 2026-12-02): only a live named session or an
+    /// explicitly entered anonymous session may knock.
+    #[test]
+    fn session_may_knock_table() {
+        assert!(session_may_knock(ConnStatus::Connected));
+        assert!(session_may_knock(ConnStatus::Anonymous));
+        assert!(!session_may_knock(ConnStatus::LoggedOut));
+        assert!(!session_may_knock(ConnStatus::Failed));
+    }
 }

@@ -1064,6 +1064,15 @@ impl App {
     /// session and presents the link; progress lands in
     /// SettingsState via mig_poll.
     pub(super) fn mig_start_source(&mut self) {
+        // Zero-access gate (Q2 audit 2026-12-19): the
+        // relay lives on the organization server and the
+        // panel itself says both ends log in with the same
+        // account — without a named session this start
+        // would knock unauthenticated and poll the relay.
+        if !self.named_session_active() {
+            self.say("迁移需要先登录组织服务器（源机与接收端登录同一账号）");
+            return;
+        }
         let Some(local) = self.local.clone() else {
             self.say("本地库未打开，无法发起迁移");
             return;
@@ -1092,6 +1101,10 @@ impl App {
     /// this client is connected to (design §4.2), then let the
     /// worker connect.
     pub(super) fn mig_start_target(&mut self) {
+        if !self.named_session_active() {
+            self.say("迁移需要先登录组织服务器（源机与接收端登录同一账号）");
+            return;
+        }
         let Some(local) = self.local.clone() else {
             self.say("本地库未打开，无法接收迁移");
             return;

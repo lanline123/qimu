@@ -45,10 +45,21 @@ pub(super) fn os_name() -> &'static str {
 /// bodies and on the startup hello (contract §4.2 — a closed
 /// set; nothing else may be added here).
 pub(super) fn identity_json() -> Value {
+    identity_json_with(&install_id(), app_version(), os_name())
+}
+
+/// The handshake body from its three ruled fields and
+/// nothing else (user ruling 2026-12-02: the statistics
+/// handshake is the sole unlogged exception and carries
+/// only installId / version / OS — the set is closed and
+/// must not grow; Q2 audit 2026-12-19 removed the
+/// serverInstanceId correlation field the direct hello
+/// had added on top).
+fn identity_json_with(install_id: &str, app_version: &str, os: &str) -> Value {
     json!({
-        "installId": install_id(),
-        "appVersion": app_version(),
-        "os": os_name(),
+        "installId": install_id,
+        "appVersion": app_version,
+        "os": os,
     })
 }
 
@@ -100,10 +111,10 @@ pub(super) fn stats_direct_center_url() -> String {
 }
 
 /// Remember the org server instance id a server volunteered on
-/// a login / identity response (either key spelling). This is
-/// only a correlation hint for the direct hello (contract
-/// §4.1): it never creates a server record, never feeds any
-/// count, and servers that never send it simply stay unlinked.
+/// a login / identity response (either key spelling). Kept
+/// locally only: the direct hello's field set is closed at
+/// installId / version / OS (user ruling 2026-12-02), so this
+/// id is never sent anywhere by the handshake.
 pub(super) fn note_server_instance(resp: &Value) {
     let found = ["serverInstanceId", "server_instance_id"]
         .iter()
@@ -115,13 +126,6 @@ pub(super) fn note_server_instance(resp: &Value) {
             save_client_settings(json!({ "stats_server_instance_id": id }));
         }
     }
-}
-
-fn known_server_instance() -> Option<String> {
-    client_settings()["stats_server_instance_id"]
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 // ---- direct-center handshake schedule (contract §4.1) ----
@@ -178,10 +182,9 @@ pub(super) fn kick_center_hello() {
     }
     let url = stats_direct_center_url();
     std::thread::spawn(move || {
-        let mut body = identity_json();
-        if let Some(sid) = known_server_instance() {
-            body["serverInstanceId"] = json!(sid);
-        }
+        // Closed three-field set (see identity_json_with):
+        // no server-instance correlation rides the hello.
+        let body = identity_json();
         let tried = qimu_core::auth::now_ms();
         match raw_call(&url, None, "POST", "/api/qimu/hello", Some(body), true) {
             Ok(_) => save_client_settings(json!({
@@ -241,5 +244,25 @@ impl App {
         }
         self.stats_drive_last = Some(now);
         kick_center_hello();
+    }
+}
+
+#[cfg(test)]
+mod q2_tests {
+    use super::*;
+
+    /// The unlogged exception's body is exactly the three
+    /// ruled fields — a fourth key fails this test before
+    /// it can ship (Q2 audit 2026-12-19).
+    #[test]
+    fn handshake_body_is_exactly_three_fields() {
+        let body = identity_json_with("inst-x", "1.2.3", "windows");
+        let obj = body.as_object().expect("object body");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["appVersion", "installId", "os"]);
+        assert_eq!(obj["installId"], json!("inst-x"));
+        assert_eq!(obj["appVersion"], json!("1.2.3"));
+        assert_eq!(obj["os"], json!("windows"));
     }
 }

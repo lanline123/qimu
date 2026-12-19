@@ -132,6 +132,11 @@ impl App {
             seq,
         });
         let (server, token, tx) = (self.server.clone(), self.token.clone(), self.pdf_tx.clone());
+        // Zero-access gate (Q2 audit 2026-12-19): the
+        // download leg below may knock only under a live
+        // named / anonymous session; a locally held
+        // attachment still previews while logged out.
+        let may_knock = self.org_attached();
         // Local-first P4: an attachment held by the local library
         // is read from its CAS first (the T0 thumbnail pattern);
         // anything else keeps the server download below, unchanged.
@@ -144,6 +149,9 @@ impl App {
                 Some(bytes) => {
                     let bytes = std::sync::Arc::new(bytes);
                     render_pdf_page(&bytes, 0).map(|img| (bytes, img))
+                }
+                None if !may_knock => {
+                    Err(tr("未登录：附件不在本机，登录后才能从服务器下载").to_string())
                 }
                 None => raw_call(
                     &server,
