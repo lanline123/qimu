@@ -527,6 +527,33 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Does this submission refresh an entry already published
+    /// at an org tier (`org_public` / `parent_org`)? Such an
+    /// entry belongs to the admin once published (user ruling
+    /// 2026-12-15, reaffirmed 2026-12-20): the original
+    /// submitter re-submitting at a narrower scope must not
+    /// narrow it or swap its content on a department approval
+    /// alone — the package travels the admin gate as well,
+    /// exactly like an org-tier scope. The review endpoint
+    /// uses this to advance (not land) at the department
+    /// gate; the landing itself refuses a dept-gate landing
+    /// over an org entry as the backstop.
+    pub fn submission_refreshes_org_entry(
+        &self,
+        submitter_id: &str,
+        source_index_id: Option<&str>,
+    ) -> SResult<bool> {
+        let Some(src) = source_index_id.filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(entry_id) = self.landed_source_entry(submitter_id, src)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .get_showroom_any(&entry_id)?
+            .is_some_and(|e| scope_review_tier(&e.scope) == "org"))
+    }
+
     /// One showroom row by id, WITHOUT the trash overlay filter
     /// `get_showroom` applies (F3): landing needs the row even
     /// while it is trashed, so it can refresh (and un-trash) the
@@ -658,6 +685,23 @@ impl Store {
         if scope_review_tier(&sub.scope) == "org" && sub.state == "pending_dept" {
             return Err("该提交尚未通过部门审核，不能落地".into());
         }
+        // Admin-owns-published backstop (user ruling
+        // 2026-12-20): refreshing an entry already published
+        // at an org tier — narrowing its scope or swapping
+        // its content — needs the admin gate, whatever scope
+        // the new package carries. A department approval
+        // alone never lands over it.
+        if sub.state == "pending_dept"
+            && self.submission_refreshes_org_entry(
+                &sub.submitter_id,
+                sub.source_index_id.as_deref(),
+            )?
+        {
+            return Err(
+                "已发布到组织的演示归管理员管理，改可见范围或换内容须管理员审批，不能仅凭部门审核落地"
+                    .into(),
+            );
+        }
         // Manifest consistency, checked before the transaction so
         // a malformed package fails fast and stays pending. The
         // manifest is format 2, canonical-native (line SR3-a
@@ -776,6 +820,17 @@ impl Store {
                 && fresh.state == "pending_dept"
             {
                 return Err("该提交尚未通过部门审核，不能落地".into());
+            }
+            if fresh.state == "pending_dept"
+                && self.submission_refreshes_org_entry(
+                    &fresh.submitter_id,
+                    fresh.source_index_id.as_deref(),
+                )?
+            {
+                return Err(
+                    "已发布到组织的演示归管理员管理，改可见范围或换内容须管理员审批，不能仅凭部门审核落地"
+                        .into(),
+                );
             }
             // Landing group: created once with root-department
             // view/use grants, reused afterwards (later grant
@@ -1343,12 +1398,23 @@ impl Store {
                     // the local original and submitting a new
                     // package, never by reviving this row. Any
                     // other state publishes as before.
+                    // Filing: a package that names no folder
+                    // (no id, and its folder name matches
+                    // nothing here) keeps the entry's standing
+                    // filing — an admin's manual placement is
+                    // never silently cleared back to 未分类 by
+                    // a refresh that did not aim anywhere
+                    // (user ruling 2026-12-20). A named folder
+                    // still wins, as before.
+                    let refresh_folder = landing_item_folder
+                        .clone()
+                        .or_else(|| entry.folder_id.clone());
                     self.conn
                         .execute(
                             "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, scope=?6, folder_id=?7, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
                             params![
                                 entry.id, sub.title, sub.intro, index_id, commit_id,
-                                sub.scope, landing_item_folder.as_deref(),
+                                sub.scope, refresh_folder.as_deref(),
                             ],
                         )
                         .map_err(db_err)?;

@@ -505,6 +505,39 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(item2.canon_commit_id.as_deref(), Some(head2.as_str()));
     assert_eq!(item2.scope, "org_public");
     assert_eq!(item2.folder_id.as_deref(), Some(dest.id.as_str()));
+
+    // Admin-owns-published (user ruling 2026-12-20): the
+    // entry now stands at org_public in the admin-filed
+    // folder. The original submitter re-submitting at dept
+    // scope must not narrow it on a department approval —
+    // a dept-gate landing over it is refused and the entry
+    // is untouched.
+    let rec3 = submission("sub3", "pending_dept", "dept", Some("src-idx-1"));
+    stage_and_insert(&store, &rec3, &manifest2, &files2);
+    assert!(store
+        .submission_refreshes_org_entry("user-1", Some("src-idx-1"))
+        .unwrap());
+    let err = store
+        .land_submission("sub3", &manifest2, "dept-head-1")
+        .unwrap_err();
+    assert!(err.contains("管理员审批"), "unexpected error: {err}");
+    let item3 = store.get_showroom_any(&item_id).unwrap().unwrap();
+    assert_eq!(item3.scope, "org_public");
+    assert_eq!(item3.folder_id.as_deref(), Some(dest.id.as_str()));
+
+    // The same narrowing package approved at the admin gate
+    // lands — and because it names no folder, the admin's
+    // filing survives the refresh instead of clearing back
+    // to unfiled.
+    let rec4 = submission("sub4", "pending_admin", "dept", Some("src-idx-1"));
+    stage_and_insert(&store, &rec4, &manifest2, &files2);
+    let (_, item_id4) = store
+        .land_submission("sub4", &manifest2, "admin-1")
+        .unwrap();
+    assert_eq!(item_id4, item_id);
+    let item4 = store.get_showroom_any(&item_id).unwrap().unwrap();
+    assert_eq!(item4.scope, "dept");
+    assert_eq!(item4.folder_id.as_deref(), Some(dest.id.as_str()));
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

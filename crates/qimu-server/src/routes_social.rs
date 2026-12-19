@@ -899,6 +899,18 @@ pub(crate) async fn review_submission(
         return Err(forbidden());
     }
     let tier = scope_review_tier(&sub.scope);
+    // Admin-owns-published (user ruling 2026-12-20): a
+    // package refreshing an entry already published at an
+    // org tier travels the admin gate too, even when its
+    // own scope is dept-tier — the submitter cannot narrow
+    // or re-content an admin-owned entry on a department
+    // approval alone. The landing re-checks this itself.
+    let refreshes_org_entry = store
+        .submission_refreshes_org_entry(
+            &sub.submitter_id,
+            sub.source_index_id.as_deref(),
+        )
+        .map_err(bad)?;
     // The decision-moment version snapshot for the review
     // trail (DESIGN §2.4): the manifest's version set —
     // exactly what the reviewer saw.
@@ -927,7 +939,7 @@ pub(crate) async fn review_submission(
     };
     match req.state.as_str() {
         "live" => {
-            if at_dept_gate && tier == "org" {
+            if at_dept_gate && (tier == "org" || refreshes_org_entry) {
                 // Gate one of two: pass the package on to
                 // the admin gate. Nothing lands; the staged
                 // bytes stay exactly where they are, and the
