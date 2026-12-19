@@ -120,7 +120,18 @@ fn readonly_admin_notice(ui: &mut egui::Ui) {
     ui.add_space(8.0);
 }
 
-pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static str> {
+/// 设置分区按身份裁剪（身份模型 2026-12-20）：管理
+/// 分区（组织管理/内容组与授权/审批队列/超级级治理）
+/// 只在管理员身份下出现，管理员账号未显式切换时与
+/// 普通成员同列；本地设置（内容语言/AI 翻译）是本地
+/// 身份的自有设置，登录与否、任何角色恒显。
+/// `stored_admin` 为显式切换存档，生效身份由
+/// role_visibility 单源夹回判读。
+pub(super) fn sections_for_context(
+    signed_in: bool,
+    role: &str,
+    stored_admin: bool,
+) -> Vec<&'static str> {
     if !signed_in {
         // 内容语言 rides along while signed out (V3,
         // server-dependence audit 2026-12-04): there the
@@ -144,45 +155,48 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
         "我的提交",
         "本地迁移",
     ];
-    // 审核/治理分区走显隐矩阵单源（role_visibility，
-    // B/C 线 C）：部门级治理与审批队列同档，超级级
-    // 治理只归超级管理员；成员两档皆隐。
-    // 企业内容中心五区与治理策略对所有登录角色可见
-    // （C 组织治理线）：普通成员只读，管理员可配——
-    // 它不是高级入口，成员在此收尾，dept/super 在
-    // 审批队列后接（子序列口径，见下）。
-    if !advanced_entry_visible(true, role, AdvancedEntry::Governance) {
-        sections.push("企业内容中心");
-    }
-    if advanced_entry_visible(true, role, AdvancedEntry::Governance) {
+    // 审核/治理分区走身份显隐单源（role_visibility）：
+    // 本地身份下管理分区一律不显（管理员账号未切换
+    // 也一样），切入管理员身份后按层级显——部门级
+    // 治理与审批队列同档，超级级治理只归超级管理员。
+    // 企业内容中心五区对所有登录角色可见（普通成员
+    // 只读，管理员身份下可配），不是管理入口。
+    let shows = |entry: AdvancedEntry| {
+        advanced_entry_visible(true, role, stored_admin, entry)
+    };
+    if shows(AdvancedEntry::Governance) {
         sections.push("组织管理");
         sections.push("内容组与授权");
     }
-    if advanced_entry_visible(true, role, AdvancedEntry::Review) {
+    if shows(AdvancedEntry::Review) {
         sections.push("审批队列");
-        sections.push("企业内容中心");
     }
-    if advanced_entry_visible(true, role, AdvancedEntry::GovernanceSuper) {
+    sections.push("企业内容中心");
+    if shows(AdvancedEntry::GovernanceSuper) {
         sections.push("高级功能与备份");
         sections.push("企业订阅");
         sections.push("对象存储");
+        // 公司公共资料 follows its write gate (audit G7):
+        // the server PUT is super-only, so a dept head who
+        // could open the section but never save through it
+        // was a misaligned third door.
+        sections.push("公司公共资料");
     }
-    if advanced_entry_visible(true, role, AdvancedEntry::GovernanceSuper) {
-        sections.extend(["公司公共资料", "内容语言", "AI 翻译", "离线缓存策略"]);
-    } else if advanced_entry_visible(true, role, AdvancedEntry::Governance) {
-        // 公司公共资料 follows its write gate (audit G7): the
-        // server PUT is super-only, so a dept head who could
-        // open the section but never save through it was a
-        // misaligned third door. The read-side sections stay.
-        sections.extend(["内容语言", "AI 翻译", "离线缓存策略"]);
+    // 内容语言/AI 翻译是本地身份自有设置（未登录已有，
+    // 见上方 signed-out 列）：登录后任何角色、任何身份
+    // 恒显，不再因登录成普通成员反而消失。分区内的
+    // 组织级配置卡另有其门。
+    sections.extend(["内容语言", "AI 翻译"]);
+    if shows(AdvancedEntry::Governance) {
+        sections.push("离线缓存策略");
     }
     sections
 }
 
 /// The full canonical settings-section list: the union of
 /// every context list `sections_for_context` can return, in
-/// its own build order (the super role sees exactly this
-/// order). Settings sub-numbers are assigned by
+/// its own build order (the super admin identity sees
+/// exactly this order). Settings sub-numbers are assigned by
 /// `settings_section_no` in sidebar navigation order
 /// (92.1–92.16, renumber 2026-12-01) — NOT down this
 /// list. The number follows the section's identity, never
@@ -247,7 +261,11 @@ pub(super) fn settings_section_no(name: &str) -> Option<String> {
 impl App {
     /// 按登录身份与权限裁剪的 `92` 设置分区列表（§2.6）。
     pub(super) fn settings_sections(&self) -> Vec<&'static str> {
-        sections_for_context(self.user.is_some(), &self.role())
+        sections_for_context(
+            self.user.is_some(),
+            &self.role(),
+            self.stored_admin_identity(),
+        )
     }
 
     pub(super) fn select_settings_section(&mut self, name: &str) {
@@ -919,27 +937,45 @@ mod tests {
     }
 
     #[test]
-    fn sections_for_context_respects_role_boundaries() {
-        let anon = sections_for_context(false, "member");
+    fn sections_for_context_respects_identity_boundaries() {
+        // 未登录即纯本地身份：本地分区齐全，无管理分区。
+        let anon = sections_for_context(false, "member", false);
         assert_eq!(
             anon,
             vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"]
         );
+        // 未登录即便残留管理员身份存档也不显管理分区。
+        assert_eq!(sections_for_context(false, "super", true), anon);
 
-        let member = sections_for_context(true, "member");
+        // 普通成员（本地身份）：无管理分区；本地设置
+        // 内容语言/AI 翻译恒显（登录不再使其消失）。
+        let member = sections_for_context(true, "member", false);
         assert!(member.contains(&"个人资料"));
         assert!(member.contains(&"个人偏好"));
+        assert!(member.contains(&"内容语言"));
+        assert!(member.contains(&"AI 翻译"));
+        assert!(member.contains(&"企业内容中心"));
         assert!(!member.contains(&"组织管理"));
+        assert!(!member.contains(&"审批队列"));
         assert!(!member.contains(&"公司公共资料"));
         assert!(member.contains(&"本地迁移"));
         assert!(!member.contains(&"企业订阅"));
+        // 成员残留 admin 存档被夹回，分区不变。
+        assert_eq!(sections_for_context(true, "member", true), member);
 
-        let dept = sections_for_context(true, "dept_admin");
+        // 管理员账号未显式切换（本地身份）：与普通成员
+        // 同列，管理分区不显。
+        assert_eq!(sections_for_context(true, "dept_admin", false), member);
+        assert_eq!(sections_for_context(true, "super", false), member);
+
+        // 切入管理员身份后按层级显管理分区。
+        let dept = sections_for_context(true, "dept_admin", true);
         assert!(dept.contains(&"组织管理"));
+        assert!(dept.contains(&"审批队列"));
         assert!(!dept.contains(&"公司公共资料"));
         assert!(!dept.contains(&"高级功能与备份"));
 
-        let sup = sections_for_context(true, "super");
+        let sup = sections_for_context(true, "super", true);
         assert!(sup.contains(&"高级功能与备份"));
         assert!(sup.contains(&"企业订阅"));
         assert!(sup.contains(&"本地迁移"));
@@ -949,27 +985,36 @@ mod tests {
 
     #[test]
     fn settings_section_numbers_follow_identity_not_position() {
-        // The super role sees the canonical list itself, in
-        // canonical order — the 92.1..92.16 sub-numbers run
-        // in sidebar navigation order instead (see
-        // settings_section_no), by identity either way.
+        // The super admin identity sees the canonical list
+        // itself, in canonical order — the 92.1..92.16
+        // sub-numbers run in sidebar navigation order
+        // instead (see settings_section_no), by identity
+        // either way.
         assert_eq!(
-            sections_for_context(true, "super"),
+            sections_for_context(true, "super", true),
             SETTINGS_SECTIONS_ALL.to_vec()
         );
         // Every other context's list is a subsequence of the
-        // canonical list: sections a context hides keep their
-        // numbers, and the visible ones never renumber.
-        for (signed_in, role) in [(false, "member"), (true, "member"), (true, "dept_admin")] {
-            let positions: Vec<usize> = sections_for_context(signed_in, role)
-                .iter()
-                .map(|name| {
-                    SETTINGS_SECTIONS_ALL
-                        .iter()
-                        .position(|x| x == name)
-                        .expect("every section is in the canonical list")
-                })
-                .collect();
+        // canonical list: sections a context hides keep
+        // their numbers, and the visible ones never
+        // renumber.
+        for (signed_in, role, stored_admin) in [
+            (false, "member", false),
+            (true, "member", false),
+            (true, "dept_admin", false),
+            (true, "dept_admin", true),
+            (true, "super", false),
+        ] {
+            let positions: Vec<usize> =
+                sections_for_context(signed_in, role, stored_admin)
+                    .iter()
+                    .map(|name| {
+                        SETTINGS_SECTIONS_ALL
+                            .iter()
+                            .position(|x| x == name)
+                            .expect("every section is in the canonical list")
+                    })
+                    .collect();
             assert!(positions.windows(2).all(|w| w[0] < w[1]));
         }
         assert_eq!(settings_section_no("个人偏好"), Some("92.1".to_string()));

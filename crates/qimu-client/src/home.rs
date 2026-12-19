@@ -85,12 +85,14 @@ impl App {
                         .color(palette_color(TEXT_WEAK)),
                     );
                     ui.add_space(20.0);
-                    // 角色工作区（C 入口简化，我方新增）：三档
-                    // 只决定首页卡片呈现，工具栏/底栏/侧栏与
-                    // 各面入口三档原样保留；手动切换记住，
-                    // 超权限上限的档位不可选（role_workspace
-                    // 推导）。搜索框与工具栏同一个（同一状态、
-                    // 同一 run_workspace_search），不新造搜索。
+                    // 身份与工作区呈现（身份模型 2026-12-20）：
+                    // 当前身份明示；销售/内容维护是本地身份
+                    // 下的呈现简化，管理员档即管理员身份的
+                    // 显式切换（非管理员无此座位）。档位不
+                    // 决定入口显隐——本地库操作恒显、管理
+                    // 入口只随身份（role_visibility 单源）；
+                    // 工具栏/底栏/侧栏全集不动。搜索框与
+                    // 工具栏同一个，不新造搜索。
                     let tier = self.workspace_tier();
                     self.workspace_switcher_ui(ui, tier);
                     ui.add_space(12.0);
@@ -155,8 +157,9 @@ impl App {
                             ChromeIcon::Import,
                         ));
                     }
-                    // 高级入口显隐（模块版本/分支合并/审核/
-                    // 治理）另线施工，本线不做显隐块。
+                    // 入口显隐不在首页判读：本地库操作恒显、
+                    // 管理入口只随管理员身份，单源在
+                    // role_visibility。
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                     for row in actions.chunks(columns) {
                         ui.horizontal(|ui| {
@@ -178,9 +181,10 @@ impl App {
             });
     }
 
-    /// 生效工作区档：手动存档（client-settings
-    /// `role_workspace`）优先并夹回权限上限，无存档按账号
-    /// 角色推导（未登录 = 销售）。纯判定在 role_workspace。
+    /// 生效工作区档：管理员身份恒管理员档；本地身份下
+    /// 手动存档（client-settings `role_workspace`）优先
+    /// 并夹回内容维护，无存档按账号推导。身份判读单源
+    /// 在 role_visibility，纯档位判定在 role_workspace。
     pub(super) fn workspace_tier(&self) -> crate::role_workspace::WorkspaceTier {
         let manual = client_settings()["role_workspace"]
             .as_str()
@@ -189,44 +193,64 @@ impl App {
             self.user.is_some(),
             &self.role(),
             manual,
+            self.in_admin_identity(),
         )
     }
 
-    /// 工作区切换器：三档分段钮，超权限上限的档置灰并说明
-    /// （管理员档需部门管理员/超级管理员账号）；切换即记住。
-    /// 首页动作卡豁免六能力，切换器同理只是呈现开关。
+    /// 身份明示 + 工作区切换器：当前身份恒明示（本地
+    /// 身份 / 管理员身份·层级）；销售/内容维护是本地
+    /// 身份呈现，人人可切；管理员座位只对管理员账号
+    /// 渲染（非管理员无此入口，不是置灰），点它即显式
+    /// 切入管理员身份，点销售/内容维护即切回本地身份
+    /// ——档位与身份是同一个切换动作，不再两套判读。
+    /// 首页动作卡豁免六能力，切换器同理只是身份/呈现
+    /// 开关。
     pub(super) fn workspace_switcher_ui(
         &mut self,
         ui: &mut egui::Ui,
         tier: crate::role_workspace::WorkspaceTier,
     ) {
         use crate::role_workspace::WorkspaceTier;
-        let ceiling =
-            crate::role_workspace::tier_ceiling(self.user.is_some(), &self.role());
+        let identity = self.identity();
+        let can_switch = self.can_switch_identity();
         ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}：{}",
+                    tr("当前身份"),
+                    tr(identity.label(&self.role()))
+                ))
+                .size(12.5)
+                .strong()
+                .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(12.0);
             ui.label(
                 egui::RichText::new(tr("工作区"))
                     .size(12.5)
                     .color(palette_color(TEXT_WEAK)),
             );
             for candidate in WorkspaceTier::ALL {
-                let enabled = candidate <= ceiling;
-                let resp = ui
-                    .add_enabled_ui(enabled, |ui| {
-                        ui.selectable_label(
-                            candidate == tier,
-                            tr(candidate.label()),
-                        )
-                    })
-                    .inner;
-                let resp = if enabled {
-                    resp
-                } else {
-                    resp.on_disabled_hover_text(tr(
-                        "管理员工作区需部门管理员或超级管理员账号",
+                // 管理员档即管理员身份座位：非管理员不
+                // 渲染，界面无此入口。
+                if candidate == WorkspaceTier::Admin && !can_switch {
+                    continue;
+                }
+                let resp =
+                    ui.selectable_label(candidate == tier, tr(candidate.label()));
+                let resp = if candidate == WorkspaceTier::Admin {
+                    resp.on_hover_text(tr(
+                        "切入管理员身份，管理对应层级及以下组织内容",
                     ))
+                } else if identity.is_admin() {
+                    resp.on_hover_text(tr("切回本地身份"))
+                } else {
+                    resp
                 };
                 if resp.clicked() && candidate != tier {
+                    // 同一个显式动作写两处存档：身份
+                    // （显隐单源）与呈现档位。
+                    self.set_identity(candidate == WorkspaceTier::Admin);
                     save_client_settings(json!({
                         "role_workspace": candidate.as_str()
                     }));

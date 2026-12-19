@@ -826,8 +826,13 @@ impl App {
 
     /// Showroom content slot, including the optional review queue.
     pub(super) fn sr_main_body(&mut self, ui: &mut egui::Ui) {
+        // 审核面板是管理入口（身份模型 2026-12-20）：
+        // 只在管理员身份下出现，层级维持超级管理员
+        // （部门管理员走设置审批队列，不在此扩权）；
+        // 本地身份下组织区按普通成员口径呈现。
         if self.showroom.zone == "org"
             && matches!(self.showroom.stack.top(), SrFrame::Wall)
+            && self.in_admin_identity()
             && self.role() == "super"
             && (!self.showroom_pending.is_empty() || !self.submissions_pending.is_empty())
         {

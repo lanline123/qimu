@@ -29,18 +29,27 @@ pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Val
 }
 
 /// Org-structure maintenance gate (relay-model convergence,
-/// audit gap G3): on the server store, the folder tree and the
-/// titles / notes of organization content are the
-/// administrator's console surface (PLAN §2/§6 — keeping the
-/// org tree is the admin's job; dept heads review their own
-/// dept's applications and manage its members, they do not
-/// keep the shared tree). These write doors used to answer any
-/// signed-in user; they now take a named gate, narrowed to
-/// super. The folder-delete doors' extra dept_admin arm is
-/// audit gap G2's separate fix and is deliberately not
-/// mirrored here.
-pub(crate) fn need_org_maintainer(user: &UserRec) -> Result<(), (StatusCode, Json<Value>)> {
-    if user.role == "super" {
+/// audit gap G3; identity model, user ruling 2026-12-20):
+/// on the server store, the folder tree and the titles /
+/// notes of organization content are the administrator
+/// identity's console surface, and that identity manages
+/// its own level and below. A super (whose level is the
+/// whole organisation) keeps the whole tree; a dept_admin
+/// keeps the folders stamped at or below their levels —
+/// the same scope the folder-delete doors have answered
+/// to since audit G2, now the one scope for the whole
+/// maintenance surface (create under, rename, note, move,
+/// color, main index, delete). An unstamped folder is
+/// organisation-level and super-only; a member holds no
+/// administrator identity and keeps nothing here. The
+/// permit question itself is core's
+/// `actor_can_manage_folder`.
+pub(crate) fn need_folder_maintainer(
+    store: &Store,
+    user: &UserRec,
+    folder_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if store.actor_can_manage_folder(user, folder_id).map_err(bad)? {
         Ok(())
     } else {
         Err(forbidden())
@@ -140,8 +149,39 @@ pub(crate) async fn create_folder(
         Some((scope, _, _)) => scope == "products",
         None => req.scope.as_deref() == Some("products"),
     };
-    if !products_create {
-        need_org_maintainer(&user)?;
+    if products_create {
+        // A child of a products folder answers to the
+        // product domain's owner gate on its parent: the
+        // child inherits the parent's owner and origin, so
+        // creating under another member's folder — or
+        // inside the admin catalog — is that owner's (or
+        // super's) act, never any signed-in user's.
+        if let Some(pid) = req.parent_id.as_deref() {
+            if !product_folder_gate(&store, &user, pid)? {
+                return Err(forbidden());
+            }
+        }
+    } else {
+        // Identity model (2026-12-20): a super creates
+        // anywhere; a dept_admin creates under a folder
+        // stamped at or below their level, or at the root
+        // of their own level's tree (the new folder is
+        // stamped with their department below) — never
+        // under an organisation-level or peer-subtree
+        // folder, which reads the same as a missing parent.
+        // A member, and a dept_admin with no department
+        // anchor at all, hold no level to create at.
+        match req.parent_id.as_deref() {
+            Some(pid) => need_folder_maintainer(&store, &user, pid)?,
+            None => {
+                let anchored = user.role == "super"
+                    || (user.role == "dept_admin"
+                        && !store.actor_dept_ids(&user).map_err(bad)?.is_empty());
+                if !anchored {
+                    return Err(forbidden());
+                }
+            }
+        }
     }
     let mut f = store
         .create_folder(
@@ -164,12 +204,20 @@ pub(crate) async fn create_folder(
     // Relay-model folder scoping (audit G2): a dept_admin's
     // folders are born into their own department — stamp the
     // creator's department when the new folder carries no
-    // inherited one, so the delete scope has something to
+    // inherited one, so the level scope has something to
     // bite on. Super creations stay organisation-level.
     if user.role == "dept_admin" && f.dept_id.is_none() && f.scope != "products" {
-        if let Some(dept) = user.dept_id.as_deref() {
-            store.set_folder_dept(&f.id, Some(dept)).map_err(bad)?;
-            f.dept_id = Some(dept.to_string());
+        let dept = match user.dept_id.as_deref() {
+            Some(d) if !d.is_empty() => Some(d.to_string()),
+            _ => store
+                .actor_dept_ids(&user)
+                .map_err(bad)?
+                .into_iter()
+                .next(),
+        };
+        if let Some(dept) = dept {
+            store.set_folder_dept(&f.id, Some(&dept)).map_err(bad)?;
+            f.dept_id = Some(dept);
         }
     }
     Ok(Json(payload_with_names(&store, "folder", &f.id, json!(f))))
@@ -191,7 +239,7 @@ pub(crate) async fn rename_folder(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     if !product_folder_gate(&store, &user, &id)? {
-        need_org_maintainer(&user)?;
+        need_folder_maintainer(&store, &user, &id)?;
     }
     store
         .rename_folder(&id, &req.name, req.lang.as_deref())
@@ -207,12 +255,12 @@ pub(crate) struct NoteReq {
 /// POST /v1/showroom/:id/rename — retitle a showroom row in
 /// place (the std_title's double-click rename on the deck
 /// pages). Relay model (user ruling 2026-12-04): in-place
-/// management of org-layer content is the admin's seat —
-/// the org-maintainer gate above (audit G3) narrows this
-/// door to super, which is exactly the role the client's
-/// in-place rename branch keys on; an employee's rename
-/// runs on their materialized local copy, whose rename
-/// addresses the copy's own row through the local face.
+/// management of org-layer content is the administrator
+/// identity's seat, scoped to its own level and below
+/// (identity model, user ruling 2026-12-20); an
+/// employee's rename runs on their materialized local
+/// copy, whose rename addresses the copy's own row
+/// through the local face.
 pub(crate) async fn rename_showroom(
     State(st): State<St>,
     headers: HeaderMap,
@@ -222,12 +270,15 @@ pub(crate) async fn rename_showroom(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     // In-place management scope (line ZG, user ruling
-    // 2026-12-07): a super anywhere; a dept_admin only
-    // over rows whose submitter sits inside their
-    // department subtree. The standing
-    // need_org_maintainer gate admitted supers alone —
-    // the subtree check is core's
-    // can_manage_showroom_in_place.
+    // 2026-12-07; identity model 2026-12-20): a super
+    // anywhere; a dept_admin only at or below their own
+    // level — for an approved publication, the level it
+    // was published to (an org_public row is the super's
+    // alone, however close the dept_admin stands to the
+    // submitter). The level check is core's
+    // can_manage_showroom_in_place. A missing row and an
+    // out-of-scope row answer alike (403), so the door
+    // leaks no existence.
     if !store
         .can_manage_showroom_in_place(&user, &id)
         .map_err(bad)?
@@ -248,8 +299,9 @@ pub(crate) async fn rename_showroom(
 /// POST /v1/showroom/:id/takedown — take a published
 /// deck down for the whole organization (user ruling
 /// 2026-12-15, fifth item refined): an approved
-/// publication belongs to the admin of its level or
-/// above (core's `can_takedown_showroom` — org_public:
+/// publication belongs to the administrator standing
+/// at its level (identity model 2026-12-20; core's
+/// `can_takedown_showroom` — org_public:
 /// super only; parent_org: a dept_admin strictly above
 /// the submitter; dept tiers: a covering dept_admin;
 /// group scope: the group owner / covering dept_admin /
@@ -287,7 +339,7 @@ pub(crate) async fn set_folder_note(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     if !product_folder_gate(&store, &user, &id)? {
-        need_org_maintainer(&user)?;
+        need_folder_maintainer(&store, &user, &id)?;
     }
     store.set_folder_note(&id, &req.note).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
@@ -312,7 +364,20 @@ pub(crate) async fn move_folder(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     if !product_folder_gate(&store, &user, &id)? {
-        need_org_maintainer(&user)?;
+        need_folder_maintainer(&store, &user, &id)?;
+        // The destination answers to the same level scope
+        // (identity model 2026-12-20): a dept_admin may
+        // reparent their level's folder only under another
+        // folder at or below their level (or to the root of
+        // their own tree, where its department stamp keeps
+        // it theirs) — never into an organisation-level or
+        // peer-subtree folder, which would hand the folder
+        // to another level's tree. A super moves anywhere.
+        if user.role == "dept_admin" {
+            if let Some(pid) = req.parent_id.as_deref() {
+                need_folder_maintainer(&store, &user, pid)?;
+            }
+        }
     }
     store
         .move_folder(&id, req.parent_id.as_deref(), req.before_id.as_deref())
@@ -510,7 +575,7 @@ pub(crate) async fn set_folder_color(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     if !product_folder_gate(&store, &user, &id)? {
-        need_org_maintainer(&user)?;
+        need_folder_maintainer(&store, &user, &id)?;
     }
     store
         .set_folder_color(&id, req.color.as_deref())
@@ -541,8 +606,8 @@ pub(crate) async fn set_folder_main_index(
     Json(req): Json<MainIndexReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
     let store = st.store.lock().unwrap();
+    need_folder_maintainer(&store, &user, &id)?;
     if let Some(xid) = req.index_id.as_deref() {
         // Canonical indexes only (retire batch 4): a legacy
         // index id no longer resolves here and answers 404,

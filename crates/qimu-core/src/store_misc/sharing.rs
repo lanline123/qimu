@@ -89,8 +89,10 @@ impl Store {
     // members can open/save it while the sharer is
     // offline and after the source itself is gone; its
     // management — withdraw — sits with the sender, the
-    // group owner, or the corresponding-level-or-above
-    // admin, see `withdraw_share`), the source
+    // group owner, or the administrator standing at
+    // or above the sender's level — their own level and
+    // below is their scope (identity model 2026-12-20),
+    // see `withdraw_share`), the source
     // fingerprint that detects a follow-latest change,
     // and the recipient set an update notification fans
     // out to. The server routes assemble/refresh through
@@ -1083,7 +1085,8 @@ impl Store {
     /// and updates stop (the row, its claims and its
     /// dismissals go, so inbox / resolve / access grant
     /// all close at once). The group owner, a super
-    /// admin, or the corresponding-level dept_admin may
+    /// admin, or a dept_admin covering the sender (the sender sits
+    /// at or below that administrator's level) may
     /// likewise withdraw a share issued into the group. A recipient's own delete is the
     /// per-user dismissal above, never this. Returns
     /// None when no such share exists, Some(false) when
@@ -1111,10 +1114,12 @@ impl Store {
                 allowed = owner == actor.id;
             }
             // A group share's management sits with the
-            // corresponding-level-or-above admin (share
-            // architecture, 2026-12-15): a dept_admin
-            // over the sender's department subtree may
-            // withdraw it, as for a publication.
+            // administrator of the sender's level (share
+            // architecture, 2026-12-15; identity model
+            // 2026-12-20): a dept_admin whose level the
+            // sender sits at or below may withdraw it, as
+            // for a publication; a peer-subtree or
+            // below-level dept_admin may not.
             if !allowed {
                 allowed =
                     self.dept_admin_covers_user(actor, &from_user, false)?;

@@ -138,9 +138,19 @@ pub(crate) struct ShowroomFolderReq {
 
 /// POST /v1/showroom/:id/folder — re-file an item in the showroom
 /// folder tree. The plaza groups by this column, so it is shared state,
-/// not a local view preference: only the submitter or a super admin may
-/// move an item. Other callers get a 403 and keep their local
-/// assignment instead of moving the item for everyone.
+/// not a local view preference: it answers to the same level
+/// resolution as the takedown door (identity model, user ruling
+/// 2026-12-20 — core's `can_takedown_showroom`). An approved
+/// publication is re-filed by the administrator standing at its
+/// level (org_public: super only; parent_org: a dept_admin
+/// strictly above the submitter; dept tiers: a covering
+/// dept_admin; group scope: the group owner / covering
+/// dept_admin / super) — the publisher no longer moves the
+/// approved copy for everyone. A not-yet-approved or private
+/// row stays its submitter's (a covering administrator may
+/// too). A caller who cannot even see the item gets the same
+/// 404 as a missing id; a caller who can see it but stands
+/// below its level gets 403 and keeps their local assignment.
 pub(crate) async fn set_showroom_folder(
     State(st): State<St>,
     headers: HeaderMap,
@@ -153,8 +163,11 @@ pub(crate) async fn set_showroom_folder(
         .get_showroom_any(&id)
         .map_err(bad)?
         .ok_or_else(not_found)?;
-    if user.role != "super" && item.submitted_by != user.id {
-        return Err(bad("只有提交人或管理员可以调整演示条目所在文件夹".to_string()));
+    if !store.can_takedown_showroom(&user, &id).map_err(bad)? {
+        if !store.showroom_item_access(&user, &item).map_err(bad)? {
+            return Err(not_found());
+        }
+        return Err(forbidden());
     }
     store
         .set_showroom_folder(&id, req.folder_id.as_deref())

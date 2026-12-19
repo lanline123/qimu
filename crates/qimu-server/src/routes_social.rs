@@ -757,17 +757,6 @@ fn share_follow_sweep(
     (Some(stamp), true, changed)
 }
 
-pub(crate) fn require_reviewer_or_submitter(
-    user: &UserRec,
-    submitter_id: &str,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if user.role == "super" || user.id == submitter_id {
-        Ok(())
-    } else {
-        Err(forbidden())
-    }
-}
-
 pub(crate) async fn list_submissions(
     State(st): State<St>,
     headers: HeaderMap,
@@ -864,24 +853,23 @@ pub(crate) async fn review_submission(
         .get_submission(&id)
         .map_err(bad)?
         .ok_or_else(not_found)?;
-    if sub.state == "expired" {
-        return Err(bad(
-            "该提交已过期（待审超过保留天数，暂存已清理），请让提交人重新提交",
-        ));
-    }
-    if !review_is_pending(&sub.state) {
-        return Err(bad("该提交已处理"));
-    }
     // Two-gate chain (relay-model DESIGN §2.3): the row's
     // state names the gate it waits at, and the gate names
-    // who may decide it — the department gate by a head of
-    // the submitter's department subtree, the admin gate by
-    // super only. (A super may also act at the department
+    // who may decide it — the department gate by a head
+    // standing at or above the submitter's level (their
+    // own level and below is their scope; identity model,
+    // user ruling 2026-12-20), the admin gate by super
+    // only. (A super may also act at the department
     // gate — the operational fallback for a gate with no
     // head staffed; the act is recorded under their own
     // identity in the trail.) Authorization lives here;
     // the landing transaction re-checks the gate itself, so
     // an org-tier package can never skip gate one.
+    // The permit is asked BEFORE the state answers below:
+    // a caller outside the gate — a peer-subtree head, a
+    // member, a guest never reaches here — gets the same
+    // 404 as a missing id, never an existence/state oracle
+    // (expired vs already-decided vs forbidden).
     let at_dept_gate = sub.state == "pending_dept";
     let gate = if at_dept_gate { "dept" } else { "admin" };
     let allowed = if at_dept_gate {
@@ -889,11 +877,24 @@ pub(crate) async fn review_submission(
             || store
                 .can_review_dept_gate(&user, &sub.submitter_id)
                 .map_err(bad)?
-    } else {
+    } else if review_is_pending(&sub.state) {
         user.role == "super"
+    } else {
+        // Already decided / expired: only the super and
+        // the submitter may learn that state from this
+        // door; everyone else reads not-found.
+        user.role == "super" || sub.submitter_id == user.id
     };
     if !allowed {
-        return Err(forbidden());
+        return Err(not_found());
+    }
+    if sub.state == "expired" {
+        return Err(bad(
+            "该提交已过期（待审超过保留天数，暂存已清理），请让提交人重新提交",
+        ));
+    }
+    if !review_is_pending(&sub.state) {
+        return Err(bad("该提交已处理"));
     }
     let tier = scope_review_tier(&sub.scope);
     // Admin-owns-published (user ruling 2026-12-20): a
@@ -1066,7 +1067,10 @@ pub(crate) async fn submission_manifest_view(
     // Gate: the submitter, a super admin, or — while the
     // package waits at the department gate — a department
     // head entitled to review it (blind review must work at
-    // gate one too).
+    // gate one too). Anyone else — a peer-subtree head
+    // included — reads the same 404 as a missing id: the
+    // review queue's contents are not an existence oracle
+    // outside the gate (identity model, 2026-12-20).
     let allowed = user.role == "super"
         || sub.submitter_id == user.id
         || (sub.state == "pending_dept"
@@ -1074,7 +1078,7 @@ pub(crate) async fn submission_manifest_view(
                 .can_review_dept_gate(&user, &sub.submitter_id)
                 .map_err(bad)?);
     if !allowed {
-        return Err(forbidden());
+        return Err(not_found());
     }
     // Same reviewed_by id→name wire presentation as the
     // list face (DESIGN §2.4).
@@ -1118,7 +1122,8 @@ pub(crate) async fn submission_staged_file(
         .map_err(bad)?
         .ok_or_else(not_found)?;
     // Same gate as the manifest view: submitter, super, or
-    // an entitled department head while at gate one.
+    // an entitled department head while at gate one;
+    // anyone else reads not-found, as there.
     let allowed = user.role == "super"
         || sub.submitter_id == user.id
         || (sub.state == "pending_dept"
@@ -1126,7 +1131,7 @@ pub(crate) async fn submission_staged_file(
                 .can_review_dept_gate(&user, &sub.submitter_id)
                 .map_err(bad)?);
     if !allowed {
-        return Err(forbidden());
+        return Err(not_found());
     }
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
     let manifest = parse_stored_manifest(&manifest_json)?;
@@ -1161,10 +1166,16 @@ pub(crate) async fn delete_submission(
     // re-points it at an older landed index, forking the
     // source's lineage. The landed content is a separate object
     // and is never touched here either way.
+    // The permit first, the landed answer second: a
+    // caller who is neither super nor submitter reads
+    // the same 404 as a missing id, never the row's
+    // state (identity model, 2026-12-20).
+    if user.role != "super" && sub.submitter_id != user.id {
+        return Err(not_found());
+    }
     if sub.state == "landed" {
         return Err(bad("已落地的提交记录是落地谱系凭证，不能删除"));
     }
-    require_reviewer_or_submitter(&user, &sub.submitter_id)?;
     store.delete_submission(&id).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1281,6 +1292,16 @@ pub(crate) async fn add_custom_group_member(
         .map_err(bad)?
         .ok_or_else(|| not_found())?;
     if owner != user.id && user.role != "super" {
+        // A group is its owner's to keep (a dept_admin
+        // covering the owner holds no group-management
+        // right — the group is not a department level).
+        // An outsider reads the same 404 as a missing
+        // group; a member who is not the owner knows the
+        // group exists and reads 403.
+        let members = store.custom_group_members(&id).map_err(bad)?;
+        if !members.iter().any(|m| m == &user.id) {
+            return Err(not_found());
+        }
         return Err(forbidden());
     }
     store
@@ -1302,6 +1323,10 @@ pub(crate) async fn remove_custom_group_member(
         .map_err(bad)?
         .ok_or_else(|| not_found())?;
     if owner != user.id && user.id != req.user_id && user.role != "super" {
+        let members = store.custom_group_members(&id).map_err(bad)?;
+        if !members.iter().any(|m| m == &user.id) {
+            return Err(not_found());
+        }
         return Err(forbidden());
     }
     store
@@ -2175,8 +2200,13 @@ pub(crate) async fn withdraw_share(
         .ok()
         .and_then(|rows| rows.into_iter().find(|s| s["id"] == id.as_str()));
     match store.withdraw_share(&id, &user).map_err(bad)? {
+        // No withdraw right and no such share answer
+        // alike: a share id is not an existence oracle
+        // for callers outside its management scope
+        // (sender / group owner / covering administrator
+        // / super — identity model, 2026-12-20).
         None => Err(not_found()),
-        Some(false) => Err(forbidden()),
+        Some(false) => Err(not_found()),
         Some(true) => {
             if let Some(share) = share {
                 if let Ok(recipients) = store.share_recipients(&share) {

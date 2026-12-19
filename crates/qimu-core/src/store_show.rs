@@ -726,16 +726,20 @@ impl Store {
     /// The ONE department-admin coverage resolution every
     /// level gate shares (review gate, in-place management,
     /// publication takedown, group-share withdraw — user
-    /// ruling 2026-12-15, corresponding-or-higher admin):
-    /// a dept_admin covers a user when one of the actor's
-    /// departments is that user's department or an ancestor
-    /// of it. With `strict_ancestor_only` the actor's
-    /// department must sit strictly ABOVE the user's — the
-    /// `parent_org` tier's corresponding level is the
-    /// parent organization, so the head of the submitter's
-    /// own department is below it and does not cover.
-    /// Supers are not decided here; each gate names its own
-    /// super arm.
+    /// ruling 2026-12-15, converged by the identity model,
+    /// user ruling 2026-12-20: an administrator manages
+    /// their own level and below, never above it and never
+    /// a peer subtree outside it): a dept_admin covers a
+    /// user when one of the actor's departments is that
+    /// user's department or an ancestor of it — the user
+    /// sits at or below the actor's level. With
+    /// `strict_ancestor_only` the actor's department must
+    /// sit strictly ABOVE the user's — the `parent_org`
+    /// tier's level is the parent organization, so the
+    /// head of the submitter's own department stands below
+    /// that level and does not cover it. Supers are not
+    /// decided here; each gate names its own super arm
+    /// (the whole organisation is the super's level).
     pub fn dept_admin_covers_user(
         &self,
         actor: &UserRec,
@@ -745,8 +749,21 @@ impl Store {
         if actor.role != "dept_admin" {
             return Ok(false);
         }
-        let mine = self.user_dept_ids(&actor.id)?;
-        let theirs = self.user_dept_ids(user_id)?;
+        // The same department set every other level permit
+        // reads (`actor_dept_ids`: user_depts plus the
+        // primary anchor), on both sides — a legacy row
+        // carrying only the anchor must not read as
+        // department-less here while the personnel gates
+        // see the anchor.
+        let mine = self.actor_dept_ids(actor)?;
+        let mut theirs = self.user_dept_ids(user_id)?;
+        if let Ok(target) = self.user_by_id(user_id) {
+            if let Some(d) = target.dept_id.as_deref() {
+                if !d.is_empty() && !theirs.iter().any(|x| x == d) {
+                    theirs.push(d.to_string());
+                }
+            }
+        }
         for r in &mine {
             for s in &theirs {
                 if strict_ancestor_only && r == s {
@@ -762,46 +779,84 @@ impl Store {
 
     /// May `actor` manage a landed showroom row IN PLACE
     /// (line ZG, user ruling 2026-12-07 — the admin
-    /// in-place road restored)? A super anywhere; a
-    /// dept_admin only when the row's submitter sits
-    /// inside the actor's department subtree — the review
+    /// in-place road restored; level-converged by the
+    /// identity model, user ruling 2026-12-20)? A super
+    /// anywhere (the whole organisation is their level);
+    /// a dept_admin only at or below their own level.
+    /// For a row that is not an approved publication
+    /// (pending / private / down) that is the review
     /// gate's scope anchoring (`can_review_dept_gate`)
     /// applied to content rows, minus its self-exclusion:
     /// managing one's own department includes one's own
-    /// submissions, and a dept_admin's own departments are
-    /// inside their subtree by construction. A member
-    /// never; a missing row is nobody's to manage.
+    /// submissions. For an approved, live publication the
+    /// row belongs to the level it was published TO —
+    /// the same level resolution as the takedown door
+    /// (`can_takedown_showroom`), minus its publisher /
+    /// group-owner arms, which are ownership, not
+    /// administrator identity:
+    ///
+    /// - `org_public` (and any unknown tier) — the
+    ///   organisation level: super only. A dept_admin
+    ///   covering the submitter stands below that level
+    ///   and may not retitle the organisation's copy.
+    /// - `parent_org` — a dept_admin strictly above the
+    ///   submitter, or super.
+    /// - `dept` / `dept_sub` / `group:<id>` — a covering
+    ///   dept_admin, or super.
+    ///
+    /// A member never; a missing row is nobody's to manage.
     pub fn can_manage_showroom_in_place(
         &self,
         actor: &UserRec,
         showroom_id: &str,
     ) -> SResult<bool> {
-        let submitter: Option<String> = self
+        let row: Option<(String, String, String)> = self
             .conn
             .query_row(
-                "SELECT submitted_by FROM showroom WHERE id=?1",
+                "SELECT submitted_by, state, scope FROM showroom WHERE id=?1",
                 params![showroom_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(db_err)?;
-        let Some(submitter) = submitter else {
+        let Some((submitter, state, scope)) = row else {
             return Ok(false);
         };
         if actor.role == "super" {
             return Ok(true);
         }
-        self.dept_admin_covers_user(actor, &submitter, false)
+        if state != "live" || scope == "private" {
+            return self.dept_admin_covers_user(actor, &submitter, false);
+        }
+        match scope.as_str() {
+            "dept" | "dept_sub" => {
+                self.dept_admin_covers_user(actor, &submitter, false)
+            }
+            "parent_org" => {
+                self.dept_admin_covers_user(actor, &submitter, true)
+            }
+            _ if scope.starts_with(crate::store::SCOPE_GROUP_PREFIX) => {
+                self.dept_admin_covers_user(actor, &submitter, false)
+            }
+            // org_public (and any unknown tier) is the
+            // organisation level: the super arm above is
+            // the whole of it.
+            _ => Ok(false),
+        }
     }
 
     /// May `actor` take a published showroom row down for
     /// the whole organization (user ruling 2026-12-15,
-    /// fifth item, refined; level resolution second batch):
-    /// once a publication is approved and live at an
-    /// organization/group scope, that copy belongs to the
-    /// admin OF ITS LEVEL OR ABOVE, and the publisher no
-    /// longer holds a takedown right over the approved
-    /// copy:
+    /// fifth item, refined; level resolution second batch;
+    /// identity model 2026-12-20): once a publication is
+    /// approved and live at an organization/group scope,
+    /// that copy belongs to the administrator identity
+    /// standing AT its level (a super's level is the whole
+    /// organisation, so a super stands at every level; a
+    /// dept_admin stands at their departments and manages
+    /// those levels and below — never a level above their
+    /// own), and the publisher no longer holds a takedown
+    /// right over the approved copy:
     ///
     /// - `org_public` — the organization level: super only.
     ///   A dept_admin, even over the submitter, is below

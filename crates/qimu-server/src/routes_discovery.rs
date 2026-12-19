@@ -209,6 +209,70 @@ mod collaboration_tests {
         assert_eq!(rows[0]["dept_name"], "技术部");
     }
 
+    /// Identity model (user ruling 2026-12-20): the
+    /// contact picker and the grant list are administrator
+    /// surfaces scoped to the administrator's own level
+    /// and below — a dept_admin enumerates neither a peer
+    /// subtree's people nor its capability grants, while
+    /// a super sees the whole organisation and a member
+    /// sees neither list.
+    #[test]
+    fn contacts_and_grants_stop_at_the_admin_level() {
+        let dir = TestDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let company = store.create_department("公司", None).unwrap();
+        let rd = store.create_department("研发部", Some(&company.id)).unwrap();
+        let fe = store.create_department("前端组", Some(&rd.id)).unwrap();
+        let mkt = store.create_department("市场部", Some(&company.id)).unwrap();
+        let mk = |name: &str, dept: &str, role: &str| {
+            store
+                .create_user(name, name, "test-password", Some(dept), role)
+                .unwrap()
+        };
+        let sup = mk("root", &company.id, "super");
+        let rd_lead = mk("rdlead", &rd.id, "dept_admin");
+        let fe_member = mk("femem", &fe.id, "member");
+        let mkt_member = mk("mktmem", &mkt.id, "member");
+        let all = store.list_users().unwrap();
+        let scoped_ids = |actor: &UserRec| {
+            scoped_contact_users(&store, actor, all.clone())
+                .unwrap()
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>()
+        };
+        let rd_ids = scoped_ids(&rd_lead);
+        assert!(rd_ids.contains(&rd_lead.id));
+        assert!(rd_ids.contains(&fe_member.id));
+        assert!(!rd_ids.contains(&mkt_member.id));
+        assert!(!rd_ids.contains(&sup.id));
+        assert_eq!(scoped_ids(&sup).len(), all.len());
+        assert!(scoped_ids(&fe_member).is_empty());
+
+        let group = store.create_group("标准库").unwrap();
+        store.add_grant(&group.id, "dept", &fe.id, "view").unwrap();
+        store.add_grant(&group.id, "dept", &mkt.id, "view").unwrap();
+        store
+            .add_grant(&group.id, "user", &fe_member.id, "publish")
+            .unwrap();
+        store
+            .add_grant(&group.id, "user", &mkt_member.id, "publish")
+            .unwrap();
+        let grants = store.list_grants().unwrap();
+        let rd_grants = scoped_grants(&store, &rd_lead, grants.clone()).unwrap();
+        assert_eq!(rd_grants.len(), 2);
+        assert!(rd_grants
+            .iter()
+            .all(|g| g.subject_id == fe.id || g.subject_id == fe_member.id));
+        assert_eq!(
+            scoped_grants(&store, &sup, grants.clone()).unwrap().len(),
+            grants.len()
+        );
+        assert!(scoped_grants(&store, &fe_member, grants)
+            .unwrap()
+            .is_empty());
+    }
+
     struct TestDir(std::path::PathBuf);
 
     impl TestDir {

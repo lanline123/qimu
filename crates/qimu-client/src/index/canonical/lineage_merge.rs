@@ -598,9 +598,9 @@ impl App {
         module_names: &std::collections::HashMap<String, String>,
         actions: &mut Vec<CanonicalAction>,
     ) {
-        // 高级入口显隐（role_visibility 矩阵）：合并面
-        // 打开期间切到成员角色，面即收起回工作面；
-        // 切回管理员从分支菜单重新进入，入口未删。
+        // 本地库操作恒显（身份模型 2026-12-20）：
+        // 分支合并面不随身份/角色收起；判读单源
+        // role_visibility，此处保留同一读法。
         if !self.shows_advanced(AdvancedEntry::BranchMerge) {
             self.index.canonical_merge = None;
             return;

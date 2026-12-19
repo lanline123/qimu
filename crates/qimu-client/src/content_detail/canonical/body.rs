@@ -532,9 +532,9 @@ impl App {
                             CardMenuNode::item(102, tr("编辑…")),
                             CardMenuNode::item(103, tr("移除引用")),
                         ];
-                        // 页面合并是高级入口（role_visibility
-                        // 矩阵）：成员菜单里整项不渲染，入口
-                        // 代码保留，切回管理员即恢复。
+                        // 页面合并是本地库操作（身份模型
+                        // 2026-12-20）：恒显，任何身份/角色
+                        // 都不隐藏；判读单源 role_visibility。
                         if self.shows_advanced(AdvancedEntry::BranchMerge) {
                             page_nodes.push(CardMenuNode::Separator);
                             page_nodes.push(CardMenuNode::item_enabled(
@@ -924,8 +924,8 @@ impl App {
         let version_ops_visible = self.shows_advanced(AdvancedEntry::ModuleVersion);
         let merge_visible = self.shows_advanced(AdvancedEntry::BranchMerge);
         group_header(ui, tr("版本管理"), None, 0, |ui| {
-            // 保持最新是版本管理高级座位：成员不渲染
-            // （版本卡与使用/在用照常），管理员全显。
+            // 保持最新是本地库操作：恒显（身份模型
+            // 2026-12-20，本地自有库永不被角色隐藏）。
             if !version_ops_visible {
                 return;
             }

@@ -174,15 +174,19 @@ pub struct GovernancePolicy {
     pub updated_by: String,
 }
 
-/// 谁可改哪类策略：超级管理员全部；部门管理员只可配部门库；
-/// 普通成员只读。未登录的本机库由调用方按本机主人处理
-/// （客户端以 super 身份传入，与内容语言本地卡同一口径）。
-pub fn can_configure_policy(role: &str, kind: GovernanceKind) -> bool {
-    match role {
-        "super" => true,
-        "dept_admin" => kind == GovernanceKind::Department,
-        _ => false,
-    }
+/// 谁可改哪类策略：超级管理员全部；其余只读。未登录的
+/// 本机库由调用方按本机主人处理（客户端以 super 身份
+/// 传入，与内容语言本地卡同一口径）。
+///
+/// 身份模型（2026-12-20）：管理员只管本层级及以下。
+/// 治理策略现为全组织单值（每类一行、无部门维度），
+/// 部门管理员改「部门库」策略会同时改掉平级与上级
+/// 部门的策略——越级。故在策略带上部门维度之前，
+/// 部门管理员对全部五类只读；待按部门存策略后，
+/// 再按本部门及以下放行。`kind` 参数保留，届时
+/// 判定按类与部门一并收敛，调用方签名不变。
+pub fn can_configure_policy(role: &str, _kind: GovernanceKind) -> bool {
+    role == "super"
 }
 
 /// 企业内容中心一区里的一个条目（卡面 + 跳转定位）。
@@ -293,7 +297,8 @@ impl Store {
     }
 
     /// 配置一类策略。权限在 core 再验一遍（不只靠界面藏按钮）：
-    /// super 全部、dept_admin 只部门库、member 拒绝。
+    /// super 全部、dept_admin 与 member 只读（策略为全组织
+    /// 单值，部门管理员改之即越级，见 can_configure_policy）。
     pub fn set_governance_policy(
         &self,
         actor_role: &str,
@@ -613,18 +618,11 @@ mod tests {
             assert!(!can_configure_policy("member", kind));
             assert!(!can_configure_policy("", kind));
         }
-        assert!(can_configure_policy(
-            "dept_admin",
-            GovernanceKind::Department
-        ));
-        assert!(!can_configure_policy(
-            "dept_admin",
-            GovernanceKind::Standard
-        ));
-        assert!(!can_configure_policy(
-            "dept_admin",
-            GovernanceKind::OfficialShowroom
-        ));
+        // 身份模型：策略为全组织单值，部门管理员改任何
+        // 一类都会越级影响平级/上级部门——全部只读。
+        for kind in GovernanceKind::ALL {
+            assert!(!can_configure_policy("dept_admin", kind));
+        }
     }
 
     #[test]
@@ -649,7 +647,8 @@ mod tests {
                 FollowPolicy::Mandatory
             )
             .is_err());
-        // dept_admin 只能配部门库。
+        // dept_admin 只读：策略为全组织单值，连部门库
+        // 一类改之也会越级（身份模型 2026-12-20）。
         assert!(store
             .set_governance_policy(
                 "dept_admin",
@@ -658,10 +657,22 @@ mod tests {
                 FollowPolicy::Mandatory
             )
             .is_err());
-        store
+        assert!(store
             .set_governance_policy(
                 "dept_admin",
                 "部门长",
+                GovernanceKind::Department,
+                FollowPolicy::Frozen
+            )
+            .is_err());
+        assert!(store
+            .reset_governance_policy("dept_admin", GovernanceKind::Department)
+            .is_err());
+        // super 可配部门库。
+        store
+            .set_governance_policy(
+                "super",
+                "管理员",
                 GovernanceKind::Department,
                 FollowPolicy::Frozen,
             )

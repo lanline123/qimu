@@ -1489,10 +1489,10 @@ impl App {
                                                 ui.close();
                                             }
                                         }
-                                        // 分支新建/合并是高级入口
-                                        // （role_visibility 矩阵）：
-                                        // 成员只见分支切换，发起项
-                                        // 不渲染；管理员全显。
+                                        // 分支新建/合并是本地库
+                                        // 操作（身份模型
+                                        // 2026-12-20）：恒显，
+                                        // 与工具栏发起合并同口径。
                                         if app.shows_advanced(AdvancedEntry::BranchMerge) {
                                         ui.separator();
                                         if btn_default(ui, "新建分支").clicked() {

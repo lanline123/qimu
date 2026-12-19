@@ -208,21 +208,24 @@ pub(crate) async fn org(State(st): State<St>, headers: HeaderMap) -> Api<Value> 
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let departments = store.list_departments().map_err(bad)?;
-    // Roster scope is enforced here, not left to the client:
-    // a member gets no roster at all, a dept_admin only their
-    // own subtree's members, a super the whole company.
+    // Roster scope is enforced here, not left to the client
+    // (identity model, user ruling 2026-12-20 — an
+    // administrator sees and manages their own level and
+    // below): a member gets no roster at all, a dept_admin
+    // only the members at or below their levels, a super
+    // the whole company. The coverage question is core's
+    // `actor_admin_covers_user`, the same department set
+    // every other level gate reads. (The department tree
+    // itself stays readable by every named member: it is
+    // the organisation's structure, needed to aim a
+    // publication or a share, and carries no roster.)
     let users = match OrgRole::parse(&user.role) {
         OrgRole::Member => Value::Array(vec![]),
         OrgRole::Super => json!(store.list_users().map_err(bad)?),
         OrgRole::DeptAdmin => {
-            let own = user.dept_id.clone().unwrap_or_default();
             let mut kept = Vec::new();
             for u in store.list_users().map_err(bad)? {
-                let in_scope = match u.dept_id.as_deref() {
-                    Some(d) => store.dept_within(d, &own).map_err(bad)?,
-                    None => false,
-                };
-                if in_scope {
+                if store.actor_admin_covers_user(&user, &u.id).map_err(bad)? {
                     kept.push(u);
                 }
             }
@@ -280,6 +283,35 @@ pub(crate) fn contact_rows(
         .collect()
 }
 
+/// The contact list's level scope (identity model, user
+/// ruling 2026-12-20): the picker is an administrator
+/// surface (a member gets no roster at all), so it answers
+/// to the administrator identity's scope — a super sees
+/// the whole organisation, a dept_admin only the members
+/// at or below their levels, never a peer subtree or a
+/// level above their own. Filtering happens BEFORE
+/// `contact_rows` truncates, so an out-of-scope name can
+/// neither ride along nor crowd out an in-scope one.
+pub(crate) fn scoped_contact_users(
+    store: &Store,
+    user: &UserRec,
+    users: Vec<UserRec>,
+) -> Result<Vec<UserRec>, (StatusCode, Json<Value>)> {
+    match OrgRole::parse(&user.role) {
+        OrgRole::Member => Ok(Vec::new()),
+        OrgRole::Super => Ok(users),
+        OrgRole::DeptAdmin => {
+            let mut kept = Vec::new();
+            for u in users {
+                if store.actor_admin_covers_user(user, &u.id).map_err(bad)? {
+                    kept.push(u);
+                }
+            }
+            Ok(kept)
+        }
+    }
+}
+
 pub(crate) async fn org_contacts(
     State(st): State<St>,
     headers: HeaderMap,
@@ -292,12 +324,12 @@ pub(crate) async fn org_contacts(
         .get("q")
         .map(|q| q.trim().to_lowercase())
         .unwrap_or_default();
-    let users = contact_rows(
-        &user.role,
-        &departments,
+    let scoped = scoped_contact_users(
+        &store,
+        &user,
         store.list_users().map_err(bad)?,
-        &query,
-    );
+    )?;
+    let users = contact_rows(&user.role, &departments, scoped, &query);
     Ok(Json(json!({ "users": users })))
 }
 
@@ -318,16 +350,22 @@ pub(crate) async fn create_dept(
     }
     let store = st.store.lock().unwrap();
     if let Some(pid) = req.parent_id.as_deref() {
-        if !store.list_departments().map_err(bad)?.iter().any(|d| d.id == pid) {
-            return Err(bad("父部门不存在"));
-        }
-        // Department scope (audit H1, same root as create_user):
-        // a dept_admin grows the tree only inside their own
-        // subtree — never at the root, never under another
-        // department. The scope question itself is core's
-        // `actor_can_manage_dept` (relay-model foundation).
+        // Department scope (audit H1, same root as create_user;
+        // identity model 2026-12-20): a dept_admin grows the
+        // tree only at or below their own level — never at
+        // the root, never under a peer or parent department.
+        // The scope question itself is core's
+        // `actor_can_manage_dept`, asked BEFORE existence:
+        // a parent id outside the caller's scope and a
+        // parent id that does not exist answer alike, so
+        // the door is no existence oracle for other
+        // departments. A super passes the scope question
+        // everywhere and still gets the named cause below.
         if !store.actor_can_manage_dept(&user, pid).map_err(bad)? {
             return Err(forbidden());
+        }
+        if !store.list_departments().map_err(bad)?.iter().any(|d| d.id == pid) {
+            return Err(bad("父部门不存在"));
         }
     } else if !OrgRole::parse(&user.role).is_super() {
         return Err(forbidden());
@@ -555,13 +593,52 @@ pub(crate) async fn create_group(
     Ok(Json(json!(store.create_group(&req.name).map_err(bad)?)))
 }
 
+/// The grant list's level scope (identity model, user
+/// ruling 2026-12-20): writing grants is super-only
+/// (below), and reading them answers to the same
+/// administrator scope as the roster — a super sees every
+/// grant, a dept_admin only grants whose subject sits at
+/// or below their levels (a department subject inside
+/// their subtree, a user subject they cover), a member
+/// none. Another subtree's capability map is that
+/// level's business, not a peer administrator's.
+pub(crate) fn scoped_grants(
+    store: &Store,
+    user: &UserRec,
+    grants: Vec<GrantRec>,
+) -> Result<Vec<GrantRec>, (StatusCode, Json<Value>)> {
+    match OrgRole::parse(&user.role) {
+        OrgRole::Member => Ok(Vec::new()),
+        OrgRole::Super => Ok(grants),
+        OrgRole::DeptAdmin => {
+            let mut kept = Vec::new();
+            for g in grants {
+                let in_scope = match g.subject_type.as_str() {
+                    "dept" => store
+                        .actor_can_manage_dept(user, &g.subject_id)
+                        .map_err(bad)?,
+                    "user" => store
+                        .actor_admin_covers_user(user, &g.subject_id)
+                        .map_err(bad)?,
+                    _ => false,
+                };
+                if in_scope {
+                    kept.push(g);
+                }
+            }
+            Ok(kept)
+        }
+    }
+}
+
 pub(crate) async fn grants(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     if user.role == "member" {
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
-    Ok(Json(json!({ "grants": store.list_grants().map_err(bad)? })))
+    let grants = scoped_grants(&store, &user, store.list_grants().map_err(bad)?)?;
+    Ok(Json(json!({ "grants": grants })))
 }
 
 #[derive(Deserialize)]

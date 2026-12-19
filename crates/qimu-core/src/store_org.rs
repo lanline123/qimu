@@ -12,7 +12,13 @@ use std::collections::HashSet;
 
 // ---------- roles: the single determination point ----------
 
-/// The three organisation roles of the relay model (PLAN §2).
+/// The three organisation roles of the relay model (PLAN §2),
+/// read under the identity model (user ruling 2026-12-20):
+/// `Super` and `DeptAdmin` are the administrator identity
+/// standing at a level (the whole organisation, or the
+/// assigned departments) and managing that level and below;
+/// `Member` holds no administrator identity at all — only
+/// the local identity every account always has.
 /// Storage stays the TEXT column it has always been; every
 /// privilege question in core and the server goes through this
 /// enum instead of comparing role strings at the call site, so
@@ -111,6 +117,19 @@ impl Store {
         // passwords on any creation path.
         if password.chars().count() < 8 {
             return Err("口令至少需要 8 位".into());
+        }
+        // The department anchor must be a real department
+        // (identity model, user ruling 2026-12-20): a
+        // dept_admin's whole management scope derives from
+        // this anchor, so a dangling dept id must never land
+        // — it would mint an administrator of a level that
+        // does not exist (and, through user_depts, a scope
+        // no tree check can see). Same existence rule
+        // update_user_org already enforces.
+        if let Some(d) = dept_id {
+            if !self.list_departments()?.iter().any(|x| x.id == d) {
+                return Err("目标部门不存在".into());
+            }
         }
         let id = new_id("usr");
         let hash = hash_password(password)?;
@@ -552,6 +571,74 @@ impl Store {
     }
 
     // ---------- relay-model foundation: role scope + audit ----------
+    //
+    // Identity model (user ruling 2026-12-20): one account,
+    // two identities. The local identity always exists and
+    // owns the local library; the administrator identity
+    // exists only for an administrator of some organisation
+    // level, and its management scope is that level and
+    // below — never a level above it, never a peer subtree
+    // outside it. A super's level is the whole organisation.
+    // A dept_admin's levels are the departments they are
+    // assigned to; every permit below resolves through the
+    // one department set `actor_dept_ids`, the same set the
+    // review gate's coverage resolution reads, so no gate
+    // can see a wider (or narrower) administrator than
+    // another.
+
+    /// The departments an account belongs to: the
+    /// `user_depts` rows plus the primary `users.dept_id`
+    /// anchor (legacy rows may carry only the anchor). For
+    /// a dept_admin these are the levels their
+    /// administrator identity stands at.
+    pub fn actor_dept_ids(&self, actor: &UserRec) -> SResult<Vec<String>> {
+        let mut ids = self.user_dept_ids(&actor.id)?;
+        if let Some(d) = actor.dept_id.as_deref() {
+            if !d.is_empty() && !ids.iter().any(|x| x == d) {
+                ids.push(d.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Is department `dept_id` at or below one of `actor`'s
+    /// administrator levels (their own department or a
+    /// descendant of it)? The single subtree question every
+    /// dept_admin permit below asks.
+    fn dept_at_or_below_actor(
+        &self,
+        actor: &UserRec,
+        dept_id: &str,
+    ) -> SResult<bool> {
+        for own in self.actor_dept_ids(actor)? {
+            if self.dept_within(dept_id, &own)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Does `actor`'s administrator identity cover user
+    /// `target_id` — a super covers the whole organisation;
+    /// a dept_admin covers users assigned at or below one
+    /// of their levels; a member (and a guest, who never
+    /// reaches a named door) covers nobody. This is the
+    /// roster/contacts/grant-list scope question; the
+    /// review gate keeps its own self-excluding variant
+    /// (`can_review_dept_gate`).
+    pub fn actor_admin_covers_user(
+        &self,
+        actor: &UserRec,
+        target_id: &str,
+    ) -> SResult<bool> {
+        match OrgRole::parse(&actor.role) {
+            OrgRole::Super => Ok(true),
+            OrgRole::DeptAdmin => {
+                self.dept_admin_covers_user(actor, target_id, false)
+            }
+            OrgRole::Member => Ok(false),
+        }
+    }
 
     /// May `actor` add an account of role `target_role` into
     /// department `target_dept`? This is THE member-add permit
@@ -573,16 +660,10 @@ impl Store {
         }
         match role {
             OrgRole::Super => Ok(true),
-            OrgRole::DeptAdmin => {
-                let own = match actor.dept_id.as_deref() {
-                    Some(d) => d,
-                    None => return Ok(false),
-                };
-                match target_dept {
-                    Some(d) => self.dept_within(d, own),
-                    None => Ok(false),
-                }
-            }
+            OrgRole::DeptAdmin => match target_dept {
+                Some(d) => self.dept_at_or_below_actor(actor, d),
+                None => Ok(false),
+            },
             OrgRole::Member => Ok(false),
         }
     }
@@ -606,14 +687,18 @@ impl Store {
                 if OrgRole::parse(&target.role) != OrgRole::Member {
                     return Ok(false);
                 }
-                let own = match actor.dept_id.as_deref() {
-                    Some(d) => d,
-                    None => return Ok(false),
-                };
-                match target.dept_id.as_deref() {
-                    Some(d) => self.dept_within(d, own),
-                    None => Ok(false),
+                // The target's assignment set, not only the
+                // primary anchor: a member assigned into the
+                // subtree through user_depts is at or below
+                // the actor's level exactly as a primary-
+                // anchored one is (the coverage resolution
+                // reads the same set).
+                for d in self.actor_dept_ids(target)? {
+                    if self.dept_at_or_below_actor(actor, &d)? {
+                        return Ok(true);
+                    }
                 }
+                Ok(false)
             }
             OrgRole::Member => Ok(false),
         }
@@ -625,26 +710,28 @@ impl Store {
     pub fn actor_can_manage_dept(&self, actor: &UserRec, dept_id: &str) -> SResult<bool> {
         match OrgRole::parse(&actor.role) {
             OrgRole::Super => Ok(true),
-            OrgRole::DeptAdmin => match actor.dept_id.as_deref() {
-                Some(own) => self.dept_within(dept_id, own),
-                None => Ok(false),
-            },
+            OrgRole::DeptAdmin => self.dept_at_or_below_actor(actor, dept_id),
             OrgRole::Member => Ok(false),
         }
     }
 
-    /// May `actor` delete folder `folder_id` on the server
-    /// face? A super anywhere; a dept_admin only a folder
-    /// stamped with a department inside their own subtree
-    /// (`dept_within` — the same reach as create_dept /
-    /// rename_dept); a member never. An unstamped folder is
-    /// organisation-level and super-only, and a missing
-    /// folder reads as not permitted for a dept_admin (the
-    /// delete itself reports 文件夹不存在 for a super), so
-    /// the error shape leaks nothing about other
-    /// departments' trees. This closes audit G2: the folder
-    /// delete routes used to admit any dept_admin anywhere.
-    pub fn actor_can_delete_folder(
+    /// May `actor` manage folder `folder_id` on the server
+    /// face (create under it, rename, note, color, move,
+    /// designate its main index, delete)? A super anywhere;
+    /// a dept_admin only a folder stamped with a department
+    /// at or below one of their levels — the same reach as
+    /// create_dept / rename_dept; a member never. An
+    /// unstamped folder is organisation-level and
+    /// super-only, and a missing folder reads as not
+    /// permitted for a dept_admin, so the error shape leaks
+    /// nothing about other departments' trees. (Audit G2
+    /// closed the delete door to this scope; the identity
+    /// model, user ruling 2026-12-20, makes the whole
+    /// folder-maintenance surface answer to the one scope:
+    /// a dept_admin who may delete their level's folder
+    /// may also keep it, and may touch nothing above or
+    /// beside their level.)
+    pub fn actor_can_manage_folder(
         &self,
         actor: &UserRec,
         folder_id: &str,
@@ -652,21 +739,28 @@ impl Store {
         match OrgRole::parse(&actor.role) {
             OrgRole::Super => Ok(true),
             OrgRole::DeptAdmin => {
-                let own = match actor.dept_id.as_deref() {
-                    Some(d) => d,
-                    None => return Ok(false),
-                };
                 let folder = self
                     .list_folders()?
                     .into_iter()
                     .find(|f| f.id == folder_id);
                 match folder.and_then(|f| f.dept_id) {
-                    Some(d) => self.dept_within(&d, own),
+                    Some(d) => self.dept_at_or_below_actor(actor, &d),
                     None => Ok(false),
                 }
             }
             OrgRole::Member => Ok(false),
         }
+    }
+
+    /// The delete door's name for `actor_can_manage_folder`
+    /// (kept for the checked delete inside core and the
+    /// folder-delete scope tests).
+    pub fn actor_can_delete_folder(
+        &self,
+        actor: &UserRec,
+        folder_id: &str,
+    ) -> SResult<bool> {
+        self.actor_can_manage_folder(actor, folder_id)
     }
 
     /// Stamp a folder's department ownership (relay-model
