@@ -291,7 +291,7 @@ impl App {
             ui.label("公开范围");
             ui.label("审批通过并落地后，条目按此范围公开。");
             for (value, title, hint) in [
-                ("org_public", "全公司", "公司全体成员可见，游客可只读浏览"),
+                ("org_public", "全公司", "公司全体成员登录后可见，未登录看不到"),
                 ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
                 ("dept_sub", "本部门及子部门", "本人所在部门与下级部门"),
                 ("dept", "仅本部门", "只给本人所在部门的直属成员"),
@@ -423,7 +423,7 @@ impl App {
                 index_controls::resolve_folder_path(&self.folders, &submission.folder_id, &self.lang_priority_codes())
             };
             let scope = match submission.scope.as_str() {
-                "org_public" => "全公司及游客", "dept" => "仅本部门", "dept_sub" => "本部门及子部门",
+                "org_public" => "全公司（登录后可见）", "dept" => "仅本部门", "dept_sub" => "本部门及子部门",
                 "parent_org" => "上级组织",
                 other if other.starts_with(qimu_core::store::SCOPE_GROUP_PREFIX) => "指定群组",
                 other => other,

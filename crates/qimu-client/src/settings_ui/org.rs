@@ -920,13 +920,13 @@ impl App {
                         ConnStatus::Failed => ("连接失败", palette_color(ROSE)),
                         ConnStatus::LoggedOut => ("未登录", palette_color(TEXT_WEAK)),
                         ConnStatus::Anonymous => {
-                            ("匿名连接", egui::Color32::from_rgb(0x2F, 0x6B, 0xF5))
+                            ("未登录", palette_color(TEXT_WEAK))
                         }
                     };
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(if c.anon {
-                                format!("{} · 匿名", c.url)
+                                format!("{} · 需实名登录", c.url)
                             } else {
                                 format!("{} · {}", c.url, c.username)
                             })
@@ -1065,18 +1065,15 @@ impl App {
             {
                 self.add_server_login();
             }
-            if ui
-                .add_enabled(
-                    !self.add_url.trim().is_empty(),
-                    egui::Button::new(egui::RichText::new("匿名添加"))
-                        .corner_radius(6)
-                        .min_size(egui::vec2(120.0, 30.0)),
-                )
-                .clicked()
-            {
-                self.add_server_anon();
-            }
         });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "未登录无法访问服务器，也看不到任何组织内容；只填地址不会连接，添加服务器需实名登录，组织内容登录后可见。",
+            )
+            .size(11.5)
+            .color(palette_color(TEXT_WEAK)),
+        );
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
@@ -1145,7 +1142,7 @@ impl App {
                 name
             };
             self.msg =
-                "服务器名称和地址已填入上方表单：输入账号密码点「登录并添加」，或点「匿名添加」浏览公开内容"
+                "服务器名称和地址已填入上方表单：输入账号密码点「登录并添加」；未登录看不到组织内容，登录后可见"
                     .into();
         }
         ui.add_space(14.0);

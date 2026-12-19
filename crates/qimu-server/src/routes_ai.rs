@@ -114,8 +114,10 @@ pub(crate) async fn get_ai_status(State(st): State<St>, headers: HeaderMap) -> A
 }
 
 pub(crate) async fn get_cache_policy(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    // Session-readable (named, guest, or standalone owner —
-    // ruling 2026-12-20 closes tokenless reads): the value is a
+    // Named-session-readable (named or standalone owner;
+    // guests and tokenless requests are refused by auth_opt —
+    // ruling 2026-12-20 01:38, zero logged-out access): the
+    // value is a
     // device policy (allowed / mode / max_mb) the client applies to its
     // local offline cache; it carries no user data. Writing it
     // stays super-only (put_cache_policy below).
@@ -393,15 +395,16 @@ pub(crate) async fn put_enterprise_settings(
 }
 
 /// Non-privileged enterprise signal for clients (same shape as
-/// get_ai_status): any valid session — named, guest, or the
-/// standalone owner mapping — may read it; it returns only the
-/// effective booleans, never the raw settings behind them.
+/// get_ai_status): a named session or the standalone owner
+/// mapping may read it — guests and tokenless requests are
+/// refused (ruling 2026-12-20 01:38, zero logged-out access);
+/// it returns only the effective booleans, never the raw
+/// settings behind them.
 pub(crate) async fn get_enterprise_status(
     State(st): State<St>,
     headers: HeaderMap,
 ) -> Api<Value> {
     if session_user(&st, &headers)?.is_none()
-        && !has_guest_session(&st, &headers)
         && standalone_owner(&st, &headers).is_none()
     {
         return Err(err(StatusCode::UNAUTHORIZED, "未登录"));

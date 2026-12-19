@@ -135,10 +135,11 @@ impl App {
             seq,
         });
         let (server, token, tx) = (self.server.clone(), self.token.clone(), self.pdf_tx.clone());
-        // Zero-access gate (Q2 audit 2026-12-19): the
-        // download leg below may knock only under a live
-        // named / anonymous session; a locally held
-        // attachment still previews while logged out.
+        // Zero-access gate (Q2 audit 2026-12-19; guest
+        // browsing revoked 2026-12-20 01:38): the download
+        // leg below may knock only under a live named
+        // session; a locally held attachment still previews
+        // while logged out.
         let may_knock = self.org_attached();
         // Local-first P4: an attachment held by the local library
         // is read from its CAS first (the T0 thumbnail pattern);

@@ -55,9 +55,8 @@ pub(super) struct RetrySpec {
 /// thread: the request executes under the identity of the
 /// moment it was submitted, and its result is validated
 /// against the session generation before it may land — a
-/// result that arrives after a logout / server switch /
-/// anonymous re-entry is void (DESIGN §2.3, the cross-account
-/// hard line).
+/// result that arrives after a logout / server switch is
+/// void (DESIGN §2.3, the cross-account hard line).
 #[derive(Clone)]
 pub(super) struct RouteSnap {
     pub(super) local: Option<std::sync::Arc<local_store::LocalStore>>,
@@ -73,9 +72,9 @@ pub(super) struct RouteSnap {
     /// their snapshot (chains are gateless, P3 discipline).
     pub(super) cooldown_active: bool,
     /// Zero-access knock permission captured at submission
-    /// (user ruling 2026-12-02, Q2 audit): true only while
-    /// the active connection stands in a live named or
-    /// explicitly-entered anonymous session
+    /// (user rulings 2026-12-02 and 2026-12-20 01:38
+    /// revoking guest browsing): true only while the active
+    /// connection stands in a live named session
     /// (`session_may_knock`). The worker seats consult it
     /// at the knock point — a Rest leg, or a Work leg's
     /// REST fallthrough, with no lawful session refuses
@@ -351,9 +350,6 @@ pub(super) enum RemoteKind {
     /// Product cache pull (products_ui.rs `pd_cache_product`):
     /// res_key = the product id.
     ProductCache,
-    /// Guest wall refresh (session.rs `refresh_guest`): the
-    /// live showroom GET for the anonymous surface.
-    GuestShowroom,
     /// The add-server name probe (session.rs): a `Probe`
     /// request against the typed address; the dialog state
     /// rides `App::dialog_ctx`.
@@ -1885,7 +1881,6 @@ impl App {
             }
             RemoteKind::ContactsReread => self.on_contacts_reread_landed(ev),
             RemoteKind::ProductCache => self.on_product_cache_landed(ev, pd_ctx),
-            RemoteKind::GuestShowroom => self.on_guest_showroom_landed(ev),
         }
     }
 }

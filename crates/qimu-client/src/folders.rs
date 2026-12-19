@@ -1654,9 +1654,9 @@ impl App {
     /// is the only way server folders arrive — connecting or
     /// refreshing never pulls any on its own. In REST-fallback
     /// mode the working folders already ARE the server's, so
-    /// there is nothing to sync; with no reachable server (or a
-    /// guest session, which the server's folder list refuses)
-    /// the fetch error is surfaced and no dialog opens.
+    /// there is nothing to sync; with no reachable named
+    /// session (unlogged clients never knock) the refusal is
+    /// surfaced and no dialog opens.
     ///
     /// The dialog also carries a deck section (user ruling
     /// 2026-12-02): the server decks this machine cannot

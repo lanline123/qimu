@@ -592,7 +592,7 @@ impl App {
             let anon = self.anon_active();
             if anon {
                 ui.label(
-                    egui::RichText::new(tr("匿名连接无需设置或修改密码。"))
+                    egui::RichText::new(tr("未登录：登录组织账号后才能设置或修改密码。"))
                         .size(12.0)
                         .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),

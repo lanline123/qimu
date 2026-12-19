@@ -24,7 +24,6 @@
 	手机	Phone
 	编辑个人资料	Edit profile
 	退出登录	Log out
-	匿名账户	Anonymous account
 	组织管理	Organization
 	内容组与授权	Groups & permissions
 	公司公共资料	Company profile
@@ -253,9 +252,8 @@
 	刷新状态	Refresh status
 	功能可用	Feature available
 	加入待保存	Add to pending saves
-	匿名进入	Enter anonymously
-	匿名连接无需设置或修改密码。	Anonymous connections do not need a password to be set or changed.
-	匿名连接：仅显示公开内容，发布与审批需实名登录	Anonymous connection: only public content is shown; publishing and approvals require a named sign-in
+	未登录：登录组织账号后才能设置或修改密码。	Not logged in: sign in with an organization account to set or change the password.
+	未登录：无法访问服务器，组织内容登录后可见	Not logged in: the server cannot be accessed; organization content is visible after signing in
 	原位置	Original location
 	去演示厅查看	View in Showroom
 	去连接服务器	Connect to a server
@@ -266,7 +264,7 @@
 	取消常驻	Remove pinned copy
 	取消迁移	Cancel migration
 	取消选择	Clear selection
-	只填服务器地址可「匿名进入」：浏览公开内容；发布、审批需实名登录。	With only a server address you can “Enter anonymously”: browse public content; publishing and approvals require a named sign-in.
+	未登录无法访问服务器，也看不到任何组织内容；只填服务器地址不会连接，组织内容实名登录后可见。	Without signing in you cannot access the server or see any organization content; a server address alone does not connect — organization content is visible after a named sign-in.
 	可见范围	Visibility
 	同一局域网内、没有服务器也能分享。生成后把分享码或链接告诉同事，对方在演示厅「输入分享码」里输入即可加入待保存。	Share within the same LAN, no server needed. After generating, tell your colleague the share code or link; they enter it under “Enter share code” in the Showroom to add it to pending saves.
 	同步服务器目录	Sync server directory
@@ -388,7 +386,7 @@
 	本地分享文件	Local share file
 	本地缓存	Local cache
 	本地迁移需要先连接组织服务器。	Local migration requires connecting to the organization server first.
-	本地迁移需要登录组织账号后使用，游客身份不能发起或接收迁移。	Local migration requires signing in with an organization account; guests cannot start or receive a migration.
+	本地迁移需要登录组织账号后使用，未登录不能发起或接收迁移。	Local migration requires signing in with an organization account; without signing in you cannot start or receive a migration.
 	本条目选用	This entry uses
 	本次申请说明	Note for this application
 	材料	Materials

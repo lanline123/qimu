@@ -876,23 +876,13 @@ pub(crate) async fn get_module_page_content_v2(
     headers: HeaderMap,
     Path(page_id): Path<String>,
 ) -> Api<Value> {
-    // Named caller: work face on any referencing module, or
-    // the derived publication grant for exactly this page.
-    // Guest session: the canonical guest funnel — the page
-    // must sit in a presented language group of a live
-    // org_public canon-anchored item, never reachable by
-    // bare page id alone (batch 3; the legacy version
-    // resource funnel's caliber carried to canonical pages).
-    let user = match auth(&st, &headers) {
-        Ok(user) => Some(user),
-        Err(e) => {
-            if has_guest_session(&st, &headers) {
-                None
-            } else {
-                return Err(e);
-            }
-        }
-    };
+    // Named caller only (ruling 2026-12-20 01:38: guests get
+    // zero server content — the guest page funnel is closed;
+    // auth refuses guest tokens and tokenless requests alike,
+    // standalone owner mapping aside). Visibility: work face
+    // on any referencing module, or the derived publication
+    // grant for exactly this page.
+    let user = auth(&st, &headers)?;
     let page_versions = {
         let store = st.store.lock().unwrap();
         store.get_module_versions_for_page(&page_id).map_err(bad)?
@@ -900,38 +890,27 @@ pub(crate) async fn get_module_page_content_v2(
     if page_versions.is_empty() {
         return Err(not_found());
     }
-    let visible = match &user {
-        Some(user) => {
-            let mut visible = false;
-            for version in &page_versions {
-                if module_for_access(&st, user, &version.module_id, "read").is_ok() {
-                    visible = true;
-                    break;
-                }
-            }
-            if !visible {
-                visible = page_versions.iter().any(|version| {
-                    st.store
-                        .lock()
-                        .unwrap()
-                        .canon_version_access_derived(user, &version.id, Some(&page_id))
-                        .unwrap_or(false)
-                });
-            }
-            visible
+    let mut visible = false;
+    for version in &page_versions {
+        if module_for_access(&st, &user, &version.module_id, "read").is_ok() {
+            visible = true;
+            break;
         }
-        None => st
-            .store
-            .lock()
-            .unwrap()
-            .guest_canon_published_page(&page_id)
-            .map_err(bad)?,
-    };
+    }
     if !visible {
-        // Guests get the absent answer: an unpublished page
-        // must be indistinguishable from no page (ruling
-        // 2026-12-20, anti-enumeration).
-        return Err(if user.is_none() { not_found() } else { forbidden() });
+        visible = page_versions.iter().any(|version| {
+            st.store
+                .lock()
+                .unwrap()
+                .canon_version_access_derived(&user, &version.id, Some(&page_id))
+                .unwrap_or(false)
+        });
+    }
+    if !visible {
+        // Anti-enumeration (kept from 527e4f6e, now for every
+        // caller): a page outside the caller's audience is
+        // indistinguishable from no page.
+        return Err(not_found());
     }
     let bytes = st.store.lock().unwrap()
         .get_module_page_content(&page_id)
@@ -1812,7 +1791,6 @@ mod import_route_tests {
             data_dir: root,
             standalone: false,
             login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
-            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: shutdown_tx,
             migration: MigHub {
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),

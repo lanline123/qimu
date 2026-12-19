@@ -167,11 +167,12 @@ pub(crate) async fn list_showroom(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    // Guest-readable (user ruling 2026-12-20): a guest session
-    // only ever sees live org_public items, read-only; the
-    // own-submissions widening for non-super users applies to
-    // authenticated users only. Tokenless requests are refused
-    // by auth_opt — guests enter explicitly.
+    // Named sessions only (user ruling 2026-12-20 01:38,
+    // revoking guest browsing): auth_opt refuses guest tokens
+    // and tokenless requests; the own-submissions widening
+    // for non-super users applies to authenticated users. The
+    // None arm below (guest-visible filtering + payload
+    // stripping) is retained narrowing, unreachable here.
     let user = auth_opt(&st, &headers)?;
     let store = st.store.lock().unwrap();
     // Two-gate chain (relay-model DESIGN §2.3): `pending` on
@@ -267,8 +268,9 @@ pub(crate) async fn list_showroom(
                 value = payload_with_names(&store, "showroom", &item.id, value);
             }
             if guest {
-                // Public face only (ruling 2026-12-20): no
-                // review stamps, internal anchors or user ids.
+                // Public face only (retained narrowing from
+                // 527e4f6e): no review stamps, internal
+                // anchors or user ids.
                 if let Some(obj) = value.as_object_mut() {
                     for key in [
                         "review_note",

@@ -101,9 +101,9 @@ impl App {
         // Showroom arm takes the jump's landing at the wall
         // root (back convergence, user ruling 2026-12-06
         // 17:50).
-        if self.anon_active() && self.showroom.zone == "org" {
+        if !self.named_session_active() && self.showroom.zone == "org" {
             ui.label(
-                egui::RichText::new(tr("匿名连接：仅显示公开内容，发布与审批需实名登录"))
+                egui::RichText::new(tr("未登录：无法访问服务器，组织内容登录后可见"))
                     .size(12.0)
                     .color(palette_color(TEXT_WEAK)),
             );

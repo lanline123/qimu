@@ -92,51 +92,28 @@ pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): J
     }
 }
 
-/// Anonymous guest session issuance (org-model G1): the client
-/// presents nothing but the server address it is connecting to;
-/// the server returns an opaque guest token (24h, revocable,
-/// IP-stamped — the row doubles as the minimal audit record for
-/// anonymous reads, G4). A guest session reads org_public content
-/// through the entry funnel only; auth() rejects it at every
-/// named-identity door.
-pub(crate) async fn guest_auth(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    // Issuance throttle (audit L1): at most 60 guest tokens per
-    // peer IP per hour — plenty for reconnecting clients, useless
-    // for flooding the session table.
-    {
-        let now = qimu_core::auth::now_ms();
-        let ip = peer_ip_str(&headers).unwrap_or_default();
-        let mut guard = st.guest_guard.lock().unwrap();
-        if guard.len() > 4096 {
-            guard.retain(|_, (_, first_ms)| now - *first_ms <= 3600 * 1000);
-        }
-        let entry = guard.entry(ip).or_insert((0, now));
-        if now - entry.1 > 3600 * 1000 {
-            *entry = (0, now);
-        }
-        entry.0 += 1;
-        if entry.0 > 60 {
-            return Err(err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "游客会话签发过于频繁，请稍后再试",
-            ));
-        }
-    }
-    let store = st.store.lock().unwrap();
-    let token = store
-        .create_guest_session(peer_ip_str(&headers).as_deref())
-        .map_err(bad)?;
-    Ok(Json(json!({
-        "token": token,
-        "kind": "guest",
-        "ttl_ms": GUEST_TTL_MS,
-    })))
+/// Guest session issuance is closed (user ruling 2026-12-20
+/// 01:38, revoking the 01:25 guest-browsing ruling): guests
+/// cannot access the server or see any content, so no new
+/// guest token is ever minted. The route stays registered
+/// and always refuses with the standing {error} envelope, so
+/// an old client still holding the anonymous-entry path gets
+/// a clear, parseable refusal instead of a bare 404 it would
+/// report as "server unreachable". Stock guest tokens issued
+/// before the revocation open nothing: every content door
+/// refuses them (auth / auth_opt), and logout below still
+/// lets a client drop one cleanly.
+pub(crate) async fn guest_auth() -> Api<Value> {
+    Err(err(
+        StatusCode::UNAUTHORIZED,
+        "游客无法访问服务器，请实名登录",
+    ))
 }
 
 pub(crate) async fn logout(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    // Any live session may end itself — named or guest (dropping
-    // its guest session is how an anonymous client disconnects
-    // cleanly).
+    // Any live session may end itself — named, or a stock
+    // guest session from before the revocation (dropping it
+    // is how an old anonymous client disconnects cleanly).
     let token = bearer_token(&headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
     let store = st.store.lock().unwrap();
     match store.session_by_token(&token) {

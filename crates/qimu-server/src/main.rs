@@ -37,9 +37,6 @@ struct AppState {
     /// (consecutive failures, last failure ms). In-memory only —
     /// a restart clears it, acceptable for a LAN host.
     login_guard: Mutex<HashMap<String, (u32, i64)>>,
-    /// Guest-token issuance throttle (audit L1): key peer ip →
-    /// (tokens issued in the window, window start ms).
-    guest_guard: Mutex<HashMap<String, (u32, i64)>>,
     /// Controlled shutdown handle (user ruling 2026-11-25: the
     /// server can be closed from inside the software): the admin
     /// shutdown endpoint flips this watch flag; the serve loop's
@@ -295,9 +292,12 @@ fn peer_is_loopback(headers: &HeaderMap) -> bool {
 /// Resolve the session behind the Authorization header:
 /// Ok(Some(user)) for a named session; Ok(None) when there is no
 /// header, or the header carries a valid *guest* session
-/// (org-model G1); Err(401) when a header is present but the
-/// session is unknown or expired — a stale token surfaces as 401
-/// instead of silently downgrading (entry-fix ruling, kept).
+/// (stock tokens from before guest browsing was revoked,
+/// ruling 2026-12-20 01:38 — every content door refuses the
+/// None arm, see auth_opt / auth_allow_pending); Err(401) when
+/// a header is present but the session is unknown or expired —
+/// a stale token surfaces as 401 instead of silently
+/// downgrading (entry-fix ruling, kept).
 fn session_user(
     st: &St,
     headers: &HeaderMap,
@@ -364,45 +364,41 @@ fn auth_allow_pending(st: &St, headers: &HeaderMap) -> Result<UserRec, (StatusCo
         }
         return Err(err(StatusCode::UNAUTHORIZED, "未登录"));
     }
-    // A valid guest session was presented at a named-identity door:
-    // guests read public content, they do not act under a name.
+    // A valid guest session was presented at a named-identity
+    // door: guests get zero server content (ruling 2026-12-20
+    // 01:38, revoking guest browsing) — named login only.
     Err(err(StatusCode::UNAUTHORIZED, "该操作需要实名登录"))
 }
 
-/// Optional auth for the guest read surface (user ruling
-/// 2026-12-20: guests may browse organization-public content,
-/// read-only; every other logged-out access stays closed).
-/// Returns the user when a valid named session is present, None
-/// only for a valid *guest session* — the explicit anonymous
-/// entry the client takes (POST /v1/auth/guest), revocable and
-/// auditable server-side. A tokenless request is refused: the
-/// guest surface is entered deliberately, never by bare
-/// reachability, and a present-but-invalid token keeps the
-/// standing 401 instead of silently downgrading. In standalone
-/// mode a tokenless loopback request resolves to the owner, as
-/// in auth() — that is the user's own data plane, not a guest.
+/// Named-identity gate for the faces that briefly carried a
+/// guest read surface (showroom list, presentations
+/// list/detail/thumb, cache-policy, transfer download).
+/// User ruling 2026-12-20 01:38 revoked guest browsing
+/// (527e4f6e): a logged-out client — anonymous or holding a
+/// stock guest token — sees no server content at all; the
+/// install-statistics handshake is the only exception.
+/// Returns Some(user) for a valid named session, and for the
+/// standalone tokenless-loopback owner mapping (the user's
+/// own data plane, not a guest). Never returns None: a guest
+/// token (the only way session_user yields None with a
+/// bearer present — an invalid token already 401s there) and
+/// a tokenless request are both refused. The Option in the
+/// signature, and the downstream None arms it feeds (guest
+/// payload stripping, guest-visible filtering, transfer
+/// None-refusal), stay as defense-in-depth narrowing from
+/// 527e4f6e, unreachable through this gate.
 fn auth_opt(st: &St, headers: &HeaderMap) -> Result<Option<UserRec>, (StatusCode, Json<Value>)> {
     match session_user(st, headers)? {
         Some(user) => Ok(Some(user)),
         None => match standalone_owner(st, headers) {
             Some(owner) => Ok(Some(owner)),
-            None if has_guest_session(st, headers) => Ok(None),
-            None => Err(err(
+            None if bearer_token(headers).is_some() => Err(err(
                 StatusCode::UNAUTHORIZED,
-                "游客浏览需要先匿名进入（游客会话），或实名登录",
+                "游客无法访问服务器内容，请实名登录",
             )),
+            None => Err(err(StatusCode::UNAUTHORIZED, "未登录")),
         },
     }
-}
-
-/// Whether the request carries a valid guest session (org-model
-/// G1/G2): the key that opens the entry-funneled guest reads.
-fn has_guest_session(st: &St, headers: &HeaderMap) -> bool {
-    let Some(token) = bearer_token(headers) else {
-        return false;
-    };
-    let store = st.store.lock().unwrap();
-    matches!(store.session_by_token(&token), Ok(Some(s)) if s.kind == "guest")
 }
 
 fn need_cap(
@@ -768,7 +764,6 @@ async fn main() {
         data_dir: data_dir.clone(),
         standalone,
         login_guard: Mutex::new(HashMap::new()),
-        guest_guard: Mutex::new(HashMap::new()),
         shutdown: shutdown_tx,
         migration: MigHub {
             sessions: Mutex::new(HashMap::new()),

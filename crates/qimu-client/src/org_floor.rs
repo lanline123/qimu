@@ -89,8 +89,8 @@ impl App {
     /// in every state the floor is consulted in — including a
     /// restart whose validation failed (the connection record
     /// keeps its username even when the server never answered).
-    /// Anonymous connections own no floor: the three faces are
-    /// identity-bound and a guest session has none of them.
+    /// Legacy guest records own no floor: the three faces
+    /// are identity-bound and an unlogged client has none.
     fn org_floor_owner(&self) -> Option<(String, String)> {
         let c = self.active.and_then(|i| self.conns.get(i))?;
         if c.anon || c.username.trim().is_empty() {

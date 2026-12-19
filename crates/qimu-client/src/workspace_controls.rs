@@ -424,8 +424,6 @@ impl App {
             } else {
                 format!("{name} · {}", self.role())
             }
-        } else if self.anon_active() {
-            tr("匿名账户").to_string()
         } else {
             tr("未登录").to_string()
         };
@@ -978,7 +976,7 @@ impl App {
                     if self.user.is_some() {
                         s(self.user.as_ref().unwrap(), "username")
                     } else {
-                        tr("匿名账户").to_string()
+                        tr("未登录").to_string()
                     }
                 });
             let username = self
@@ -1041,7 +1039,7 @@ impl App {
                 .enumerate()
                 .map(|(index, conn)| {
                     let detail = if conn.anon {
-                        format!("{} · 匿名", conn.url)
+                        format!("{} · 需实名登录", conn.url)
                     } else if conn.username.is_empty() {
                         conn.url.clone()
                     } else {
@@ -1049,10 +1047,10 @@ impl App {
                     };
                     let (status, color) = match conn.status {
                         ConnStatus::Connected => ("已连接", palette_color(CHIP_GREEN_FG)),
-                        ConnStatus::Anonymous => ("匿名连接", ACCENT),
+                        ConnStatus::Anonymous => ("未登录", palette_color(TEXT_WEAK)),
                         ConnStatus::Failed => ("连接失败", palette_color(ROSE)),
                         ConnStatus::LoggedOut if conn.anon => {
-                            ("匿名已断开", palette_color(TEXT_WEAK))
+                            ("未登录", palette_color(TEXT_WEAK))
                         }
                         ConnStatus::LoggedOut => ("未登录", palette_color(TEXT_WEAK)),
                     };

@@ -7,11 +7,11 @@
 //! 该片。引擎语义（清单/分片大小/并发/重试）全在
 //! qimu_core::transfer，本文件只做 HTTP 与落盘。
 //!
-//! 鉴权：建会话/上传/完成/取消都要实名登录（auth）——未
-//! 登录零服务器访问的口径不变，安装/授权握手仍是唯一
-//! 例外。下载片允许宾客会话读 owner=guest 的会话（组织
-//! 公开演示的下发面本就对宾客开放，描述符只在过访问闸
-//! 后才发）；实名会话只能读自己的会话。
+//! 鉴权：建会话/上传/完成/取消/下载都要实名登录——未
+//! 登录（含存量游客令牌）零服务器访问，安装/授权握手
+//! 仍是唯一例外（2026-12-20 01:38 裁定，撤销游客
+//! 浏览）。实名会话只能读自己的会话；撤销前落盘的
+//! owner=guest 会话再无人可读。
 //!
 //! 会话不是长期凭据（T5 安全修复，2026-12-20）：每个会话
 //! 带过期时刻（72 小时），物化下发的会话还绑源（身份
@@ -39,8 +39,7 @@ use std::io::Write;
 /// 领取/重建即续（源仍有效时分片可保留，见
 /// create/materialize 的刷新路径）。
 pub(crate) const TRANSFER_TTL_MS: i64 = 72 * 3_600_000;
-/// 每 owner 同时存在的会话数上限（guest 共用一桶，
-/// 与其共用 owner 的既有口径一致）。
+/// 每 owner 同时存在的会话数上限。
 const MAX_SESSIONS_PER_OWNER: usize = 64;
 /// 全局会话数上限。
 const MAX_SESSIONS_TOTAL: usize = 512;
@@ -584,8 +583,9 @@ fn source_still_valid(
             }
             match user {
                 // Guests never receive transfer bundles
-                // (ruling 2026-12-20: read-only browsing, no
-                // source download).
+                // (ruling 2026-12-20 01:38: zero logged-out
+                // access; the None arm is retained
+                // narrowing, unreachable via auth_opt).
                 None => Ok(false),
                 Some(u) => {
                     if u.disabled {
@@ -599,8 +599,8 @@ fn source_still_valid(
     }
 }
 
-/// 下载侧的读闸：实名读自己的会话；游客一律拒绝
-/// （2026-12-20 裁定：只读浏览，不下载源文件）。
+/// 下载侧的读闸：实名读自己的会话；游客/无令牌一律
+/// 拒绝（2026-12-20 01:38 裁定：零服务器访问）。
 /// 再过过期闸与源复检。
 fn transfer_for_read(
     st: &St,

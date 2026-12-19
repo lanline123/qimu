@@ -65,9 +65,11 @@ fn finish_export(
                 values.insert(token.to_string(), v);
             }
         }
-        // No named exporter (a guest export through the showroom
-        // funnel) takes the company path: personal placeholders
-        // are scrubbed, never filled from anyone's profile.
+        // No named exporter (defense-in-depth: the export
+        // doors are named-only since guest browsing was
+        // revoked, ruling 2026-12-20 01:38) takes the
+        // company path: personal placeholders are scrubbed,
+        // never filled from anyone's profile.
         let scrub: &[&str] = if kind == "company" {
             personalize::PERSONAL_FIELDS
         } else if let Some(user) = user {

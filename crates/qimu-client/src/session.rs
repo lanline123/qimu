@@ -1,4 +1,4 @@
-//! 会话域：连接激活、登录/匿名进入、组织在线态、服务器发现与登录窗。
+//! 会话域：连接激活、实名登录、组织在线态、服务器发现与登录窗。
 
 use super::*;
 
@@ -138,12 +138,13 @@ impl App {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, CallFail> {
-        // Zero-access knock gate (user ruling 2026-12-02,
-        // Q2 audit): this seat knocks on the active
-        // connection's server, so it may run only while
-        // that connection stands in a live named or
-        // explicitly-entered anonymous session
-        // (`session_may_knock`). A logged-out, failed or
+        // Zero-access knock gate (user rulings 2026-12-02
+        // and 2026-12-20 01:38 revoking guest browsing):
+        // this seat knocks on the active connection's
+        // server, so it may run only while that connection
+        // stands in a live named session
+        // (`session_may_knock`). A guest / anonymous,
+        // logged-out, failed or
         // absent connection refuses here without a knock —
         // surfaces that forgot their own org-online gate
         // can no longer leak an unauthenticated request.
@@ -384,7 +385,7 @@ impl App {
                 // A fresh identity was just established: reset the
                 // account context before loading this account's
                 // surfaces, so nothing of a previous identity
-                // (another user, another server, a guest session)
+                // (another user, another server, a legacy guest record)
                 // survives the login.
                 self.clear_account_state();
                 self.refresh_all();
@@ -432,17 +433,18 @@ impl App {
             if let Some(c) = self.conns.get(i) {
                 self.server = c.url.clone();
                 self.username = c.username.clone();
-                // A named session mirrors its user token; an
-                // anonymous connection mirrors its guest token
-                // (org-model G1), so guest reads carry the
-                // session. Identity decisions never key on this
+                // Only a named session mirrors its user token.
+                // A legacy anonymous (guest) record mirrors
+                // nothing: guest browsing was revoked
+                // (2026-12-20 01:38), so an unlogged client
+                // holds no credential and makes no server
+                // access. Identity decisions never key on this
                 // field — the connection's anon flag is the key.
-                self.token =
-                    if c.status == ConnStatus::Connected || c.status == ConnStatus::Anonymous {
-                        c.token.clone()
-                    } else {
-                        None
-                    };
+                self.token = if c.status == ConnStatus::Connected {
+                    c.token.clone()
+                } else {
+                    None
+                };
                 return;
             }
         }
@@ -460,35 +462,17 @@ impl App {
             (c.url.clone(), c.token.clone())
         };
         if self.conns[i].anon {
-            // Anonymous connection (org-model G1): the connection
-            // holds a server-issued guest token; validation probes
-            // the guest surface *with* it. An expired guest session
-            // (24h by design) is silently re-issued — guest expiry
-            // must be invisible. A pre-G1 server never issued a
-            // token and refuses bearer probes; there the tokenless
-            // probe remains the check, and a stale token is dropped.
-            let probe = |t: Option<&str>| {
-                raw_call(&url, t, "GET", "/v1/showroom?state=live", None, true).is_ok()
-            };
-            let mut ok = probe(token.as_deref());
-            if !ok {
-                if let Some(t) = issue_guest_token(&url) {
-                    self.conns[i].token = Some(t.clone());
-                    ok = probe(Some(&t));
-                }
-            }
-            if !ok && self.conns[i].token.is_some() && probe(None) {
-                self.conns[i].token = None;
-                ok = true;
-            }
-            self.conns[i].status = if ok {
-                ConnStatus::Anonymous
-            } else {
-                ConnStatus::Failed
-            };
-            if ok {
-                self.capture_conn_protocol(i);
-            }
+            // Legacy anonymous (guest) record: guest browsing
+            // was revoked (user ruling 2026-12-20 01:38 — a
+            // guest cannot access the server or see any of
+            // its content). Validation therefore knocks on
+            // nothing: no showroom probe, no guest re-issue,
+            // no /health capture. The record honestly reads
+            // as logged out and any stored guest token is
+            // dropped; seeing organization content takes a
+            // named login.
+            self.conns[i].token = None;
+            self.conns[i].status = ConnStatus::LoggedOut;
             return None;
         }
         let out = match token {
@@ -578,8 +562,12 @@ impl App {
             self.msg = format!("已切换到服务器 {}", self.conns[i].name);
             self.refresh_all();
         } else if self.conns[i].status == ConnStatus::Anonymous {
+            // Defensive only: validate_conn no longer leaves
+            // a legacy guest record in this state. Even if
+            // one stands here, it is not a session — no
+            // server access, local floor only.
             self.msg = format!(
-                "已以游客身份连接 {}：可只读浏览组织公开内容，发布与审批需实名登录",
+                "服务器 {} 尚未登录：未登录无法访问服务器，组织内容登录后可见",
                 self.conns[i].name
             );
             self.refresh_guest();
@@ -593,7 +581,11 @@ impl App {
                 self.conns[i].name
             ));
         } else if self.conns[i].status == ConnStatus::LoggedOut {
-            self.say(format!("服务器 {} 尚未登录", self.conns[i].name));
+            self.say(format!(
+                "服务器 {} 尚未登录：未登录无法访问服务器，组织内容登录后可见",
+                self.conns[i].name
+            ));
+            self.refresh_guest();
         }
         // G2 contract: a session that comes back flagged
         // must-change raises the forced change dialog.
@@ -624,20 +616,17 @@ impl App {
             }
             return;
         }
-        // Zero-access startup (user ruling 2026-12-02, Q2
-        // audit 2026-12-19): the restore used to validate
-        // EVERY saved connection — probing anonymous
-        // connections (and silently re-issuing their guest
-        // sessions) and knocking on non-active named
-        // servers before the user had logged into anything
-        // this launch. Now exactly one connection may be
-        // validated: the remembered active one, and only
-        // when it is a named session carrying a token —
-        // that is the user staying logged in, not a new
-        // access. An anonymous, logged-out or non-active
-        // connection is never probed at startup; activating
-        // it later is the user's gesture and validates
-        // then (activate / activate_anonymous).
+        // Zero-access startup (user rulings 2026-12-02 and
+        // 2026-12-20 01:38 revoking guest browsing): exactly
+        // one connection may be validated — the remembered
+        // active one, and only when it is a named session
+        // carrying a token; that is the user staying logged
+        // in, not a new access. A legacy anonymous record,
+        // a logged-out or a non-active connection is never
+        // probed at startup, and activating a legacy guest
+        // record later still knocks on nothing
+        // (validate_conn): organization content takes a
+        // named login.
         let saved = client_settings()
             .get("active_server")
             .and_then(|v| v.as_str())
@@ -671,8 +660,8 @@ impl App {
         // Until now they loaded only as a side effect of
         // refresh_all, which this function calls solely when
         // the picked connection validated as Connected; on the
-        // anonymous / failed / logged-out outcomes only
-        // refresh_guest ran (showroom + cache index — never the
+        // unlogged / failed outcomes only refresh_guest ran
+        // (the local cache-index floor — never the
         // local lists), so a first launch after a reinstall
         // showed empty walls over a full local library until
         // the first write op's trailing refresh_all happened
@@ -690,8 +679,8 @@ impl App {
         }
         // Startup floor for the three organization faces
         // (org_floor): whatever refresh path the restore took
-        // above — full sweep on a validated connection, guest
-        // refresh on a failed one — the faces start from the
+        // above — full sweep on a validated connection, the
+        // local floor on a failed one — the faces start from the
         // last successfully landed lists when this machine has
         // them for the picked connection's account, so a server
         // that is down at launch does not present as "never
@@ -819,141 +808,12 @@ impl App {
         }
     }
 
-    /// Enter a server anonymously (user ruling 2026-11-23): the
-    /// address alone makes the connection — a guest session that
-    /// can browse the server's public content and nothing more.
-    /// The anonymous connection is a separate saved entry from any
-    /// named one for the same address, so entering anonymously
-    /// never touches a saved named session. A guest session is
-    /// issued first (org-model G1); an unreachable (or
-    /// pre-guest-surface) server is reported, not silently
-    /// "connected".
-    pub(super) fn activate_anonymous(&mut self, url: &str) -> bool {
-        self.activate_anonymous_named(url, None)
-    }
-
-    pub(super) fn activate_anonymous_named(&mut self, url: &str, name: Option<String>) -> bool {
-        let url = normalize_url(url);
-        if url.is_empty() {
-            self.msg = "请先填写服务器地址".into();
-            return false;
-        }
-        // One /health fetch on this connect action: the
-        // display name when the caller supplied none, and
-        // the connection's protocol record either way.
-        let health = fetch_server_health(&url).ok();
-        let name = name.unwrap_or_else(|| {
-            health
-                .as_ref()
-                .and_then(|h| health_server_name(h).ok())
-                .unwrap_or_else(|| conn_display_name(&url))
-        });
-        // Org-model G1: entering anonymously takes a real guest
-        // session from the server (POST /v1/auth/guest) — the
-        // token is what the reads ride on, and what makes the
-        // anonymous surface revocable and auditable server-side.
-        // A pre-G1 server issues nothing; there the historical
-        // tokenless probe decides, unchanged.
-        let issued = issue_guest_token(&url);
-        if issued.is_none()
-            && raw_call(&url, None, "GET", "/v1/showroom?state=live", None, true).is_err()
-        {
-            self.msg = format!("无法匿名连接 {url}：服务器不可达，或版本过旧不支持匿名浏览");
-            return false;
-        }
-        let idx = match self.conns.iter().position(|c| c.url == url && c.anon) {
-            Some(i) => {
-                self.conns[i].name = name;
-                self.conns[i].status = ConnStatus::Anonymous;
-                if issued.is_some() {
-                    self.conns[i].token = issued.clone();
-                }
-                if let Some(h) = &health {
-                    note_conn_protocol(&mut self.conns[i], h);
-                }
-                i
-            }
-            None => {
-                let mut conn = Conn {
-                    name,
-                    url: url.clone(),
-                    username: String::new(),
-                    token: issued.clone(),
-                    status: ConnStatus::Anonymous,
-                    anon: true,
-                    api_version: None,
-                    caps: None,
-                    min_client_api: None,
-                };
-                if let Some(h) = &health {
-                    note_conn_protocol(&mut conn, h);
-                }
-                self.conns.push(conn);
-                self.conns.len() - 1
-            }
-        };
-        self.active = Some(idx);
-        self.server = url;
-        self.token = issued;
-        self.user = None;
-        // This entry mirrors the connection by hand instead of
-        // routing through sync_from_active, so it clears the
-        // reachability latch itself (audit issues 3+4): the
-        // probes above just proved this server answers, and the
-        // new guest context must not inherit the previous
-        // connection's unreachable mark. The transport backoff
-        // is the same class of inherited mark and is cleared
-        // with it (sync_from_active clears both): since the
-        // read gate in `call_k` consults the cooldown, a stale
-        // one would otherwise gate this fresh context's reads
-        // for a server that was just proven alive.
-        self.org_unreachable.set(false);
-        self.org_cooldown_until.set(None);
-        self.org_cooldown_strikes.set(0);
-        self.persist_conns();
-        // A different identity context than whatever was on screen:
-        // drop the previous context's server data, then load the
-        // guest one. Local data (offline cache) is untouched.
-        self.clear_account_state();
-        self.refresh_guest();
-        self.msg = format!(
-            "已以游客身份连接 {}：可只读浏览组织公开内容，发布与审批需实名登录",
-            self.conns[idx].name
-        );
-        true
-    }
-
-    /// The login popup's 「匿名进入」: connect to the typed server
-    /// address as a guest. Success closes the popup (as a named
-    /// login does); failure keeps it open with the reason inside.
-    pub(super) fn enter_anonymous(&mut self) {
-        let url = self.server.clone();
-        if self.activate_anonymous(&url) {
-            self.login_open = false;
-        }
-    }
-
-    /// Settings → 添加服务器, the anonymous counterpart of
-    /// add_server_login: save + activate a guest connection for
-    /// the typed address, no account involved.
-    pub(super) fn add_server_anon(&mut self) {
-        let url = normalize_url(&self.add_url);
-        if url.is_empty() {
-            self.msg = "请填写服务器地址".into();
-            return;
-        }
-        // Only a user-typed name is passed in; an absent one
-        // lets the connect action name the server from the
-        // same /health fetch that captures its protocol
-        // record.
-        let custom = self.add_name.trim();
-        let name = if custom.is_empty() {
-            None
-        } else {
-            Some(custom.to_string())
-        };
-        self.activate_anonymous_named(&url, name);
-    }
+    // No anonymous entry (user ruling 2026-12-20 01:38,
+    // revoking guest browsing): filling in a server address
+    // alone connects to nothing and shows no organization
+    // content. The login window and the add-server form say
+    // so in plain words; the only way in is the user's own
+    // named login (do_login / add_server_login).
 
     pub(super) fn start_discovery(&mut self) {
         if self.disc_scanning {
@@ -971,18 +831,23 @@ impl App {
         let Some(conn) = self.conns.get(i) else {
             return;
         };
-        if let Some(token) = conn.token.as_deref() {
-            // P4 sync whitelist: fire-and-forget logout POST
-            // on the connection being dropped (short timeout,
-            // verdict discarded) — connection lifecycle.
-            let _ = raw_call(
-                &conn.url,
-                Some(token),
-                "POST",
-                "/v1/auth/logout",
-                None,
-                true,
-            );
+        // A legacy guest record disconnects locally only:
+        // its stored guest token must never knock again
+        // (guest browsing revoked, 2026-12-20 01:38).
+        if !conn.anon {
+            if let Some(token) = conn.token.as_deref() {
+                // P4 sync whitelist: fire-and-forget logout POST
+                // on the connection being dropped (short timeout,
+                // verdict discarded) — connection lifecycle.
+                let _ = raw_call(
+                    &conn.url,
+                    Some(token),
+                    "POST",
+                    "/v1/auth/logout",
+                    None,
+                    true,
+                );
+            }
         }
         let name = conn.name.clone();
         if let Some(conn) = self.conns.get_mut(i) {
@@ -1011,7 +876,7 @@ impl App {
             return;
         };
         if c.anon {
-            self.msg = "关闭服务器需要以管理员身份登录该服务器（当前是匿名连接）".into();
+            self.msg = "关闭服务器需要以管理员身份登录该服务器（当前未登录该服务器）".into();
             return;
         }
         if self.active == Some(i) {
@@ -1097,53 +962,38 @@ impl App {
 
     /// Log out of the active connection (the old top bar's 退出 action,
     /// now on the tool row's exit slot and the 文件 menu).
+    /// After logout the client is back to zero server access
+    /// (user rulings 2026-12-02 and 2026-12-20 01:38): no
+    /// guest fallback session is taken, nothing re-knocks;
+    /// the walls floor on the local offline cache until the
+    /// user logs in again by hand.
     pub(super) fn logout(&mut self) {
         // P4 sync whitelist: fire-and-forget logout POST —
         // the verdict is discarded by design; part of the
-        // connection sequence.
+        // connection sequence. The knock gate inside `call`
+        // already refuses this for anything but a live named
+        // session, so logging out unlogged knocks on nothing.
         let _ = self.call("POST", "/v1/auth/logout", None);
         self.token = None;
         self.user = None;
         if let Some(i) = self.active {
-            let (anon, url) = self
-                .conns
-                .get(i)
-                .map(|c| (c.anon, c.url.clone()))
-                .unwrap_or((false, String::new()));
             if let Some(c) = self.conns.get_mut(i) {
                 c.token = None;
                 c.status = ConnStatus::LoggedOut;
             }
-            if anon {
-                // Logging out of an anonymous connection: fall
-                // back to a FRESH guest session, so status, token
-                // and org_online() agree again (audit L3 — the old
-                // code kept status=Anonymous with the token
-                // cleared, claiming "online" while every guest
-                // read failed). If the server cannot issue one,
-                // the connection honestly reads as logged out.
-                if let Some(t) = issue_guest_token(&url) {
-                    if let Some(c) = self.conns.get_mut(i) {
-                        c.token = Some(t.clone());
-                        c.status = ConnStatus::Anonymous;
-                    }
-                    self.token = Some(t);
-                }
-            }
             self.persist_conns();
         }
         // The shell stays usable logged out: drop the previous
-        // identity's server data (it must not linger on screen) and
-        // fall back to the guest surface (published showroom + the
-        // local offline cache).
+        // identity's server data (it must not linger on screen)
+        // and floor on the local offline cache.
         self.clear_account_state();
         self.refresh_guest();
     }
 
     /// Session expiry landing (Q2 audit 2026-12-19): a 401
     /// verdict against the active connection means the
-    /// session itself is dead (expired / revoked token,
-    /// guest session gone). Retire it on the spot — status
+    /// session itself is dead (expired / revoked token).
+    /// Retire it on the spot — status
     /// to LoggedOut, token dropped, account state cleared
     /// through the one funnel — so the patrol, the message
     /// long-poll and every other knock stop with it
@@ -1168,99 +1018,64 @@ impl App {
         self.refresh_guest();
     }
 
-    /// Identity gate — anonymous connections only (user rulings
-    /// 2026-11-23). Standalone/local use never trips it: with a
-    /// named session, or with no anonymous connection active (the
-    /// local standalone form, where the bundled server is the
-    /// user's own data plane), every action proceeds ungated —
-    /// local functions need no account, full stop. An anonymous
-    /// (guest) session on an organization server is read-only by
-    /// design, so write-class actions there — import, create,
-    /// publish, review — explain and open the login popup for a
-    /// named login instead of dying at the server with a bare 401.
-    /// Closing the popup leaves page and context untouched;
-    /// nothing is retried automatically after login.
+    /// Identity gate for organization actions. Standalone /
+    /// local use never trips it: with a named session, or
+    /// with no legacy guest record active (the local
+    /// standalone form), every action proceeds ungated —
+    /// local functions need no account, full stop, and the
+    /// knock gates refuse any server access while unlogged.
+    /// A legacy guest record standing active is the one
+    /// shape that used to browse read-only; guest browsing
+    /// was revoked (user ruling 2026-12-20 01:38), so
+    /// write-class organization actions there explain that
+    /// organization content takes a named login and open
+    /// the login popup instead of dying at the server with
+    /// a bare 401. Closing the popup leaves page and
+    /// context untouched; nothing is retried automatically
+    /// after login.
     pub(super) fn need_identity(&mut self, action: &str) -> bool {
         if !self.anon_active() {
             return true;
         }
-        self.msg = format!("「{action}」需要实名登录：游客只能只读浏览组织公开内容，请先登录");
+        self.msg = format!(
+            "「{action}」需要实名登录：未登录无法访问服务器、看不到组织内容，登录后可见"
+        );
         self.login_open = true;
         false
     }
 
-    /// True when the active connection is an anonymous (guest)
-    /// session: connected for reading, carrying no named identity.
-    /// Keyed on the connection's anon flag rather than on token
-    /// presence, so the mode survived the move to server-issued
-    /// guest tokens (org-model G1) unchanged — the guest token now
-    /// rides in the same token fields a named session uses.
+    /// True when the active connection is a legacy anonymous
+    /// (guest) record. It is NOT a session: guest browsing
+    /// was revoked (2026-12-20 01:38), the record carries no
+    /// credential, knocks on nothing and shows no
+    /// organization content. Keyed on the connection's anon
+    /// flag alone, whatever status the record stands in.
     pub(super) fn anon_active(&self) -> bool {
         self.active
             .and_then(|i| self.conns.get(i))
-            .map(|c| c.anon && c.status == ConnStatus::Anonymous)
+            .map(|c| c.anon)
             .unwrap_or(false)
     }
 
-    /// What a guest session may load (user ruling
-    /// 2026-12-20): the showroom's live organization-public
-    /// items, read-only, plus the local offline cache index.
-    /// The live fetch fires ONLY on an explicitly entered
-    /// anonymous connection — logged out (or named-session
-    /// patrol territory) the wall floors on the local cache
-    /// and the client makes no server access at all, as the
-    /// rest of the logged-out zero-access rule stands.
+    /// The unlogged floor (user ruling 2026-12-20 01:38,
+    /// revoking the guest browse of earlier that night):
+    /// while not logged in — guest / anonymous included —
+    /// the client accesses no server and sees none of its
+    /// content. This refresh therefore knocks on nothing
+    /// (no /v1/showroom, no guest issuance, no probe): it
+    /// only reloads the local offline-cache index, whose
+    /// entries remain removable in the cache manager; the
+    /// wall itself stands on the local library's rows.
     /// Named-session data loads through refresh_all instead.
+    /// The install-statistics handshake (stats_hello.rs) is
+    /// the sole standing exception and does not ride here.
     pub(super) fn refresh_guest(&mut self) {
-        // Async P3: the live fetch rides a TM flight; its Ok
-        // arm and the floor run in `on_guest_showroom_landed`
-        // / `guest_floor` with the sync body verbatim. The
-        // transport backoff floors too (dead-server freeze
-        // fix, 2026-12-02).
-        if !self.anon_active() || self.org_cooldown_active() {
-            self.guest_floor();
-            return;
-        }
-        match self.remote_submit_get(
-            RemoteKind::GuestShowroom,
-            "guest-showroom",
-            "/v1/showroom?state=live".to_string(),
-        ) {
-            SubmitResult::Flight(_) => {}
-            _ => self.guest_floor(),
-        }
-    }
-
-    /// refresh_guest's floor: reload the stale-cache index
-    /// (its entries remain removable in the cache manager);
-    /// the wall itself stands on the local library's rows.
-    fn guest_floor(&mut self) {
         self.cache_entries = load_cache_index();
     }
 
-    /// The guest live fetch's landing (async P3): the sync
-    /// Ok arm verbatim, then the shared tail (the cache
-    /// index reload; no backfill — a live list landed).
-    pub(super) fn on_guest_showroom_landed(&mut self, ev: RemoteEvent) {
-        match ev.outcome {
-            Ok(v) => {
-                self.showroom_live = self.org_unshadowed(
-                    v.get("items")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-                self.cache_entries = load_cache_index();
-            }
-            Err(_) => self.guest_floor(),
-        }
-    }
-
-
-
     /// Account-context reset — THE single point every identity
     /// change routes through (activate, do_login, logout,
-    /// disconnect_conn, anonymous entry, active-server deletion).
+    /// disconnect_conn, active-server deletion).
     /// Boundary (local-first): everything the *organization*
     /// surface fed is dropped — the org tree and org settings,
     /// showroom and review data, team / inbox / library lists,
@@ -1279,8 +1094,8 @@ impl App {
     pub(super) fn clear_account_state(&mut self) {
         // Async L0 (DESIGN §2.3): this is the one funnel every
         // identity-context change passes through (login,
-        // logout, connection switch, anonymous re-entry, the
-        // org settings reset) — so the session generation bumps
+        // logout, connection switch, the org settings reset)
+        // — so the session generation bumps
         // here, once, and no change point can be missed. TM
         // results stamped with the old generation are void on
         // arrival; the messages pull slot belonged to the old
@@ -1494,8 +1309,8 @@ impl App {
         }
     }
 
-    /// The signed-in user's id ("" when logged out or a guest —
-    /// guests hold no id and receive no messages).
+    /// The signed-in user's id ("" when logged out — an
+    /// unlogged client holds no id and receives no messages).
     pub(super) fn user_id(&self) -> String {
         self.user.as_ref().map(|u| s(u, "id")).unwrap_or_default()
     }
@@ -1510,20 +1325,22 @@ impl App {
     }
 
     /// Organization-face reachability (T3): the active
-    /// connection is in a live session state — a named session or
-    /// an anonymous guest session, the same condition
-    /// `sync_from_active` mirrors the token on. Anything else (no
-    /// active connection, a failed probe, a logged-out session)
-    /// means the showroom's server-backed walls cannot be reached
-    /// right now. The reachability latch (`org_unreachable`,
-    /// audit issue 4) is the second conjunct: a session that was
-    /// live but whose server has stopped answering is offline.
+    /// connection stands in a live named session, the same
+    /// condition `sync_from_active` mirrors the token on.
+    /// Anything else (no active connection, a legacy guest
+    /// record, a failed probe, a logged-out session) means
+    /// the showroom's server-backed walls cannot be reached
+    /// — an unlogged client sees no organization content at
+    /// all (2026-12-20 01:38). The reachability latch
+    /// (`org_unreachable`, audit issue 4) is the second
+    /// conjunct: a session that was live but whose server
+    /// has stopped answering is offline.
     /// Whether an organization session is attached at all —
-    /// a named or anonymous connection in a live session
-    /// state, WITHOUT org_online's reachability latch: UI
-    /// that belongs to the organization face (e.g. the #406
-    /// dual-track notes) must not vanish mid-view because
-    /// the server stopped answering.
+    /// a named connection in a live session state, WITHOUT
+    /// org_online's reachability latch: UI that belongs to
+    /// the organization face (e.g. the #406 dual-track
+    /// notes) must not vanish mid-view because the server
+    /// stopped answering.
     pub(super) fn org_attached(&self) -> bool {
         self.active
             .and_then(|i| self.conns.get(i))
@@ -1538,9 +1355,7 @@ impl App {
             && self
                 .active
                 .and_then(|i| self.conns.get(i))
-                .is_some_and(|c| {
-                    matches!(c.status, ConnStatus::Connected | ConnStatus::Anonymous)
-                })
+                .is_some_and(|c| c.status == ConnStatus::Connected)
     }
 
     /// One transport failure against the active server, fed by
@@ -1576,7 +1391,7 @@ impl App {
     }
 
     /// Whether the org patrol (refresh_org's sweep,
-    /// refresh_guest's live fetch, apply_dirty's org group)
+    /// apply_dirty's org group)
     /// must hold its REST fire this cycle: a backoff is
     /// running, a liveness probe is already in flight, or the
     /// backoff just expired — in which case the re-probe is
@@ -1597,8 +1412,8 @@ impl App {
     /// ruling 2026-12-02: while not logged in, the client
     /// needs no server access at all). The gate keys on the
     /// named session, NOT on whether connection records exist:
-    /// a saved connection whose session is logged out,
-    /// anonymous, or failed leaves the patrol fully held —
+    /// a saved connection whose session is logged out, a
+    /// legacy guest record, or failed leaves the patrol held —
     /// no sweep REST, and no probe is ever spawned from here —
     /// however many records sit in the list. The backoff
     /// ladder below only ever operates inside a named
@@ -1728,13 +1543,12 @@ impl App {
         false
     }
 
-    /// The login popup (user rulings 2026-11-23): login is a modal
-    /// dialog over the main window — never a page, never an entry
-    /// gate. The server address is the primary field: with an
-    /// address alone, 「匿名进入」 connects a guest session that can
-    /// browse the server's public content; the account fields are
-    /// for a named login, which publishing / review / signed
-    /// actions require. It reuses the pre-existing login form state
+    /// The login popup: login is a modal dialog over the main
+    /// window — never a page, never an entry gate. There is
+    /// no anonymous entry (user ruling 2026-12-20 01:38): a
+    /// server address alone connects to nothing and shows no
+    /// organization content; only a named login does. It
+    /// reuses the pre-existing login form state
     /// (server / username / password live on App and feed do_login),
     /// so the connection restore and local-server autostart logic
     /// are untouched, and closing + reopening keeps whatever was
@@ -1817,7 +1631,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(tr(
-                        "只填服务器地址可「匿名进入」：浏览公开内容；发布、审批需实名登录。",
+                        "未登录无法访问服务器，也看不到任何组织内容；只填服务器地址不会连接，组织内容实名登录后可见。",
                     ))
                     .size(11.5)
                     .color(palette_color(TEXT_WEAK)),
@@ -1854,15 +1668,6 @@ impl App {
                         }
                         if ui.button(tr("取消")).clicked() {
                             cancel = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.server.trim().is_empty(),
-                                egui::Button::new(tr("匿名进入")),
-                            )
-                            .clicked()
-                        {
-                            self.enter_anonymous();
                         }
                     });
                 });
@@ -1926,10 +1731,10 @@ impl App {
 /// and which ONE may be validated against its server.
 /// Validation is lawful only for the remembered active
 /// connection when it is a named session with a token
-/// (the user staying logged in). Anonymous, logged-out
-/// and non-active connections are never probed at
-/// startup. Pure, so the rule is testable without a
-/// server.
+/// (the user staying logged in). Legacy guest records,
+/// logged-out and non-active connections are never probed
+/// at startup — guest browsing is revoked (2026-12-20
+/// 01:38). Pure, so the rule is testable without a server.
 pub(super) fn restore_plan(
     conns: &[(String, bool, bool)],
     saved_active: Option<&str>,
@@ -1973,8 +1778,8 @@ mod q2_restore_tests {
             restore_plan(&conns, Some("http://b:8730")),
             (Some(1), Some(1))
         );
-        // Remembered anonymous connection: picked, never probed
-        // (no guest re-issue at startup).
+        // Remembered legacy guest record: picked for display,
+        // never probed (no guest session exists to re-issue).
         let conns = meta(&[("http://a:8730", true, true)]);
         assert_eq!(
             restore_plan(&conns, Some("http://a:8730")),

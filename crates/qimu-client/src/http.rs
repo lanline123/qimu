@@ -1,4 +1,4 @@
-//! HTTP 传输域：服务器连接记录、REST 代理与 raw_call 请求管线、宾客令牌。
+//! HTTP 传输域：服务器连接记录、REST 代理与 raw_call 请求管线。
 
 use super::*;
 
@@ -11,8 +11,12 @@ pub(super) enum ConnStatus {
     Connected,
     Failed,
     LoggedOut,
-    /// Anonymous (guest) session: connected for reading the
-    /// server's public content, no identity attached.
+    /// Legacy anonymous (guest) record state. Guest
+    /// browsing was revoked (user ruling 2026-12-20 01:38):
+    /// nothing enters this state any more, and standing in
+    /// it grants no server access and shows no content.
+    /// The variant remains so legacy records and exhaustive
+    /// matches keep their shape.
     Anonymous,
 }
 
@@ -32,12 +36,12 @@ pub(super) const API_HEADER: &str = "x-qimu-api";
 /// One saved server connection, persisted in ~/.qimu/servers.json as
 /// {name, url, username, token, anon}. The client holds several at
 /// once; one is "active" and feeds every API call (pages show the
-/// active server). An anonymous connection (anon = true) is a guest
-/// session on its server and lives next to, never instead of, a
-/// named connection for the same address. Since org-model G1 the
-/// anonymous connection carries a server-issued *guest* token in
-/// its token field; the anon flag — never token presence — is
-/// what marks the connection as identity-less.
+/// active server). An anonymous record (anon = true) is a legacy
+/// guest entry from before guest browsing was revoked
+/// (2026-12-20 01:38): it is not a session, carries no usable
+/// credential, knocks on nothing and shows no organization
+/// content — seeing content takes a named login. The anon flag —
+/// never token presence — is what marks the record identity-less.
 #[derive(Clone)]
 pub(super) struct Conn {
     pub(super) name: String,
@@ -49,8 +53,8 @@ pub(super) struct Conn {
     /// Protocol facts from the server's /health (apiVersion /
     /// caps / minClientApi), captured by the connect actions
     /// that already fetch /health or validate the connection
-    /// (login / add-server / anonymous connect / activation) —
-    /// never by a probe of their own: an unlogged client makes
+    /// (login / add-server / activation) — never by a probe
+    /// of their own: an unlogged client makes
     /// no proactive server requests. All three are None when
     /// the server predates the protocol mechanism (its /health
     /// carries no apiVersion), which capability faces read as
@@ -60,23 +64,25 @@ pub(super) struct Conn {
     pub(super) min_client_api: Option<u32>,
 }
 
-/// Zero-access knock predicate (user ruling 2026-12-02:
-/// while not logged in — anonymous included — the client
-/// makes no server access and every background patrol
-/// stops; the sole exception is the install/licence
-/// statistics handshake in stats_hello.rs). A connection
-/// may knock on its organization server only while it
-/// stands in a live session the user established: a named
-/// login (Connected) or an explicitly entered anonymous
-/// guest session (Anonymous). LoggedOut and Failed
+/// Zero-access knock predicate (user rulings 2026-12-02
+/// and 2026-12-20 01:38 revoking guest browsing: while
+/// not logged in — guest / anonymous included — the
+/// client makes no server access, sees none of its
+/// content, and every background patrol stops; the sole
+/// exception is the install/licence statistics handshake
+/// in stats_hello.rs). A connection may knock on its
+/// organization server only while it stands in the live
+/// named session the user established (Connected).
+/// Anonymous (legacy guest), LoggedOut and Failed
 /// connections never knock — not for the patrol, not for
 /// a surface's first read, not for a thumbnail. The
-/// connect actions themselves (login, anonymous entry,
-/// add-server probe, LAN discovery, manual update check)
-/// are the user's own explicit gestures and ride raw_call
-/// / their own channels, never this predicate's seats.
+/// connect actions themselves (the user's own named
+/// login, the add-server name probe, LAN discovery,
+/// manual update check) are explicit gestures and ride
+/// raw_call / their own channels, never this predicate's
+/// seats; none of them fetches organization content.
 pub(super) fn session_may_knock(status: ConnStatus) -> bool {
-    matches!(status, ConnStatus::Connected | ConnStatus::Anonymous)
+    status == ConnStatus::Connected
 }
 
 pub(super) fn normalize_url(u: &str) -> String {
@@ -154,12 +160,19 @@ pub(super) fn load_conns() -> Vec<Conn> {
             if url.is_empty() {
                 return None;
             }
-            let token = v
-                .get("token")
-                .and_then(|t| t.as_str())
-                .filter(|t| !t.is_empty())
-                .map(|t| t.to_string());
             let anon = v.get("anon").and_then(|a| a.as_bool()).unwrap_or(false);
+            // A legacy guest record's stored guest token is
+            // dropped at load (guest browsing revoked,
+            // 2026-12-20 01:38): it must never knock again,
+            // and the next persist writes it away.
+            let token = if anon {
+                None
+            } else {
+                v.get("token")
+                    .and_then(|t| t.as_str())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.to_string())
+            };
             Some(Conn {
                 name: v
                     .get("name")
@@ -174,7 +187,7 @@ pub(super) fn load_conns() -> Vec<Conn> {
                     .unwrap_or("")
                     .to_string(),
                 status: if anon {
-                    ConnStatus::Anonymous // probed at startup like the rest
+                    ConnStatus::LoggedOut // legacy guest record: not a session
                 } else if token.is_some() {
                     ConnStatus::Failed // until validated at startup
                 } else {
@@ -228,18 +241,11 @@ pub(super) fn save_conns(conns: &[Conn]) {
     }
 }
 
-/// Ask a server for an anonymous guest session (org-model G1):
-/// POST /v1/auth/guest with nothing but the connection itself.
-/// Returns None on a pre-G1 server (no such endpoint) — callers
-/// fall back to the tokenless guest probe there.
-pub(super) fn issue_guest_token(url: &str) -> Option<String> {
-    raw_call(url, None, "POST", "/v1/auth/guest", None, true)
-        .ok()?
-        .get("token")
-        .and_then(|t| t.as_str())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
-}
+// No guest-session issuance (user ruling 2026-12-20
+// 01:38): the client never asks a server for an anonymous
+// session. Unlogged — guest included — means no server
+// access and no organization content; the only way in is
+// the user's own named login.
 
 /// Why a REST call failed, in the one distinction the client
 /// acts on (audit issue 4): `Http` — the server answered with a
@@ -253,8 +259,8 @@ pub(super) enum CallFail {
     Http(String),
     Transport(String),
     /// HTTP 401: the server answered and refused the
-    /// session itself (expired / revoked token, guest
-    /// session gone). Split from Http so the landing
+    /// session itself (expired / revoked token). Split
+    /// from Http so the landing
     /// points can retire the dead session — patrol and
     /// every other knock stop with it (zero-access rule)
     /// instead of sweeping a corpse token forever. The
@@ -467,7 +473,7 @@ pub(super) fn raw_call_k_impl(
 }
 
 /// The string-error shape every other caller of the REST layer
-/// (validation probes, guest issuance, server-name fetch) was
+/// (validation probes, server-name fetch) was
 /// written against; `raw_call_k` is the kind-carrying form and
 /// `App::call` uses it to feed the reachability latch.
 pub(super) fn raw_call(
@@ -504,10 +510,11 @@ pub(super) fn work_call_thread(
         // open is refused here, never sent to the server.
         return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
     }
-    // Zero-access gate (Q2 audit 2026-12-19): this worker
-    // seat carries no connection record, so the token is
-    // its session evidence — a live named or anonymous
-    // (guest-token) session always presents one. A
+    // Zero-access gate (Q2 audit 2026-12-19; guest
+    // browsing revoked 2026-12-20 01:38): this worker seat
+    // carries no connection record, so the token is its
+    // session evidence — only a live named session presents
+    // one (a legacy guest record mirrors no token). A
     // tokenless fallthrough is a logged-out client and
     // must not knock; local dispatch above already had
     // its say.
@@ -521,13 +528,13 @@ pub(super) fn work_call_thread(
 mod q2_tests {
     use super::*;
 
-    /// The zero-access knock table (user ruling
-    /// 2026-12-02): only a live named session or an
-    /// explicitly entered anonymous session may knock.
+    /// The zero-access knock table (user rulings
+    /// 2026-12-02 and 2026-12-20 01:38 revoking guest
+    /// browsing): only a live named session may knock.
     #[test]
     fn session_may_knock_table() {
         assert!(session_may_knock(ConnStatus::Connected));
-        assert!(session_may_knock(ConnStatus::Anonymous));
+        assert!(!session_may_knock(ConnStatus::Anonymous));
         assert!(!session_may_knock(ConnStatus::LoggedOut));
         assert!(!session_may_knock(ConnStatus::Failed));
     }

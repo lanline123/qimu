@@ -12,9 +12,11 @@
 //! landings. This file is read-only and serves only
 //! canon-anchored items. Every read runs under the item
 //! access rule the showroom list already enforces
-//! (`showroom_item_access`; guests keep exactly their
-//! standing set — live org_public items — via
-//! `guest_item_visible`), and a presentation that fails any
+//! (`showroom_item_access`; guests and tokenless requests
+//! are refused at auth_opt before any read — ruling
+//! 2026-12-20 01:38 — and the guest-visible None arm below
+//! is retained narrowing, unreachable through the gate),
+//! and a presentation that fails any
 //! gate answers 404, never a partial object: the channel
 //! must not widen access beyond the item's own audience.
 //! The presentation object itself is core's
@@ -43,9 +45,12 @@ fn scope_bucket_matches(scope: &str, bucket: Option<&str>) -> Result<bool, (Stat
 
 /// The one read gate of this channel: the item must exist,
 /// be canon-anchored and be reachable by the caller under
-/// the standing item access rule (guests: the standing
-/// guest set). Anything else is a 404 — an item outside the
-/// caller's audience is indistinguishable from no item.
+/// the standing item access rule. (The None arm — the old
+/// guest set — is retained narrowing from 527e4f6e;
+/// auth_opt never yields None since guest browsing was
+/// revoked, ruling 2026-12-20 01:38.) Anything else is a
+/// 404 — an item outside the caller's audience is
+/// indistinguishable from no item.
 fn presentation_item_for_read(
     st: &St,
     user: &Option<UserRec>,
@@ -85,10 +90,13 @@ fn presentation_item_value(
         value = payload_with_names(&store, "showroom", &item.id, value);
     }
     if guest {
-        // The guest wire carries the public face only: no
-        // review stamps, no internal anchors, no user ids
-        // (the submitter's display name below stays — it is
-        // the published attribution).
+        // Retained narrowing from 527e4f6e: a guest wire
+        // would carry the public face only — no review
+        // stamps, no internal anchors, no user ids (the
+        // submitter's display name below stays — it is the
+        // published attribution). Unreachable since the
+        // revocation; kept so no future caller can widen
+        // the payload by passing a guest through.
         if let Some(obj) = value.as_object_mut() {
             for key in [
                 "review_note",
@@ -275,10 +283,10 @@ pub(crate) async fn get_presentation(
 /// keyed by the content hash the manifest declares. The
 /// landing verifies each file against its declared hash
 /// before anything is written. Named sessions only (user
-/// ruling 2026-12-20): the bundle is the source material a
-/// landing writes into a library, and guests browse
-/// read-only — they never download source files or land
-/// content into a library.
+/// ruling 2026-12-20 01:38: guests get zero server
+/// content): the bundle is the source material a landing
+/// writes into a library — never downloadable without a
+/// named login.
 pub(crate) async fn fetch_presentation(
     State(st): State<St>,
     headers: HeaderMap,
@@ -595,7 +603,6 @@ mod presentation_channel_tests {
             data_dir: root,
             standalone: false,
             login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
-            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: shutdown_tx,
             migration: MigHub {
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -749,11 +756,11 @@ mod presentation_channel_tests {
         );
         assert_eq!(bundle["files"].as_array().unwrap().len(), 2);
 
-        // Outside the scope and for guests, the item is not
-        // there: not listed, detail and fetch both 404.
+        // Outside the scope, the item is not there: not
+        // listed, detail and fetch both 404.
         assert!(!list_ids(&cast, Some(&cast.outsider_tok)).await.contains(&id));
-        // Tokenless is not a guest (ruling 2026-12-20): the
-        // guest surface needs the explicit guest session.
+        // Tokenless gets zero server content (ruling
+        // 2026-12-20 01:38): the list door refuses outright.
         assert!(list_presentations(State(cast.st.clone()), HeaderMap::new(), query(&[]))
             .await
             .is_err());
@@ -777,14 +784,20 @@ mod presentation_channel_tests {
         assert!(list_ids(&cast, Some(&cast.super_tok)).await.contains(&id));
     }
 
-    /// Guest boundary (user ruling 2026-12-20): a guest
-    /// session reads live org_public presentations
-    /// read-only — list and detail open, the landing bundle
-    /// (source files) refuses, dept/unpublished items stay
-    /// indistinguishable from absent, and the guest wire
-    /// carries no review stamps or user ids.
+    /// Guest boundary (user ruling 2026-12-20 01:38,
+    /// revoking the 01:25 guest-browsing ruling): guests
+    /// cannot access the server or see any content. A stock
+    /// guest token (minted here directly in the store, as
+    /// one issued before the revocation would stand) and a
+    /// tokenless request are refused at every content door —
+    /// presentations list/detail/thumb/fetch, showroom list,
+    /// module-page content, cache-policy, enterprise status
+    /// — even for a live org_public item, and the guest
+    /// issuance endpoint itself always refuses. Named
+    /// in-scope reads stay open (the sibling tests cover
+    /// them), so the refusal is the guest arm, not the item.
     #[tokio::test]
-    async fn guest_reads_only_live_org_public_and_never_fetches() {
+    async fn guest_session_reads_nothing_and_never_fetches() {
         let cast = fixture("guest");
         let dept_id = cast.item_id.clone();
         let (guest_tok, public_id) = {
@@ -806,37 +819,66 @@ mod presentation_channel_tests {
                 .unwrap();
             (store.create_guest_session(None).unwrap(), public.id)
         };
-        // List: the public item only; the live dept item is absent.
-        let ids = list_ids(&cast, Some(&guest_tok)).await;
-        assert!(ids.contains(&public_id));
-        assert!(!ids.contains(&dept_id));
-        // Detail opens for the public item, stripped of internals.
-        let Json(detail) = get_presentation(
-            State(cast.st.clone()),
-            headers(&guest_tok),
-            Path(public_id.clone()),
-            query(&[]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(detail["presentation"]["page_count"], 2);
-        for key in ["review_note", "reviewed_by", "submitted_by_id", "folder_id"] {
-            assert!(detail["item"].get(key).is_none(), "guest wire leaks {key}");
+        // Issuance is closed: no new guest token is minted.
+        let (status, _) = guest_auth().await.unwrap_err();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Every content door refuses the stock guest token —
+        // list and detail included, public item included.
+        for hdrs in [headers(&guest_tok), HeaderMap::new()] {
+            let (status, _) =
+                list_presentations(State(cast.st.clone()), hdrs.clone(), query(&[]))
+                    .await
+                    .unwrap_err();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(get_presentation(
+                State(cast.st.clone()),
+                hdrs.clone(),
+                Path(public_id.clone()),
+                query(&[]),
+            )
+            .await
+            .is_err());
+            assert!(presentation_thumb(
+                State(cast.st.clone()),
+                hdrs.clone(),
+                Path((public_id.clone(), 0)),
+                query(&[]),
+            )
+            .await
+            .is_err());
+            assert!(fetch_presentation(
+                State(cast.st.clone()),
+                hdrs.clone(),
+                Path(public_id.clone()),
+                query(&[]),
+            )
+            .await
+            .is_err());
+            assert!(list_showroom(State(cast.st.clone()), hdrs.clone(), query(&[]))
+                .await
+                .is_err());
+            // The page-content gate fires before any page
+            // lookup: refusal leaks no existence either way.
+            assert!(get_module_page_content_v2(
+                State(cast.st.clone()),
+                hdrs.clone(),
+                Path("any-page".to_string()),
+            )
+            .await
+            .is_err());
+            assert!(get_cache_policy(State(cast.st.clone()), hdrs.clone())
+                .await
+                .is_err());
+            assert!(get_enterprise_status(State(cast.st.clone()), hdrs)
+                .await
+                .is_err());
         }
-        // Dept detail is a 404-shaped refusal; fetch (source
-        // bundle) refuses guests even for the public item.
+        // The dept item is no more reachable than the public
+        // one (the refusal is identity, not scope).
         assert!(get_presentation(
             State(cast.st.clone()),
             headers(&guest_tok),
             Path(dept_id),
-            query(&[]),
-        )
-        .await
-        .is_err());
-        assert!(fetch_presentation(
-            State(cast.st.clone()),
-            headers(&guest_tok),
-            Path(public_id),
             query(&[]),
         )
         .await
@@ -963,7 +1005,6 @@ mod presentation_channel_tests {
             data_dir: root,
             standalone: false,
             login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
-            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: shutdown_tx,
             migration: MigHub {
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1052,8 +1093,9 @@ mod presentation_channel_tests {
         .await
         .is_err());
 
-        // Outside the scope and for guests, the thumb is
-        // a 404 like every other read in this channel.
+        // Outside the scope the thumb is a 404 like every
+        // other read in this channel; tokenless is refused
+        // at the gate (zero logged-out access).
         assert!(presentation_thumb(
             State(cast.st.clone()),
             headers(&cast.outsider_tok),

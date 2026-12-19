@@ -6,7 +6,7 @@
 //! 功能在任何档（含未登录的销售档）全可用：档位是呈现
 //! 简化，不是权限闸；真正的权限仍由各面既有判定把守。
 //!
-//! 推导口径（按现有账号角色）：未登录 / 匿名 / member →
+//! 推导口径（按现有账号角色）：未登录 / member →
 //! 销售；dept_admin → 内容维护；super → 管理员。手动切换
 //! 可覆盖推导并记住（client-settings `role_workspace`），
 //! 但手动档不得超过权限上限：未登录与 member 上限为内容
@@ -57,7 +57,7 @@ impl WorkspaceTier {
 }
 
 /// 按现有账号角色推导默认档。`signed_in` 为实名登录
-/// （user.is_some()）；匿名连接与未登录同为销售档。
+/// （user.is_some()）；未登录为销售档。
 pub(super) fn derived_tier(signed_in: bool, role: &str) -> WorkspaceTier {
     if !signed_in {
         return WorkspaceTier::Sales;
@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn derivation_by_account_role() {
-        // 未登录（含匿名）：销售档，role 残值不影响。
+        // 未登录：销售档，role 残值不影响。
         assert_eq!(derived_tier(false, "member"), WorkspaceTier::Sales);
         assert_eq!(derived_tier(false, "super"), WorkspaceTier::Sales);
         assert_eq!(derived_tier(false, ""), WorkspaceTier::Sales);

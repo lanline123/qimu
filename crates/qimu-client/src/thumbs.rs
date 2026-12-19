@@ -732,7 +732,7 @@ impl App {
         // org-floor cards that survive a failed startup
         // validation would otherwise knock (and re-knock
         // on the 30 s retry) while not logged in. No live
-        // named / anonymous session, no fetch, and no
+        // named session, no fetch, and no
         // Loading entry either, so the first paint after
         // login fetches at once.
         if !self.org_attached() {

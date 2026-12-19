@@ -1157,7 +1157,7 @@ impl App {
             } else if self.user.is_none() {
                 ui.label(
                     egui::RichText::new(tr(
-                        "本地迁移需要登录组织账号后使用，游客身份不能发起或接收迁移。",
+                        "本地迁移需要登录组织账号后使用，未登录不能发起或接收迁移。",
                     ))
                     .size(12.5)
                     .color(palette_color(TEXT_MAIN)),

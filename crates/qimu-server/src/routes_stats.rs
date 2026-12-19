@@ -38,7 +38,8 @@ pub(crate) struct ClientHelloReq {
 /// point 2): a restored named session says "this installation
 /// is here" once per launch, so presence is recorded at launch
 /// instead of at the next password login. No session — or a
-/// guest session — records nothing and is *not* an error: the
+/// stock guest session — records nothing and is *not* an
+/// error: the
 /// statistics path never surfaces as a failure. (A present but
 /// invalid token keeps the platform's standing 401 semantics
 /// via session_user.)

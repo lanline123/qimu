@@ -2978,9 +2978,9 @@ pub(crate) fn showroom_export_entries(
 
 /// Export a showroom item's deck at item level: live item + (source
 /// group visible OR item shared to me / in my library / mine).
-/// Named sessions only (user ruling 2026-12-20): guests browse
-/// organization-public content read-only and never download
-/// source files, so the export door refuses guest sessions.
+/// Named sessions only (user ruling 2026-12-20 01:38: guests
+/// get zero server content), so the export door refuses
+/// guest sessions and tokenless requests alike.
 pub(crate) async fn export_showroom(
     State(st): State<St>,
     headers: HeaderMap,
@@ -3064,8 +3064,8 @@ pub(crate) struct PdfExportReq {
 }
 
 /// Export a showroom item's deck as PDF (Q21): the same access funnel
-/// as export_showroom (named users by item access; guests refused,
-/// ruling 2026-12-20), then
+/// as export_showroom (named users by item access; guests
+/// refused, ruling 2026-12-20 01:38), then
 /// the assembled deck goes through DeckCraft file.export. `form`:
 /// "slides" (default) | "handout" | "notes"; `page`: one 0-based
 /// deck-global page instead of the whole deck. Coexists with the
@@ -3249,7 +3249,6 @@ mod share_route_tests {
             data_dir: root,
             standalone: false,
             login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
-            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: shutdown_tx,
             migration: MigHub {
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
