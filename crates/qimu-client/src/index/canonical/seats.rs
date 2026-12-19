@@ -190,6 +190,8 @@ impl App {
             title,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            publish_strategy:
+                qimu_core::module_model::PublishStrategy::Latest.as_str().to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),
@@ -221,6 +223,8 @@ impl App {
             title,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            publish_strategy:
+                qimu_core::module_model::PublishStrategy::Latest.as_str().to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),
@@ -250,6 +254,8 @@ impl App {
             title,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            publish_strategy:
+                qimu_core::module_model::PublishStrategy::Latest.as_str().to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),

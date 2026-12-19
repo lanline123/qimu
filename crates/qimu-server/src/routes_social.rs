@@ -61,6 +61,12 @@ pub(crate) struct SubmissionReq {
     folder_name: Option<String>,
     /// Publication scope (§7.8), carried to the landing item.
     scope: Option<String>,
+    /// Publish strategy tier chosen at submit time (line
+    /// B2): `latest` （始终最新， the default) / `reviewed`
+    /// （跟随审核版） / `frozen` （完全冻结）. Absent reads as the
+    /// default tier, so pre-B2 clients publish exactly as
+    /// before; an unknown spelling is refused by name.
+    publish_strategy: Option<String>,
     manifest: CanonSubmissionManifest,
     /// Page package bytes by SHA-256 content hash, base64 —
     /// the manifest's pages name the hashes they need.
@@ -296,6 +302,12 @@ pub(crate) async fn create_submission(
         folder_id,
         folder_name,
         scope,
+        publish_strategy: qimu_core::module_model::PublishStrategy::parse(
+            req.publish_strategy.as_deref().unwrap_or_default(),
+        )
+        .map_err(bad)?
+        .as_str()
+        .to_string(),
     };
     let manifest_json =
         serde_json::to_string(manifest).map_err(|e| bad(e.to_string()))?;

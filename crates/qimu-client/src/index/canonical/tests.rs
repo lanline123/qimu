@@ -156,6 +156,7 @@
             title: "演示索引".to_string(),
             folder_id: String::new(),
             scope: "org_public".to_string(),
+            publish_strategy: "latest".to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),
@@ -189,8 +190,19 @@
         assert_eq!(body["manifest"], manifest);
         assert_eq!(body["files"], files);
 
+        // The publish strategy (line B2) rides explicitly:
+        // the dialog's default tier as-is, and a chosen tier
+        // verbatim — never rewritten on the way out.
+        assert_eq!(body["publish_strategy"], "latest");
+        submission.publish_strategy = "frozen".to_string();
+        assert_eq!(
+            canonical_submission_body(&submission, &manifest, &files)["publish_strategy"],
+            "frozen"
+        );
+
         let bare = canonical_submission_body(&submission_fixture(), &manifest, &files);
         assert_eq!(bare["scope"], "org_public");
+        assert_eq!(bare["publish_strategy"], "latest");
         assert!(bare.get("folder_id").is_none());
         assert!(bare.get("intro").is_none());
         assert!(bare.get("note").is_none());

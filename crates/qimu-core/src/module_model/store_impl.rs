@@ -1761,6 +1761,50 @@ impl crate::store::Store {
         self.clear_module_index_frozen_manifest(index_id)
     }
 
+    /// One index's publish strategy (line B2): the tier its
+    /// last publish chose, or the default （始终最新） when it
+    /// never named one. See `PublishStrategy`.
+    pub fn get_module_index_publish_strategy(
+        &self,
+        index_id: &str,
+    ) -> Result<PublishStrategy, String> {
+        get_index_publish_strategy(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// Record one index's publish strategy without touching
+    /// its pin board (line B2) — the publish doors write the
+    /// choice through `set_module_index_pins_with_strategy`
+    /// or the submission landing; this seat stands for a
+    /// caller that only re-names the tier.
+    pub fn set_module_index_publish_strategy(
+        &mut self,
+        index_id: &str,
+        strategy: PublishStrategy,
+    ) -> Result<(), String> {
+        set_index_publish_strategy(&self.conn, index_id, strategy)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Publish a commit to the pin board carrying the
+    /// publisher's strategy choice (line B2): `Some` records
+    /// the tier beside the freeze; `None` — every pre-B2
+    /// caller — leaves the stored policy exactly as it
+    /// stands (absent = the default tier, the standing
+    /// behaviour). The freeze itself is `set_module_index_pins`,
+    /// unchanged.
+    pub fn set_module_index_pins_with_strategy(
+        &mut self,
+        index_id: &str,
+        commit_id: &str,
+        strategy: Option<PublishStrategy>,
+    ) -> Result<ModuleIndexPinSet, String> {
+        let pin_set = self.set_module_index_pins(index_id, commit_id)?;
+        if let Some(strategy) = strategy {
+            self.set_module_index_publish_strategy(index_id, strategy)?;
+        }
+        Ok(pin_set)
+    }
+
     /// The pin board read through the unified resolution chain,
     /// for the published face; the board itself is never
     /// rewritten by reads.

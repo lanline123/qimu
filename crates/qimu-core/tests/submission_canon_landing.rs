@@ -85,6 +85,7 @@ fn submission_by(
         folder_name: String::new(),
         scope: scope.to_string(),
         source_server: String::new(),
+        publish_strategy: "latest".to_string(),
     }
 }
 

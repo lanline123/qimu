@@ -1258,6 +1258,24 @@ impl Store {
                 &base_order,
             )
             .map_err(db_err)?;
+            // The publish strategy (line B2): the tier the
+            // submitter chose rides the submission through
+            // review and is recorded on the landed index
+            // beside the freeze, in this same transaction —
+            // approval lands exactly the tier that was
+            // picked, never a silently re-tiered one. A
+            // submission naming no tier (pre-B2) parses to
+            // the default （始终最新）, the standing behaviour.
+            let strategy = crate::module_model::PublishStrategy::parse(
+                &sub.publish_strategy,
+            )
+            .map_err(db_err)?;
+            crate::module_model::set_index_publish_strategy(
+                &self.conn,
+                &index_id,
+                strategy,
+            )
+            .map_err(db_err)?;
             // The complete-freeze manifest rides the same
             // publish freeze (line B2b): the displayed list
             // the board presents, captured inside this

@@ -734,6 +734,11 @@ pub(super) struct CanonicalSubmission {
     pub(super) title: String,
     pub(super) folder_id: String,
     pub(super) scope: String,
+    /// The publish strategy tier chosen in the dialog
+    /// (line B2): `latest` （始终最新， the default every
+    /// dialog opens on — the standing behaviour) /
+    /// `reviewed` （跟随审核版） / `frozen` （完全冻结）.
+    pub(super) publish_strategy: String,
     pub(super) intro: String,
     pub(super) note: String,
     /// The rejected/expired submission of mine this one
@@ -1213,6 +1218,7 @@ mod canonical_pick_session_tests {
                 title: "索引".to_string(),
                 folder_id: String::new(),
                 scope: "dept".to_string(),
+                publish_strategy: "latest".to_string(),
                 intro: "投稿说明草稿".to_string(),
                 note: String::new(),
                 supersedes: String::new(),

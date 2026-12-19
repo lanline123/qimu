@@ -274,6 +274,10 @@ pub(in crate::index) fn canonical_submission_body(
     let mut body = json!({
         "title": submission.title.trim(),
         "scope": submission.scope,
+        // The publish strategy tier (line B2) rides
+        // explicitly, default included: the landing records
+        // exactly the tier the dialog showed.
+        "publish_strategy": submission.publish_strategy,
         "manifest": manifest,
         "files": files,
     });

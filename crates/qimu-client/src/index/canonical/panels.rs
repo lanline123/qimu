@@ -312,6 +312,25 @@ impl App {
                 }
             }
             ui.add_space(6.0);
+            // ── How it tracks the source (line B2) ──
+            ui.label("发布策略");
+            ui.label("落地后，这份演示怎样跟随源内容更新。");
+            for (value, title, hint) in [
+                ("latest", "始终最新", "按现行方式解析，源内容更新即跟随"),
+                ("reviewed", "跟随审核版", "新版审核通过后才更新到新版"),
+                ("frozen", "完全冻结", "按发布时实际展示的清单固定，不再变化"),
+            ] {
+                if ui
+                    .selectable_label(
+                        submission.publish_strategy == value,
+                        format!("{title} · {hint}"),
+                    )
+                    .clicked()
+                {
+                    submission.publish_strategy = value.to_string();
+                }
+            }
+            ui.add_space(6.0);
             // ── The words ──
             ui.label("投稿说明");
             ui.add(

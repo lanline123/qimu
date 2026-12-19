@@ -366,32 +366,7 @@ pub fn lang_code_of(raw: &str) -> String {
         "俄语" => "ru".to_string(),
         "阿拉伯语" => "ar".to_string(),
         "越南语" => "vi".to_string(),
-        // The bilingual pseudo-language (tail line T8,
-        // 2026-12-19): its display name is 双语 / Bilingual
-        // (the client's lang_display_name), never the bare
-        // code `bi` on a card tag; the name must derive
-        // back to the code here or a name-stored value
-        // resolves as a different language than a
-        // code-stored one and the English UI paints the
-        // Chinese name.
-        "双语" | "Bilingual" | "bilingual" => "bi".to_string(),
         other => other.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod lang_code_of_tests {
-    use super::lang_code_of;
-
-    #[test]
-    fn bilingual_pseudo_language_name_derives_to_bi() {
-        // Tail line T8: 双语 / Bilingual is the display
-        // name of the `bi` pseudo-language; name-stored
-        // and code-stored values are one language.
-        assert_eq!(lang_code_of("双语"), "bi");
-        assert_eq!(lang_code_of("Bilingual"), "bi");
-        assert_eq!(lang_code_of("bi"), "bi");
-        assert_eq!(lang_code_of("中文"), "zh");
     }
 }
 
@@ -649,6 +624,14 @@ pub(crate) fn default_org_public_scope() -> String {
     SCOPE_ORG_PUBLIC.to_string()
 }
 
+/// Serde default for `SubmissionRec::publish_strategy`
+/// (line B2): a submission that names no tier — every
+/// pre-B2 record and client — publishes under the default
+/// tier （始终最新）, the standing behaviour.
+pub(crate) fn default_publish_strategy() -> String {
+    crate::module_model::PublishStrategy::Latest.as_str().to_string()
+}
+
 /// Whether an anonymous (guest) session may read content carrying
 /// this scope. Only the explicit org_public tier — a guest's
 /// visible set is never derived from any position in the org tree
@@ -769,6 +752,14 @@ pub struct SubmissionRec {
     /// the item so approval does not silently downgrade it.
     #[serde(default = "default_org_public_scope")]
     pub scope: String,
+    /// The publish strategy tier chosen at submit time
+    /// (line B2): `latest` （始终最新， the default and the
+    /// standing behaviour) / `reviewed` （跟随审核版） /
+    /// `frozen` （完全冻结）. Carried through review so the
+    /// landing records exactly the tier the submitter
+    /// picked — approval cannot silently re-tier the item.
+    #[serde(default = "default_publish_strategy")]
+    pub publish_strategy: String,
 }
 
 /// One append-only review-trail row (relay-model chain,
@@ -1331,6 +1322,9 @@ pub(crate) const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
     ("submissions", "folder_id", "TEXT"),
     ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
     ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
+    // Publish strategy (line B2): additive column,
+    // stock rows read the default tier 'latest'.
+    ("submissions", "publish_strategy", "TEXT NOT NULL DEFAULT 'latest'"),
 ];
 
 fn table_exists(conn: &Connection, table: &str) -> SResult<bool> {

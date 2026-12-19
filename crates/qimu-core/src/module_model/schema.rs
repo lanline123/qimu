@@ -479,6 +479,21 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             created_ms INTEGER NOT NULL,
             PRIMARY KEY(index_id,position)
          );
+         -- The publish strategy policy (line B2, 我方新增）: the
+         -- tier chosen at an index's last publish — 'latest'
+         -- （始终最新， the standing behaviour and the default),
+         -- 'reviewed' （跟随审核版） or 'frozen' （完全冻结）. One row
+         -- per index, written only by a publish door carrying
+         -- an explicit choice; an index with no row reads as
+         -- 'latest', so stock indexes are untouched. Additive
+         -- table only: install creates it on any stored schema
+         -- version, no migration step and no row is rewritten.
+         CREATE TABLE IF NOT EXISTS module_index_publish_policy (
+            index_id TEXT PRIMARY KEY REFERENCES module_indexes(id) ON DELETE CASCADE,
+            strategy TEXT NOT NULL DEFAULT 'latest'
+                CHECK(strategy IN ('latest','reviewed','frozen')),
+            updated_ms INTEGER NOT NULL
+         );
          -- Durable index_failed records (line P5-5, design V2
          -- §4.3 + amendment note 5): an import whose content
          -- landed but whose auto-index build failed leaves one

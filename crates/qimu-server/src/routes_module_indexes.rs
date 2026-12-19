@@ -31,6 +31,12 @@ pub(crate) struct ModuleIndexBranchReq {
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexPinReq {
     commit_id: String,
+    /// Publish strategy tier chosen with this publish
+    /// (line B2): `latest` / `reviewed` / `frozen`. Absent
+    /// leaves the index's stored policy untouched (absent
+    /// policy = the default tier, the standing behaviour);
+    /// an unknown spelling is refused by name.
+    publish_strategy: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -198,23 +204,6 @@ pub(crate) async fn list_module_index_commits_v2(
     Ok(Json(json!({ "commits": commits })))
 }
 
-pub(crate) async fn move_index_entries_v2(
-    State(st): State<St>, headers: HeaderMap,
-    Json(req): Json<qimu_core::module_model::IndexMoveRequest>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    for id in [&req.source, &req.target] {
-        module_index_for_access(&st, &user, id, "publish")?;
-    }
-    for entry in req.source_before.iter().chain(req.target_before.iter()) {
-        let version = st.store.lock().unwrap().get_module_version(&entry.version_id)
-            .map_err(bad)?.ok_or_else(not_found)?;
-        module_for_access(&st, &user, &version.module_id, "read")?;
-    }
-    st.store.lock().unwrap().move_index_entries_atomic(&req, &user.display_name).map_err(bad)?;
-    Ok(Json(json!({"ok":true})))
-}
-
 pub(crate) async fn commit_module_index_branch_v2(
     State(st): State<St>,
     headers: HeaderMap,
@@ -343,8 +332,15 @@ pub(crate) async fn set_module_index_pins_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
+    let strategy = match req.publish_strategy.as_deref() {
+        Some(raw) => Some(
+            qimu_core::module_model::PublishStrategy::parse(raw).map_err(bad)?,
+        ),
+        None => None,
+    };
     let pin_set = st.store.lock().unwrap()
-        .set_module_index_pins(&index_id, &req.commit_id).map_err(bad)?;
+        .set_module_index_pins_with_strategy(&index_id, &req.commit_id, strategy)
+        .map_err(bad)?;
     Ok(Json(json!({ "pin_set": pin_set })))
 }
 
@@ -359,7 +355,8 @@ pub(crate) async fn get_module_index_pins_v2(
     let store = st.store.lock().unwrap();
     let pin_set = store.list_module_index_pins(&index_id).map_err(bad)?;
     let entries = store.read_module_index_pins_resolved_for_language(&index_id, query.get("language").map(String::as_str)).map_err(bad)?;
-    Ok(Json(json!({ "pin_set": pin_set, "entries": entries })))
+    let publish_strategy = store.get_module_index_publish_strategy(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "pin_set": pin_set, "entries": entries, "publish_strategy": publish_strategy.as_str() })))
 }
 
 pub(crate) async fn clear_module_index_pins_v2(

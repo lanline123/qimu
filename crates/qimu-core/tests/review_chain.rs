@@ -93,6 +93,7 @@ fn submission(id: &str, submitter: &str, state: &str, scope: &str) -> Submission
         scope: scope.to_string(),
         folder_name: String::new(),
         source_server: String::new(),
+        publish_strategy: "latest".to_string(),
     }
 }
 

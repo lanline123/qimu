@@ -488,7 +488,7 @@ impl Store {
     // face (they all read only the landed tables). Approval runs
     // `land_submission`; rejection only stamps the row.
 
-    const SUBMISSION_COLS: &str = "id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, folder_id, scope, folder_name, source_server";
+    const SUBMISSION_COLS: &str = "id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, folder_id, scope, folder_name, source_server, publish_strategy";
 
     fn row_to_submission(r: &rusqlite::Row) -> rusqlite::Result<SubmissionRec> {
         Ok(SubmissionRec {
@@ -514,6 +514,7 @@ impl Store {
             scope: r.get(19)?,
             folder_name: r.get(20)?,
             source_server: r.get(21)?,
+            publish_strategy: r.get(22)?,
         })
     }
 
@@ -524,7 +525,7 @@ impl Store {
     ) -> SResult<SubmissionRec> {
         self.conn
             .execute(
-                "INSERT INTO submissions(id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, folder_id, scope, manifest_json, folder_name, source_server) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                "INSERT INTO submissions(id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, folder_id, scope, manifest_json, folder_name, source_server, publish_strategy) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
                 params![
                     rec.id,
                     rec.title,
@@ -548,7 +549,8 @@ impl Store {
                     rec.scope,
                     manifest_json,
                     rec.folder_name,
-                    rec.source_server
+                    rec.source_server,
+                    rec.publish_strategy
                 ],
             )
             .map_err(db_err)?;

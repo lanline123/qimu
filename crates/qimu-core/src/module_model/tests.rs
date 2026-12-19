@@ -5867,6 +5867,118 @@
         // The source index is untouched.
         assert_eq!(get_index(&conn, &index.id).unwrap().unwrap().folder_id, "fa");
     }
+
+    #[test]
+    fn publish_strategy_tiers_parse_and_default_to_latest() {
+        // Line B2: the three tiers and their spellings; the
+        // default is 始终最新， an absent value reads as the
+        // default (pre-B2 records), and an unknown spelling
+        // is refused by name instead of silently downgrading.
+        assert_eq!(PublishStrategy::default(), PublishStrategy::Latest);
+        assert!(PublishStrategy::Latest.is_default());
+        assert!(!PublishStrategy::Reviewed.is_default());
+        assert!(!PublishStrategy::Frozen.is_default());
+        assert_eq!(PublishStrategy::parse("").unwrap(), PublishStrategy::Latest);
+        assert_eq!(PublishStrategy::parse("latest").unwrap(), PublishStrategy::Latest);
+        assert_eq!(PublishStrategy::parse("reviewed").unwrap(), PublishStrategy::Reviewed);
+        assert_eq!(PublishStrategy::parse("frozen").unwrap(), PublishStrategy::Frozen);
+        for tier in PublishStrategy::ALL {
+            assert_eq!(PublishStrategy::parse(tier.as_str()).unwrap(), tier);
+        }
+        assert_eq!(PublishStrategy::Latest.label(), "始终最新");
+        assert_eq!(PublishStrategy::Reviewed.label(), "跟随审核版");
+        assert_eq!(PublishStrategy::Frozen.label(), "完全冻结");
+        let err = PublishStrategy::parse("sometimes").unwrap_err();
+        assert!(err.contains("sometimes"), "{err}");
+    }
+
+    #[test]
+    fn publish_policy_roundtrips_per_index_and_absent_is_default() {
+        // Line B2: an index that never named a tier reads as
+        // the default with no policy row; naming a tier
+        // stores exactly one row per index, re-naming
+        // replaces it, and a neighbouring index is untouched.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let index_a = create_index(&mut conn, "A").unwrap();
+        let index_b = create_index(&mut conn, "B").unwrap();
+        assert_eq!(
+            get_index_publish_strategy(&conn, &index_a).unwrap(),
+            PublishStrategy::Latest,
+        );
+        assert!(get_index_publish_policy(&conn, &index_a).unwrap().is_none());
+
+        set_index_publish_strategy(&conn, &index_a, PublishStrategy::Reviewed).unwrap();
+        assert_eq!(
+            get_index_publish_strategy(&conn, &index_a).unwrap(),
+            PublishStrategy::Reviewed,
+        );
+        let policy = get_index_publish_policy(&conn, &index_a).unwrap().unwrap();
+        assert_eq!(policy.index_id, index_a);
+        assert_eq!(policy.strategy, PublishStrategy::Reviewed);
+        assert!(policy.updated_ms > 0);
+
+        set_index_publish_strategy(&conn, &index_a, PublishStrategy::Frozen).unwrap();
+        assert_eq!(
+            get_index_publish_strategy(&conn, &index_a).unwrap(),
+            PublishStrategy::Frozen,
+        );
+        let rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM module_index_publish_policy WHERE index_id=?1",
+            params![index_a],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(
+            get_index_publish_strategy(&conn, &index_b).unwrap(),
+            PublishStrategy::Latest,
+        );
+        assert!(get_index_publish_policy(&conn, &index_b).unwrap().is_none());
+    }
+
+    #[test]
+    fn publishing_without_a_strategy_keeps_the_standing_behaviour() {
+        // Line B2 default gate: publishing exactly as before
+        // (pin freeze, no strategy named) records no policy,
+        // reads as 始终最新， and the published face resolves
+        // through the standing chain unchanged — a trashed
+        // pinned target still lands on the latest active
+        // formal version. Naming a tier beside the freeze
+        // records it without moving the board.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        insert_formal_version(&conn, "m", "f2", "2.0.0", 2, 1);
+        add_language_group(&conn, "f2", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        set_index_pins(&mut conn, &index_id, &commit, &[]).unwrap();
+        assert_eq!(
+            get_index_publish_strategy(&conn, &index_id).unwrap(),
+            PublishStrategy::Latest,
+        );
+        assert!(get_index_publish_policy(&conn, &index_id).unwrap().is_none());
+        assert_eq!(
+            read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap()[0].version_id,
+            "f1",
+        );
+        delete_version(&mut conn, "f1").unwrap();
+        assert_eq!(
+            read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap()[0].version_id,
+            "f2",
+        );
+
+        set_index_publish_strategy(&conn, &index_id, PublishStrategy::Frozen).unwrap();
+        assert_eq!(
+            get_index_publish_strategy(&conn, &index_id).unwrap(),
+            PublishStrategy::Frozen,
+        );
+        assert_eq!(list_index_pins(&conn, &index_id).unwrap().unwrap().pins[0].version_id, "f1");
+    }
     // ---- Line B2c: the three presenting faces honour the
     // publish strategy. The policy table is sibling line
     // B2's; these tests create it in B2's shape to prove the
@@ -5886,7 +5998,7 @@
         set_index_pins(conn, &index_id, &commit, &[]).unwrap();
         if let Some(tier) = tier {
             conn.execute(
-                "CREATE TABLE module_index_publish_policy(
+                "CREATE TABLE IF NOT EXISTS module_index_publish_policy(
                     index_id TEXT PRIMARY KEY,
                     strategy TEXT NOT NULL DEFAULT 'latest',
                     updated_ms INTEGER NOT NULL DEFAULT 0)",
@@ -5961,7 +6073,7 @@
             ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
         ]).unwrap();
         conn.execute(
-            "CREATE TABLE module_index_publish_policy(
+            "CREATE TABLE IF NOT EXISTS module_index_publish_policy(
                 index_id TEXT PRIMARY KEY,
                 strategy TEXT NOT NULL DEFAULT 'latest',
                 updated_ms INTEGER NOT NULL DEFAULT 0)",
