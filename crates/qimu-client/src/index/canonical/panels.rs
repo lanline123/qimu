@@ -234,6 +234,12 @@ impl App {
                     ui.label(format!("{} · v{}", module, s(v,"number")));
                     for g in v["groups"].as_array().into_iter().flatten() {
                         ui.label(format!("{} · {} 页", s(g,"language"), g["pages"].as_array().map_or(0, Vec::len)));
+                        for (p, page) in g["pages"].as_array().into_iter().flatten().enumerate() {
+                            let notes = s(page, "notes_text");
+                            if !notes.is_empty() {
+                                ui.label(format!("第{}页备注：{}", p + 1, notes));
+                            }
+                        }
                     }
                 }
                 ui.separator();
@@ -387,7 +393,9 @@ impl App {
             };
             let scope = match submission.scope.as_str() {
                 "org_public" => "全公司及游客", "dept" => "仅本部门", "dept_sub" => "本部门及子部门",
-                "parent_org" => "上级组织", other => other,
+                "parent_org" => "上级组织",
+                other if other.starts_with(qimu_core::store::SCOPE_GROUP_PREFIX) => "指定群组",
+                other => other,
             };
             ui.label(format!("{} · {}", target, scope));
             ui.horizontal(|ui| {

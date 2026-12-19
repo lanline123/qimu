@@ -182,6 +182,7 @@ impl App {
             .map(|x| s(x, "name"))
             .unwrap_or_default();
         let supersedes_options = self.submission_supersedes_options(Some(index_id));
+        self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Index {
                 index_id: index_id.to_string(),
@@ -244,6 +245,7 @@ impl App {
             .map(|m| s(m, "name"))
             .unwrap_or_default();
         let supersedes_options = self.submission_supersedes_options(None);
+        self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Module {
                 module_id: module_id.to_string(),
@@ -275,6 +277,7 @@ impl App {
         title: String,
     ) {
         let supersedes_options = self.submission_supersedes_options(None);
+        self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Version {
                 module_id: module_id.to_string(),

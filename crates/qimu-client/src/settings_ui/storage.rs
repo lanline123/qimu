@@ -39,6 +39,7 @@ impl App {
                 "管理本机自动缓存开关及已用容量；个人开关不得突破管理员策略上限。",
             );
             let policy_mode = cache_policy_mode(&self.cache_policy);
+            let allow_auto = can_enable_auto_cache(&self.cache_policy);
 
             let cap_mb = self
                 .cache_policy

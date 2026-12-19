@@ -1136,6 +1136,7 @@ impl IndexState {
         self.canonical_import_insert = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
+        self.submission_preview = None;
         self.canonical_submission_pick = None;
         self.canonical_merge = None;
         self.canonical_branch_create = None;
