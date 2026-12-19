@@ -349,26 +349,120 @@ impl Store {
         }
     }
 
+    /// One length-prefixed fact in a share fingerprint's
+    /// fact string: free-text facts (a product intro, a
+    /// material body) can themselves contain the separator
+    /// characters, so a bare delimiter join could let two
+    /// different sources spell the same fact string.
+    fn push_share_content_fact(facts: &mut String, value: &str) {
+        facts.push_str(&value.len().to_string());
+        facts.push(':');
+        facts.push_str(value);
+        facts.push('|');
+    }
+
+    /// The presented-content facts of one resolved
+    /// canonical entry, in presentation order: the version
+    /// identity the entry actually lands on (the same
+    /// consumption / recycle-bin resolution
+    /// `canon_export_material` materializes), the language
+    /// group it actually presents, and every presented
+    /// page in reference order — page and reference
+    /// identity, position, the canonical content record's
+    /// blob hash (the very bytes the snapshot assembles),
+    /// the entity row's content hash and exact content
+    /// fingerprint beside it, and a hash of the speaker
+    /// notes (讲稿) the snapshot writes back.
+    ///
+    /// Page identity alone is not content: a page entity
+    /// keeps its id (and its version and language group
+    /// theirs) across an in-place content edit — 100kW
+    /// becoming 120kW moves only the content hashes — so
+    /// a fingerprint over identities alone never sees the
+    /// edit and the follow-latest refresh never fires.
+    /// The notes ride separately because a notes edit
+    /// whose package could not be rebuilt leaves the
+    /// content hash standing while the recorded notes
+    /// (which the snapshot applies) still move.
+    fn push_share_presented_entry_facts(
+        &self,
+        facts: &mut String,
+        entry: &crate::module_model::ModuleIndexEntry,
+    ) {
+        Self::push_share_content_fact(facts, "entry");
+        let resolved = self
+            .get_resolved_module_version(&entry.version_id)
+            .ok()
+            .flatten();
+        let Some(version) = resolved else {
+            Self::push_share_content_fact(facts, &entry.version_id);
+            Self::push_share_content_fact(facts, &entry.language);
+            Self::push_share_content_fact(facts, "unresolved");
+            facts.push(';');
+            return;
+        };
+        Self::push_share_content_fact(facts, &version.id);
+        Self::push_share_content_fact(facts, &entry.language);
+        match self.list_module_pages(&version.id, &entry.language) {
+            Ok(pages) => {
+                Self::push_share_content_fact(facts, &pages.len().to_string());
+                for (index, page) in pages.iter().enumerate() {
+                    Self::push_share_content_fact(facts, &index.to_string());
+                    Self::push_share_content_fact(facts, &page.position.to_string());
+                    Self::push_share_content_fact(facts, &page.id);
+                    Self::push_share_content_fact(facts, &page.reference_id);
+                    let canonical_hash =
+                        crate::module_model::page_content_hash(&self.conn, &page.id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                    Self::push_share_content_fact(facts, &canonical_hash);
+                    Self::push_share_content_fact(facts, &page.content_hash);
+                    Self::push_share_content_fact(facts, &page.fingerprint);
+                    Self::push_share_content_fact(
+                        facts,
+                        &crate::store::sha256_hex(page.notes_text.as_bytes()),
+                    );
+                }
+            }
+            Err(_) => {
+                Self::push_share_content_fact(facts, "pages-unreadable");
+            }
+        }
+        facts.push(';');
+    }
+
     /// The follow-latest change detector: a hash of the
-    /// source facts a snapshot presents — resolved
-    /// version ids, presented languages and page entity
-    /// ids — cheap next to re-assembling the deck, so a
-    /// read seat can tell "the latest moved" before it
-    /// pays for assembly. Empty when the source no
-    /// longer presents anything (the standing snapshot
-    /// then simply stands).
+    /// source facts a snapshot presents — for every
+    /// presented canonical entry its resolved version,
+    /// presented language and presented pages' content
+    /// (see `push_share_presented_entry_facts`), and for
+    /// a product every material kind beside its PPT
+    /// entries — cheap next to re-assembling the deck,
+    /// so a read seat can tell "the latest moved" before
+    /// it pays for assembly. Each arm reads the source
+    /// through the very chain its snapshot assembles
+    /// from (`share_snapshot_bytes`): a showroom through
+    /// its pin board / anchored commit entries, an index
+    /// through its main-branch head, a product through
+    /// its materials' canonical entries. Empty when the
+    /// source no longer presents anything (the standing
+    /// snapshot then simply stands).
     pub fn share_source_fingerprint(&self, item_kind: &str, item_id: &str) -> String {
         let mut facts = String::new();
         match item_kind {
             "showroom" => {
                 if let Ok(Some(item)) = self.get_showroom(item_id) {
-                    for (version, language, pages) in self.canon_presented_versions(&item) {
-                        facts.push_str(&version.id);
-                        facts.push('|');
-                        facts.push_str(&language);
-                        facts.push('|');
-                        facts.push_str(&pages.join(","));
-                        facts.push(';');
+                    if let Some(index_id) = &item.canon_index_id {
+                        if let Ok(entries) = self.read_showroom_canon_entries(
+                            index_id,
+                            item.canon_commit_id.as_deref(),
+                            None,
+                        ) {
+                            for e in &entries {
+                                self.push_share_presented_entry_facts(&mut facts, e);
+                            }
+                        }
                     }
                 }
             }
@@ -378,10 +472,7 @@ impl Store {
                         self.read_module_index_entries_resolved_for_language(&head, None)
                     {
                         for e in &entries {
-                            facts.push_str(&e.version_id);
-                            facts.push('|');
-                            facts.push_str(&e.language);
-                            facts.push(';');
+                            self.push_share_presented_entry_facts(&mut facts, e);
                         }
                     }
                 }
@@ -392,56 +483,42 @@ impl Store {
                 // swapped video blob, an edited intro, a
                 // changed link or a re-filed material is a
                 // follow-latest change exactly like a new
-                // PPT version.
+                // PPT version — and a PPT page edited in
+                // place, identity unmoved, is one too.
                 if let Ok(p) = self.get_product(item_id) {
-                    facts.push_str(&p.name);
-                    facts.push('|');
-                    facts.push_str(&p.intro);
-                    facts.push('|');
-                    facts.push_str(&p.cover_ref);
+                    Self::push_share_content_fact(&mut facts, &p.name);
+                    Self::push_share_content_fact(&mut facts, &p.intro);
+                    Self::push_share_content_fact(&mut facts, &p.cover_ref);
                     facts.push(';');
                 }
                 if let Ok(folders) = self.list_product_material_folders(item_id) {
                     for f in &folders {
-                        facts.push_str(&f.id);
-                        facts.push('|');
-                        facts.push_str(&f.parent_id);
-                        facts.push('|');
-                        facts.push_str(&f.name);
+                        Self::push_share_content_fact(&mut facts, &f.id);
+                        Self::push_share_content_fact(&mut facts, &f.parent_id);
+                        Self::push_share_content_fact(&mut facts, &f.name);
+                        Self::push_share_content_fact(&mut facts, &f.sort.to_string());
                         facts.push(';');
                     }
                 }
                 if let Ok(materials) = self.list_product_materials(item_id) {
                     for m in &materials {
-                        facts.push_str(&m.id);
-                        facts.push('|');
-                        facts.push_str(&m.kind);
-                        facts.push('|');
-                        facts.push_str(&m.title);
-                        facts.push('|');
-                        facts.push_str(&m.ref_kind);
-                        facts.push('|');
-                        facts.push_str(&m.ref_id);
-                        facts.push('|');
-                        facts.push_str(&m.path);
-                        facts.push('|');
-                        facts.push_str(&m.url);
-                        facts.push('|');
-                        facts.push_str(&m.body);
-                        facts.push('|');
-                        facts.push_str(&m.folder_id);
-                        facts.push('|');
-                        facts.push_str(&m.sort.to_string());
+                        Self::push_share_content_fact(&mut facts, &m.id);
+                        Self::push_share_content_fact(&mut facts, &m.kind);
+                        Self::push_share_content_fact(&mut facts, &m.title);
+                        Self::push_share_content_fact(&mut facts, &m.ref_kind);
+                        Self::push_share_content_fact(&mut facts, &m.ref_id);
+                        Self::push_share_content_fact(&mut facts, &m.path);
+                        Self::push_share_content_fact(&mut facts, &m.url);
+                        Self::push_share_content_fact(&mut facts, &m.body);
+                        Self::push_share_content_fact(&mut facts, &m.folder_id);
+                        Self::push_share_content_fact(&mut facts, &m.sort.to_string());
                         facts.push(';');
                         if m.kind == "ppt" {
                             if let Ok(Some(entries)) =
                                 self.product_material_canon_entries(m, None)
                             {
                                 for e in &entries {
-                                    facts.push_str(&e.version_id);
-                                    facts.push('|');
-                                    facts.push_str(&e.language);
-                                    facts.push(';');
+                                    self.push_share_presented_entry_facts(&mut facts, e);
                                 }
                             }
                         }
