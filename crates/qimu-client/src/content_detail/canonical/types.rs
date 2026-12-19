@@ -259,6 +259,7 @@ pub(crate) enum CanonicalAct {
     /// menu wiring): S3's dispatch decides the landing
     /// (version payload → version zone, page payload →
     /// page group).
+    IndependentDraft(String),
     ClipPaste,
     TrashVersion(String),
     RestoreVersion(String),

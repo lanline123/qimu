@@ -859,6 +859,7 @@ async fn main() {
         .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2).delete(delete_module_index_v2))
         .route("/v1/module-indexes/:index_id/branches", get(list_module_index_branches_v2).post(create_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))
+        .route("/v1/index-entry-moves", post(move_index_entries_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch/commits", get(list_module_index_commits_v2).post(commit_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/merge-plan", post(plan_module_index_branch_merge_v2))
         .route("/v1/module-indexes/:index_id/branches/merge", post(merge_module_index_branches_v2))

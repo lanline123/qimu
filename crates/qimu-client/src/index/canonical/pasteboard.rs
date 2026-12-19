@@ -671,64 +671,34 @@ impl App {
             .as_ref()
             .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        let source_ids: Vec<String> =
-            source_stored.iter().map(canonical_entry_id).collect();
-        if entries.iter().any(|e| !source_ids.contains(&e.entry_id)) {
-            self.msg = "粘贴失败：所剪条目已不在来源索引中".to_string();
-            return;
+        let mut positions = Vec::new();
+        for entry in entries {
+            let Some(position) = source_stored.iter().position(|r| canonical_entry_id(r) == entry.entry_id
+                && canonical_commit_row(r) == canonical_moved_entry_row(entry)) else {
+                self.msg = "来源条目已被修改，请重新剪切".into();
+                return;
+            };
+            positions.push(position);
         }
-        let moved: Vec<Value> = entries.iter().map(canonical_moved_entry_row).collect();
-        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
-        let rows = canonical_spliced_rows(&rows, at, &moved);
-        if !self.canonical_commit_entries(index_id, rows, "粘贴条目（移动自其他索引）") {
+        let branch = self.index.canonical_branch.clone();
+        let body = json!({
+            "source":source_index, "source_branch":source_branch,
+            "target":index_id, "target_branch":branch,
+            "positions":positions, "at":at, "source_before":source_stored, "target_before":stored,
+        });
+        if let Err(e) = self.call_work("POST", "/v1/index-entry-moves", Some(body)) {
             self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            self.msg = format!("移动未完成，请刷新核对：{e}");
             return;
         }
-        // The target half has landed, so its history change is
-        // already certain, whatever the source half does next
-        // (line G9).
-        let target_branch = self.index.canonical_branch.clone();
-        let target_after = self.canonical_stored_entries_on(index_id, &target_branch);
-        let mut changes = vec![(
-            index_id.to_string(),
-            target_branch,
-            stored.to_vec(),
-            target_after,
-        )];
-        // The target exists; now the source removal (SS7.3's
-        // second half), through a branch-explicit commit that
-        // does not depend on this face's current selection.
-        let cut_ids: Vec<String> = entries.iter().map(|e| e.entry_id.clone()).collect();
-        let source_rows: Vec<Value> = source_stored
-            .iter()
-            .filter(|e| !cut_ids.contains(&canonical_entry_id(e)))
-            .map(canonical_commit_row)
-            .collect();
-        if self.canonical_commit_entries_on(
-            source_index,
-            source_branch,
-            source_rows,
-            "移出条目（移动到其他索引）",
-        ) {
-            // Both halves landed: ONE history entry carrying
-            // both sets, so one undo restores both heads.
-            let source_after = self.canonical_stored_entries_on(source_index, source_branch);
-            changes.push((
-                source_index.to_string(),
-                source_branch.to_string(),
-                source_stored,
-                source_after,
-            ));
-            self.canonical_record_entry_history(changes);
-            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
-            self.msg = format!("已移动 {} 条条目到本索引", entries.len());
-        } else {
-            // The honest split (SS7.3): record only the half
-            // that landed -- the target insert -- so undo can
-            // still take it back out.
-            self.canonical_record_entry_history(changes);
-            self.msg = "条目已粘贴到本索引，但来源索引的移除失败——剪切状态已保留，请核对来源索引".to_string();
-        }
+        let target_after = self.canonical_stored_entries_on(index_id, &branch);
+        let source_after = self.canonical_stored_entries_on(source_index, source_branch);
+        self.canonical_record_entry_history(vec![
+            (index_id.to_string(), branch, stored.to_vec(), target_after),
+            (source_index.to_string(), source_branch.to_string(), source_stored, source_after),
+        ]);
+        self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+        self.msg = format!("已移动 {} 条条目到本索引", entries.len());
     }
 
     /// A commit on an explicit branch, without this face's

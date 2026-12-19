@@ -198,6 +198,23 @@ pub(crate) async fn list_module_index_commits_v2(
     Ok(Json(json!({ "commits": commits })))
 }
 
+pub(crate) async fn move_index_entries_v2(
+    State(st): State<St>, headers: HeaderMap,
+    Json(req): Json<qimu_core::module_model::IndexMoveRequest>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    for id in [&req.source, &req.target] {
+        module_index_for_access(&st, &user, id, "publish")?;
+    }
+    for entry in req.source_before.iter().chain(req.target_before.iter()) {
+        let version = st.store.lock().unwrap().get_module_version(&entry.version_id)
+            .map_err(bad)?.ok_or_else(not_found)?;
+        module_for_access(&st, &user, &version.module_id, "read")?;
+    }
+    st.store.lock().unwrap().move_index_entries_atomic(&req, &user.display_name).map_err(bad)?;
+    Ok(Json(json!({"ok":true})))
+}
+
 pub(crate) async fn commit_module_index_branch_v2(
     State(st): State<St>,
     headers: HeaderMap,

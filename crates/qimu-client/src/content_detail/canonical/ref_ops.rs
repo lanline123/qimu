@@ -294,7 +294,8 @@ impl App {
     /// `target_label` names the version in the report.
     pub(crate) fn page_ref_move_to_version(
         &mut self,
-        reference_id: &str,
+        reference_ids: &[String],
+        source_language: &str,
         target_version_id: &str,
         target_label: &str,
         pages: &[CanonicalPage],
@@ -319,16 +320,10 @@ impl App {
         if groups.is_empty() {
             return Err("目标版本还没有页面组".to_string());
         }
-        let pref = self.pref_lang();
-        let language = if groups.iter().any(|g| g == &pref) {
-            pref
-        } else {
-            groups[0].clone()
-        };
-        // The landing group exists by construction (it is
-        // one of the target's own groups), so the move
-        // names it directly — the language move's anchor
-        // shape, no group creation on the way in.
+        let language = source_language;
+        if !groups.iter().any(|g| g == language) {
+            return Err(format!("目标版本没有 {language} 语言组，请先添加该语言组"));
+        }
         let read = format!(
             "/v1/module-versions/{target_version_id}/pages?language={language}"
         );
@@ -351,7 +346,7 @@ impl App {
                 "POST",
                 "/v1/page-ref-ops/move",
                 Some(json!({
-                    "source_reference_ids": [reference_id],
+                    "source_reference_ids": reference_ids,
                     "anchor": anchor,
                 })),
             )
@@ -360,7 +355,7 @@ impl App {
         enrich.extend(enrichment_from_pages(&fresh_pages));
         let record = move_record_from_outcome(&resp, &enrich);
         PAGE_REF_HISTORY.lock().unwrap().record(record);
-        Ok(format!("{} {target_label}", tr("已移到版本")))
+        Ok(format!("已移动 {} 页到 {target_label} / {language}", reference_ids.len()))
     }
 
     /// Record a freshly executed store-domain operation into
@@ -735,7 +730,7 @@ impl App {
                         .and_then(|b| order.iter().position(|v| v == b))
                         .unwrap_or(order.len());
                     order.insert(at, id.clone());
-                    let _ = self.call_work(
+                    self.call_work(
                         "POST",
                         &format!("/v1/modules/{unit_id}/versions/reorder"),
                         Some(json!({
@@ -743,7 +738,7 @@ impl App {
                             "ordered_version_ids": order,
                             "increment": Value::Null,
                         })),
-                    );
+                    ).map_err(|e| format!("版本已放入，排序失败，请直接调整顺序：{e}"))?;
                 }
             }
         }
@@ -752,9 +747,9 @@ impl App {
             ClipOp::Cut => PasteOutcome::CutMoveSucceeded,
         });
         Ok(match clip.op {
-            ClipOp::Copy => format!("已粘贴 {landed} 个版本为新草稿"),
+            ClipOp::Copy => format!("已创建 {landed} 个草稿，页面与来源共享"),
             ClipOp::Cut => {
-                format!("已把 {landed} 个版本过户到本模块（正式版脱号为草稿）")
+                format!("已放置 {landed} 个版本。同模块保留版本号，跨模块转为草稿")
             }
         })
     }
@@ -867,7 +862,7 @@ impl App {
                     Ok(Some(msg))
                 }
                 CanonicalRefAct::MoveRefToVersion {
-                    reference_id,
+                    reference_ids,
                     target_version_id,
                 } => {
                     let Some(cu) = st.canonical.as_ref() else {
@@ -881,7 +876,8 @@ impl App {
                         .map(|v| v.label())
                         .unwrap_or_else(|| target_version_id.clone());
                     let msg = self.page_ref_move_to_version(
-                        &reference_id,
+                        &reference_ids,
+                        &cu.pages_language,
                         &target_version_id,
                         &target_label,
                         &pages,

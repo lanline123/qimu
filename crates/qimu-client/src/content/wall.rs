@@ -498,27 +498,45 @@ impl App {
                     return;
                 }
             };
-        if probe
-            .get("eligible")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            match self.call_work("POST", "/v1/modules/merge-simple-bind", Some(body)) {
-                Ok(_) => {
-                    self.after_module_absorbed(source, target);
-                    self.msg = format!("已简单绑定到《{target_name}》");
-                }
-                Err(e) => self.msg = format!("简单绑定失败：{e}"),
-            }
-            return;
-        }
-        let reason = simple_bind_block_reason(&probe);
-        match self.call_work("POST", "/v1/modules/merge", Some(body)) {
-            Ok(_) => {
-                self.after_module_absorbed(source, target);
-                self.msg = format!("已按普通合并处理，未简单绑定：{reason}");
-            }
-            Err(e) => self.msg = format!("模块合并失败：{e}"),
+        let reason = if probe["eligible"].as_bool() == Some(true) { None } else { Some(simple_bind_block_reason(&probe).to_string()) };
+        let detail = match self.call_work("GET", &format!("/v1/modules/{source}"), None) {
+            Ok(v) => v,
+            Err(e) => { self.msg = e; return; }
+        };
+        let versions = detail["versions"].as_array().cloned().unwrap_or_default();
+        let formal = versions.iter().filter(|v| s(v,"kind")=="formal").count();
+        let label = format!("{}（{} 个版本，{} 个正式版）", s(&detail["module"],"name"), versions.len(), formal);
+        self.content.merge_review = Some((source.into(), target.into(), label, target_name.into(), reason));
+    }
+
+    fn show_merge_review(&mut self, ui: &mut egui::Ui) {
+        let Some((source,target,from,to,reason)) = self.content.merge_review.clone() else { return };
+        let mut action = 0;
+        let response = egui::Modal::new(egui::Id::new("module-merge-review")).show(ui.ctx(), |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("选择模块处理方式");
+            ui.label(format!("{from} → {to}"));
+            if ui.button("组合成新模块 · 保留两个来源").clicked() { action = 1; }
+            ui.label("每个模块取一个代表版本，共享原页面。");
+            ui.separator();
+            ui.label("以下操作会移除来源模块，迁入的版本将转为草稿。");
+            if let Some(block) = &reason { ui.label(format!("不能合并语言：{block}")); }
+            else if ui.button("合并语言到目标在用版本并迁入来源").clicked() { action = 2; }
+            if ui.button("迁入全部版本为草稿").clicked() { action = 3; }
+            if ui.button("取消").clicked() { action = 4; }
+        });
+        if action == 0 && !response.should_close() { return; }
+        self.content.merge_review = None;
+        match action {
+            1 => match self.call_work("POST","/v1/modules/combine",Some(json!({"module_ids":[target,source]}))) {
+                Ok(_) => self.msg = "已组合为新模块，原模块保留".into(), Err(e) => self.msg = e,
+            },
+            2 => match self.call_work("POST","/v1/modules/merge-simple-bind",Some(json!({"source_module_id":source,"target_module_id":target}))) {
+                Ok(_) => { self.after_module_absorbed(&source,&target); self.msg = format!("已合并语言到 {to}"); },
+                Err(e) => self.msg = e,
+            },
+            3 => self.module_merge_into(&source,&target,&from,&to),
+            _ => {}
         }
     }
     /// Re-file a module under another folder (line UF): the
@@ -657,6 +675,7 @@ impl App {
     /// landings unchanged) — the wall restores the browsing
     /// gestures only (select, double-click drills to #31).
     fn module_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        self.show_merge_review(ui);
         // The list read carries each module's follow-latest card
         // presentation, resolved per language (line A2): the
         // requested language is the global content-language
@@ -1189,12 +1208,7 @@ impl App {
                 ModuleWallAct::MergeInto(target) => {
                     if let Some(source) = self.content.module_merge_module_source.clone() {
                         if source != target {
-                            self.module_merge_into(
-                                &source,
-                                &target,
-                                &name_of(&source),
-                                &name_of(&target),
-                            );
+                            self.module_drop_merge(&source, &target, &name_of(&target));
                         }
                     }
                 }

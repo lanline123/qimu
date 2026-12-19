@@ -154,6 +154,13 @@ pub fn copy_version(
     kind: VersionKind,
     number: Option<&str>,
 ) -> rusqlite::Result<ModuleVersion> {
+    copy_version_mode(conn, source_version_id, target_module_id, kind, number, false)
+}
+
+pub(super) fn copy_version_mode(
+    conn: &mut Connection, source_version_id: &str, target_module_id: &str,
+    kind: VersionKind, number: Option<&str>, independent: bool,
+) -> rusqlite::Result<ModuleVersion> {
     if kind != VersionKind::Draft || number.is_some() {
         return Err(rusqlite::Error::InvalidParameterName("copying a module version creates a draft; formalize it separately".into()));
     }
@@ -166,6 +173,7 @@ pub fn copy_version(
         return Err(rusqlite::Error::InvalidParameterName("cannot copy a version in the recycle bin".into()));
     }
     let copied = create_version(&tx, target_module_id, kind, number)?;
+    let mut copies = std::collections::HashMap::<String,String>::new();
     for language in list_languages(&tx, &source.id)? {
         let (_, target_group) = ensure_language_group(&tx, &copied.id, &language.language)?;
         let refs = {
@@ -173,6 +181,19 @@ pub fn copy_version(
             { let rows = stmt.query_map(params![language.page_group_id], |r| r.get::<_, String>(0))?; rows.collect::<Result<Vec<_>, _>>()? }
         };
         for page_id in refs {
+            let page_id = if !independent {
+                page_id
+            } else if let Some(copy) = copies.get(&page_id) {
+                copy.clone()
+            } else {
+                let copy = crate::auth::new_id("page");
+                tx.execute("INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+                    SELECT ?1,content_hash,title,description,created_ms,updated_ms FROM module_pages WHERE id=?2", params![copy,page_id])?;
+                tx.execute("INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
+                    SELECT ?1,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms FROM module_page_contents WHERE page_id=?2", params![copy,page_id])?;
+                copies.insert(page_id,copy.clone());
+                copy
+            };
             let position: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
                 params![target_group.id], |r| r.get(0)

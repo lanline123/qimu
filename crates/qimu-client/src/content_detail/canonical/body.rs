@@ -983,9 +983,23 @@ impl App {
         // and the 使用 / 在用 button at its right end,
         // both reading the one in-use state — pinned or
         // derived (line YC's dual mode).
-        // No snapshot clone (perf P2): the loop below
-        // indexes cu.versions and extracts each card's
-        // fields into locals before any mutation.
+        let confirm_key = egui::Id::new(("version-action", &st.unit_id));
+        type PendingAction = (String,String,bool);
+        if let Some((id, other, merge)) = ui.data_mut(|d| d.get_temp::<PendingAction>(confirm_key)) {
+            let label = |key: &str| cu.versions.iter().find(|v| v.id == key).map(|v| v.label()).unwrap_or_else(|| key.to_owned());
+            let message = if merge {
+                format!("将 {} 并入 {}。同语言页面追加，其他语言组移入，来源版本不再独立保留。", label(&id), label(&other))
+            } else { format!("从 {} 删除 {} 语言组及其所有页面引用？", label(&id), other) };
+            let outcome = crate::modal_kit::confirm(ui.ctx(), confirm_key,
+                crate::modal_kit::ConfirmSpec::danger("确认版本操作",&message, if merge { "合并版本" } else { "删除语言组" }));
+            if !matches!(outcome, crate::modal_kit::ConfirmOutcome::Pending) {
+                ui.data_mut(|d| d.remove::<PendingAction>(confirm_key));
+                if matches!(outcome, crate::modal_kit::ConfirmOutcome::Confirmed) {
+                    acts.push(if merge { CanonicalAct::Merge { subject_id: other, consumed_id: id } }
+                        else { CanonicalAct::RemoveLanguage { version_id: id, language: other } });
+                }
+            }
+        }
         let (_, version_cell_w) = showroom_columns_for_width(wall_w, 280.0);
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing =
@@ -1331,10 +1345,7 @@ impl App {
                                 // subject = the dropped-on
                                 // card, consumed = the
                                 // dragged version.
-                                acts.push(CanonicalAct::Merge {
-                                    subject_id: vid.clone(),
-                                    consumed_id: src.id.clone(),
-                                });
+                                ui.data_mut(|d| d.insert_temp(confirm_key, (src.id.clone(), vid.clone(), true)));
                             }
                         }
                     }
@@ -1365,14 +1376,10 @@ impl App {
                             paint_onto_frame(ui.painter(), resp.response.rect);
                             if ui.input(|i| i.pointer.any_released())
                             {
-                                for rid in &pdrag.seat.ids {
-                                    ref_acts.push(
-                                        CanonicalRefAct::MoveRefToVersion {
-                                            reference_id: rid.clone(),
-                                            target_version_id: vid.clone(),
-                                        },
-                                    );
-                                }
+                                ref_acts.push(CanonicalRefAct::MoveRefToVersion {
+                                    reference_ids: pdrag.seat.ids.iter().cloned().collect(),
+                                    target_version_id: vid.clone(),
+                                });
                             }
                         }
                     }
@@ -1511,6 +1518,7 @@ impl App {
                     // stands unmarked), paste greys — a
                     // version payload has no landing on this
                     // wall yet — delete trashes this version.
+                    version_nodes.push(CardMenuNode::item(509, tr("创建独立草稿（页面不再同步）")));
                     version_nodes.extend(six_ability_nodes(
                         600,
                         SixAbility::new(
@@ -1657,12 +1665,10 @@ impl App {
                         // directly, like the drop (line YK):
                         // subject = the picked version,
                         // consumed = this card.
-                        let other_id = cu.versions[usize::MAX - n].id.clone();
-                        acts.push(CanonicalAct::Merge {
-                            subject_id: other_id,
-                            consumed_id: vid.clone(),
-                        });
+                        let other = &cu.versions[usize::MAX - n];
+                        ui.data_mut(|d| d.insert_temp(confirm_key, (vid.clone(), other.id.clone(), true)));
                     }
+                    Some(509) => acts.push(CanonicalAct::IndependentDraft(vid.clone())),
                     Some(507) => {
                         cu.version_name = cu.versions[idx].name.clone();
                         cu.group_input = Some(
@@ -1709,10 +1715,7 @@ impl App {
                         }
                     }
                     Some(504) => {
-                        acts.push(CanonicalAct::RemoveLanguage {
-                            version_id: vid.clone(),
-                            language: cu.pages_language.clone(),
-                        });
+                        ui.data_mut(|d| d.insert_temp(confirm_key, (vid.clone(), cu.pages_language.clone(), false)));
                     }
                     _ => {}
                 }
@@ -1860,49 +1863,32 @@ impl App {
             cu.page_merge_pick = None;
         }
         if let Some((first_id, second_id)) = cu.page_merge_pick.clone() {
-            let title_of = |id: &str| {
-                cu.pages
-                    .iter()
-                    .find(|p| p.id == id)
-                    .map(|p| {
-                        if p.title.is_empty() {
-                            tr("（无标题）").to_string()
-                        } else {
-                            p.title.clone()
+            let mut keep = None;
+            let mut cancel = false;
+            let dialog = egui::Modal::new(egui::Id::new("canonical-page-merge")).show(ui.ctx(), |ui| {
+                ui.heading("合并所选两页");
+                ui.label("另一页的全部引用将改指保留页。已发布固定页不能合并。");
+                ui.horizontal(|ui| {
+                    for id in [&first_id, &second_id] {
+                        if let Some((slot,page)) = cu.pages.iter().enumerate().find(|(_,p)| &p.id == id) {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(196.0);
+                                self.thumb_ui_lang(ui, &selected_id, slot, 190.0, Some(&cu.pages_language));
+                                ui.label(format!("{} · 第 {} 页 · {} 处引用", cu.pages_language, slot+1, page.reference_count));
+                                ui.label(&page.title);
+                                if ui.button(format!("保留第 {} 页", slot+1)).clicked() { keep = Some(id.to_string()); }
+                            });
                         }
-                    })
-                    .unwrap_or_else(|| id.to_string())
-            };
-            let keep_first = format!("{}「{}」", tr("保留"), title_of(&first_id));
-            let keep_second = format!("{}「{}」", tr("保留"), title_of(&second_id));
-            match crate::modal_kit::confirm(
-                ui.ctx(),
-                egui::Id::new("canonical-page-merge"),
-                crate::modal_kit::ConfirmSpec::new(
-                    tr("合并所选两页"),
-                    tr("合并后保留页的身份存续，被合并页的全部引用改指保留页。请选择保留哪一页。"),
-                    &keep_first,
-                )
-                .alt(&keep_second),
-            ) {
-                crate::modal_kit::ConfirmOutcome::Confirmed => {
-                    acts.push(CanonicalAct::MergePages {
-                        winner_id: first_id,
-                        loser_id: second_id,
-                    });
-                    cu.page_merge_pick = None;
-                }
-                crate::modal_kit::ConfirmOutcome::Alt => {
-                    acts.push(CanonicalAct::MergePages {
-                        winner_id: second_id,
-                        loser_id: first_id,
-                    });
-                    cu.page_merge_pick = None;
-                }
-                crate::modal_kit::ConfirmOutcome::Cancelled => {
-                    cu.page_merge_pick = None;
-                }
-                _ => {}
+                    }
+                });
+                cancel = ui.button("取消").clicked();
+            });
+            if let Some(winner_id) = keep {
+                let loser_id = if winner_id == first_id { second_id } else { first_id };
+                acts.push(CanonicalAct::MergePages { winner_id, loser_id });
+                cu.page_merge_pick = None;
+            } else if cancel || dialog.should_close() {
+                cu.page_merge_pick = None;
             }
         }
         // The formal move's renumber tier pick (tail line

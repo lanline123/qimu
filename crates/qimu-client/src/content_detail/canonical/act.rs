@@ -174,7 +174,7 @@ impl App {
                     // 来源身份与版本区缝同形（第二批线 A）。
                     let source = crate::page_ref_state::ListId::versions(unit_id);
                     self.page_ref.clipboard.set_copy_versions(versions, source);
-                    Ok(Some(format!("已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目")))
+                    Ok(Some(format!("已复制 {count} 个版本。粘贴到模块将共享页面，粘贴到索引将固定版本")))
                 }
                 CanonicalAct::ClipCutVersions { version_ids } => {
                     let count = version_ids.len();
@@ -189,8 +189,16 @@ impl App {
                     let source = crate::page_ref_state::ListId::versions(unit_id);
                     self.page_ref.clipboard.set_cut_versions(versions, source);
                     Ok(Some(format!(
-                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                        "已剪切 {count} 个版本。跨模块移动会转为草稿，粘贴到索引只添加引用"
                     )))
+                }
+                CanonicalAct::IndependentDraft(source) => {
+                    let result = self.call_work("POST", &format!("/v1/modules/{unit_id}/versions/copy"),
+                        Some(json!({"source_version_id":source,"independent":true})))?;
+                    if let Some(cu) = st.canonical.as_mut() {
+                        cu.selected_version = Some(s(&result["version"], "id"));
+                    }
+                    Ok(Some("已创建独立草稿，页面修改不会同步回来源".into()))
                 }
                 CanonicalAct::ClipPaste => {
                     self.clip_paste_internal();

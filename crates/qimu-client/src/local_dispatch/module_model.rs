@@ -22,6 +22,16 @@ pub(super) fn dispatch(
 ) -> Option<Result<Value, String>> {
     let result = (|| -> Result<Value, String> {
         match (method, seg) {
+            ("POST", ["v1","index-entry-moves"]) => {
+                let req: qimu_core::module_model::IndexMoveRequest = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                let mut store = local.store.lock().unwrap();
+                match (store.get_module_index(&req.source)?.is_some(), store.get_module_index(&req.target)?.is_some()) {
+                    (false,false) => return Err(UNHANDLED.into()),
+                    (true,true) => store.move_index_entries_atomic(&req, &local.owner.display_name)?,
+                    _ => return Err("跨库不能剪切，请先复制到同一库".into()),
+                }
+                Ok(json!({"ok":true}))
+            }
             ("GET", ["v1", "module-search"]) => get_module_search(local, query),
             ("GET", ["v1", "modules"]) => get_modules(local, query),
             ("GET", ["v1", "modules", "trashed"]) => get_modules_trashed(local),
@@ -811,8 +821,9 @@ fn post_modules_by_module_id_versions_copy(local: &LocalStore, body: &Value, mod
             )
         }
     }
-    let version =
-        store.copy_module_version(source_id, module_id, VersionKind::Draft, None)?;
+    let version = if body["independent"].as_bool() == Some(true) {
+        store.independent_version_copy(source_id, module_id)?
+    } else { store.copy_module_version(source_id, module_id, VersionKind::Draft, None)? };
     Ok(json!({ "version": version }))
 }
 

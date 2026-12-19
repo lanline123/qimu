@@ -42,6 +42,8 @@ pub(crate) struct ModuleVersionMoveReq {
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleVersionCopyReq {
+    #[serde(default)]
+    independent: bool,
     source_version_id: String,
 }
 
@@ -999,9 +1001,12 @@ pub(crate) async fn copy_module_version_v2(
         store.get_module_version(&req.source_version_id).map_err(bad)?.ok_or_else(not_found)?
     };
     module_for_access(&st, &user, &source.module_id, "read")?;
-    let version = st.store.lock().unwrap()
-        .copy_module_version(&req.source_version_id, &module_id, VersionKind::Draft, None)
-        .map_err(bad)?;
+    let mut store = st.store.lock().unwrap();
+    let version = if req.independent {
+        store.independent_version_copy(&req.source_version_id, &module_id)
+    } else {
+        store.copy_module_version(&req.source_version_id, &module_id, VersionKind::Draft, None)
+    }.map_err(bad)?;
     Ok(Json(json!({ "version": version })))
 }
 

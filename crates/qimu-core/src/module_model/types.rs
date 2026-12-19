@@ -296,6 +296,18 @@ pub struct ModuleIndex {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMoveRequest {
+    pub source: String,
+    pub source_branch: String,
+    pub target: String,
+    pub target_branch: String,
+    pub source_before: Vec<ModuleIndexEntry>,
+    pub target_before: Vec<ModuleIndexEntry>,
+    pub positions: Vec<usize>,
+    pub at: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleIndexEntry {
     pub version_id: String,
     pub language: String,

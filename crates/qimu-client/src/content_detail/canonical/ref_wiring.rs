@@ -201,7 +201,7 @@ pub(crate) enum CanonicalRefAct {
     /// presented-language group through the same unified
     /// move the language mark rides.
     MoveRefToVersion {
-        reference_id: String,
+        reference_ids: Vec<String>,
         target_version_id: String,
     },
     UndoHistory,

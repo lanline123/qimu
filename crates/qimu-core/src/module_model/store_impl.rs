@@ -811,6 +811,10 @@ impl crate::store::Store {
         }
     }
 
+    pub fn independent_version_copy(&mut self, source: &str, target: &str) -> Result<ModuleVersion,String> {
+        super::versions::copy_version_mode(&mut self.conn, source, target, VersionKind::Draft, None, true).map_err(|e| e.to_string())
+    }
+
     pub fn copy_module_version(&mut self, source_version_id: &str, target_module_id: &str, kind: VersionKind, number: Option<&str>) -> Result<ModuleVersion, String> {
         copy_version(&mut self.conn, source_version_id, target_module_id, kind, number).map_err(|e| e.to_string())
     }
@@ -1627,6 +1631,37 @@ impl crate::store::Store {
 
     pub fn list_module_index_branches(&self, index_id: &str) -> Result<Vec<(String, Option<String>)>, String> {
         list_index_branches(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    pub fn move_index_entries_atomic(&mut self, req: &IndexMoveRequest, author: &str) -> Result<(), String> {
+        if req.source == req.target && req.source_branch == req.target_branch {
+            return Err("请选择另一索引或分支".into());
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for (id, branch, expected) in [
+            (&req.source, &req.source_branch, &req.source_before),
+            (&req.target, &req.target_branch, &req.target_before),
+        ] {
+            let current = match get_index_branch_head(&tx, id, branch).map_err(|e| e.to_string())? {
+                Some(head) => read_index_entries(&tx, &head).map_err(|e| e.to_string())?,
+                None => Vec::new(),
+            };
+            if &current != expected { return Err("索引已变更，请刷新后重新剪切".into()); }
+        }
+        let mut taken = std::collections::HashSet::new();
+        let mut moved = Vec::new();
+        for &i in &req.positions {
+            if !taken.insert(i) { return Err("移动条目重复".into()); }
+            moved.push(req.source_before.get(i).ok_or("来源条目已变更")?.clone());
+        }
+        if moved.is_empty() || req.at > req.target_before.len() { return Err("移动位置无效".into()); }
+        let remaining = req.source_before.iter().enumerate().filter(|(i,_)| !taken.contains(i))
+            .map(|(_,r)| r.clone()).collect::<Vec<_>>();
+        let mut target = req.target_before.clone();
+        target.splice(req.at..req.at, moved);
+        commit_index_entries_tx(&tx, &req.target, &req.target_branch, author, "移入索引条目", &target).map_err(|e| e.to_string())?;
+        commit_index_entries_tx(&tx, &req.source, &req.source_branch, author, "移出索引条目", &remaining).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn commit_module_index_entries(
