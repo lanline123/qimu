@@ -171,7 +171,7 @@ fn resource_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
             "ppt/media/", "ppt/embeddings/", "ppt/slideMasters/", "ppt/slideLayouts/",
             "ppt/theme/", "ppt/notesMasters/", "ppt/handoutMasters/", "ppt/fonts/",
         ].iter().any(|prefix| name.starts_with(*prefix)) { continue; }
-        let start = usize::try_from(entry.data_start()).ok()?;
+        let start = usize::try_from(entry.data_start()?).ok()?;
         let end = start.checked_add(usize::try_from(entry.compressed_size()).ok()?)?;
         if end > bytes.len() { return None; }
         ranges.push(start..end);
