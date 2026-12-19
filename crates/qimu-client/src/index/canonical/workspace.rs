@@ -439,7 +439,7 @@ impl App {
                                         (s, card_w.to_bits(), 0, pref.as_str())
                                     }),
                                 )
-                                && !ui.ctx().is_context_menu_open();
+                                && !egui::Popup::is_any_open(ui.ctx());
                             // The scroll landing (see the take at
                             // the top): Some(None) rides to the top;
                             // a named folder's section header

@@ -2088,7 +2088,7 @@ impl App {
         let virt = self.content.module_card_heights.begin(
             ctx.stamp
                 .map(|s| (s, card_w.to_bits(), session_kind, ctx.requested_language)),
-        ) && !ui.ctx().is_context_menu_open();
+        ) && !egui::Popup::is_any_open(ui.ctx());
         let perf_started = wall_perf_start();
         let mut rendered_cards = 0usize;
         egui::Frame::new()

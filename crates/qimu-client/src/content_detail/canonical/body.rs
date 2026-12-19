@@ -604,9 +604,7 @@ impl App {
                                 let lang = &mark_languages[n];
                                 ref_acts.push(
                                     CanonicalRefAct::MoveRefToLanguage {
-                                        reference_id: page
-                                            .reference_id
-                                            .clone(),
+                                        reference_id: reference_id.clone(),
                                         language: lang.clone(),
                                         create_group: !active_languages
                                             .contains(lang),

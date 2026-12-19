@@ -743,7 +743,6 @@ pub(super) async fn exec_produce(
                         }
                         if let Some(e) = upload_failed {
                             report["upload_error"] = json!(e);
-                            report
                         } else {
                         let r = client
                             .call(
@@ -779,7 +778,6 @@ pub(super) async fn exec_produce(
                                 report["upload_error"] = json!(f.into_string());
                             }
                         }
-                        report
                         }
                     }
                     report
