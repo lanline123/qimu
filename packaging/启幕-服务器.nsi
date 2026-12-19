@@ -84,7 +84,10 @@ Function QimuEnsureClosed
   ${If} $R8 == 0
     Return
   ${EndIf}
+  ; Silent installs must not loop on the retry default.
+  IfSilent QimuSilentAbort
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先通知用户、等待任务完成并正常关闭启幕服务器，再点击重试。取消可稍后继续安装。" IDRETRY QimuWaitForExit
+  QimuSilentAbort:
   Abort
 FunctionEnd
 

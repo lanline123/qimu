@@ -982,22 +982,108 @@ pub(super) fn mig_target_worker(
     });
 }
 
+/// Sidecar path for a database file (`qimu.db` -> `qimu.db-wal`).
+fn mig_sidecar(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}{suffix}", db.display()))
+}
+
+/// Move a database file together with its WAL sidecars. The
+/// library runs in WAL mode (load-bearing, see qimu-core
+/// store): renaming only `qimu.db` leaves the old `-wal`/`-shm`
+/// beside whatever database lands at that path next, and SQLite
+/// would replay the previous database's WAL frames over it.
+/// Refuses to overwrite an existing destination or sidecar, and
+/// moves sidecars back if the database rename itself fails.
+fn mig_rename_db(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    if dst.exists() {
+        return Err(format!("目标已存在，未覆盖：{}", dst.display()));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let side_dst = mig_sidecar(dst, suffix);
+        if side_dst.exists() {
+            return Err(format!("目标日志文件已存在，未覆盖：{}", side_dst.display()));
+        }
+    }
+    let mut moved: Vec<&str> = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let side_src = mig_sidecar(src, suffix);
+        if side_src.exists() {
+            if let Err(e) = std::fs::rename(&side_src, mig_sidecar(dst, suffix)) {
+                for done in moved.iter().copied() {
+                    let _ = std::fs::rename(mig_sidecar(dst, done), mig_sidecar(src, done));
+                }
+                return Err(format!("无法移动数据库日志 {}：{e}", side_src.display()));
+            }
+            moved.push(suffix);
+        }
+    }
+    if let Err(e) = std::fs::rename(src, dst) {
+        for done in moved.iter().copied() {
+            let _ = std::fs::rename(mig_sidecar(dst, done), mig_sidecar(src, done));
+        }
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn mig_unique_suffix() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{}-{ms}", std::process::id())
+}
+
 /// Apply a staged migration landing (design §6): a completed
 /// receive leaves the new database + settings under
 /// `<library>/migration-incoming/` with a READY marker; the swap
 /// itself runs at startup, before the library opens, where no
 /// store handle exists yet. The pre-migration database is kept
-/// as `qimu.db.pre-migration` until the next successful start
-/// (retired by the marker check below). Returns (applied,
-/// notice).
+/// as `qimu.db.pre-migration` (with its WAL sidecars) and is
+/// never auto-deleted: a later migration archives it under a
+/// unique name first. A `migration-pending.marker` brackets the
+/// swap; unambiguous crash states inside that window resume
+/// here, ambiguous ones stop the open with every file retained.
 pub(super) fn mig_apply_staged_swap() -> Result<bool, String> {
-    let root = local_store::library_dir();
+    mig_apply_staged_swap_in(&local_store::library_dir())
+}
+
+fn mig_apply_staged_swap_in(root: &std::path::Path) -> Result<bool, String> {
     let stage = root.join("migration-incoming");
     let db = root.join("qimu.db");
     let pre = root.join("qimu.db.pre-migration");
     let pending = root.join("migration-pending.marker");
     if pending.exists() {
-        return Err(format!("上次迁移未完成，已停止自动打开。请从 {} 中的原库或备份恢复。", root.display()));
+        // Crash inside a previous swap. While the staged
+        // database still exists the incoming library was never
+        // opened, so the state is unambiguous and resumable;
+        // once it is gone the swap may be mid-finish or
+        // mid-rollback, and only a human should pick a side.
+        if stage.join("READY").exists() && stage.join("qimu.db").is_file() {
+            if db.exists() && !pre.exists() {
+                // Crashed before the original moved: it is
+                // intact, drop the marker and apply normally.
+                std::fs::remove_file(&pending)
+                    .map_err(|e| format!("无法清理迁移标记：{e}"))?;
+            } else if !db.exists() {
+                // Crashed between moving the original aside
+                // (or on a fresh install): complete the swap;
+                // the open + rollback path still guards it.
+                mig_rename_db(&stage.join("qimu.db"), &db)
+                    .map_err(|e| format!("恢复未完成迁移失败：{e}"))?;
+                return Ok(true);
+            } else {
+                return Err(format!(
+                    "上次迁移未完成且状态不明确，已停止自动打开。原库、迁入文件与标记都保留在 {}，请勿删除，先从备份恢复或联系支持。",
+                    root.display()
+                ));
+            }
+        } else {
+            return Err(format!(
+                "上次迁移未完成，已停止自动打开。库目录 {} 中的文件都已保留，请勿删除标记文件，先从原库（qimu.db.pre-migration）或 backups 备份恢复。",
+                root.display()
+            ));
+        }
     }
     if !stage.join("READY").exists() || !stage.join("qimu.db").is_file() {
         if !db.exists() && pre.exists() {
@@ -1007,22 +1093,21 @@ pub(super) fn mig_apply_staged_swap() -> Result<bool, String> {
     }
     if pre.exists() {
         if !db.exists() { return Err(format!("请先恢复原库 {}", pre.display())); }
-        let archived = root.join(format!("qimu.db.pre-migration-{}", std::process::id()));
-        if archived.exists() { return Err("上次迁移备份仍在，请先归档".into()); }
-        std::fs::rename(&pre, archived).map_err(|e| format!("无法保留上次备份：{e}"))?;
+        let archived = root.join(format!("qimu.db.pre-migration-{}", mig_unique_suffix()));
+        mig_rename_db(&pre, &archived).map_err(|e| format!("无法保留上次备份：{e}"))?;
     }
     let had_db = db.exists();
     std::fs::OpenOptions::new().write(true).create_new(true).open(&pending)
         .map_err(|e| format!("无法记录迁移状态：{e}"))?;
     if had_db {
-        if let Err(e) = std::fs::rename(&db, &pre) {
+        if let Err(e) = mig_rename_db(&db, &pre) {
             std::fs::remove_file(&pending).map_err(|err| format!("原库未动，无法清理迁移标记：{err}"))?;
             return Err(format!("原库被占用或无法移动：{e}"));
         }
     }
-    if let Err(e) = std::fs::rename(stage.join("qimu.db"), &db) {
+    if let Err(e) = mig_rename_db(&stage.join("qimu.db"), &db) {
         if had_db {
-            std::fs::rename(&pre, &db).map_err(|r| format!("新库就位失败：{e}，原库还原失败：{r}。备份 {}", pre.display()))?;
+            mig_rename_db(&pre, &db).map_err(|r| format!("新库就位失败：{e}，原库还原失败：{r}。备份 {}", pre.display()))?;
         }
         std::fs::remove_file(&pending).map_err(|err| err.to_string())?;
         return Err(format!("新库就位失败：{e}。请检查磁盘后重试。"));
@@ -1031,33 +1116,159 @@ pub(super) fn mig_apply_staged_swap() -> Result<bool, String> {
 }
 
 // Apply profile files only after the incoming database has opened.
+// Existing profile files are backed up beside the targets
+// before any overwrite, so a half-applied finish is recoverable.
 pub(super) fn mig_finish_swap() -> Result<(), String> {
-    let root = local_store::library_dir();
+    mig_finish_swap_in(&local_store::library_dir(), &qimu_home())
+}
+
+fn mig_finish_swap_in(root: &std::path::Path, home: &std::path::Path) -> Result<(), String> {
     let stage = root.join("migration-incoming");
     let mut errors = Vec::new();
     for name in ["client-settings.json", "servers.json"] {
         let src = stage.join(name);
-        if src.exists() {
-            let result = std::fs::read(&src).map_err(|e| e.to_string())
-                .and_then(|bytes| craft_atomic::atomic_write(&qimu_home().join(name), &bytes).map_err(|e| e.to_string()));
-            if let Err(e) = result { errors.push(format!("{name}：{e}")); }
-        }
+        if !src.exists() { continue; }
+        let target = home.join(name);
+        let result = (|| -> Result<(), String> {
+            let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
+            if target.exists() {
+                let current = std::fs::read(&target).map_err(|e| e.to_string())?;
+                if current == bytes { return Ok(()); }
+                // Beside the target, uniquely named: the stage
+                // directory is removed on full success, the
+                // original profile must survive it.
+                let backup = home.join(format!("{name}.pre-migration-{}", mig_unique_suffix()));
+                std::fs::write(&backup, &current).map_err(|e| e.to_string())?;
+            }
+            craft_atomic::atomic_write(&target, &bytes).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = result { errors.push(format!("{name}：{e}")); }
     }
-    std::fs::remove_file(root.join("migration-pending.marker")).map_err(|e| format!("无法结束迁移：{e}"))?;
-    if !errors.is_empty() { return Err(format!("配置未全部写入，已保留 {}：{}", stage.display(), errors.join("，"))); }
+    if let Err(e) = std::fs::remove_file(root.join("migration-pending.marker")) {
+        errors.push(format!("无法结束迁移标记：{e}"));
+    }
+    if !errors.is_empty() {
+        return Err(format!("配置未全部写入，已保留 {}，原配置备份在配置目录：{}", stage.display(), errors.join("，")));
+    }
     std::fs::remove_dir_all(&stage).map_err(|e| format!("暂存目录未清理：{e}"))
 }
 
 pub(super) fn mig_rollback_swap() -> Result<(), String> {
-    let root = local_store::library_dir();
+    mig_rollback_swap_in(&local_store::library_dir())
+}
+
+fn mig_rollback_swap_in(root: &std::path::Path) -> Result<(), String> {
     let db = root.join("qimu.db");
     let pre = root.join("qimu.db.pre-migration");
-    if !pre.is_file() { return Err("缺少迁移前数据库，请从 backups 恢复".into()); }
-    let failed = root.join(format!("qimu.db.migration-failed-{}", std::process::id()));
-    if failed.exists() { return Err(format!("请先归档 {}", failed.display())); }
-    std::fs::rename(&db, &failed).map_err(|e| format!("无法保留迁入库：{e}"))?;
-    std::fs::rename(&pre, &db).map_err(|e| format!("还原失败：{e}，原库位于 {}", pre.display()))?;
+    if !pre.is_file() { return Err(format!("缺少迁移前数据库，请从 {} 的 backups 恢复", root.display())); }
+    let failed = root.join(format!("qimu.db.migration-failed-{}", mig_unique_suffix()));
+    mig_rename_db(&db, &failed).map_err(|e| format!("无法保留迁入库：{e}"))?;
+    mig_rename_db(&pre, &db).map_err(|e| format!("还原失败：{e}，原库位于 {}", pre.display()))?;
     std::fs::remove_file(root.join("migration-pending.marker")).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod mig_swap_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("qimu-mig-swap-{tag}-{}", mig_unique_suffix()));
+        std::fs::create_dir_all(dir.join("migration-incoming")).unwrap();
+        dir
+    }
+    fn write(path: &std::path::Path, bytes: &str) {
+        std::fs::write(path, bytes).unwrap();
+    }
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn swap_and_rollback_move_wal_sidecars_with_their_database() {
+        let root = temp_root("wal");
+        write(&root.join("qimu.db"), "original");
+        write(&root.join("qimu.db-wal"), "original-wal");
+        write(&root.join("qimu.db-shm"), "original-shm");
+        write(&root.join("migration-incoming/qimu.db"), "incoming");
+        write(&root.join("migration-incoming/READY"), "ok");
+        assert!(mig_apply_staged_swap_in(&root).unwrap());
+        assert_eq!(read(&root.join("qimu.db")), "incoming");
+        assert!(!root.join("qimu.db-wal").exists(), "old WAL must not pair with incoming db");
+        assert_eq!(read(&root.join("qimu.db.pre-migration")), "original");
+        assert_eq!(read(&root.join("qimu.db.pre-migration-wal")), "original-wal");
+        // Incoming open creates its own WAL, then fails.
+        write(&root.join("qimu.db-wal"), "incoming-wal");
+        mig_rollback_swap_in(&root).unwrap();
+        assert_eq!(read(&root.join("qimu.db")), "original");
+        assert_eq!(read(&root.join("qimu.db-wal")), "original-wal");
+        assert_eq!(read(&root.join("qimu.db-shm")), "original-shm");
+        assert!(!root.join("migration-pending.marker").exists());
+        let failed_wal = std::fs::read_dir(&root).unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().contains("migration-failed")
+                && e.file_name().to_string_lossy().ends_with("-wal"))
+            .expect("failed incoming WAL retained");
+        assert_eq!(read(&failed_wal.path()), "incoming-wal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_db_refuses_existing_destination_sidecar() {
+        let root = temp_root("refuse");
+        write(&root.join("qimu.db"), "original");
+        write(&root.join("qimu.db-wal"), "original-wal");
+        write(&root.join("qimu.db.pre-migration-wal"), "stale");
+        assert!(mig_rename_db(&root.join("qimu.db"), &root.join("qimu.db.pre-migration")).is_err());
+        assert_eq!(read(&root.join("qimu.db")), "original");
+        assert_eq!(read(&root.join("qimu.db-wal")), "original-wal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_crash_before_swap_resumes_and_between_renames_completes() {
+        let root = temp_root("resume");
+        write(&root.join("qimu.db"), "original");
+        write(&root.join("migration-incoming/qimu.db"), "incoming");
+        write(&root.join("migration-incoming/READY"), "ok");
+        write(&root.join("migration-pending.marker"), "");
+        assert!(mig_apply_staged_swap_in(&root).unwrap());
+        assert_eq!(read(&root.join("qimu.db")), "incoming");
+        assert_eq!(read(&root.join("qimu.db.pre-migration")), "original");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_root("between");
+        write(&root.join("qimu.db.pre-migration"), "original");
+        write(&root.join("migration-incoming/qimu.db"), "incoming");
+        write(&root.join("migration-incoming/READY"), "ok");
+        write(&root.join("migration-pending.marker"), "");
+        assert!(mig_apply_staged_swap_in(&root).unwrap());
+        assert_eq!(read(&root.join("qimu.db")), "incoming");
+        assert_eq!(read(&root.join("qimu.db.pre-migration")), "original");
+        assert!(root.join("migration-pending.marker").exists(), "finish/rollback still owns the marker");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_backs_up_existing_profile_before_overwrite() {
+        let root = temp_root("finish");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        write(&home.join("client-settings.json"), "old-settings");
+        write(&root.join("migration-incoming/client-settings.json"), "new-settings");
+        write(&root.join("migration-pending.marker"), "");
+        // Stage removal would take the backup with it on full
+        // success; force the servers step to fail so the stage
+        // (and backup) is retained and inspectable.
+        std::fs::create_dir_all(root.join("migration-incoming/servers.json")).unwrap();
+        assert!(mig_finish_swap_in(&root, &home).is_err());
+        assert_eq!(read(&home.join("client-settings.json")), "new-settings");
+        let backup = std::fs::read_dir(&home).unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("client-settings.json.pre-migration-"))
+            .expect("original profile backup retained beside target");
+        assert_eq!(read(&backup.path()), "old-settings");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 impl App {
     /// Start a migration as the source (enterprise phase 2): the
