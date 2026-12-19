@@ -924,7 +924,7 @@ fn local_version_routes_formalize_move_without_changing_identity_and_merge_by_su
 }
 
 #[test]
-fn local_module_merge_route_transfers_versions_as_drafts_and_dissolves_source() {
+fn local_module_merge_route_preserves_versions_and_dissolves_source() {
     let root = root();
     let local = LocalStore::open(&root).unwrap();
     let module_a = call(&local, "POST", &["v1","modules"], "", json!({
@@ -1008,7 +1008,7 @@ fn local_module_merge_route_transfers_versions_as_drafts_and_dissolves_source() 
         .clone();
     assert_eq!(outcome["dissolved_module_id"], b_id);
     assert_eq!(outcome["target_module_id"], a_id);
-    assert_eq!(outcome["demoted_formal_count"], 1);
+    assert_eq!(outcome["demoted_formal_count"], 0);
     assert_eq!(
         outcome["transferred_version_ids"].as_array().unwrap().len(),
         2
@@ -1019,21 +1019,23 @@ fn local_module_merge_route_transfers_versions_as_drafts_and_dissolves_source() 
         .expect("canonical route is claimed");
     assert!(gone.is_err(), "a dissolved module must not be readable");
 
-    // A's own formal version is untouched; B's versions arrived as
-    // drafts of A with their numbers surrendered — no collision.
+    // A's own formal version is untouched; B's formal arrived
+    // still formal (ruling 2026-12-20), renumbered past the
+    // 1.0.0 collision, and B's draft stayed a draft.
     let a_after = call(&local, "GET", &["v1", "modules", a_id], "", json!({}));
     let versions = a_after["versions"].as_array().unwrap();
     let a_formal_after = versions.iter().find(|v| v["id"] == a_formal["id"]).unwrap();
     assert_eq!(a_formal_after["kind"], "formal");
     assert_eq!(a_formal_after["number"], "1.0.0");
-    for transferred in [&b_formal, &b_extra_draft] {
-        let row = versions
-            .iter()
-            .find(|v| v["id"] == transferred["id"])
-            .unwrap();
-        assert_eq!(row["kind"], "draft");
-        assert_eq!(row["number"], Value::Null);
-    }
+    let b_formal_after = versions.iter().find(|v| v["id"] == b_formal["id"]).unwrap();
+    assert_eq!(b_formal_after["kind"], "formal");
+    assert_eq!(b_formal_after["number"], "1.0.1");
+    let b_draft_after = versions
+        .iter()
+        .find(|v| v["id"] == b_extra_draft["id"])
+        .unwrap();
+    assert_eq!(b_draft_after["kind"], "draft");
+    assert_eq!(b_draft_after["number"], Value::Null);
 
     drop(local);
     let _ = std::fs::remove_dir_all(root);

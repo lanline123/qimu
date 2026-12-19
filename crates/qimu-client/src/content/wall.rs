@@ -489,10 +489,12 @@ impl App {
     /// The module-merge three-choice review (user ruling
     /// 2026-12-20): combine into a new module keeping both
     /// sources, simple-bind the languages into the target's
-    /// in-use version, or move every version in as drafts.
-    /// Wording states the standing semantics — the source
-    /// module dissolves and moved-in versions become
-    /// drafts. Cancel and dismissal write nothing.
+    /// in-use version, or move every version in keeping
+    /// its kind. Wording states the standing semantics
+    /// (ruling 2026-12-20) — the source module dissolves,
+    /// formal versions stay formal (a colliding number
+    /// renumbers), and references keep their lock.
+    /// Cancel and dismissal write nothing.
     fn show_merge_review(&mut self, ui: &mut egui::Ui) {
         let Some((source, target, from, to, reason)) = self.content.merge_review.clone()
         else {
@@ -509,13 +511,13 @@ impl App {
                 }
                 ui.label("每个模块取一个代表版本，共享原页面；两个来源模块都保留。");
                 ui.separator();
-                ui.label("以下操作会移除来源模块，迁入的版本将转为草稿，来源正式版不再独立保留。");
+                ui.label("以下操作会移除来源模块；迁入的正式版保留正式版身份（同号时顺延改号），引用保留锁定。");
                 if let Some(block) = &reason {
                     ui.label(format!("不能合并语言：{block}"));
                 } else if ui.button("合并语言到目标在用版本并迁入来源").clicked() {
                     action = 2;
                 }
-                if ui.button("迁入全部版本为草稿").clicked() {
+                if ui.button("迁入全部版本（保留正式版）").clicked() {
                     action = 3;
                 }
                 if ui.button("取消").clicked() {
@@ -552,8 +554,8 @@ impl App {
     }
 
     /// The plain module merge (the review's third choice):
-    /// every source version moves into the target as a
-    /// draft and the source module dissolves.
+    /// every source version moves into the target keeping
+    /// its kind and the source module dissolves.
     fn module_merge_into(&mut self, source: &str, target: &str, from: &str, to: &str) {
         match self.call_work(
             "POST",

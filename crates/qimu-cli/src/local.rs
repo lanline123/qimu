@@ -407,8 +407,8 @@ pub enum ModulesCmd {
         description: Option<String>,
     },
     /// 模块级合并：源模块全部版本整体过户到目标模块（版本 ID
-    /// 不变、过户后一律变草稿），源模块消解；指向源模块的保持
-    /// 最新条目同事务改锚（裁定 2026-12-05 23:30/23:52）。
+    /// 与正式/草稿身份不变，同号顺延改号），源模块消解；指向
+    /// 源模块的条目同事务改锚并保留锁定（裁定 2026-12-20）。
     Merge {
         #[arg(long)]
         source: String,
@@ -1274,7 +1274,7 @@ fn modules_cmd(ctx: &mut LibCtx, out: &Out, cmd: ModulesCmd) -> Result<i32, Stri
             out.data(
                 &val(&outcome),
                 format!(
-                    "已合并模块：{} 个版本过户到 {}（一律变草稿），源模块消解",
+                    "已合并模块：{} 个版本过户到 {}（保留正式版身份），源模块消解",
                     outcome.transferred_version_ids.len(),
                     outcome.target_module_id
                 ),

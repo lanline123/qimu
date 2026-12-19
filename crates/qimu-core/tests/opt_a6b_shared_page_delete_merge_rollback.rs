@@ -31,8 +31,9 @@
 //!   version merge appends the consumed version's
 //!   references after the subject's — the same entity may
 //!   legitimately stand twice in the merged group; a
-//!   module merge demotes the transferred versions to
-//!   drafts but leaves every reference byte-identical.
+//!   module merge preserves every transferred version's
+//!   kind (formal stays formal, ruling 2026-12-20) and
+//!   leaves every reference byte-identical.
 //! - A refused operation (last-formal guard, undo
 //!   conflict) changes nothing at all: the whole
 //!   transaction rolls back, sibling uses included.
@@ -786,11 +787,11 @@ fn opt_a6b_version_merge_appends_shared_references_without_dedup_or_copy() {
 }
 
 // ---------------------------------------------------------------------
-// Merge: module merge — versions demote, references do not move
+// Merge: module merge — versions keep kind, references do not move
 // ---------------------------------------------------------------------
 
 #[test]
-fn opt_a6b_module_merge_demotes_transferred_versions_but_leaves_every_shared_reference_untouched() {
+fn opt_a6b_module_merge_preserves_transferred_versions_and_leaves_every_shared_reference_untouched() {
     let root = temp_root("a6b-modulemerge");
     let mut store = Store::open(&root).unwrap();
     let source = store.create_module_record("源模块", "").unwrap();
@@ -798,7 +799,7 @@ fn opt_a6b_module_merge_demotes_transferred_versions_but_leaves_every_shared_ref
 
     // The shared entity stands in the source's formal and
     // draft versions and in the target's formal version.
-    let (source_formal, _source_number) = formal(&mut store, &source.id);
+    let (source_formal, source_number) = formal(&mut store, &source.id);
     let shared = content_page(&mut store, &source_formal, "zh", "共享页");
     let source_draft = draft(&mut store, &source.id);
     reference(&mut store, &source_draft, "zh", &shared.id);
@@ -826,19 +827,26 @@ fn opt_a6b_module_merge_demotes_transferred_versions_but_leaves_every_shared_ref
         outcome.transferred_version_ids,
         vec![source_formal.clone(), source_draft.clone()]
     );
-    assert_eq!(outcome.demoted_formal_count, 1);
+    assert_eq!(outcome.demoted_formal_count, 0);
     assert_eq!(outcome.reanchored_branch_count, 0, "no index in this file");
 
     // What updates: the source module is dissolved; its
-    // versions now belong to the target as numberless
-    // drafts, identities unchanged.
+    // versions now belong to the target with kind and
+    // identity unchanged (ruling 2026-12-20: a module
+    // merge preserves formal versions). Both modules
+    // owned the same formal number, so the incoming
+    // formal alone renumbers by one patch step; the
+    // draft stays a numberless draft.
     assert_eq!(store.get_module_record(&source.id).unwrap(), None);
-    for version_id in [&source_formal, &source_draft] {
-        let version = store.get_module_version(version_id).unwrap().unwrap();
-        assert_eq!(version.module_id, target.id);
-        assert_eq!(version.kind, VersionKind::Draft);
-        assert_eq!(version.number, None);
-    }
+    let moved_formal = store.get_module_version(&source_formal).unwrap().unwrap();
+    assert_eq!(moved_formal.module_id, target.id);
+    assert_eq!(moved_formal.kind, VersionKind::Formal);
+    assert_eq!(moved_formal.number.as_deref(), Some("1.0.1"));
+    assert_ne!(source_number, "1.0.1", "the collision renumbered the incoming formal");
+    let moved_draft = store.get_module_version(&source_draft).unwrap().unwrap();
+    assert_eq!(moved_draft.module_id, target.id);
+    assert_eq!(moved_draft.kind, VersionKind::Draft);
+    assert_eq!(moved_draft.number, None);
     let target_versions: Vec<String> = store
         .list_module_versions(&target.id)
         .unwrap()
@@ -854,8 +862,7 @@ fn opt_a6b_module_merge_demotes_transferred_versions_but_leaves_every_shared_ref
     // transferred and native alike — placement for
     // placement, and the shared entity with its content.
     // The target's own formal version keeps kind, number
-    // and pages; the demotion released the source number
-    // instead of colliding with it.
+    // and pages; only the colliding incoming number moved.
     assert_eq!(group_shape(&store, &source_formal, "zh"), source_formal_before);
     assert_eq!(group_shape(&store, &source_draft, "zh"), source_draft_zh_before);
     assert_eq!(group_shape(&store, &source_draft, "en"), source_draft_en_before);

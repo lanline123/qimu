@@ -209,10 +209,11 @@ pub struct ModuleMergeOutcome {
     pub target_module_id: String,
     pub dissolved_module_id: String,
     /// Every transferred version identity, in the source's version order.
-    /// Identities never change; only ownership and kind do.
+    /// Identities and kinds never change; only ownership does
+    /// (a colliding formal number renumbers, ruling 2026-12-20).
     pub transferred_version_ids: Vec<String>,
-    /// Source formal versions that surrendered their number and became
-    /// drafts during the transfer.
+    /// Legacy response shape: a module merge no longer demotes
+    /// any formal, so this is always 0.
     pub demoted_formal_count: usize,
     /// Index branch heads that received a re-anchor commit.
     pub reanchored_branch_count: usize,
