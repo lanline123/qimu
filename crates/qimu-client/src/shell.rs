@@ -218,6 +218,7 @@ impl App {
         self.workspace_control_windows(ui.ctx());
         self.share_dialogs_ui(ui.ctx());
         self.media_dialogs_ui(ui.ctx());
+        self.health_dialog_ui(ui.ctx());
         // The submission dialog's cross-face seat (line YH):
         // the toolbar's 投稿 seat arms the dialog from the
         // showroom, #30 and #31 as well as #20 — on those

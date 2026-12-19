@@ -273,6 +273,31 @@ impl App {
                 );
             });
         });
+
+        // 内容健康检查入口（线 C，我方新增）：与媒体压缩同挂
+        // 全员可见分区；只读报告查本机库的过期钉版、重复
+        // 模块、产品缺失、语言未更新、引用失效与长期无人
+        // 维护（默认 180 天，报告内可改），每项可定位跳转，
+        // 不自动修复或删除任何内容。
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "内容健康检查",
+                "只读检查本机库：过期钉版、重复模块、产品缺失、语言未更新、引用失效、长期无人维护；每项可定位到对应模块、索引或产品。",
+            );
+            ui.horizontal(|ui| {
+                if q_primary_button(ui, tr("打开健康检查")).clicked() {
+                    self.open_health_report();
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr("只列问题，不自动修复。"))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            });
+        });
     }
 
     /// 缓存路径（本机设置）、本地库诊断、数据目录搬迁与旧库处置。

@@ -28,6 +28,7 @@ mod drop_import;
 mod ext_open;
 mod folders;
 mod fonts;
+mod health_ui;
 mod home;
 mod host_capture;
 mod http;
@@ -257,8 +258,7 @@ enum Page {
     Params,
 }
 
-/// === Drill-down navigation stack (PageHost, prototype A9) =======
-/// Architecture rule (user, 2026-11-23): a top-level page's
+/// === Drill-down navigation stack (PageHost, prototype A9) /// Architecture rule (user, 2026-11-23): a top-level page's
 /// sub-pages are an explicit frame stack, never Option fields
 /// toggled inside the main frame. Drill-in pushes a typed frame
 /// carrying the identity of what it shows (list -> detail(id) ->
@@ -966,6 +966,8 @@ struct App {
     media: MediaState,
     /// 产品参数库页（#108）的全部状态（params_ui.rs）。
     params: params_ui::ParamsState,
+    /// 内容健康检查报告的状态（health_ui.rs，线 C）。
+    health: health_ui::HealthState,
     frames: u64,
     screenshot_path: Option<String>,
     screenshot_done: bool,
@@ -1469,6 +1471,7 @@ impl App {
             },
             media: MediaState::new(),
             params: params_ui::ParamsState::new(),
+            health: health_ui::HealthState::new(),
             frames: 0,
             screenshot_path: std::env::var("QIMU_SCREENSHOT").ok(),
             screenshot_done: false,

@@ -12,6 +12,7 @@ pub mod blob_s3;
 pub mod canon_presentation;
 pub mod control;
 pub mod governance;
+pub mod health;
 pub mod import;
 pub mod langdetect;
 pub mod manifest;
