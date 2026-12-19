@@ -60,6 +60,7 @@ mod server_menu;
 mod session;
 mod settings_ui;
 mod shell;
+mod smart_ui;
 mod showroom;
 mod showroom_cache;
 mod showroom_walls;
@@ -710,6 +711,7 @@ struct App {
     review: ReviewState,
     nav_home: NavStack<HomeFrame>,
     home_recent_query: String,
+    smart: smart_ui::SmartAssembleState,
     overlays: Vec<Overlay>,
     msg: String,
     folders: Vec<Value>,
@@ -1386,6 +1388,7 @@ impl App {
             review: ReviewState::new(),
             nav_home: NavStack::new(HomeFrame::Root),
             home_recent_query: String::new(),
+            smart: smart_ui::SmartAssembleState::default(),
             overlays: vec![],
             msg: String::new(),
             folders: vec![],

@@ -22,6 +22,7 @@ pub mod proc;
 pub mod propose;
 pub mod section_link;
 pub mod semver;
+pub mod smart_assemble;
 pub mod store;
 pub mod store_files;
 pub mod store_gc;

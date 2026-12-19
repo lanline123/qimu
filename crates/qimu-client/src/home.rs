@@ -92,6 +92,8 @@ impl App {
                         });
                     }
                     self.run_home_action(action);
+                    ui.add_space(28.0);
+                    self.home_smart_ui(ui);
                     ui.add_space(40.0);
                     self.home_recent_ui(ui);
                 });
