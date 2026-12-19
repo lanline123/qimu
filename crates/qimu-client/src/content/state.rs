@@ -56,6 +56,7 @@ pub(crate) struct ContentState {
     /// the module whose versions will transfer into the target
     /// module the user picks next (POST /v1/modules/merge, line
     /// M).
+    pub(crate) sample_page: Option<(String,Option<String>)>,
     pub(crate) merge_review: Option<(String,String,String,String,Option<String>)>,
     pub(crate) module_merge_module_source: Option<String>,
     /// The #30 wall's own interaction state (line UF, the
@@ -146,6 +147,7 @@ impl Default for ContentState {
             module_selected_id: None,
             module_new_name: String::new(),
             module_pending_create: None,
+            sample_page: None,
             merge_review: None,
             module_merge_module_source: None,
             module_search: String::new(),

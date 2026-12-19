@@ -55,6 +55,7 @@ impl App {
     }
 
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
+        self.home_sample_ui(ui);
         let viewport_width = ui.ctx().viewport_rect().width();
         egui::Frame::NONE
             .inner_margin(egui::Margin {
@@ -422,46 +423,39 @@ impl App {
         resp.clicked()
     }
 
-    /// 「打开示例项目」: the server seeds groups and folders but no
-    /// sample deck, so the sample is whatever the deployment
-    /// prepared — a canonical index or showroom item named 示例
-    /// first, else the first live showroom item; the empty case
-    /// says so plainly.
+    /// A disposable offline walkthrough, isolated from the user's library.
     pub(super) fn open_sample_project(&mut self) {
-        // Retire batch 2: the sample index is looked up on
-        // the canonical channel (the legacy App cache is
-        // being deleted), and selected as it opens — the
-        // face alone left the user on the wall.
-        let sample = self
-            .call_work("GET", "/v1/module-indexes", None)
-            .ok()
-            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .find(|x| s(x, "name").contains("示例"));
-        if let Some(idx) = sample {
-            self.deep_source = Some(Page::Home);
-            self.page = Page::Index;
-            self.index.canonical_selected_id = Some(s(&idx, "id"));
-            self.open_index_face();
-            return;
-        }
-        let item = self
-            .showroom_live
-            .iter()
-            .find(|x| s(x, "title").contains("示例"))
-            .cloned()
-            ;
-        match item {
-            Some(it) => {
-                self.deep_source = Some(Page::Home);
-                self.page = Page::Showroom;
-                self.open_showroom_deck(&it);
+        self.page = Page::Home;
+        self.content.sample_page = Some(("标准质保 2 年".into(),None));
+    }
+
+    fn home_sample_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((mut text,mut separate)) = self.content.sample_page.take() else { return; };
+        let mut close = false;
+        let dialog = egui::Modal::new(egui::Id::new("offline-sample")).show(ui.ctx(), |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("示例项目 · 一页更新两份演示");
+            ui.label("试着修改下方页面。示例只在当前窗口生效，关闭后自动还原。");
+            ui.separator();
+            ui.strong("售后服务模块 / 中文 / 第 1 页");
+            ui.text_edit_singleline(&mut text);
+            ui.separator();
+            ui.label(format!("公司介绍 · 共享页面　{text}"));
+            if let Some(value) = separate.as_mut() {
+                ui.label("客户方案 · 独立页面");
+                ui.text_edit_singleline(value);
+                if ui.button("恢复共享").clicked() { separate = None; }
+            } else {
+                ui.label(format!("客户方案 · 共享页面　{text}"));
+                if ui.button("仅为此客户制作独立副本").clicked() { separate = Some(text.clone()); }
             }
-            None => {
-                self.msg = "尚无示例项目，请从导入 PPT 开始。".into();
-            }
-        }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("重置示例").clicked() { text = "标准质保 2 年".into(); separate = None; }
+                close = ui.button("关闭示例").clicked();
+            });
+        });
+        if !close && !dialog.should_close() { self.content.sample_page = Some((text,separate)); }
     }
 
     /// Record a recent-use entry (home launcher): newest first,

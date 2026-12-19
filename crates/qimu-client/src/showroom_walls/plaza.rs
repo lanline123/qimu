@@ -428,7 +428,7 @@ impl App {
             let label = if self.showroom_is_local(&id) {
                 tr("已在本地库")
             } else {
-                tr("落地到本地库")
+                tr("保存独立本地副本")
             };
             nodes.push(CardMenuNode::item(3, label));
         }
@@ -447,6 +447,9 @@ impl App {
         // (`can_takedown_showroom_item`, mirroring core);
         // both land through the standing trash funnel.
         let can_takedown = self.can_takedown_showroom_item(item);
+        if can_takedown {
+            nodes.push(CardMenuNode::item(6, tr("仅从我的列表移除")));
+        }
         nodes.extend(six_ability_nodes(
             200,
             SixAbility::new(
@@ -491,7 +494,7 @@ impl App {
             if row == 1 {
                 folder_nodes.push(CardMenuNode::Separator);
             }
-            folder_nodes.push(CardMenuNode::item(100 + row, label));
+            folder_nodes.push(CardMenuNode::item(usize::MAX - row, label));
         }
         nodes.push(CardMenuNode::submenu("移动到文件夹", folder_nodes));
         match card_context_menu(&response, 160.0, &nodes) {
@@ -507,8 +510,12 @@ impl App {
             }
             Some(n) if n == 200 + SIX_DELETE => menu_action = Some("trash"),
             Some(5) => menu_action = Some("withdraw"),
-            Some(n) if n >= 100 => {
-                move_pick = Some(folder_targets[n - 100].clone());
+            Some(6) => {
+                self.org_remove_local(&id);
+                self.msg = "仅从我的列表移除，组织演示仍可用".into();
+            }
+            Some(n) if usize::MAX - n < folder_targets.len() => {
+                move_pick = Some(folder_targets[usize::MAX - n].clone());
             }
             _ => {}
         }
@@ -536,13 +543,33 @@ impl App {
                     self.land_presentation(item);
                 }
             }
+            Some("trash") if !can_takedown => {
+                self.org_remove_local(&id);
+                self.msg = "仅从我的列表移除，组织演示仍可用".into();
+            }
             Some("trash") => {
-                self.delete_showroom_card(&id);
+                let key = egui::Id::new(("confirm-org-takedown", &id));
+                ui.data_mut(|d| d.insert_temp(key, true));
             }
             Some("withdraw") => {
                 self.withdraw_my_deck_shares(&id);
             }
             _ => {}
+        }
+        let down_key = egui::Id::new(("confirm-org-takedown", &id));
+        if ui.data_mut(|d| d.get_temp::<bool>(down_key)).unwrap_or(false) {
+            let text = format!("下架「{}」后，组织成员将无法继续从列表打开。已有的本地副本不会删除。", s(item,"title"));
+            let outcome = crate::modal_kit::confirm(ui.ctx(), down_key,
+                crate::modal_kit::ConfirmSpec::danger("下架此组织演示？",&text,"确认下架"));
+            if !matches!(outcome, crate::modal_kit::ConfirmOutcome::Pending) {
+                ui.data_mut(|d| d.remove::<bool>(down_key));
+                if can_takedown && matches!(outcome, crate::modal_kit::ConfirmOutcome::Confirmed) {
+                    match self.call("POST", &format!("/v1/showroom/{id}/takedown"), Some(json!({}))) {
+                        Ok(_) => { self.org_drop_from_lists(&id); self.msg = "组织演示已下架".into(); }
+                        Err(e) => self.msg = format!("下架失败：{e}"),
+                    }
+                }
+            }
         }
         // Move-to-folder drag (user ruling 2026-12-02): a
         // fresh primary press on the cover starts the shared
