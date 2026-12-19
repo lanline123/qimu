@@ -1462,7 +1462,7 @@ pub(crate) async fn create_share(
     // for every target kind; a source that presents no
     // pages simply leaves the share reference-only.
     let mut has_snapshot = false;
-    if let Ok(Some(bytes)) = store.share_snapshot_bytes(&req.item_kind, &req.item_id) {
+    if let Ok(Some(bytes)) = store.share_snapshot_bytes_confined(&req.item_kind, &req.item_id) {
         if let Ok(file_hash) = store.file_put(&bytes) {
             let fingerprint = store.share_source_fingerprint(&req.item_kind, &req.item_id);
             let _ = store.set_share_snapshot(
@@ -1577,7 +1577,7 @@ pub(crate) fn refresh_share_snapshot_changed(
     if stored == fingerprint {
         return (share.clone(), false);
     }
-    let Ok(Some(bytes)) = store.share_snapshot_bytes(item_kind, item_id) else {
+    let Ok(Some(bytes)) = store.share_snapshot_bytes_confined(item_kind, item_id) else {
         return (share.clone(), false);
     };
     let Ok(file_hash) = store.file_put(&bytes) else {

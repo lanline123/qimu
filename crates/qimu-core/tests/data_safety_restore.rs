@@ -215,3 +215,37 @@ fn backup_into_the_library_itself_is_refused() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn empty_or_foreign_backup_is_refused_and_library_untouched() {
+    // Q3 audit fix-forward: an empty file and a foreign
+    // SQLite database both pass integrity_check with no
+    // stamp; restoring either would blank the library.
+    let root = temp_root("q3-restore-foreign");
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("keep-me", None, "library", None).unwrap();
+    }
+    let empty = root.with_file_name(format!(
+        "{}-empty.bak",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&empty, b"").unwrap();
+    assert!(restore_library_backup(&root, &empty).is_err());
+    let foreign = root.with_file_name(format!(
+        "{}-foreign.bak",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    {
+        let conn = Connection::open(&foreign).unwrap();
+        conn.execute_batch("CREATE TABLE other_app(id INTEGER);")
+            .unwrap();
+    }
+    assert!(restore_library_backup(&root, &foreign).is_err());
+    let store = Store::open(&root).unwrap();
+    assert_eq!(folder_names(&store), vec!["keep-me".to_string()]);
+    drop(store);
+    std::fs::remove_file(&empty).unwrap();
+    std::fs::remove_file(&foreign).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}

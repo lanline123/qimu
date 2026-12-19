@@ -148,15 +148,21 @@ impl Store {
         // Q3: a backup inside the library itself would copy
         // files/ into itself recursively and snapshot a
         // database that contains its own backup; refuse it.
+        // Canonicalized on both sides (Q3 audit fix-forward):
+        // a symlinked destination pointing into the library
+        // walked straight past the lexical absolute-path
+        // check. Creating the directory first is what makes
+        // canonicalize possible; refusing then leaves at
+        // most an empty directory behind.
+        std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
         if let (Ok(dest_abs), Ok(root_abs)) = (
-            std::path::absolute(dest_dir),
-            std::path::absolute(&self.root),
+            std::fs::canonicalize(dest_dir),
+            std::fs::canonicalize(&self.root),
         ) {
             if dest_abs == root_abs || dest_abs.starts_with(&root_abs) {
                 return Err("备份目录不能位于当前库目录之内".into());
             }
         }
-        std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
         let dest_db = dest_dir.join("qimu.db");
         // Q3: vacuum to a staged name and verify it
         // restorable BEFORE replacing any previous backup.

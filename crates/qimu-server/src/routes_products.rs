@@ -504,6 +504,21 @@ fn validate_material_ref_access(
     user: &UserRec,
     req: &ProductMaterialReq,
 ) -> Result<(), (StatusCode, Json<Value>)> {
+    // Q1 fix-forward: a file material added on the server
+    // names its bytes by blob form, or by a legacy path
+    // inside the store root. An adder-typed path anywhere
+    // else on the server filesystem is refused at the
+    // door, so no later seat (file endpoint, snapshot
+    // assembly) can be turned into a read channel.
+    if qimu_core::store_misc::product_material_is_file_kind(&req.kind)
+        && qimu_core::store_misc::product_material_blob_ref(&req.path)
+            .is_none()
+        && legacy_material_path(store.root(), &req.path).is_none()
+    {
+        return Err(bad(
+            "文件材料必须先上传到服务器，不能填写服务器上的文件路径",
+        ));
+    }
     if req.kind != "ppt" {
         return Ok(());
     }
@@ -1544,15 +1559,13 @@ pub(crate) async fn set_admin_product_cover_h(
 }
 
 /// The confined form of a legacy path-form material
-/// path (Q1): the canonicalized path when it stays
-/// inside the canonicalized store root, else None.
+/// path (Q1): core's one seat, shared with the snapshot
+/// assembly so the two can never drift apart.
 fn legacy_material_path(
     root: &std::path::Path,
     path: &str,
 ) -> Option<std::path::PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let candidate = std::path::Path::new(path).canonicalize().ok()?;
-    candidate.starts_with(&root).then_some(candidate)
+    qimu_core::store_misc::confined_legacy_material_path(root, path)
 }
 
 #[cfg(test)]

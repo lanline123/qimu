@@ -18,6 +18,11 @@
 //!   屏幕与日志各取所需。
 //!
 //! 本模块是纯函数、无状态，测试随 module-model CI 跑。
+//! 替换句经 tr() 过词条表（Q8 审计修复：此前替换句恒为
+//! 中文，英文界面下错误提示反而变中文）；中文前缀同样
+//! 先查词条表，查不到保留原文。
+
+use crate::tr;
 
 /// 抹除文本中敏感值形态：`Bearer <token>`、键值对形式的
 /// password / token / api_key / secret / authorization、
@@ -29,6 +34,8 @@ pub(crate) fn redact_sensitive(text: &str) -> String {
     let mut out = redact_key_values(text);
     out = redact_bearer(&out);
     out = redact_sk_keys(&out);
+    out = redact_url_userinfo(&out);
+    out = redact_jwt(&out);
     out
 }
 
@@ -75,6 +82,11 @@ const SECRET_KEYS: &[&str] = &[
     "authorization",
     "auth_token",
     "session_token",
+    // 中文键名（Q8 审计修复：分享密码/登录密码的中文
+    // 键值形态此前整段进日志）。
+    "密码",
+    "口令",
+    "密钥",
 ];
 
 /// `password=xxx` / `"token": "xxx"` / `token: xxx` 形态：
@@ -109,13 +121,21 @@ fn redact_key_values(text: &str) -> String {
         while j < text.len() && matches!(bytes[j], b'"' | b'\'' | b' ' | b'\t') {
             j += 1;
         }
-        if j >= text.len() || !matches!(bytes[j], b'=' | b':') {
+        // 分隔符 = / : / 全角：三形。
+        let sep_len = if j < text.len() && matches!(bytes[j], b'=' | b':') {
+            1
+        } else if text[j..].starts_with('：') {
+            '：'.len_utf8()
+        } else {
+            0
+        };
+        if sep_len == 0 {
             // 不是键值对（如文案里提到 token 一词），原样保留。
             out.push_str(&text[i..i + key_len]);
             i += key_len;
             continue;
         }
-        j += 1;
+        j += sep_len;
         while j < text.len() && matches!(bytes[j], b' ' | b'\t') {
             j += 1;
         }
@@ -193,6 +213,72 @@ fn redact_sk_keys(text: &str) -> String {
         out.push_str(&rest[..pos]);
         out.push_str("sk-***");
         rest = &rest[after + value_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// URL userinfo 里的密码：`scheme://user:pass@host` →
+/// `scheme://user:***@host`（Q8 审计修复）。
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let after = pos + 3;
+        let authority_end = rest[after..]
+            .find(['/', '?', '#', ' ', '\t', '\n', '"', '\''])
+            .map(|n| after + n)
+            .unwrap_or(rest.len());
+        let authority = &rest[after..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            if let Some(colon) = authority[..at].find(':') {
+                out.push_str(&rest[..after + colon + 1]);
+                out.push_str("***");
+                rest = &rest[after + at..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..after]);
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// JWT 三段式（eyJ…​.…​.…）整体抹除（Q8 审计修复：
+/// 会话 token 以裸 JWT 形态出现时此前不脱敏）。
+fn redact_jwt(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("eyJ") {
+        let tail = &rest[pos..];
+        let seg = |s: &str| {
+            s.chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+                })
+                .map(|c| c.len_utf8())
+                .sum::<usize>()
+        };
+        let a = seg(tail);
+        let mut total = 0usize;
+        if a >= 10 && tail[a..].starts_with('.') {
+            let b = seg(&tail[a + 1..]);
+            if b >= 10 && tail[a + 1 + b..].starts_with('.') {
+                let c = seg(&tail[a + 1 + b + 1..]);
+                if c >= 10 {
+                    total = a + 1 + b + 1 + c;
+                }
+            }
+        }
+        if total == 0 {
+            out.push_str(&rest[..pos + 3]);
+            rest = &rest[pos + 3..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str("***");
+        rest = &rest[pos + total..];
     }
     out.push_str(rest);
     out
@@ -391,7 +477,7 @@ pub(crate) fn humanize_error_text(text: &str) -> String {
         // 是哪一步失败；替换句自带下一步。
         if let Some((prefix, _)) = text.split_once('：') {
             if has_cjk(prefix) && prefix.chars().count() <= 24 {
-                return format!("{prefix}：{replacement}");
+                return format!("{}：{}", tr(prefix), tr(replacement));
             }
         }
         if has_cjk(&text) && !looks_like_raw_technical(&text) {
@@ -408,16 +494,21 @@ pub(crate) fn humanize_error_text(text: &str) -> String {
                 return text;
             }
         }
-        return replacement.to_string();
+        return tr(replacement).to_string();
     }
     // 未知技术形态：中文前缀 + 英文错误尾巴，换通用下一步；
     // 文件名等短尾巴（无错误形态）原样保留。
     if let Some((prefix, tail)) = text.split_once('：') {
         if has_cjk(prefix) && looks_like_raw_technical(tail) {
-            return format!("{prefix}：操作未完成，请重试；若反复出现，请联系管理员并提供日志");
+            return format!(
+                "{}：{}",
+                tr(prefix),
+                tr("操作未完成，请重试；若反复出现，请联系管理员并提供日志")
+            );
         }
     } else if looks_like_raw_technical(&text) {
-        return "操作未完成，请重试；若反复出现，请联系管理员并提供日志".to_string();
+        return tr("操作未完成，请重试；若反复出现，请联系管理员并提供日志")
+            .to_string();
     }
     text
 }
@@ -504,6 +595,27 @@ mod tests {
         assert_eq!(
             humanize_error_text("翻译失败：some provider exploded with error 42"),
             "翻译失败：操作未完成，请重试；若反复出现，请联系管理员并提供日志"
+        );
+    }
+
+    #[test]
+    fn redacts_chinese_keys_url_userinfo_and_jwt() {
+        // Q8 audit fix-forward forms.
+        assert_eq!(
+            redact_sensitive("分享密码：open-sesame 请勿外传"),
+            "分享密码：*** 请勿外传"
+        );
+        assert_eq!(
+            redact_sensitive("GET https://alice:s3cret@host:8730/v1/me"),
+            "GET https://alice:***@host:8730/v1/me"
+        );
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.signature-part-123";
+        assert_eq!(redact_sensitive(&format!("session {jwt} end")), "session *** end");
+        // Plain mentions stay untouched.
+        assert_eq!(redact_sensitive("请输入分享密码"), "请输入分享密码");
+        assert_eq!(
+            redact_sensitive("https://host:8730/v1/me"),
+            "https://host:8730/v1/me"
         );
     }
 

@@ -98,6 +98,23 @@ pub fn product_material_blob_path(hash: &str, file_name: &str) -> String {
     format!("blob:{hash}:{name}")
 }
 
+/// The confined form of a legacy path-form material path:
+/// the canonicalized path when it stays inside the
+/// canonicalized store root, else None. The one seat both
+/// the server's material-file endpoint and the server
+/// snapshot assembly read (Q1 audit fix-forward: confining
+/// only the file endpoint left the snapshot manifest
+/// ingesting any server-readable path a material row
+/// named, and handing the bytes to share recipients).
+pub fn confined_legacy_material_path(
+    root: &std::path::Path,
+    path: &str,
+) -> Option<std::path::PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let candidate = std::path::Path::new(path).canonicalize().ok()?;
+    candidate.starts_with(&root).then_some(candidate)
+}
+
 /// What a file material's card shows as its standing
 /// name: the original file name for the blob form,
 /// the path itself for the legacy form.
@@ -1321,6 +1338,30 @@ impl Store {
         &self,
         product_id: &str,
     ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
+        self.product_snapshot_manifest_inner(product_id, false)
+    }
+
+    /// The server-side snapshot assembly: a legacy
+    /// path-form file material is ingested only when its
+    /// path stays inside this store's root, and a path
+    /// outside the root neither travels as bytes nor as a
+    /// path string (the manifest row's path is blanked).
+    /// On the owner's own machine the plain form above
+    /// ingests the user's own file, as designed; on the
+    /// organization server the row's path is adder-typed
+    /// text and must never name a server file (Q1).
+    pub fn product_snapshot_manifest_confined(
+        &self,
+        product_id: &str,
+    ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
+        self.product_snapshot_manifest_inner(product_id, true)
+    }
+
+    fn product_snapshot_manifest_inner(
+        &self,
+        product_id: &str,
+        confine_legacy_paths: bool,
+    ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
         let Ok(product) = self.get_product(product_id) else {
             return Ok(None);
         };
@@ -1396,7 +1437,22 @@ impl Store {
                         }
                     }
                     None if !m.path.is_empty() => {
-                        if let Ok(bytes) = std::fs::read(&m.path) {
+                        // Q1: on the server seat a legacy
+                        // path outside the store root is
+                        // not read at all, and its string
+                        // does not ride the manifest either.
+                        let readable = if confine_legacy_paths {
+                            confined_legacy_material_path(
+                                &self.root,
+                                &m.path,
+                            )
+                        } else {
+                            Some(std::path::PathBuf::from(&m.path))
+                        };
+                        match readable {
+                            None => path = String::new(),
+                            Some(legacy) => {
+                        if let Ok(bytes) = std::fs::read(&legacy) {
                             let hash = self.file_put(&bytes)?;
                             path = product_material_blob_path(&hash, &m.path);
                             let _ = self.conn.execute(
@@ -1404,6 +1460,8 @@ impl Store {
                                 params![m.id, path],
                             );
                             push_blob(&mut blobs, &hash);
+                        }
+                            }
                         }
                     }
                     None => {}

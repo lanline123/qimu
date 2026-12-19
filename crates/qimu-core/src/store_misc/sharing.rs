@@ -277,6 +277,28 @@ impl Store {
         item_kind: &str,
         item_id: &str,
     ) -> SResult<Option<Vec<u8>>> {
+        self.share_snapshot_bytes_inner(item_kind, item_id, false)
+    }
+
+    /// The organization-server seat of
+    /// `share_snapshot_bytes`: a product manifest is
+    /// assembled with legacy material paths confined to
+    /// the store root, so a share can never carry bytes
+    /// (or a path string) from outside it (Q1).
+    pub fn share_snapshot_bytes_confined(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+    ) -> SResult<Option<Vec<u8>>> {
+        self.share_snapshot_bytes_inner(item_kind, item_id, true)
+    }
+
+    fn share_snapshot_bytes_inner(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+        confine_legacy_paths: bool,
+    ) -> SResult<Option<Vec<u8>>> {
         fn finish(
             materialized: (
                 Vec<crate::pptx::Package>,
@@ -337,7 +359,11 @@ impl Store {
                 }
                 finish(self.canon_export_material(&entries)?)
             }
-            "product" => match self.product_snapshot_manifest(item_id)? {
+            "product" => match if confine_legacy_paths {
+                self.product_snapshot_manifest_confined(item_id)?
+            } else {
+                self.product_snapshot_manifest(item_id)?
+            } {
                 Some((manifest, _blobs)) => Ok(Some(
                     serde_json::to_vec(&manifest)
                         .map_err(|e| format!("产品快照组装失败：{e}"))?,

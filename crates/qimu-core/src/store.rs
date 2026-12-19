@@ -2030,6 +2030,27 @@ pub fn restore_library_backup(
         } else {
             None
         };
+        // Q3 audit fix-forward: an empty file or a foreign
+        // SQLite database passes integrity_check and carries
+        // no stamp — restoring it would replace the library
+        // with a blank one. A real qimu backup (backup_to
+        // directory or migration snapshot) always holds the
+        // standing tables; require at least one of them.
+        let known_tables: i64 = probe
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('modules','users','settings','folders',
+                              'products','showroom','module_model_meta')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if known_tables == 0 {
+            return Err(
+                "备份里没有任何启幕数据表（空文件或不是启幕备份），已拒绝恢复（当前库未改动）"
+                    .into(),
+            );
+        }
         match stamp.as_deref().map(|v| v.trim().parse::<i64>()) {
             Some(Ok(v))
                 if (crate::module_model::MIGRATION_BASE_VERSION

@@ -1658,3 +1658,190 @@
 	组装演示	Assemble a deck
 	我的收藏	My favorites
 	我的资料更新提醒	My material update reminders
+# Q4 audit fix-forward (2026-12-20): strings wired after the
+# Q4 sweep, plus the Q8 error-text sentences.
+	Excel	Excel
+	Excel 表格	Excel spreadsheet
+	上一份	Previous item
+	上一张	Previous photo
+	上传产品图片…	Upload product image…
+	下一份	Next item
+	下一张	Next photo
+	个索引	indexes
+	产品参数库	Product parameter library
+	仅从我的列表移除	Remove from my list only
+	仅改当前位置	Change only this location
+	仍含旧值的材料（人工改原件）	Materials still containing the old value (edit the originals manually)
+	仍含旧值的页面	Pages still containing the old value
+	以下材料未检（旧格式或文件读不出）	Materials not checked (legacy format or unreadable file)
+	以下材料未检（旧格式或文件读不出，不等于无影响）	Materials not checked (legacy format or unreadable file; not necessarily unaffected)
+	份材料	materials
+	保存共享页面	Save shared page
+	保存独立本地副本	Save an independent local copy
+	修改先存为待发布修订，发布前共	The change is first saved as a pending-publish revision; before publishing, 
+	候选	Candidates
+	值	Value
+	值+单位	Value + unit
+	全局	Global
+	全局参数	Global parameters
+	全部参数	All parameters
+	全部通过，可以离线出发。	All checks passed — ready to go offline.
+	共发现	Found
+	关闭报告	Close report
+	内容健康检查	Content health check
+	准备客户拜访 · 离线检查	Prepare customer visit · Offline check
+	准备客户拜访…	Prepare customer visit…
+	准备离线副本	Prepare offline copy
+	创建独立草稿（页面不再同步）	Create an independent draft (pages no longer sync)
+	删除绑定	Delete binding
+	原文	Source text
+	原文片段	Source excerpt
+	去重文件	Deduplicated files
+	参数已保存	Parameter saved
+	参数已保存，变更影响报告已生成	Parameter saved; change impact report generated
+	参数已删除，其绑定记录一并删除	Parameter deleted, along with its binding records
+	参数库保存在本机库中；打开一个本地库后即可维护。	The parameter library lives in the local library; open a local library to maintain it.
+	变更影响报告	Change impact report
+	只列问题，不自动修复。	Lists problems only; nothing is fixed automatically.
+	只报不改：差异需要人工确认，检查不会修改任何一页。	Report only: differences need human confirmation; the check modifies no page.
+	只有值	Value only
+	只有当前位置改用修改后的页面；其余	Only this location uses the edited page; the other 
+	只读报告：只列问题与定位，不自动修复或删除任何内容。	Read-only report: lists problems and locations; nothing is fixed or deleted automatically.
+	可一次选择多张照片，每张成为一个照片材料，在材料墙上排序、查看。	Select multiple photos at once; each becomes a photo material to order and view on the materials wall.
+	处引用仍显示当前内容；发布时才生效。	 references still show the current content; it takes effect on publish.
+	处引用保持原样，互不影响。	 references stay unchanged and independent.
+	处引用将同步看到这次修改，包括正式版中的引用。	 references will see this change, including references in official versions.
+	处待处理	 to handle
+	处）。保存前请选择这次修改的影响范围。	 places). Choose the scope of this change before saving.
+	处）。保存时可选择更新所有引用、仅改当前位置，或存为待发布修订。	 places). On save you can update all references, change only this location, or save as a pending-publish revision.
+	复制报告	Copy report
+	如：215	e.g. 215
+	如：kWh	e.g. kWh
+	如：第 3 页规格表 / Sheet1!B5	e.g. page 3 spec table / Sheet1!B5
+	如：额定容量	e.g. Rated capacity
+	存为待发布修订	Save as pending-publish revision
+	它译自本页	It is translated from this page
+	对方待更新	Counterpart needs update
+	导入素材…	Import assets…
+	尚未检查	Not checked yet
+	已保存：仅当前位置改用修改后的页面	Saved: only this location uses the edited page
+	已发布演示（点一行添加，引用跟随更新）	Published decks (click a row to add; the reference follows updates)
+	已存为待发布修订，发布时生效	Saved as a pending-publish revision; takes effect on publish
+	已建立翻译关联	Translation link created
+	已扫描	Scanned
+	已标记复核	Marked as reviewed
+	已标记复核，待更新已清除	Marked as reviewed; needs-update cleared
+	已登记绑定位置（请逐处更新）	Registered binding locations (update each one)
+	已解除翻译关联	Translation link removed
+	已设置，随下发到达成员	Set; reaches members with distribution
+	开始检查	Start check
+	引用已失效	Reference no longer valid
+	引用演示已失效（已下架、删除或未发布），材料保留可删除	The referenced deck is no longer valid (delisted, deleted, or unpublished); the material is kept and can be deleted
+	归档到	File into
+	待更新	Needs update
+	所属	Belongs to
+	打开健康检查	Open health check
+	打开示例项目	Open sample project
+	扫描候选	Scan candidates
+	扫描范围内未发现含旧值的位置。	No location containing the old value was found in the scanned range.
+	按页标题/讲稿搜索页面	Search pages by title / speaker notes
+	搜索页面	Search pages
+	播放语言	Playback language
+	收藏到我的库（跟随来源）	Save to my library (follows the source)
+	数字一致性检查	Numeric consistency check
+	数字检查	Numeric check
+	新建参数	New parameter
+	新文件夹名称	New folder name
+	无活引用	No live references
+	暂无产品	No products yet
+	暂无已发布演示	No published decks yet
+	暂无索引	No indexes yet
+	更新于	Updated
+	更新所有引用（默认）	Update all references (default)
+	更新效果	Update effects
+	更新离线副本	Update offline copy
+	服务器暂时出错，请稍后重试；若反复出现，请联系管理员	The server hit a temporary error. Please retry later; if it keeps happening, contact an admin
+	服务器返回了无法识别的内容，请稍后重试；若反复出现，请联系管理员	The server returned unrecognizable content. Please retry later; if it keeps happening, contact an admin
+	未填定位说明	No locator note
+	未登录：本次操作不会访问服务器，请先登录	Not logged in: this action will not access the server. Please log in first
+	未登录：附件不在本机，登录后才能从服务器下载	Not logged in: the attachment is not on this machine; log in to download it from the server
+	本地库未打开，无法检查	The local library is not open; cannot check
+	本地库真实计数；自动更新尚无记录，按 0 计	Real local-library counts; no auto-update records yet, counted as 0
+	本地库真实计数；自动更新自	Real local-library counts; auto-updates recorded since 
+	本月更新页	Pages updated this month
+	本月自动更新产品	Products auto-updated this month
+	本月自动更新演示	Decks auto-updated this month
+	本页译自它	This page is translated from it
+	材料引用已登记	Material reference registered
+	材料文件夹	Material folders
+	条	items
+	条索引引用	index references
+	查看全部语言并审核	View all languages and review
+	标记已复核	Mark as reviewed
+	检查失败	Check failed
+	正在被多个位置引用（共	Referenced from multiple locations (
+	正式版引用的页	Pages referenced by official versions
+	正文读不出	Body text unreadable
+	添加 Excel	Add Excel
+	清理旧版缓存	Clean up old cache
+	源	Source
+	照片	Photos
+	用系统程序打开	Open with system app
+	登记引用	Register reference
+	登记材料引用（Word / Excel）	Register material reference (Word / Excel)
+	登记绑定	Register binding
+	登记页面绑定	Register page binding
+	的跨语言翻译关联（可选，可一对多 / 多对一）	 cross-language translation links (optional, one-to-many / many-to-one)
+	确认登记	Confirm registration
+	移动到…	Move to…
+	索引钉住旧正式版的页	Pages in indexes pinned to old official versions
+	索引（按索引发布策略更新）	Index (updates per the index publish strategy)
+	绑定已登记	Binding registered
+	绑定记录	Binding records
+	维护人	Maintainer
+	翻译关联	Translation links
+	翻译关联…	Translation links…
+	自动发现绑定候选（按值+单位）	Auto-discover binding candidates (by value + unit)
+	节约	Saved
+	范围	Scope
+	解除关联	Remove link
+	译	Translation
+	译为	Translated as
+	译自	Translated from
+	请先勾选要带去拜访的索引或产品	Select the indexes or products to take on the visit first
+	读取产品失败	Could not read products
+	读取索引失败	Could not read indexes
+	起记录，此前无数据按 0 计	 ; earlier data is counted as 0
+	跟随最新被新版带动	carried by new versions via follow-latest
+	过期页	Outdated pages
+	返回	Back
+	还没有参数，点右上角「新建参数」添加。	No parameters yet. Click “New parameter” at the top right to add one.
+	还没有绑定记录。在下方登记它出现的页面或材料。	No binding records yet. Register the pages or materials it appears in below.
+	退出客户展示	Exit customer presentation
+	选择产品	Select product
+	选择材料	Select material
+	选择照片…（可多选）	Select photos… (multiple allowed)
+	选择页面	Select page
+	通过终审并入库	Pass final review and land in library
+	通过部门审核	Pass department review
+	重新检查	Check again
+	长期无人维护阈值（天）	Long-unmaintained threshold (days)
+	随附入库语言	Languages landing with it
+	页面	Pages
+	页面绑定已登记	Page binding registered
+	（无标题材料）	(Untitled material)
+	（无标题页）	(Untitled page)
+	（材料已不存在）	(Material no longer exists)
+	（页面已不存在）	(Page no longer exists)
+	磁盘空间不足，请清理磁盘后重试	Not enough disk space. Free up space and retry
+	没有权限访问该文件或文件夹，请确认文件未被其他程序占用，或换一个位置重试	No permission to access that file or folder. Make sure it is not in use by another program, or retry in another location
+	登录已失效或凭据不正确，请重新登录或检查设置后重试	Your login has expired or the credentials are wrong. Log in again or check the settings and retry
+	数据库忙，请稍后重试	The database is busy. Please retry shortly
+	本地数据暂时不可用，请重启软件后重试；若反复出现，请联系管理员并提供日志	Local data is temporarily unavailable. Restart the app and retry; if it keeps happening, contact an admin and provide the log
+	文件已损坏或不是有效的 PPT 文件，请换一份文件重试	The file is damaged or not a valid PPT file. Try another file
+	文件不存在或已被移动，请确认文件位置后重试	The file does not exist or was moved. Check its location and retry
+	目标位置已有同名文件，请改名或换一个位置重试	A file with that name already exists there. Rename it or retry in another location
+	操作意外中断，请重试；若反复出现，请联系管理员并提供日志	The operation was interrupted unexpectedly. Retry; if it keeps happening, contact an admin and provide the log
+	数据格式异常，请重试；若反复出现，请联系管理员并提供日志	The data format is abnormal. Retry; if it keeps happening, contact an admin and provide the log
+	读写文件时出错，请确认磁盘空间与文件占用情况后重试	Reading or writing the file failed. Check disk space and whether the file is in use, then retry
+	操作未完成，请重试；若反复出现，请联系管理员并提供日志	The operation did not complete. Retry; if it keeps happening, contact an admin and provide the log
