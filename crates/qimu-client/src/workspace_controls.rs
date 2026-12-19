@@ -1719,7 +1719,14 @@ fn msg_age(created_ms: i64) -> String {
 
 #[cfg(test)]
 mod wall_search_hit_tests {
-    use super::wall_search_hit;
+    use super::{wall_search_hit_lowered, wall_search_query};
+
+    // Perf line P5 split the standing `wall_search_hit`
+    // into query lowering once per pass plus the lowered
+    // row test; the composition is the old caliber.
+    fn wall_search_hit(query: &str, texts: &[&str]) -> bool {
+        wall_search_hit_lowered(&wall_search_query(query), texts)
+    }
 
     #[test]
     fn module_wall_name_search_matches_name_and_description() {

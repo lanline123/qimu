@@ -767,6 +767,7 @@ fn rejected_submission_lands_nothing_and_live_surfaces_keep_working() {
         scope: "org_public".to_string(),
         folder_name: String::new(),
         source_server: String::new(),
+        publish_strategy: "latest".to_string(),
     };
     s.store
         .insert_submission(
