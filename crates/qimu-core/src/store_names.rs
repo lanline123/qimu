@@ -111,6 +111,58 @@ impl Store {
         Ok(map)
     }
 
+    /// Every language slot of MANY objects of one kind, keyed
+    /// by object id (perf line P7): the batch form of
+    /// `object_names_map` for wall listings, which used to
+    /// pay one primary-key query per card under the store
+    /// lock (list_folders, the snapshot seat, the local
+    /// showroom list). Ids are chunked so the IN list stays
+    /// well under SQLite's bound-parameter limit; objects
+    /// with no slots are simply absent from the result,
+    /// exactly the empty map the single form returns.
+    pub fn object_names_maps(
+        &self,
+        kind: &str,
+        object_ids: &[String],
+    ) -> SResult<std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>>
+    {
+        let mut out: std::collections::HashMap<
+            String,
+            serde_json::Map<String, serde_json::Value>,
+        > = std::collections::HashMap::new();
+        for chunk in object_ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT object_id, lang, name FROM object_names \
+                 WHERE kind=? AND object_id IN ({placeholders}) ORDER BY object_id, lang"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+            let binds: Vec<String> = std::iter::once(kind.to_string())
+                .chain(chunk.iter().cloned())
+                .collect();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(binds.into_iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for (object_id, lang, name) in rows {
+                out.entry(object_id)
+                    .or_default()
+                    .insert(lang, serde_json::Value::String(name));
+            }
+        }
+        Ok(out)
+    }
+
     /// Resolve an object's display name for `lang`:
     /// the requested language's slot, then the first
     /// language's slot, then the base column. Returns None

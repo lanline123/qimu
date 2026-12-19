@@ -445,6 +445,19 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_index_entries_version
             ON module_index_entries(version_id);
+         -- Perf line P7 (local-library lock/query): folder-home
+         -- lookups had no index — folder_has_contents counts
+         -- modules/module_indexes by folder_id and the open-time
+         -- scope backfill groups both tables by folder_id, so
+         -- each paid a full table scan under the store lock.
+         -- Pure index additions, created idempotently on every
+         -- install like every index above: no schema-version
+         -- bump and no migration step (the p7_ prefix keeps
+         -- these names clear of the search line's indexes).
+         CREATE INDEX IF NOT EXISTS p7_modules_folder
+            ON modules(folder_id);
+         CREATE INDEX IF NOT EXISTS p7_module_indexes_folder
+            ON module_indexes(folder_id);
          -- The canonical pin board (line E): an index's published
          -- face, frozen at publish time as one pin per entry
          -- position of the pinned commit. Like the consumption

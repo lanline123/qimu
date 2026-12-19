@@ -1443,10 +1443,27 @@ impl Store {
     }
 
     pub fn trash_find(&self, kind: &str, object_id: &str) -> SResult<Option<TrashRec>> {
-        Ok(self
-            .trash_list()?
-            .into_iter()
-            .find(|t| t.kind == kind && t.object_id == object_id))
+        // Perf line P7: was a whole-table trash_list() plus an
+        // in-memory find on every call; UNIQUE(kind, object_id)
+        // serves this lookup directly.
+        self.conn
+            .query_row(
+                "SELECT id, kind, object_id, title, origin, deleted_by, deleted_ms FROM trash_items WHERE kind=?1 AND object_id=?2",
+                params![kind, object_id],
+                |r| {
+                    Ok(TrashRec {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        object_id: r.get(2)?,
+                        title: r.get(3)?,
+                        origin: r.get(4)?,
+                        deleted_by: r.get(5)?,
+                        deleted_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
     }
 
     pub fn trash_list(&self) -> SResult<Vec<TrashRec>> {
@@ -1473,20 +1490,45 @@ impl Store {
     }
 
     pub fn trash_get(&self, id: &str) -> SResult<TrashRec> {
-        self.trash_list()?
-            .into_iter()
-            .find(|t| t.id == id)
+        // Perf line P7: primary-key lookup instead of a
+        // whole-table trash_list() plus in-memory find.
+        self.conn
+            .query_row(
+                "SELECT id, kind, object_id, title, origin, deleted_by, deleted_ms FROM trash_items WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(TrashRec {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        object_id: r.get(2)?,
+                        title: r.get(3)?,
+                        origin: r.get(4)?,
+                        deleted_by: r.get(5)?,
+                        deleted_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)?
             .ok_or_else(|| "trash item not found".to_string())
     }
 
     /// The object ids currently hidden by the trash, for one kind.
     pub fn trashed_ids(&self, kind: &str) -> SResult<std::collections::HashSet<String>> {
-        Ok(self
-            .trash_list()?
-            .into_iter()
-            .filter(|t| t.kind == kind)
-            .map(|t| t.object_id)
-            .collect())
+        // Perf line P7: the kind filter runs in SQL (the
+        // UNIQUE(kind, object_id) index leads with kind)
+        // instead of loading every trash row and filtering in
+        // memory — list_showroom pays this on every refresh.
+        let mut stmt = self
+            .conn
+            .prepare("SELECT object_id FROM trash_items WHERE kind=?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![kind], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Restore: drop the overlay row; the object reappears in its

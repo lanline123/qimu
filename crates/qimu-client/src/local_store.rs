@@ -24,7 +24,6 @@ use qimu_core::manifest::{Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{FolderRec, Store, UserRec};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -34,7 +33,7 @@ pub use crate::library_discovery::{
     library_dir, library_resolution, probe_library, read_bootstrap, relocate_library,
     standard_library_dir, take_relocate_notice, write_bootstrap,
 };
-use crate::local_dispatch::{missing_placeholders, payload_with_names, personal_values};
+use crate::local_dispatch::{missing_placeholders, payload_with_name_map, personal_values};
 use crate::tr;
 use qimu_core::module_model::entry_policy_is_latest;
 
@@ -45,6 +44,27 @@ pub(crate) fn values_of<T: serde::Serialize>(recs: Vec<T>) -> Vec<Value> {
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
+}
+
+/// The folder listing payload with per-language names
+/// attached (perf line P7): one batched `object_names_maps`
+/// query for the whole tree instead of one query per folder
+/// under the store lock — the shape both `list_folders` and
+/// the frame thread's `try_snapshot` serve.
+fn folders_payload(store: &Store) -> Vec<Value> {
+    let Ok(fs) = store.list_folders() else {
+        return Vec::new();
+    };
+    let ids: Vec<String> = fs.iter().map(|f| f.id.clone()).collect();
+    let names = store.object_names_maps("folder", &ids).unwrap_or_default();
+    fs.iter()
+        .map(|f| {
+            payload_with_name_map(
+                names.get(&f.id),
+                serde_json::to_value(f).unwrap_or(Value::Null),
+            )
+        })
+        .collect()
 }
 
 /// The in-process local library: one core Store, its seeded machine
@@ -143,6 +163,43 @@ const THUMB_DISK_CAP_BYTES: u64 = 512 << 20;
 /// matter how many renders ask.
 const THUMB_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The store Mutex guard `lock_timed` hands out (perf line
+/// P7): derefs to the `Store` exactly like the raw
+/// `MutexGuard`, and on drop logs the hold duration when it
+/// crosses 50ms and the perf log is on — the evidence seat
+/// for "who held the local library lock through heavy work".
+/// Dropping it early (the assemble paths' snapshot segment)
+/// is the release point the log measures.
+pub(crate) struct TimedStoreGuard<'a> {
+    guard: std::sync::MutexGuard<'a, Store>,
+    what: Option<String>,
+    acquired: std::time::Instant,
+}
+
+impl std::ops::Deref for TimedStoreGuard<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TimedStoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.guard
+    }
+}
+
+impl Drop for TimedStoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(what) = &self.what {
+            let held = self.acquired.elapsed().as_millis();
+            if held > 50 {
+                crate::perf_log(&format!("lock_hold {what} {held}ms"));
+            }
+        }
+    }
+}
+
 impl LocalStore {
     /// The store's change stamp for wall read caches (perf
     /// batch 2026-12-12), or None while another thread holds
@@ -228,34 +285,35 @@ impl LocalStore {
     /// index_detail, and the dispatch heavy arms) and log waits
     /// over 5ms to the perf log. Zero cost when QIMU_PERF_LOG is
     /// off beyond the Instant read itself.
-    pub(crate) fn lock_timed(&self, what: &str) -> std::sync::MutexGuard<'_, Store> {
+    ///
+    /// Perf line P7 adds the HOLD side: the returned guard
+    /// times how long the lock is actually held and logs
+    /// `lock_hold <what> <ms>ms` over 50ms on drop, so a
+    /// real-device perf log names the holder, not only the
+    /// waiter it stalled. The label is only allocated when
+    /// the perf log is on.
+    pub(crate) fn lock_timed(&self, what: &str) -> TimedStoreGuard<'_> {
         let t = std::time::Instant::now();
         let guard = self.store.lock().unwrap();
         let waited = t.elapsed().as_millis();
         if waited > 5 {
             crate::perf_log(&format!("lock_wait {what} {waited}ms"));
         }
-        guard
+        TimedStoreGuard {
+            guard,
+            what: if crate::perf_enabled() {
+                Some(what.to_string())
+            } else {
+                None
+            },
+            acquired: std::time::Instant::now(),
+        }
     }
 
     /// GET /v1/folders shape: bare folder records.
     pub fn list_folders(&self) -> Vec<Value> {
         let store = self.lock_timed("list_folders");
-        store
-            .list_folders()
-            .map(|fs| {
-                fs.iter()
-                    .map(|f| {
-                        payload_with_names(
-                            &store,
-                            "folder",
-                            &f.id,
-                            serde_json::to_value(f).unwrap_or(Value::Null),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        folders_payload(&store)
     }
 
     /// Folder sync (user ruling 2026-11-25): copy the server
@@ -307,6 +365,12 @@ impl LocalStore {
             .list_users()
             .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
             .unwrap_or_default();
+        // Perf line P7: per-language names for the whole list
+        // in one batched query, not one per item.
+        let item_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        let name_maps = store
+            .object_names_maps("showroom", &item_ids)
+            .unwrap_or_default();
         items
             .into_iter()
             .map(|item| {
@@ -318,7 +382,7 @@ impl LocalStore {
                 // `canon_entries` below.
                 let entries: Vec<Value> = Vec::new();
                 let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
-                value = payload_with_names(&store, "showroom", &item.id, value);
+                value = payload_with_name_map(name_maps.get(&item.id), value);
                 value["submitted_by_id"] = json!(item.submitted_by.clone());
                 if let Some(name) = submitter_names.get(&item.submitted_by) {
                     value["submitted_by"] = json!(name);
@@ -1020,21 +1084,7 @@ impl LocalStore {
     /// their own lists per frame.)
     pub fn try_snapshot(&self) -> Option<(Vec<Value>, Vec<Value>)> {
         let store = self.store.try_lock().ok()?;
-        let folders = store
-            .list_folders()
-            .map(|fs| {
-                fs.iter()
-                    .map(|f| {
-                        payload_with_names(
-                            &store,
-                            "folder",
-                            &f.id,
-                            serde_json::to_value(f).unwrap_or(Value::Null),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let folders = folders_payload(&store);
         let groups = store.list_groups().map(values_of).unwrap_or_default();
         Some((folders, groups))
     }
@@ -1135,9 +1185,15 @@ impl LocalStore {
     /// worker thread then falls back to the server download,
     /// exactly like thumbnails do (T0 pattern).
     pub fn attachment_bytes(&self, att_id: &str) -> Option<Vec<u8>> {
-        let store = self.store.lock().unwrap();
-        let rec = store.get_attachment(att_id).ok()?;
-        store.file_get(&rec.hash).ok()
+        // Perf line P7: resolve the hash under the lock, read
+        // the (content-addressed, immutable) bytes after
+        // releasing it.
+        let (hash, blob) = {
+            let store = self.store.lock().unwrap();
+            let rec = store.get_attachment(att_id).ok()?;
+            (rec.hash, store.blob_backend())
+        };
+        qimu_core::blob::BlobStore::get(blob.as_ref(), &hash).ok()
     }
 
     /// Assemble one showroom item's deck from this library:
@@ -1170,7 +1226,7 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
-        let store = self.store.lock().unwrap();
+        let store = self.lock_timed("assemble_showroom_deck");
         let item = match store.get_showroom(item_id) {
             Ok(Some(it)) => it,
             Ok(None) => return None,
@@ -1184,37 +1240,66 @@ impl LocalStore {
             (None, None) => return None,
         };
         let t0 = std::time::Instant::now();
-        let run = || -> Result<(Vec<u8>, i64), String> {
-            let mut pkgs: Vec<Package> = Vec::new();
-            let mut bindings: Vec<qimu_core::manifest::Binding> = Vec::new();
-            let mut binding_scripts: Vec<Vec<String>> = Vec::new();
-            let mut source_commit_id = String::new();
-            {
-                let canon_index_id = item
-                    .canon_index_id
-                    .as_deref()
-                    .expect("canon anchor checked above");
-                let entries = store.read_showroom_canon_entries(
-                    canon_index_id,
-                    item.canon_commit_id.as_deref(),
-                    None,
-                )?;
-                let (canon_pkgs, canon_bindings, canon_scripts) =
-                    store.canon_export_material(&entries)?;
-                pkgs = canon_pkgs;
-                bindings = canon_bindings;
-                binding_scripts = canon_scripts;
-                source_commit_id = item.canon_commit_id.clone().unwrap_or_default();
-            }
+        // Perf line P7 (lock segmentation, mirroring the
+        // server export funnel's snapshot/finish split): the
+        // store lock covers only the snapshot — resolved
+        // entries, page packages, the media-derivative plan
+        // and the personal-binding values. Assembly, layout
+        // pruning, notes, personalization, zip writing and
+        // manifest embedding below run lock-free, so an export
+        // no longer stalls every other local read/write (the
+        // frame thread's snapshot seat included) for its whole
+        // CPU/IO duration.
+        let snapshot = (|| -> Result<_, String> {
+            let canon_index_id = item
+                .canon_index_id
+                .as_deref()
+                .expect("canon anchor checked above");
+            let entries = store.read_showroom_canon_entries(
+                canon_index_id,
+                item.canon_commit_id.as_deref(),
+                None,
+            )?;
+            let (pkgs, bindings, binding_scripts) =
+                store.canon_export_material(&entries)?;
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
+            let derivative_plan = store.media_derivative_plan(&pkgs)?;
+            // Personal binding (§3.14), kind "personal" with
+            // the library owner as the exporter (the server
+            // substitutes the requesting user; in the local
+            // library that is the owner). Its error is carried
+            // and raised at the standing point below, after
+            // assembly, exactly as the locked form raised it.
+            let values = personal_values(&store, &self.owner);
+            Ok((
+                pkgs,
+                bindings,
+                binding_scripts,
+                item.canon_commit_id.clone().unwrap_or_default(),
+                derivative_plan,
+                values,
+            ))
+        })();
+        let (pkgs, bindings, binding_scripts, source_commit_id, derivative_plan, values) =
+            match snapshot {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+        drop(store);
+        let run = || -> Result<(Vec<u8>, i64), String> {
             let page_count = pkgs.len() as i64;
             let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
             // Media compression (derivative line): registered
             // derivatives replace their originals in the
             // assembled copy only; the library is untouched.
-            store.apply_media_derivatives(&mut assembled)?;
+            // The plan was resolved against the snapshot under
+            // the lock (perf line P7).
+            qimu_core::store_media::apply_media_derivative_plan(
+                &mut assembled,
+                &derivative_plan,
+            );
             // Layout pruning (user ruling 2026-12-02): only the
             // slide layouts the exported slides actually use stay
             // in the file; the rest of the master family stays in
@@ -1231,31 +1316,11 @@ impl LocalStore {
                     }
                 }
             }
-            // Personal binding (§3.14), kind "personal" with the
-            // library owner as the exporter (the server substitutes
-            // the requesting user; in the local library that is the
-            // owner). Company tokens are mapped exactly as the
-            // server maps them; a placeholder with no value blocks
-            // the export — never fill with someone else's data.
-            let mut values: BTreeMap<String, String> = BTreeMap::new();
-            for (k, v) in store.company_profile()? {
-                let token = match k.as_str() {
-                    "phone" => "company_phone",
-                    "website" => "company_website",
-                    "address" => "company_address",
-                    "gongzhonghao" => "company_gongzhonghao",
-                    _ => continue,
-                };
-                if !v.is_empty() {
-                    values.insert(token.to_string(), v);
-                }
-            }
-            values.insert("name".to_string(), self.owner.display_name.clone());
-            for (k, v) in store.profile(&self.owner.id)? {
-                if !v.is_empty() {
-                    values.insert(k, v);
-                }
-            }
+            // Personal binding values were snapshotted under
+            // the lock above; a placeholder with no value
+            // blocks the export — never fill with someone
+            // else's data.
+            let values = values?;
             let missing = qimu_core::personalize::substitute(&mut assembled, &values, &[]);
             if !missing.is_empty() {
                 return Err(format!(
@@ -1312,7 +1377,7 @@ impl LocalStore {
         ref_kind: &str,
         ref_id: &str,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
-        let store = self.store.lock().unwrap();
+        let store = self.lock_timed("assemble_product_material_deck");
         let held = match ref_kind {
             "module_index" => {
                 matches!(store.get_module_index(ref_id), Ok(Some(_)))
@@ -1339,13 +1404,23 @@ impl LocalStore {
             sort: 0,
             created_ms: 0,
         };
-        let run = || -> Result<(Vec<u8>, i64), String> {
+        // Perf line P7: snapshot under the lock, assemble
+        // lock-free (see assemble_showroom_deck).
+        let snapshot = (|| -> Result<_, String> {
             let (pkgs, _bindings, binding_scripts) = store
                 .product_material_export(&material, None)?
                 .ok_or_else(|| "该材料不是 canonical 引用".to_string())?;
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
+            Ok((pkgs, binding_scripts))
+        })();
+        let (pkgs, binding_scripts) = match snapshot {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        drop(store);
+        let run = || -> Result<(Vec<u8>, i64), String> {
             let page_count = pkgs.len() as i64;
             let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
             let mut cursor = 0usize;
@@ -1369,12 +1444,40 @@ impl LocalStore {
     /// order; `None` when this library holds no such
     /// assembly, so the caller can say so in local words.
     pub fn module_assembly_deck(&self, assembly_id: &str) -> Option<Result<Vec<u8>, String>> {
-        let store = self.store.lock().unwrap();
-        match store.get_module_assembly(assembly_id) {
-            Ok(Some(_)) => Some(store.module_assembly_deck_bytes(assembly_id)),
-            Ok(None) => None,
-            Err(e) => Some(Err(e)),
+        // Perf line P7: core's module_assembly_deck_bytes
+        // loads, assembles and zips inside the call, so
+        // spending it here held the store lock through all
+        // three. Snapshot the page package bytes under the
+        // lock instead (same reads, same error words as the
+        // core seat), then load/assemble/zip lock-free.
+        let store = self.lock_timed("module_assembly_deck");
+        let detail = match store.get_module_assembly(assembly_id) {
+            Ok(Some(detail)) => detail,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        if detail.pages.is_empty() {
+            return Some(Err("拼装里没有页面".to_string()));
         }
+        let mut page_bytes: Vec<Vec<u8>> = Vec::with_capacity(detail.pages.len());
+        for page in &detail.pages {
+            match store.get_module_page_content(&page.page_id) {
+                Ok(Some(bytes)) => page_bytes.push(bytes),
+                Ok(None) => {
+                    return Some(Err(format!("页面内容不存在：{}", page.page_id)));
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        drop(store);
+        Some((|| -> Result<Vec<u8>, String> {
+            let mut pkgs = Vec::with_capacity(page_bytes.len());
+            for bytes in &page_bytes {
+                pkgs.push(Package::load(bytes).map_err(|e| e.to_string())?);
+            }
+            let assembled = qimu_core::assemble::assemble(&pkgs)?;
+            assembled.to_bytes().map_err(|e| e.to_string())
+        })())
     }
 
     // -------------------------------------------------------------
@@ -1412,19 +1515,36 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
     ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
-        let store = self.store.lock().unwrap();
+        let store = self.lock_timed("showroom_deck_spec");
         let item = match store.get_showroom(item_id) {
             Ok(Some(it)) => it,
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
         let index_id = item.canon_index_id.clone()?;
-        let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
+        // Perf line P7: snapshot the presentation, the
+        // personal-binding values and the blob backend handle
+        // under the lock; the per-page file reads and package
+        // loads below run lock-free (content-addressed bytes
+        // cannot change under the reader).
+        let snapshot = (|| -> Result<_, String> {
             let presentation = store.read_canon_presentation(
                 &index_id,
                 item.canon_commit_id.as_deref(),
                 None,
             )?;
+            // The values' own error is carried, not raised
+            // here: the standing order raises it only after
+            // the page reads have had their say.
+            let values = personal_values(&store, &self.owner);
+            Ok((presentation, values, store.blob_backend()))
+        })();
+        let (presentation, values, blob) = match snapshot {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        drop(store);
+        let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
             let mut pages: Vec<crate::direct_show::SpecPage> = Vec::new();
             let mut scripts: Vec<String> = Vec::new();
             let mut pkgs: Vec<Package> = Vec::new();
@@ -1432,7 +1552,10 @@ impl LocalStore {
                 if page.page_id.is_empty() || page.content_hash.is_empty() {
                     return Ok(None);
                 }
-                let Ok(bytes) = store.file_get(&page.content_hash) else {
+                let Ok(bytes) = qimu_core::blob::BlobStore::get(
+                    blob.as_ref(),
+                    &page.content_hash,
+                ) else {
                     return Ok(None);
                 };
                 let Ok(pkg) = Package::load(&bytes) else {
@@ -1453,7 +1576,7 @@ impl LocalStore {
             if pages.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
-            let values = personal_values(&store, &self.owner)?;
+            let values = values?;
             let missing = missing_placeholders(&pkgs, &values);
             if !missing.is_empty() {
                 return Err(format!(
@@ -1874,8 +1997,13 @@ impl LocalStore {
     /// Read one blob's bytes by content hash (the product
     /// cover image channel: cover_ref `img:<hash>`).
     pub fn file_get(&self, hash: &str) -> Result<Vec<u8>, String> {
-        let store = self.store.lock().unwrap();
-        store.file_get(hash)
+        // Perf line P7: the lock only clones the backend
+        // handle; the byte read runs lock-free.
+        let blob = {
+            let store = self.store.lock().unwrap();
+            store.blob_backend()
+        };
+        qimu_core::blob::BlobStore::get(blob.as_ref(), hash)
     }
 
     /// Land a claimed product snapshot manifest as this

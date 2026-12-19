@@ -28,4 +28,6 @@ mod module_model;
 
 pub(super) use dispatch::DispatchOutcome;
 pub(super) use lease::{claimed_write, lazy_lease_id, EDIT_LOCK_TTL_MS};
-pub(crate) use deck::{missing_placeholders, payload_with_names, personal_values};
+pub(crate) use deck::{
+    missing_placeholders, payload_with_name_map, payload_with_names, personal_values,
+};

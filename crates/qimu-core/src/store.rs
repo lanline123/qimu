@@ -1756,6 +1756,55 @@ impl Store {
                 return Err(e);
             }
         }
+        // Perf line P7 (local-library lock/query): secondary
+        // indexes for the local faces' standing lookups, each
+        // verified against a live WHERE/ORDER BY in core —
+        // folders by parent (folder_has_contents, reparent
+        // sweeps), product materials/folders by product in
+        // display order, products by folder (folder-delete
+        // checks), library entries by user in added order and
+        // by share (follow-update audience), notifications by
+        // user in created order, attachments by parent,
+        // fragment_media by media hash (the PK leads with
+        // fragment_hash, so media-side lookups scanned),
+        // shares by code and by item, showroom by canonical
+        // anchor. The batch sits AFTER the column migrations
+        // above on purpose: shares.code, library_entries.
+        // share_id and showroom.canon_index_id are
+        // migration-added columns, so indexing them inside
+        // SCHEMA would fail the open of a stock library whose
+        // tables predate those columns. IF NOT EXISTS keeps
+        // every later open a no-op; no schema-version bump,
+        // no row touched (the p7_ prefix keeps these names
+        // clear of the search line's indexes).
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS p7_folders_parent ON folders(parent_id);
+             CREATE INDEX IF NOT EXISTS p7_product_materials_product ON product_materials(product_id, sort, created_ms);
+             CREATE INDEX IF NOT EXISTS p7_product_material_folders_product ON product_material_folders(product_id, sort, created_ms);
+             CREATE INDEX IF NOT EXISTS p7_products_folder ON products(folder_id);
+             CREATE INDEX IF NOT EXISTS p7_library_entries_user ON library_entries(user_id, added_ms);
+             CREATE INDEX IF NOT EXISTS p7_library_entries_share ON library_entries(share_id);
+             CREATE INDEX IF NOT EXISTS p7_notifications_user ON notifications(user_id, created_ms);
+             CREATE INDEX IF NOT EXISTS p7_attachments_parent ON attachments(parent_id, created_ms);
+             CREATE INDEX IF NOT EXISTS p7_fragment_media_media ON fragment_media(media_hash);
+             CREATE INDEX IF NOT EXISTS p7_shares_code ON shares(code);
+             CREATE INDEX IF NOT EXISTS p7_shares_item ON shares(item_kind, item_id);
+             CREATE INDEX IF NOT EXISTS p7_showroom_canon_index ON showroom(canon_index_id);",
+        )
+        .map_err(db_err)?;
+        // Read-path cache posture (perf line P7): the default
+        // page cache (~2 MB) is small against a library whose
+        // wall listings and resolution chains re-read the
+        // canonical tables every refresh; 16 MiB keeps those
+        // hot pages resident without pressuring the client.
+        // temp_store=MEMORY keeps sort/group temp b-trees off
+        // disk. Neither touches durability (synchronous=FULL
+        // above stands) nor the multi-open posture — both are
+        // per-connection settings every opener sets for
+        // itself. Best-effort: a pragma refusal must not fail
+        // the open.
+        let _ = conn.pragma_update(None, "cache_size", -16384);
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
         let store = Store {
             conn,
@@ -1829,6 +1878,10 @@ impl Store {
         .map_err(db_err)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(db_err)?;
+        // Same read-path cache posture as the main open
+        // (perf line P7); per-connection, best-effort.
+        let _ = conn.pragma_update(None, "cache_size", -16384);
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
         Ok(Store {
             conn,
             root: root.to_path_buf(),

@@ -77,6 +77,23 @@ pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Val
     v
 }
 
+/// The batch form (perf line P7): attach a pre-fetched
+/// per-language name map — one `object_names_maps` query for
+/// the whole listing instead of one query per card. Same
+/// payload shape as `payload_with_names`: no `names` key at
+/// all when the object carries no slots.
+pub(crate) fn payload_with_name_map(
+    map: Option<&serde_json::Map<String, Value>>,
+    mut v: Value,
+) -> Value {
+    if let Some(map) = map.filter(|m| !m.is_empty()) {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("names".to_string(), Value::Object(map.clone()));
+        }
+    }
+    v
+}
+
 /// One query parameter of a request path, percent-decoded (the
 /// client's `query_component` encodes everything outside
 /// `[A-Za-z0-9-._~]` as %XX, so a literal '+' is data, never a

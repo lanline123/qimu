@@ -1233,7 +1233,26 @@ impl Store {
     }
 
     pub fn get_showroom(&self, id: &str) -> SResult<Option<ShowroomRec>> {
-        Ok(self.list_showroom(None)?.into_iter().find(|r| r.id == id))
+        // Perf line P7: was list_showroom(None) — the whole
+        // table plus the whole trash overlay — filtered in
+        // memory for one row, on paths as hot as the client's
+        // locality probe (has_local_showroom) and every
+        // showroom assembly. Same semantics exactly: the row
+        // by primary key (get_showroom_any), hidden when a
+        // trash overlay row names it.
+        let Some(item) = self.get_showroom_any(id)? else {
+            return Ok(None);
+        };
+        let trashed: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM trash_items WHERE kind='showroom' AND object_id=?1)",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db_err)?
+            != 0;
+        Ok(if trashed { None } else { Some(item) })
     }
 
     pub fn add_library_entry(
@@ -1244,12 +1263,20 @@ impl Store {
         title: &str,
         folder: &str,
     ) -> SResult<String> {
-        if let Some(existing) = self
-            .list_library(user_id)?
-            .iter()
-            .find(|e| e["item_id"] == item_id && e["item_kind"] == item_kind)
-        {
-            return Ok(existing["id"].as_str().unwrap_or_default().to_string());
+        // Perf line P7: the already-saved check is one
+        // indexed lookup (p7_library_entries_user), not a
+        // whole list_library load scanned in memory.
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM library_entries WHERE user_id=?1 AND item_kind=?2 AND item_id=?3 ORDER BY added_ms DESC LIMIT 1",
+                params![user_id, item_kind, item_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if let Some(existing_id) = existing {
+            return Ok(existing_id);
         }
         let id = new_id("lib");
         self.conn
