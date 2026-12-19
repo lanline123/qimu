@@ -299,6 +299,7 @@ fn opt_a6c_review_rejection_lands_nothing_and_cannot_land_after() {
         folder_name: String::new(),
         scope: "org_public".to_string(),
         source_server: String::new(),
+        publish_strategy: "latest".to_string(),
     };
     for (hash, bytes) in &files {
         target.stage_submission_file(&rec.id, hash, bytes).unwrap();
