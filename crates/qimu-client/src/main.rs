@@ -1190,7 +1190,30 @@ struct App {
     /// DeckCraft 打开, ruling 2026-11-30): the startup probe
     /// of the three applications, cached for the session —
     /// the deck bar reads it every frame, never re-probes.
+    /// Perf P1 (cold start): the probe itself (up to four
+    /// synchronous `reg.exe` spawns plus install-tree stats
+    /// on Windows) runs on a background thread from App::new
+    /// and lands through `ext_apps_rx` a frame or two in;
+    /// until it lands the group reads as not-yet-detected,
+    /// exactly the state a machine without the apps shows.
     ext_apps: ExtAppPresence,
+    ext_apps_rx: Option<std::sync::mpsc::Receiver<ExtAppPresence>>,
+    /// Perf P1 (cold start): the normal start path's
+    /// connection restore (per-connection token validation
+    /// over the network, then the refresh sweep) no longer
+    /// runs inside App::new, where it blocked the first
+    /// frame behind every saved server's connect timeout.
+    /// It runs at the top of the second frame instead —
+    /// the first frame paints the local library, which
+    /// App::new pre-loads — with its internal order (and
+    /// the notices / test hooks / stats hellos that follow
+    /// it) unchanged. The env-autologin test path stays
+    /// synchronous in App::new and never sets this.
+    pending_startup_restore: bool,
+    /// The staged-migration swap notice, carried into the
+    /// deferred restore so it still lands after it (the
+    /// restore must not overwrite it before it is seen).
+    startup_mig_notice: Option<String>,
     /// The direct show road's resident model store
     /// (direct_show.rs): page models by content fingerprint
     /// (L1) and whole decks by content key (L2), held for
@@ -1274,12 +1297,56 @@ static LOGO_PNG: std::sync::LazyLock<&'static [u8]> =
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        startup_mark("app_new_begin");
+        // Perf P1 (cold start): the local library open —
+        // library discovery (candidate probes, registry
+        // reads), the staged-migration swap and the SQLite
+        // open with its schema/migration passes — is
+        // independent of the window-side setup below (GL
+        // identity, image loaders, system fonts, i18n,
+        // style), so it runs on its own thread while this
+        // thread does that setup; the join below is where
+        // the two tracks meet, before anything reads the
+        // library. The swap still precedes the open inside
+        // the thread, at the one moment no store handle
+        // exists, exactly as the serial order had it.
+        let library_open = std::thread::spawn(|| {
+            let (mig_applied, mig_swap_notice) = mig_apply_staged_swap();
+            // A panic inside the open must not lose the
+            // swap facts: the rollback decision below needs
+            // `mig_applied`, so the open is caught and
+            // reported as an ordinary open failure.
+            let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                local_store::LocalStore::open_library,
+            ));
+            let (local, local_open_error) = match opened {
+                Ok(pair) => pair,
+                Err(_) => (
+                    None,
+                    Some("本地库打开时发生内部错误（已记录到启动日志）".to_string()),
+                ),
+            };
+            (mig_applied, mig_swap_notice, local, local_open_error)
+        });
+        // Perf P1: the external-app probe (reg.exe spawns +
+        // install-tree stats) likewise leaves the startup
+        // path; its result lands through ext_apps_rx.
+        let (ext_apps_tx, ext_apps_rx) = std::sync::mpsc::channel();
+        {
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = ext_apps_tx.send(detect_ext_apps());
+                ctx.request_repaint();
+            });
+        }
         log_gl_identity(cc);
+        startup_mark("gl_identity");
         egui_extras::install_image_loaders(&cc.egui_ctx);
         install_system_fonts(&cc.egui_ctx);
+        startup_mark("fonts");
         init_i18n();
         apply_modern_style(&cc.egui_ctx);
-        migrate_cache_dir_once();
+        startup_mark("i18n_style");
         // Local-first: open the in-process local library before
         // any connection is restored — its availability must not
         // depend on the connection state machine. The library is
@@ -1292,8 +1359,29 @@ impl App {
         // store handle exists; if the migrated database then
         // fails to open, the swap rolls back rather than leaving
         // the user library-less.
-        let (mig_applied, mut mig_swap_notice) = mig_apply_staged_swap();
-        let (local, local_open_error) = local_store::LocalStore::open_library();
+        let (mig_applied, mut mig_swap_notice, local, local_open_error) =
+            match library_open.join() {
+                Ok(joined) => joined,
+                // The thread itself died outside the caught
+                // open (the swap): no swap facts survive, so
+                // report an open failure and let the overlay
+                // + settings page carry it, as any other
+                // failed open does.
+                Err(_) => (
+                    false,
+                    None,
+                    None,
+                    Some("本地库打开线程异常（已记录到启动日志）".to_string()),
+                ),
+            };
+        startup_mark("library_open_joined");
+        // After the join, not before: the swap may have
+        // replaced client-settings.json, and the cache-dir
+        // decision must read the final settings (the serial
+        // order read the pre-swap file; the migrated
+        // profile's own cache setting is the one that
+        // should govern its cache).
+        migrate_cache_dir_once();
         let (local, local_open_error) = if mig_applied && local.is_none() {
             mig_rollback_swap();
             mig_swap_notice = Some(
@@ -1553,7 +1641,14 @@ impl App {
             dc_auto_quit: load_dc_auto_quit(),
             dc_presenter_pending_restore: None,
             present_engine: load_present_engine(),
-            ext_apps: detect_ext_apps(),
+            ext_apps: ExtAppPresence {
+                powerpoint: None,
+                wps: None,
+                deckcraft: None,
+            },
+            ext_apps_rx: Some(ext_apps_rx),
+            pending_startup_restore: false,
+            startup_mig_notice: None,
             plaza_item_folders: load_plaza_item_folders(),
             library_item_folders: load_library_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
@@ -1681,12 +1776,50 @@ impl App {
         // records — a deck left mid-split by the last session
         // finishes landing in the background.
         app.module_lazy_resume();
+        // Perf P1 (cold start): the env-autologin test path
+        // keeps its synchronous startup tail; the normal
+        // path defers it to the second frame (see
+        // pending_startup_restore) so the first frame
+        // paints the local library instead of waiting on
+        // every saved server's validation timeout. The
+        // local lists pre-load here for that first paint.
         if env_autologin_requested() && !app.password.is_empty() {
-            app.do_login();
+            app.finish_startup(mig_swap_notice, false);
+        } else {
+            if app.local.is_some() {
+                app.refresh_local();
+            }
+            // A locally derived display name for the first
+            // frame; the deferred tail replaces it with
+            // the restored connection's own.
+            app.current_server_name = conn_display_name(&app.server);
+            app.startup_mig_notice = mig_swap_notice;
+            app.pending_startup_restore = true;
+        }
+        startup_mark("app_new_end");
+        app
+    }
+
+    /// The startup tail: env-autologin or connection
+    /// restore, the server display name, the one-shot
+    /// notices, the logged-in test hooks and the stats
+    /// hellos — in the order App::new always ran them.
+    /// Perf P1 moved it out of App::new so the normal
+    /// path can run it at the top of the second frame;
+    /// `local_preloaded` says App::new already loaded the
+    /// local lists for the first paint.
+    fn finish_startup(
+        &mut self,
+        mig_swap_notice: Option<String>,
+        local_preloaded: bool,
+    ) {
+        startup_mark("startup_tail_begin");
+        if env_autologin_requested() && !self.password.is_empty() {
+            self.do_login();
             // Screenshot helper: QIMU_OPEN=index|unit opens the first item's detail.
             match std::env::var("QIMU_OPEN").as_deref() {
                 Ok("index") => {
-                    if app
+                    if self
                         .call_work("GET", "/v1/module-indexes", None)
                         .ok()
                         .and_then(|v| {
@@ -1695,11 +1828,11 @@ impl App {
                         .map(|xs| !xs.is_empty())
                         .unwrap_or(false)
                     {
-                        app.open_index_face();
+                        self.open_index_face();
                     }
                 }
                 Ok("unit") => {
-                    let first = app
+                    let first = self
                         .call_work("GET", "/v1/modules", None)
                         .ok()
                         .and_then(|v| {
@@ -1708,7 +1841,7 @@ impl App {
                         .and_then(|xs| xs.first().cloned());
                     if let Some(first) = first {
                         let id = s(&first, "id");
-                        app.open_unit_detail(&id);
+                        self.open_unit_detail(&id);
                     }
                 }
                 _ => {}
@@ -1717,7 +1850,7 @@ impl App {
             // Normal start: restore saved connections (validating
             // each token); with none saved, the client simply runs
             // on its local library — no server is started for it.
-            app.restore_connections();
+            self.restore_connections(local_preloaded);
             // Screenshot/test hook: run one LAN scan up
             // front. Debug builds only (Q2 audit
             // 2026-12-19): a shipped client must not
@@ -1727,18 +1860,18 @@ impl App {
             // seed already has.
             #[cfg(debug_assertions)]
             if std::env::var("QIMU_DISCOVER").is_ok() {
-                app.discovered = discover_servers();
+                self.discovered = discover_servers();
             }
         }
-        if app.active.is_none() {
+        if self.active.is_none() {
             // Standalone (no saved connection): never probe the
             // seed address just to name it (local-first gate,
             // 2026-11-30) — the display name is derived locally.
-            app.current_server_name = if app.conns.is_empty() {
-                conn_display_name(&app.server)
+            self.current_server_name = if self.conns.is_empty() {
+                conn_display_name(&self.server)
             } else {
-                fetch_server_name(&app.server)
-                    .unwrap_or_else(|_| conn_display_name(&app.server))
+                fetch_server_name(&self.server)
+                    .unwrap_or_else(|_| conn_display_name(&self.server))
             };
         }
         // A startup relocation (a settings-registered data-dir
@@ -1747,52 +1880,52 @@ impl App {
         // set after the connection restore so nothing overwrites
         // it before the first frame.
         if let Some(notice) = local_store::take_relocate_notice() {
-            app.msg = notice;
+            self.msg = notice;
         }
         if let Some(notice) = mig_swap_notice {
-            app.msg = notice;
+            self.msg = notice;
         }
         // Screenshot/test hooks that need a logged-in app, on either
         // start path: QIMU_OPEN=showroom:<item-id> opens the deck view;
         // QIMU_PICK=pages:<index-id>:<pos> / insert:<index-id>:<at>
         // enters the content-page pick modes.
-        if app.user.is_some() {
+        if self.user.is_some() {
             if let Ok(sec) = std::env::var("QIMU_SECTION") {
                 if let Ok(n) = sec.parse::<usize>() {
-                    app.settings.section = n;
+                    self.settings.section = n;
                 }
             }
             if std::env::var("QIMU_PASTE_TEST").is_ok() {
                 // Test hook: run the add-card paste flow once (the
                 // fragment comes from QIMU_PASTE_FRAGMENT).
-                app.create_unit_from_paste();
+                self.create_unit_from_paste();
             }
             if let Ok(open) = std::env::var("QIMU_OPEN") {
                 if let Some(uid) = open.strip_prefix("unit:") {
-                    app.open_unit_detail(uid);
+                    self.open_unit_detail(uid);
                 } else if let Some(iid) = open.strip_prefix("index:") {
-                    app.open_index_face();
+                    self.open_index_face();
                 } else if let Some(item_id) = open.strip_prefix("showroom:") {
-                    if let Some(item) = app
+                    if let Some(item) = self
                         .showroom_live
                         .iter()
                         .find(|x| s(x, "id") == item_id)
                         .cloned()
                     {
-                        app.open_showroom_deck(&item);
+                        self.open_showroom_deck(&item);
                     }
                 }
             }
             if let Ok(dialog) = std::env::var("QIMU_DIALOG") {
                 match dialog.as_str() {
                     "share" => {
-                        if let Some(item) = app.showroom_live.first().cloned() {
-                            app.open_share_dialog(&item);
+                        if let Some(item) = self.showroom_live.first().cloned() {
+                            self.open_share_dialog(&item);
                         }
                     }
                     "pull" => {
-                        if let Some(item) = app.showroom_live.first().cloned() {
-                            app.open_pull_dialog(&item, None);
+                        if let Some(item) = self.showroom_live.first().cloned() {
+                            self.open_pull_dialog(&item, None);
                         }
                     }
                     _ => {}
@@ -1802,24 +1935,24 @@ impl App {
                 // Test hook: open the in-client PDF preview for one
                 // attachment without a click (parent detail first, so the
                 // preview renders inside its attachments section).
-                let first = app
+                let first = self
                     .call_work("GET", "/v1/modules", None)
                     .ok()
                     .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
                     .and_then(|xs| xs.first().cloned());
                 if let Some(first) = first {
                     let id = s(&first, "id");
-                    app.open_unit_detail(&id);
+                    self.open_unit_detail(&id);
                 }
-                app.pdf_open(&json!({ "id": att_id, "filename": "preview.pdf" }));
+                self.pdf_open(&json!({ "id": att_id, "filename": "preview.pdf" }));
             }
         }
         // Startup statistics contact (contract §4.1/§4.2), once,
         // on the common tail of both start paths: a direct-center
         // hello if due, plus the org startup hello when a named
         // session was restored. Both are silent side channels.
-        app.kick_stats_hellos();
-        app
+        self.kick_stats_hellos();
+        startup_mark("startup_tail_end");
     }
 
 }
@@ -2282,10 +2415,43 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         self.egui_ctx = Some(ctx.clone());
+        if self.frames == 0 {
+            startup_mark("first_frame_begin");
+        }
+        // Perf P1 (cold start): the deferred startup tail
+        // runs at the top of the second frame — the first
+        // frame has painted the local library, and the
+        // connection restore's network waits no longer
+        // stand in front of it. The repaint request keeps
+        // the second frame coming without waiting for
+        // input (egui is reactive by default).
+        if self.pending_startup_restore {
+            if self.frames >= 1 {
+                self.pending_startup_restore = false;
+                let notice = self.startup_mig_notice.take();
+                self.finish_startup(notice, true);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // Perf P1: land the background external-app probe.
+        let ext_landed = self
+            .ext_apps_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(found) = ext_landed {
+            self.ext_apps = found;
+            self.ext_apps_rx = None;
+            startup_mark("ext_apps_landed");
+        }
         // Local control port: serve queued driver requests
         // before anything draws, so an `open` lands its frame
-        // within this very frame.
-        self.drain_control_requests();
+        // within this very frame. Held for the one frame
+        // the startup restore is still pending, so a driver
+        // never acts on the unrestored app.
+        if !self.pending_startup_restore {
+            self.drain_control_requests();
+        }
         self.frames += 1;
         // Collect finished thumbnail fetches and upload them as textures.
         // Perf P2 (2026-12-03): workers deliver decoded RGBA —
@@ -3336,6 +3502,30 @@ pub(crate) fn perf_enabled() -> bool {
     })
 }
 
+/// Perf P1 (cold start) stage clock: set at main()'s first
+/// line; `startup_mark` logs `startup <stage> at_ms=<n>`
+/// to the perf log (QIMU_PERF_LOG=1) so a field launch
+/// shows where the time to first frame went — process
+/// start, App::new's stages, the first frame, and the
+/// deferred startup tail. Off with the perf switch, like
+/// every other instrumentation point.
+fn startup_clock() -> &'static std::sync::OnceLock<std::time::Instant> {
+    static START: std::sync::OnceLock<std::time::Instant> =
+        std::sync::OnceLock::new();
+    &START
+}
+
+pub(crate) fn startup_mark(stage: &str) {
+    if !perf_enabled() {
+        return;
+    }
+    let start = *startup_clock().get_or_init(std::time::Instant::now);
+    perf_log(&format!(
+        "startup {stage} at_ms={}",
+        start.elapsed().as_millis()
+    ));
+}
+
 /// Append one line to the perf log (no-op when the switch is
 /// off). Same home and line shape as `startup_log`, separate
 /// file so metric extraction never wades through launch noise.
@@ -3365,9 +3555,19 @@ fn perf_header_once() {
     });
 }
 
+/// The log directory (the qimu home, fixed for the
+/// process) is created once, not on every log line —
+/// startup writes several lines before the first frame.
+fn ensure_log_dir(dir: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::fs::create_dir_all(dir);
+    });
+}
+
 fn perf_append(msg: &str) {
     let dir = qimu_home();
-    let _ = std::fs::create_dir_all(&dir);
+    ensure_log_dir(&dir);
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -3596,7 +3796,7 @@ fn log_gl_identity(cc: &eframe::CreationContext<'_>) {
 
 fn startup_log(msg: &str) {
     let dir = qimu_home();
-    let _ = std::fs::create_dir_all(&dir);
+    ensure_log_dir(&dir);
     // Audit2 F-N6: the log used to grow without bound (one line per
     // launch plus one per panic, forever). Rotate once past ~1 MB,
     // keeping a single previous generation.
@@ -3672,6 +3872,8 @@ fn app_icon() -> Option<egui::IconData> {
 }
 
 fn main() {
+    let _ = startup_clock().set(std::time::Instant::now());
+    startup_mark("main_begin");
     install_panic_logger();
     install_log_bridge();
     if perf_enabled() {
@@ -3711,6 +3913,7 @@ fn main() {
         viewport,
         ..Default::default()
     };
+    startup_mark("run_native");
     let run_result = eframe::run_native("启幕", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
     // Async L0: the TM runtime outlives no frame — shut it
     // down in an orderly, bounded way now that the UI loop has

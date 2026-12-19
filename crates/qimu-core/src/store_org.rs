@@ -2351,6 +2351,27 @@ impl Store {
     /// so the loser waits (busy_timeout) and then finds the
     /// winner's group already in place.
     pub fn ensure_group_by_name(&self, name: &str) -> SResult<GroupRec> {
+        // Perf P1 (cold start): the standing-library fast
+        // path is one targeted read — no write lock, no
+        // full group list. Only a miss takes the BEGIN
+        // IMMEDIATE check-then-create below, whose
+        // re-check inside the write transaction is what
+        // keeps two clients seeding one fresh library on
+        // ONE group (multi-open §4.4).
+        match self.conn.query_row(
+            "SELECT id, name FROM groups_tbl WHERE name=?1 ORDER BY name LIMIT 1",
+            params![name],
+            |r| {
+                Ok(GroupRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            },
+        ) {
+            Ok(g) => return Ok(g),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(db_err(e)),
+        }
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
         let found = (|| -> SResult<GroupRec> {
             match self.list_groups()?.into_iter().find(|g| g.name == name) {
@@ -2386,6 +2407,23 @@ impl Store {
         subject_id: &str,
         capability: &str,
     ) -> SResult<()> {
+        // Perf P1 (cold start): same fast path as
+        // ensure_group_by_name — a targeted EXISTS read
+        // when the grant already stands (four of these
+        // run on every library open), and the BEGIN
+        // IMMEDIATE check-then-write only on a miss.
+        let has: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_grants WHERE group_id=?1 AND subject_type=?2 AND subject_id=?3 AND capability=?4)",
+                params![group_id, subject_type, subject_id, capability],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n != 0)
+            .map_err(db_err)?;
+        if has {
+            return Ok(());
+        }
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
         let done = (|| -> SResult<()> {
             let has = self.list_grants()?.iter().any(|g| {

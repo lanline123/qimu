@@ -491,6 +491,13 @@ impl App {
             Some(t) => match raw_call(&url, Some(&t), "GET", "/v1/me", None, true) {
                 Ok(v) => {
                     self.conns[i].status = ConnStatus::Connected;
+                    // Perf P1: the payload's side facts are
+                    // noted here, where the full /v1/me body
+                    // is in hand, so callers never re-fetch
+                    // it just to read them (restore used to
+                    // issue a second identical GET for the
+                    // picked connection). Both notes are
+                    // idempotent.
                     note_server_instance(&v);
                     self.note_must_change(&v);
                     v.get("user").cloned()
@@ -591,7 +598,7 @@ impl App {
     /// connections, validate them, enter through the remembered active
     /// one (or the first that still answers). With nothing saved, make
     /// sure a local server is up so the login screen is ready to use.
-    pub(super) fn restore_connections(&mut self) {
+    pub(super) fn restore_connections(&mut self, local_preloaded: bool) {
         self.conns = load_conns();
         if self.conns.is_empty() {
             // No organization server saved: the client runs purely
@@ -599,7 +606,14 @@ impl App {
             // real mode, not a bundled server in disguise; nothing
             // is spawned, nothing is adopted). Organization surfaces
             // stay empty until the user adds a server.
-            self.refresh_all();
+            // Perf P1: when App::new already pre-loaded the
+            // local lists for the first frame, only the org
+            // sweep's local fallbacks remain to run.
+            if local_preloaded {
+                self.refresh_org();
+            } else {
+                self.refresh_all();
+            }
             return;
         }
         // Zero-access startup (user ruling 2026-12-02, Q2
@@ -630,11 +644,13 @@ impl App {
             self.user = self.validate_conn(i);
         }
         self.persist_conns();
+        let mut refresh_all_ran = false;
         if let Some(i) = pick {
             self.active = Some(i);
             self.sync_from_active();
             if self.conns[i].status == ConnStatus::Connected {
                 self.refresh_all();
+                refresh_all_ran = true;
             }
         }
         if self.token.is_none() || self.anon_active() {
@@ -653,10 +669,15 @@ impl App {
         // showed empty walls over a full local library until
         // the first write op's trailing refresh_all happened
         // to load them. refresh_local is idempotent (four
-        // local reads plus the per-index detail pass), so on
-        // the Connected path this is one extra cheap pass; on
-        // every other path it is the load itself.
-        if self.local.is_some() {
+        // local reads plus the per-index detail pass). Perf
+        // P1: on the Connected path refresh_all above just
+        // ran it and nothing since (the guest refresh is an
+        // async submit or a cache-index reload) writes the
+        // local lists, so the duplicate pass is skipped
+        // there; on every other path this is the load
+        // itself (or, with App::new's first-frame preload,
+        // a freshness re-read after the validation waits).
+        if self.local.is_some() && !refresh_all_ran {
             self.refresh_local();
         }
         // Startup floor for the three organization faces

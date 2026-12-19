@@ -1338,12 +1338,39 @@ fn table_columns(conn: &Connection, table: &str) -> SResult<Vec<String>> {
 /// already current but which still held retired tables lost
 /// them on open with no backup anywhere (Q3 audit).
 fn pending_open_migration(conn: &Connection) -> SResult<bool> {
+    // Perf P1 (cold start): this probe runs on every open
+    // of a non-empty library, and the per-item form paid
+    // a sqlite_master query per retired table (20), then
+    // an existence query plus a PRAGMA table_info per
+    // additive column (44 x 2). The table-name set loads
+    // once and each table's column list is cached, so
+    // the same predicates answer from ~16 queries. The
+    // verdicts (and error propagation) are unchanged.
+    let existing: std::collections::HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)?
+    };
+    let mut columns_cache: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut cached_columns = |table: &'static str| -> SResult<Vec<String>> {
+        if let Some(cols) = columns_cache.get(table) {
+            return Ok(cols.clone());
+        }
+        let cols = table_columns(conn, table)?;
+        columns_cache.insert(table, cols.clone());
+        Ok(cols)
+    };
     for table in RETIRED_TABLES {
-        if table_exists(conn, table)? {
+        if existing.contains(table) {
             return Ok(true);
         }
     }
-    if table_exists(conn, "sessions")? {
+    if existing.contains("sessions") {
         let notnull: i64 = conn
             .query_row(
                 "SELECT \"notnull\" FROM pragma_table_info('sessions') WHERE name='user_id'",
@@ -1356,15 +1383,15 @@ fn pending_open_migration(conn: &Connection) -> SResult<bool> {
         }
     }
     for (table, col, _) in ADDITIVE_COLUMNS {
-        if table_exists(conn, table)?
-            && !table_columns(conn, table)?.iter().any(|c| c == col)
+        if existing.contains(table)
+            && !cached_columns(table)?.iter().any(|c| c == col)
         {
             return Ok(true);
         }
     }
     for table in ["submissions", "showroom"] {
-        if table_exists(conn, table)?
-            && table_columns(conn, table)?.iter().any(|c| c == "state")
+        if existing.contains(table)
+            && cached_columns(table)?.iter().any(|c| c == "state")
         {
             let pending: i64 = conn
                 .query_row(
@@ -1525,9 +1552,32 @@ impl Store {
             // stays: its ledger disposition is still
             // undecided, so neither its CREATE nor its rows
             // are touched here.
-            for table in RETIRED_TABLES {
-                tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
-                    .map_err(db_err)?;
+            // Perf P1 (cold start): one existence probe
+            // stands in for the twenty DROP statements
+            // when none of the retired tables remain (the
+            // standing state after the first migrated
+            // open); the loop runs verbatim whenever any
+            // does.
+            let retired_names = RETIRED_TABLES
+                .iter()
+                .map(|t| format!("'{t}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let retired_present: bool = tx
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ({retired_names}))"
+                    ),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n != 0)
+                .map_err(db_err)?;
+            if retired_present {
+                for table in RETIRED_TABLES {
+                    tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
+                        .map_err(db_err)?;
+                }
             }
             // Sessions rebuild (org-model G1): guest sessions
             // carry a NULL user_id, which the original
@@ -1650,13 +1700,33 @@ impl Store {
             // Additive columns for databases created before
             // they existed: ADD COLUMN only, never a rebuild
             // that could drop a column, and only where the
-            // column is actually missing.
+            // column is actually missing. Perf P1: each
+            // table's column list is read once and cached
+            // for the loop (44 columns over 12 tables used
+            // to re-run PRAGMA table_info per column on
+            // every open); a column added here joins its
+            // table's cached list.
+            let mut additive_columns_cache: std::collections::HashMap<
+                &str,
+                Vec<String>,
+            > = std::collections::HashMap::new();
             for (table, col, decl) in ADDITIVE_COLUMNS {
-                if !table_columns(&tx, table)?.iter().any(|c| c == col) {
+                let columns = match additive_columns_cache.get(table) {
+                    Some(cols) => cols.clone(),
+                    None => {
+                        let cols = table_columns(&tx, table)?;
+                        additive_columns_cache.insert(table, cols.clone());
+                        cols
+                    }
+                };
+                if !columns.iter().any(|c| c == col) {
                     tx.execute_batch(&format!(
                         "ALTER TABLE {table} ADD COLUMN {col} {decl}"
                     ))
                     .map_err(db_err)?;
+                    if let Some(cols) = additive_columns_cache.get_mut(table) {
+                        cols.push(col.to_string());
+                    }
                 }
             }
             // Two-gate review chain (relay-model DESIGN

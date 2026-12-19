@@ -539,8 +539,8 @@ pub fn candidate_library_dirs() -> Vec<PathBuf> {
 /// output) reads as "no recorded root", never as an error.
 #[cfg(target_os = "windows")]
 fn registry_install_dirs() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for key in ["QimuClient", "Qimu", "QimuServer"] {
+    fn query(key: &str) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = Vec::new();
         let mut cmd = std::process::Command::new("reg");
         cmd.args([
             "query",
@@ -554,9 +554,9 @@ fn registry_install_dirs() -> Vec<PathBuf> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let Ok(o) = cmd.output() else { continue };
+        let Ok(o) = cmd.output() else { return found };
         if !o.status.success() {
-            continue;
+            return found;
         }
         // Output line shape: `    InstallDir    REG_SZ    D:\Apps\启幕`.
         // Split on the type token rather than on columns of
@@ -566,12 +566,31 @@ fn registry_install_dirs() -> Vec<PathBuf> {
             if let Some((_, path)) = line.split_once("REG_SZ") {
                 let p = path.trim();
                 if !p.is_empty() {
-                    let pb = PathBuf::from(p);
-                    if !out.contains(&pb) {
-                        out.push(pb);
-                    }
+                    found.push(PathBuf::from(p));
                 }
             }
+        }
+        found
+    }
+    // Perf P1 (cold start): the three reg.exe spawns run
+    // concurrently — this scan sits in every launch's
+    // library resolution, in front of the first frame,
+    // and serial process spawns stack. Key order (and
+    // the dedupe) is preserved.
+    let per_key: Vec<Vec<PathBuf>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ["QimuClient", "Qimu", "QimuServer"]
+            .iter()
+            .map(|key| scope.spawn(move || query(key)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut out: Vec<PathBuf> = Vec::new();
+    for pb in per_key.into_iter().flatten() {
+        if !out.contains(&pb) {
+            out.push(pb);
         }
     }
     out
@@ -606,6 +625,65 @@ fn library_in_use(dir: &std::path::Path) -> bool {
         }
     }
     false
+}
+
+/// One candidate directory's evaluation: held by a live
+/// client, or probed (counts when it is a library).
+enum CandidateEval {
+    InUse,
+    Probed(Option<LibraryCounts>),
+}
+
+fn eval_candidate(cand: &std::path::Path, journal_retry: bool) -> CandidateEval {
+    if library_in_use(cand) {
+        return CandidateEval::InUse;
+    }
+    let probed = probe_library(cand).or_else(|| {
+        // Bounded in-launch retry (the rescue compare's
+        // discipline): a database a dead writer left a hot
+        // journal on refuses the read-only probe; when no
+        // live process holds the library, one recovery
+        // pass folds the journal back and the probe is
+        // retried once.
+        if journal_retry
+            && cand.join("qimu.db").is_file()
+            && cand.join("qimu.db-journal").is_file()
+        {
+            checkpoint_db(cand);
+            probe_library(cand)
+        } else {
+            None
+        }
+    });
+    CandidateEval::Probed(probed)
+}
+
+/// Perf P1 (cold start): evaluate every candidate
+/// concurrently and return the outcomes in candidate
+/// order, so callers fold them exactly as the serial
+/// loop did (deferred order, fullest-wins tie-breaking).
+/// The evaluations are independent — stats, read-only
+/// probes, and on Windows `tasklist` spawns for lock
+/// holders — and this scan runs on every launch's
+/// library resolution, in front of the first frame;
+/// serially, each candidate's subprocess and probe
+/// latency stacked. A panicked evaluation reads as
+/// "not a library", the same verdict a failed probe
+/// gives.
+fn eval_candidates_parallel(
+    dirs: &[PathBuf],
+    journal_retry: bool,
+) -> Vec<CandidateEval> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = dirs
+            .iter()
+            .map(|cand| scope.spawn(move || eval_candidate(cand, journal_retry)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(CandidateEval::Probed(None)))
+            .collect()
+    })
 }
 
 /// How the resolved library dir was arrived at (settings display +
@@ -666,12 +744,11 @@ pub fn library_resolution() -> LibraryResolution {
 /// modification time). Shared by the standard-directory
 /// discovery and the empty-configured-library floor.
 fn discover_best_candidate() -> Option<PathBuf> {
+    let dirs = candidate_library_dirs();
+    let evals = eval_candidates_parallel(&dirs, false);
     let mut best: Option<(LibraryCounts, std::time::SystemTime, PathBuf)> = None;
-    for cand in candidate_library_dirs() {
-        if library_in_use(&cand) {
-            continue;
-        }
-        let Some(c) = probe_library(&cand) else {
+    for (cand, eval) in dirs.into_iter().zip(evals) {
+        let CandidateEval::Probed(Some(c)) = eval else {
             continue;
         };
         if !c.has_content() {
@@ -851,40 +928,34 @@ fn rescue_compare(res: LibraryResolution) -> LibraryResolution {
     let mut boot = read_bootstrap();
     let mut deferred: Vec<DeferredCandidate> = Vec::new();
     let mut best: Option<(LibraryCounts, std::time::SystemTime, PathBuf)> = None;
-    for cand in &dirs {
-        if library_in_use(cand) {
-            deferred.push(DeferredCandidate {
-                path: cand.to_string_lossy().into_owned(),
-                reason: "in_use".to_string(),
-                last_ms: now,
-            });
-            continue;
-        }
-        let probed = probe_library(cand).or_else(|| {
-            // Bounded in-launch retry: a database a dead
-            // writer left a hot journal on refuses the
-            // read-only probe. When no live process holds
-            // the library, one recovery pass (the same
-            // checkpoint a relocation performs on its
-            // source) folds the journal back and the probe
-            // is retried once — after that the candidate is
-            // deferred to the next launch, not forced.
-            if cand.join("qimu.db").is_file() && cand.join("qimu.db-journal").is_file() {
-                checkpoint_db(cand);
-                probe_library(cand)
-            } else {
-                None
-            }
-        });
-        let Some(c) = probed else {
-            if cand.join("qimu.db").is_file() {
+    // Perf P1: candidates evaluate concurrently (see
+    // eval_candidates_parallel); the fold below runs in
+    // candidate order, so deferred records and the
+    // fullest-wins selection are unchanged. A candidate
+    // whose probe still fails after the journal retry is
+    // deferred to the next launch, not forced.
+    let evals = eval_candidates_parallel(&dirs, true);
+    for (cand, eval) in dirs.iter().zip(evals) {
+        let c = match eval {
+            CandidateEval::InUse => {
                 deferred.push(DeferredCandidate {
                     path: cand.to_string_lossy().into_owned(),
-                    reason: "probe_failed".to_string(),
+                    reason: "in_use".to_string(),
                     last_ms: now,
                 });
+                continue;
             }
-            continue;
+            CandidateEval::Probed(Some(c)) => c,
+            CandidateEval::Probed(None) => {
+                if cand.join("qimu.db").is_file() {
+                    deferred.push(DeferredCandidate {
+                        path: cand.to_string_lossy().into_owned(),
+                        reason: "probe_failed".to_string(),
+                        last_ms: now,
+                    });
+                }
+                continue;
+            }
         };
         if !c.has_content() {
             continue;

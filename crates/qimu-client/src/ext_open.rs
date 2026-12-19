@@ -55,11 +55,22 @@ pub(super) struct ExtAppPresence {
 }
 
 pub(super) fn detect_ext_apps() -> ExtAppPresence {
-    ExtAppPresence {
-        powerpoint: powerpoint_app_path(),
-        wps: wps_app_path(),
-        deckcraft: deckcraft_app_path(),
-    }
+    // Perf P1 (cold start): the three probes are
+    // independent (registry spawns + install-tree stats)
+    // and run concurrently on the caller's background
+    // thread, so the result lands after the slowest
+    // probe instead of the sum. A panicked probe reads
+    // as "not found", like every other probe failure.
+    std::thread::scope(|scope| {
+        let powerpoint = scope.spawn(powerpoint_app_path);
+        let wps = scope.spawn(wps_app_path);
+        let deckcraft = scope.spawn(deckcraft_app_path);
+        ExtAppPresence {
+            powerpoint: powerpoint.join().ok().flatten(),
+            wps: wps.join().ok().flatten(),
+            deckcraft: deckcraft.join().ok().flatten(),
+        }
+    })
 }
 
 /// The `(Default)` value of an App Paths registry key, read

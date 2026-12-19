@@ -10,6 +10,10 @@ pub(super) fn install_system_fonts(ctx: &egui::Context) {
     use std::sync::Arc;
 
     let provider = Arc::new(egui_system_font_provider::SystemFontProvider::new());
+    // Perf P1 stage marks: provider construction vs the
+    // per-family face queries below (each may enumerate
+    // the system font database) vs the install itself.
+    crate::startup_mark("fonts_provider");
     let mut fonts = FontDefinitions::default();
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         let face = if family == FontFamily::Proportional {
@@ -35,6 +39,7 @@ pub(super) fn install_system_fonts(ctx: &egui::Context) {
             .families
             .insert(family, vec![name, "egui-icons".into()]);
     }
+    crate::startup_mark("fonts_faces");
     fonts
         .font_data
         .retain(|name, _| fonts.families.values().any(|chain| chain.contains(name)));
