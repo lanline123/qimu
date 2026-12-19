@@ -2172,6 +2172,9 @@ mod tests {
             Err(CallFail::Http(e)) => {
                 panic!("expected the gate's Transport verdict, got Http: {e}")
             }
+            Err(CallFail::Unauthorized(e)) => {
+                panic!("expected the gate's Transport verdict, got Unauthorized: {e}")
+            }
             Ok(_) => panic!("expected the gate's Transport verdict, got Ok"),
         }
         assert_eq!(
