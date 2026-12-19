@@ -397,7 +397,7 @@ impl Scanner {
 
     fn word_at_inner(&self, i: usize, word: &str, force_insensitive: bool) -> Option<usize> {
         let w: Vec<char> = word.chars().collect();
-        if i + w.len() > self.chars.len() {
+        if w.len() > self.chars.len().saturating_sub(i) {
             return None;
         }
         let insensitive = force_insensitive || w.len() > 3 || w.iter().any(|c| !c.is_ascii());
@@ -868,6 +868,7 @@ fn extract_dates(sc: &mut Scanner) {
             if let Some((d, j)) = digits_at(&sc.chars, i, 2) {
                 let k = sc.skip_spaces(j);
                 if k > j && (1..=31).contains(&d) {
+                    let mut done = false;
                     for (name, m) in MONTHS {
                         if let Some(e1) = sc.word_at_ci(k, name) {
                             let k2 = sc.skip_spaces(e1);
@@ -883,12 +884,15 @@ fn extract_dates(sc: &mut Scanner) {
                                         "",
                                     );
                                     i = e;
+                                    done = true;
                                     break;
                                 }
                             }
                         }
                     }
-                    if sc.consumed[i] {
+                    // `i` now sits at the date's end, which may be
+                    // the end of the text — never index by it here.
+                    if done {
                         continue;
                     }
                 }
@@ -1506,6 +1510,12 @@ mod tests {
         assert!(clean("2026-12-19", "19 December 2026"));
         assert!(clean("2026/12/19", "2026.12.19"));
         assert!(clean("2026年12月", "December 2026"));
+        // D Month YYYY running to the very end of the text (and
+        // a second one after it) must not index past the end.
+        assert!(clean(
+            "2026年12月19日至2026年12月20日",
+            "19 Dec 2026 to 20 Dec 2026"
+        ));
         assert!(!clean("2026年12月19日", "Dec 20, 2026"));
     }
 
