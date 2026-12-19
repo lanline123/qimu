@@ -207,9 +207,12 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          BEGIN
            SELECT RAISE(ABORT,'formal version number already in use');
          END;
-         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_update
+         DROP TRIGGER IF EXISTS module_versions_unique_active_formal_number_update;
+         CREATE TRIGGER module_versions_unique_active_formal_number_update
          BEFORE UPDATE OF module_id,kind,number ON module_versions
          WHEN NEW.kind='formal'
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=NEW.id)
+           AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=NEW.id)
            AND EXISTS (
              SELECT 1 FROM module_versions v
              WHERE v.id<>NEW.id AND v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
@@ -438,6 +441,10 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS module_index_merge_parents (
             commit_id TEXT PRIMARY KEY REFERENCES module_index_commits(id) ON DELETE CASCADE,
             source_commit_id TEXT NOT NULL REFERENCES module_index_commits(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS module_index_export_snapshots (
+            export_id TEXT PRIMARY KEY REFERENCES module_index_exports(id) ON DELETE CASCADE,
+            snapshot_json TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS module_index_commits_branch
             ON module_index_commits(index_id,branch,created_ms);

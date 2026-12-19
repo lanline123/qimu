@@ -246,12 +246,48 @@ fn index_merge_base(
     let target_chain = index_commit_ancestor_chain(conn, target)?;
     let target_set: std::collections::HashSet<&str> =
         target_chain.iter().map(String::as_str).collect();
-    for id in index_commit_ancestor_chain(conn, source)? {
-        if target_set.contains(id.as_str()) {
-            return Ok(Some(id));
+    let source_chain = index_commit_ancestor_chain(conn, source)?;
+    let common: Vec<&String> = source_chain.iter()
+        .filter(|id| target_set.contains(id.as_str()))
+        .collect();
+    if common.is_empty() {
+        return Ok(None);
+    }
+    // D6 (git semantics): the base is a common ancestor not
+    // contained in any other common ancestor. BFS edge
+    // distance alone can surface an older ancestor first
+    // when a merge commit's two parents differ in age, and
+    // an over-old base resurrects deleted entries or
+    // invents conflicts. Among maximal candidates the
+    // youngest by creation time wins.
+    let mut contained: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for candidate in &common {
+        for ancestor in index_commit_ancestor_chain(conn, candidate)? {
+            if ancestor != **candidate {
+                contained.insert(ancestor);
+            }
         }
     }
-    Ok(None)
+    let mut maximal: Vec<&String> = common.into_iter()
+        .filter(|id| !contained.contains(*id))
+        .collect();
+    if maximal.is_empty() {
+        maximal = source_chain.iter()
+            .filter(|id| target_set.contains(id.as_str()))
+            .collect();
+    }
+    let mut best: Option<(i64, String)> = None;
+    for candidate in maximal {
+        let created_ms: i64 = conn.query_row(
+            "SELECT created_ms FROM module_index_commits WHERE id=?1",
+            [candidate], |r| r.get(0),
+        ).optional()?.unwrap_or(0);
+        if best.as_ref().is_none_or(|(ms, _)| created_ms > *ms) {
+            best = Some((created_ms, candidate.clone()));
+        }
+    }
+    Ok(best.map(|(_, id)| id))
 }
 
 /// The shared computation of [`plan_index_branch_merge`]
@@ -757,9 +793,14 @@ pub(super) fn merge_index_branches_checked(
         &merged,
         &source_placed,
     );
-    // A merge whose result is the target head verbatim
-    // writes no commit (the rulings chose the standing side
-    // everywhere it mattered).
+    // D7: even when the merged result equals the target head
+    // verbatim (every conflict ruled for the target side),
+    // the merge still lands a commit recording the source
+    // head as second parent — otherwise the same conflicts
+    // are re-reported on every later merge and the commit
+    // graph never shows the merge happened. The verbatim
+    // copy is written directly, without re-running commit
+    // validation over entries the target head already holds.
     let target_views = read_commit_entry_views(
         &tx,
         plan.target_head.as_deref().unwrap_or_default(),
@@ -772,9 +813,38 @@ pub(super) fn merge_index_branches_checked(
             .zip(target_views.iter())
             .all(|(a, b)| a.entry_id == b.entry_id && index_merge_views_equal(a, b));
     if same_as_target {
+        let commit_id = crate::auth::new_id("ic");
+        let message = if message.trim().is_empty() {
+            format!("merge {source_branch} into {target_branch}")
+        } else {
+            message.to_string()
+        };
+        tx.execute(
+            "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![commit_id, index_id, target_branch, plan.target_head,
+                    author, message, crate::auth::now_ms()],
+        )?;
+        for (position, view) in ordered.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![commit_id, position as i64, view.module_id, view.version_id,
+                        view.language, view.policy_json, view.entry_json],
+            )?;
+        }
+        if let Some(source) = &plan.source_head {
+            tx.execute("INSERT INTO module_index_merge_parents(commit_id,source_commit_id) VALUES(?1,?2)",
+                params![commit_id, source])?;
+        }
+        tx.execute(
+            "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+            params![index_id, target_branch, commit_id],
+        )?;
+        tx.commit()?;
         return Ok(IndexBranchMergeOutcome {
-            commit_id: plan.target_head.clone(),
-            up_to_date: true,
+            commit_id: Some(commit_id),
+            up_to_date: false,
             entry_count: ordered.len(),
         });
     }

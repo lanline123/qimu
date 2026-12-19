@@ -871,7 +871,8 @@ impl crate::store::Store {
         &mut self,
         request: &VersionMergeRequest,
     ) -> Result<VersionMergeOutcome, String> {
-        self.ensure_version_not_org_cache(&request.subject_version_id, None)?;
+        // Subject cache is gated in core per bound language
+        // (D15); consumed versions stay blanket-refused here.
         for consumed in &request.consumed_version_ids {
             self.ensure_version_not_org_cache(consumed, None)?;
         }
@@ -954,6 +955,33 @@ impl crate::store::Store {
         byte_count: i64,
         snapshot: &serde_json::Value,
     ) -> Result<ModuleIndexExport, String> {
+        // D14: snapshots are bounded, structured data, never
+        // an arbitrary blob: object/array shape, 1 MiB cap,
+        // and an embedded index identity must be this index.
+        let encoded = snapshot.to_string();
+        if encoded.len() > 1024 * 1024 {
+            return Err("导出快照过大，未记录".to_string());
+        }
+        match snapshot {
+            serde_json::Value::Object(map) => {
+                if let Some(owner) = map.get("index_id").and_then(|v| v.as_str()) {
+                    if owner != index_id {
+                        return Err("导出快照与索引不一致，未记录".to_string());
+                    }
+                }
+                for key in ["version_ids", "versions", "entries"] {
+                    if let Some(list) = map.get(key) {
+                        let list = list.as_array()
+                            .ok_or_else(|| "导出快照结构无效，未记录".to_string())?;
+                        if list.len() > 10_000 {
+                            return Err("导出快照过大，未记录".to_string());
+                        }
+                    }
+                }
+            }
+            serde_json::Value::Array(list) if list.len() <= 10_000 => {}
+            _ => return Err("导出快照结构无效，未记录".to_string()),
+        }
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS module_index_export_snapshots (
@@ -1740,7 +1768,7 @@ impl crate::store::Store {
         let mut stmt = self.conn.prepare(
             "SELECT c.id,c.branch,c.parent_commit_id,m.source_commit_id,c.author,c.message,c.created_ms
              FROM module_index_commits c LEFT JOIN module_index_merge_parents m ON m.commit_id=c.id
-             WHERE c.index_id=?1 ORDER BY c.created_ms DESC,c.rowid DESC"
+             WHERE c.index_id=?1 ORDER BY c.created_ms DESC,c.rowid DESC LIMIT 5000"
         ).map_err(|e| e.to_string())?;
         let commits = stmt.query_map([index_id], |r| Ok(serde_json::json!({
             "id": r.get::<_, String>(0)?, "branch": r.get::<_, String>(1)?,
@@ -1750,9 +1778,14 @@ impl crate::store::Store {
             "created_ms": r.get::<_, i64>(6)?,
         }))).map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM module_index_commits WHERE index_id=?1",
+            [index_id], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
         Ok(serde_json::json!({
             "branches": self.list_module_index_branches(index_id)?,
             "commits": commits,
+            "truncated": total > 5000,
             "published": self.list_module_index_pins(index_id)?.map(|pins| pins.commit_id),
         }))
     }

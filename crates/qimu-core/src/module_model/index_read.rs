@@ -389,15 +389,38 @@ pub fn read_index_entries_resolved_for_language(
                     resolution.version.id
                 }
                 None => {
-                    if let Some(formal) = latest_active_formal_version(conn, &module_id)? {
-                        resolved_language = list_languages(conn, &formal.id)?.into_iter().next().map(|g| g.language);
+                    // D8: requested -> base order (walked above)
+                    // -> the entry's stored language -> the
+                    // in-use formal reported in the stored
+                    // language (missing-translation mark), never
+                    // an arbitrary alphabet-first group.
+                    let stored = language.trim().to_ascii_lowercase();
+                    let by_stored = if stored.is_empty() || stored == effective_language {
+                        None
+                    } else {
+                        latest_active_formal_version_for_language(
+                            conn, &module_id, &stored, &[])?
+                    };
+                    if let Some(resolution) = by_stored {
+                        resolved_language = Some(resolution.language);
+                        resolution.version.id
+                    } else if let Some(formal) = latest_active_formal_version(conn, &module_id)? {
+                        resolved_language = resolve_language(
+                            conn, &formal.id, &effective_language,
+                            &[base_languages.to_vec(), vec![stored]].concat(),
+                        )?.map(|g| g.language);
                         formal.id
                     } else {
-                        let id = resolve_version_id(conn, &version_id)?;
-                        if !get_version(conn, &id)?.is_some_and(|v| v.module_id == module_id && v.trashed_ms.is_none()) {
-                            return Err(rusqlite::Error::InvalidParameterName("索引引用已失效，请重新选择版本".into()));
-                        }
-                        id
+                        // D4 + draft ruling: no formal anywhere.
+                        // The anchor chain stands wherever it
+                        // lands — a draft in this module, or the
+                        // survivor in another module after a
+                        // language binding consumed the anchor
+                        // (historical commits stay resolvable).
+                        // A trashed/purged chain end degrades
+                        // this one entry to its stored identity
+                        // below instead of failing the whole read.
+                        resolve_version_id(conn, &version_id)?
                     }
                 },
             }
@@ -898,12 +921,34 @@ pub fn read_index_pins_resolved_for_surface(
         let (resolved_id, resolved_language) = match followed {
             Some(resolution) => (resolution.version.id, resolution.language),
             None if tier == PublishStrategyTier::Latest && entry_policy_is_latest(&pin.policy_json) => {
-                let formal = latest_active_formal_version(conn, &pin.module_id)?
-                    .ok_or_else(|| rusqlite::Error::InvalidParameterName(
-                        "演示引用的模块没有可用正式版，请重新选择版本".into()))?;
-                let language = list_languages(conn, &formal.id)?.into_iter().next()
-                    .map(|group| group.language).unwrap_or_else(|| pin.language.clone());
-                (formal.id, language)
+                // Same chain as the working face (D5/D8): the
+                // pin's stored language next, then the in-use
+                // formal, then — a pure-draft module — the
+                // pinned draft anchor itself. The published
+                // face presents the draft, never a whole-face
+                // error for want of a formal version.
+                let stored = pin.language.trim().to_ascii_lowercase();
+                let by_stored = if stored.is_empty() || stored == effective_language {
+                    None
+                } else {
+                    latest_active_formal_version_for_language(
+                        conn, &pin.module_id, &stored, &[])?
+                };
+                if let Some(resolution) = by_stored {
+                    (resolution.version.id, resolution.language)
+                } else if let Some(formal) = latest_active_formal_version(conn, &pin.module_id)? {
+                    let language = resolve_language(
+                        conn, &formal.id, &effective_language,
+                        &[base_languages.to_vec(), vec![stored]].concat(),
+                    )?.map(|g| g.language).unwrap_or_else(|| pin.language.clone());
+                    (formal.id, language)
+                } else {
+                    let chained = resolve_version_id(conn, &pin.version_id)?;
+                    let language = resolve_language(
+                        conn, &chained, &effective_language, base_languages,
+                    )?.map(|g| g.language).unwrap_or_else(|| pin.language.clone());
+                    (chained, language)
+                }
             }
             None => {
                 let directive =
@@ -925,8 +970,11 @@ pub fn read_index_pins_resolved_for_surface(
                 (resolved_id, resolved_language)
             }
         };
+        let resolved_module_id = get_version(conn, &resolved_id)?
+            .map(|version| version.module_id)
+            .unwrap_or_else(|| pin.module_id.clone());
         let payload = serde_json::json!({
-            "module_id": pin.module_id,
+            "module_id": resolved_module_id,
             "version_id": resolved_id,
             "entry_id": pin.entry_id,
             "language": resolved_language,

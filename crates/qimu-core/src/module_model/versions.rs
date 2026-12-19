@@ -26,6 +26,34 @@ pub fn create_version(
 }
 
 /// List the independent language contents owned by a module version.
+/// Canonical language code (D12): display names through the
+/// shared table, case/underscore folded, and the common
+/// region spellings of a base language collapsed onto it
+/// (zh-cn/zh-hans -> zh, en-us/en-gb -> en) so one language
+/// never compares as two. Returns None for a malformed code.
+pub(crate) fn normalize_language_code(raw: &str) -> Option<String> {
+    let folded = crate::store::lang_code_of(raw.trim())
+        .trim().to_ascii_lowercase().replace('_', "-");
+    let code = match folded.as_str() {
+        "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" | "zh-hans-sg" => "zh",
+        "en-us" | "en-gb" => "en",
+        other => other,
+    };
+    let mut parts = code.split('-');
+    let primary = parts.next()?;
+    if !(2..=3).contains(&primary.len())
+        || !primary.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if parts.any(|part| !(2..=8).contains(&part.len())
+        || !part.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    Some(code.to_string())
+}
+
 pub fn list_languages(conn: &Connection, version_id: &str) -> rusqlite::Result<Vec<LanguageContent>> {
     let mut stmt = conn.prepare(
         "SELECT l.id,l.version_id,l.language,g.id
@@ -109,10 +137,8 @@ pub fn ensure_language_group(
     version_id: &str,
     language: &str,
 ) -> rusqlite::Result<(LanguageContent, PageGroup)> {
-    let language = language.trim().to_ascii_lowercase();
-    if language.is_empty() {
-        return Err(rusqlite::Error::InvalidParameterName("language is required".into()));
-    }
+    let language = normalize_language_code(language)
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName("language is required".into()))?;
     if resolve_version_id(conn, version_id)? != version_id {
         return Err(rusqlite::Error::InvalidParameterName("cannot edit a consumed version".into()));
     }
@@ -681,6 +707,7 @@ pub fn transfer_versions(
             return Err(invalid("不能移动回收站模块中的版本"));
         }
     }
+    super::paste_module::guard_cached_target(&tx, target)?;
     let original = list_versions(&tx, source)?;
     let selected: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
     let remaining: Vec<_> = original.iter().filter(|v| !selected.contains(v.id.as_str())).collect();

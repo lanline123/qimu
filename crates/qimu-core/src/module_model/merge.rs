@@ -71,6 +71,21 @@ pub fn merge_versions(
 ) -> rusqlite::Result<VersionMergeOutcome> {
     let tx = conn.transaction()?;
     let plan = plan_merge(&tx, request)?;
+    {
+        let mut bound_languages: Vec<String> = Vec::new();
+        for id in &plan.consumed_version_ids {
+            super::paste_module::guard_binding_target(&tx, id, &[])?;
+            for group in list_languages(&tx, id)? {
+                if !bound_languages.contains(&group.language) {
+                    bound_languages.push(group.language);
+                }
+            }
+        }
+        // A cache subject may still receive language groups
+        // its mark does not freeze (D15); frozen groups refuse.
+        super::paste_module::guard_binding_target(
+            &tx, &plan.survivor_version_id, &bound_languages)?;
+    }
     if plan.result_kind == VersionKind::Draft {
         for id in &plan.consumed_version_ids {
             super::paste_module::guard_exact_departure(&tx, id)?;
@@ -182,6 +197,8 @@ pub(super) fn dissolve_module_into_tx(
             ));
         }
     }
+    super::paste_module::guard_cached_source(tx, source_module_id)?;
+    super::paste_module::guard_cached_target(tx, target_module_id)?;
     let mapping = super::paste_module::module_reference_map(tx, source_module_id)?;
     let reanchored = super::paste_module::rebind_references(
         tx, source_module_id, target_module_id, &mapping,
@@ -311,8 +328,9 @@ pub fn merge_modules_simple_bind(
     // Move the page groups: a language content row carries its
     // page group and every reference with it, so re-homing the
     // row lands the whole group under the anchor version.
-    super::paste_module::guard_binding_target(&tx, &anchor_version_id)?;
     let contents = list_languages(&tx, &source_formal_version_id)?;
+    super::paste_module::guard_binding_target(&tx, &anchor_version_id,
+        &contents.iter().map(|c| c.language.clone()).collect::<Vec<_>>())?;
     let mut moved_page_count = 0usize;
     for content in &contents {
         let count: i64 = tx.query_row(

@@ -257,10 +257,12 @@ fn commit_index_entries_tx_impl(
                 return Err(rusqlite::Error::InvalidParameterName("fixed index entries cannot reference a version in the recycle bin".into()));
             }
         }
-        let language = entry.language.trim().to_ascii_lowercase();
-        if language.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName("index entries require an explicit language".into()));
-        }
+        // D12: one canonical spelling per language (zh-cn
+        // lands as zh) and malformed codes never reach
+        // storage, for latest entries too.
+        let language = normalize_language_code(&entry.language)
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName(
+                "index entries require an explicit language".into()))?;
         let has_language: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM module_language_contents WHERE version_id=?1 AND language=?2)",
             params![entry.version_id, language],

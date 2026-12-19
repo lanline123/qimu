@@ -55,6 +55,7 @@ pub(super) fn rebind_references(
         "SELECT DISTINCT b.index_id,b.name,b.head_commit_id
          FROM module_index_branches b JOIN module_index_entries e ON e.commit_id=b.head_commit_id
          WHERE e.module_id=?1
+            OR e.version_id IN (SELECT id FROM module_versions WHERE module_id=?1)
          ORDER BY b.index_id,b.name",
     )?;
     let heads = stmt.query_map([source], |r| {
@@ -79,28 +80,42 @@ pub(super) fn rebind_references(
              VALUES(?1,?2,?3,?4,'system','剪切粘贴：迁移模块引用',?5)",
             params![commit_id, index, branch, head, crate::auth::now_ms()],
         )?;
-        let shared = shared_languages(rows.iter().map(|r| (r.1.as_str(),r.3.as_str(),r.4.as_str())),
-            source, target);
-        for (position, mut module, mut version, language, mut policy, mut entry) in rows {
-            let lock = (module == source || module == target)
-                && entry_policy_is_latest(&policy) && shared.contains(&language.to_ascii_lowercase());
-            if lock {
-                if let Some(hit) = latest_active_formal_version_for_language(tx, &module, &language, &[])? {
-                    version = hit.version.id;
-                } else if module != source || !mapping.get(&version).is_some_and(|id| id != &version) {
-                    return Err(invalid("两个模块在同一索引跟随最新，缺少可锁定的同语言正式版，请先调整引用"));
-                }
-                policy = LOCKED.into();
+        // Ruling 2026-12-20 (dual latest): merging two modules
+        // that both stand follow-latest in one index dedupes to
+        // ONE keep-latest entry, whatever the languages (the
+        // latest slot is one per module, not per language).
+        // The target side's entry survives at its position and
+        // keeps following; the source side's is removed, never
+        // locked. With no target latest, the first source
+        // latest survives re-anchored and any further source
+        // latest (pre-existing slot violation) is removed too.
+        let from_source = |module: &str, version: &str| {
+            module == source || mapping.contains_key(version)
+        };
+        let keep_latest = rows.iter()
+            .find(|r| r.1 == target && entry_policy_is_latest(&r.4))
+            .or_else(|| rows.iter().find(|r| {
+                from_source(&r.1, &r.2) && entry_policy_is_latest(&r.4)
+            }))
+            .map(|r| r.0);
+        let mut next_position: i64 = 0;
+        for (position, mut module, mut version, language, policy, mut entry) in rows {
+            let source_side = from_source(&module, &version);
+            if (source_side || module == target)
+                && entry_policy_is_latest(&policy)
+                && keep_latest != Some(position)
+            {
+                continue;
             }
-            if module == source || lock {
-                if module == source {
-                    version = match mapping.get(&version) {
-                        Some(id) => id.clone(),
-                        None if entry_policy_is_latest(&policy) => standing_id(tx, source, &language)?,
-                        None => return Err(invalid("有索引引用无法找到对应版本，未移动来源模块")),
-                    };
-                    module = target.into();
-                }
+            if source_side {
+                version = match mapping.get(&version) {
+                    Some(id) => id.clone(),
+                    None if entry_policy_is_latest(&policy) => {
+                        standing_id(tx, source, &language, Some(&version))?
+                    }
+                    None => return Err(invalid("有索引引用无法找到对应版本，未移动来源模块")),
+                };
+                module = target.into();
                 let mut value: serde_json::Value = serde_json::from_str(&entry)
                     .map_err(|_| invalid("索引条目无效，无法安全改绑"))?;
                 let object = value.as_object_mut().ok_or_else(|| invalid("索引条目无效，无法安全改绑"))?;
@@ -111,8 +126,9 @@ pub(super) fn rebind_references(
             tx.execute(
                 "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![commit_id, position, module, version, language, policy, entry],
+                params![commit_id, next_position, module, version, language, policy, entry],
             )?;
+            next_position += 1;
         }
         tx.execute(
             "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
@@ -136,10 +152,10 @@ pub(super) fn rebind_references(
             return Err(invalid("旧冻结演示没有页面快照，本次未合并"));
         }
         tx.execute(
-            "UPDATE module_index_pins SET module_id=?2,version_id=?3 WHERE version_id=?1 AND module_id=?4
+            "UPDATE module_index_pins SET module_id=?2,version_id=?3 WHERE version_id=?1
              AND NOT EXISTS(SELECT 1 FROM module_index_publish_policy pol
                 WHERE pol.index_id=module_index_pins.index_id AND pol.strategy='frozen')",
-            params![from, target, to, source],
+            params![from, target, to],
         )?;
         if has_products && from != to {
             tx.execute(
@@ -236,10 +252,12 @@ pub(super) fn move_module_versions(
     let mut collisions = Vec::new();
     let active: std::collections::HashSet<String> = list_versions(tx, source)?
         .into_iter().map(|v| v.id).collect();
-    let mut hidden = Vec::new();
     for (i, (id, number)) in versions.iter().enumerate() {
         if !active.contains(id) {
-            if let Some(label) = number.as_deref() { hidden.push((i, label)); }
+            // Hidden (trashed/consumed) versions keep their
+            // historical number verbatim (D10): the update
+            // trigger exempts hidden rows, and a later restore
+            // applies the standing renumber-on-collision rule.
             numbers.push(number.clone());
             continue;
         }
@@ -250,10 +268,7 @@ pub(super) fn move_module_versions(
         }
         numbers.push(number.clone());
     }
-    // SQLite checks the destination number even for a hidden row being moved.
-    // Allocate hidden collisions last so they never displace a visible card.
-    for (i, number) in collisions.into_iter().chain(hidden) {
-        if !active.contains(&versions[i].0) && used.insert(key(number)) { continue; }
+    for (i, number) in collisions {
         let mut next = SemVer::parse_lenient(number).unwrap_or(SemVer::new(1, 0, 0));
         loop {
             next.patch = next.patch.checked_add(1)
@@ -313,6 +328,8 @@ pub fn paste_cut_module(
             return Err(invalid("不能合并回收站中的模块"));
         }
     }
+    guard_cached_source(&tx, source)?;
+    guard_cached_target(&tx, target)?;
     let source_versions = list_versions(&tx, source)?;
     let target_versions = list_versions(&tx, target)?;
     if source_versions.is_empty() {
@@ -336,7 +353,8 @@ pub fn paste_cut_module(
             && !incoming_groups.is_empty()
             && incoming_groups.iter().all(|g| destination_groups.iter().all(|d| d.language != g.language))
         {
-            guard_binding_target(&tx, &destination.id)?;
+            guard_binding_target(&tx, &destination.id,
+                &incoming_groups.iter().map(|g| g.language.clone()).collect::<Vec<_>>())?;
             for group in incoming_groups {
                 tx.execute("UPDATE module_language_contents SET version_id=?2 WHERE id=?1",
                     params![group.id, destination.id])?;
@@ -565,6 +583,143 @@ mod tests {
         assert_eq!(get_index_branch_head(&conn, &index, "main").unwrap().as_deref(), Some(head.as_str()));
         assert_eq!(list_index_pins(&conn, &index).unwrap().unwrap().pins[0].module_id, "s");
     }
+    fn latest_entry(version_id: &str, language: &str) -> ModuleIndexEntry {
+        ModuleIndexEntry {
+            version_id: version_id.into(),
+            language: language.into(),
+            policy_json: r#"{"mode":"latest","keep":"yes"}"#.into(),
+            entry_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn dual_latest_different_languages_dedupes_to_one_keep_latest() {
+        // Ruling 2026-12-20: one keep-latest entry/pin
+        // survives a module merge, target side, any language.
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 10, 0, "zh");
+        version(&conn, "t", "t1", "1.0.0", 20, 0, "en");
+        let index = create_index(&mut conn, "Deck").unwrap();
+        let head = commit_index_entries(&mut conn, &index, "main", "tester", "both latest", &[
+            latest_entry("s1", "zh"),
+            latest_entry("t1", "en"),
+        ]).unwrap();
+        set_index_pins(&mut conn, &index, &head, &[]).unwrap();
+        merge_modules(&mut conn, &ModuleMergeRequest {
+            source_module_id: "s".into(), target_module_id: "t".into(),
+        }).unwrap();
+        let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
+        let entries = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(entries.len(), 1, "dual latest dedupes to one entry");
+        assert_eq!(entries[0].version_id, "t1");
+        assert!(entry_policy_is_latest(&entries[0].policy_json),
+            "survivor keeps following latest, never locked");
+        assert!(entries[0].policy_json.contains("keep"),
+            "policy extra fields survive");
+        let pins = list_index_pins(&conn, &index).unwrap().unwrap();
+        assert_eq!(pins.pins.len(), 1, "dual latest pins dedupe to one");
+        assert_eq!(pins.pins[0].module_id, "t");
+        assert!(entry_policy_is_latest(&pins.pins[0].policy_json));
+        assert_eq!(pins.pins[0].position, 0);
+    }
+
+    #[test]
+    fn pure_draft_latest_merges_and_presents_draft_everywhere() {
+        // Ruling 2026-12-20: a draft-only module's latest
+        // reference lands on the draft on the working face,
+        // through a merge, and on the published face.
+        let mut conn = setup();
+        let draft = create_version(&conn, "s", VersionKind::Draft, None).unwrap();
+        ensure_language_group(&conn, &draft.id, "zh").unwrap();
+        version(&conn, "t", "t1", "1.0.0", 20, 0, "en");
+        let index = create_index(&mut conn, "Draft deck").unwrap();
+        let head = commit_index_entries(&mut conn, &index, "main", "tester", "draft latest", &[
+            latest_entry(&draft.id, "zh"),
+        ]).unwrap();
+        set_index_pins(&mut conn, &index, &head, &[]).unwrap();
+        let shown = read_index_pins_resolved_for_language(&conn, &index, Some("zh"), &[])
+            .unwrap();
+        assert_eq!(shown[0].version_id, draft.id, "published face shows the draft");
+        merge_modules(&mut conn, &ModuleMergeRequest {
+            source_module_id: "s".into(), target_module_id: "t".into(),
+        }).unwrap();
+        let pins = list_index_pins(&conn, &index).unwrap().unwrap();
+        assert_eq!(pins.pins[0].module_id, "t");
+        assert!(entry_policy_is_latest(&pins.pins[0].policy_json));
+        let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
+        let entries = read_index_entries_resolved_for_language(
+            &conn, &head, Some("zh"), &[]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entry_policy_is_latest(&entries[0].policy_json));
+    }
+
+    #[test]
+    fn cached_target_module_refuses_merge_paste_and_transfer() {
+        // D1: no door writes local versions into a module
+        // holding organization-cache versions.
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 10, 0, "zh");
+        version(&conn, "t", "t1", "1.0.0", 20, 0, "zh");
+        conn.execute_batch(
+            "CREATE TABLE org_cache_versions(
+                version_id TEXT PRIMARY KEY, module_id TEXT NOT NULL,
+                submission_id TEXT NOT NULL DEFAULT '',
+                landed_index_id TEXT NOT NULL DEFAULT '',
+                landed_showroom_id TEXT NOT NULL DEFAULT '',
+                adopted_revision TEXT NOT NULL DEFAULT '',
+                languages TEXT NOT NULL DEFAULT '',
+                converted_ms INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO org_cache_versions(version_id,module_id) VALUES('t1','t');",
+        ).unwrap();
+        assert!(merge_modules(&mut conn, &ModuleMergeRequest {
+            source_module_id: "s".into(), target_module_id: "t".into(),
+        }).is_err());
+        assert!(paste_cut_module(&mut conn, &request(None)).is_err());
+        assert!(transfer_versions(&mut conn, "t", &VersionTransferBatch {
+            source_module_id: "s".into(), version_ids: vec!["s1".into()],
+            card: None, before: None, after: None, at_gap: false,
+        }).is_err());
+        assert!(get_module(&conn, "s").unwrap().is_some(), "refusals roll back");
+        assert_eq!(get_version(&conn, "s1").unwrap().unwrap().module_id, "s");
+    }
+
+    #[test]
+    fn historical_latest_entry_resolves_across_language_binding() {
+        // D4: after the source formal is consumed into the
+        // target anchor, the pre-binding commit still reads.
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 10, 0, "en");
+        version(&conn, "t", "t1", "1.0.0", 20, 0, "zh");
+        let index = create_index(&mut conn, "History").unwrap();
+        let historical = commit_index_entries(
+            &mut conn, &index, "main", "tester", "before bind", &[
+                latest_entry("s1", "en"),
+            ]).unwrap();
+        let outcome = paste_cut_module(&mut conn, &request(Some("t1"))).unwrap();
+        assert_eq!(outcome.bound_version_id.as_deref(), Some("t1"));
+        let entries = read_index_entries_resolved_for_language(
+            &conn, &historical, Some("en"), &[]).unwrap();
+        assert_eq!(entries.len(), 1, "historical read does not fail whole");
+        assert_eq!(entries[0].version_id, "t1",
+            "chain lands on the binding survivor");
+    }
+
+    #[test]
+    fn binding_guard_is_scoped_to_frozen_languages() {
+        // D15: a mark freezing only en does not refuse zh.
+        let conn = setup();
+        version(&conn, "t", "t1", "1.0.0", 20, 0, "en");
+        conn.execute_batch(
+            "CREATE TABLE org_cache_versions(
+                version_id TEXT PRIMARY KEY, module_id TEXT NOT NULL,
+                languages TEXT NOT NULL DEFAULT '');
+             INSERT INTO org_cache_versions(version_id,module_id,languages)
+                VALUES('t1','t','en');",
+        ).unwrap();
+        guard_binding_target(&conn, "t1", &["zh".into()]).unwrap();
+        assert!(guard_binding_target(&conn, "t1", &["en".into()]).is_err());
+    }
+
 }
 
 pub(super) fn guard_cached_source(tx: &Connection, module: &str) -> rusqlite::Result<()> {
@@ -577,39 +732,82 @@ pub(super) fn guard_cached_source(tx: &Connection, module: &str) -> rusqlite::Re
     Ok(())
 }
 
-pub(super) fn guard_binding_target(tx: &Connection, version: &str) -> rusqlite::Result<()> {
-    if table_exists(tx, "org_cache_versions")? && tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM org_cache_versions WHERE version_id=?1)", [version],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(invalid(crate::store_org_cache::ORG_CACHE_READONLY));
+/// D1: writing INTO a module that holds organization-cache
+/// (read-only) versions is refused inside the transaction, for
+/// every whole-module door (merge / paste / simple-bind /
+/// batch transfer). Local versions landing there would mix
+/// into the enterprise module's source mapping and could be
+/// submitted as that module's next version.
+pub(super) fn guard_cached_target(tx: &Connection, module: &str) -> rusqlite::Result<()> {
+    guard_cached_source(tx, module)
+}
+
+/// D15: the binding guard is scoped to the language groups
+/// being bound in. A cache mark freezes only the groups its
+/// package carried (empty list = all); binding a group the
+/// mark does not cover stays allowed at this gate.
+pub(super) fn guard_binding_target(
+    tx: &Connection,
+    version: &str,
+    languages: &[String],
+) -> rusqlite::Result<()> {
+    if !table_exists(tx, "org_cache_versions")? {
+        return Ok(());
+    }
+    let frozen: Option<String> = tx.query_row(
+        "SELECT languages FROM org_cache_versions WHERE version_id=?1", [version],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(frozen) = frozen {
+        let covers_all = frozen.trim().is_empty();
+        let covered: Vec<String> = frozen.split(',')
+            .map(|l| l.trim().to_ascii_lowercase()).collect();
+        if covers_all || languages.is_empty()
+            || languages.iter().any(|l| covered.contains(&l.trim().to_ascii_lowercase()))
+        {
+            return Err(invalid(crate::store_org_cache::ORG_CACHE_READONLY));
+        }
     }
     Ok(())
 }
 
-const LOCKED: &str = r#"{"mode":"locked"}"#;
-
-fn standing_id(tx: &Connection, module: &str, language: &str) -> rusqlite::Result<String> {
+/// The version a follow-latest reference stands on in `module`
+/// for `language`: that language's latest formal, else the
+/// in-use/greatest formal, else (ruling 2026-12-20, draft
+/// modules) the preferred anchor when it still lives in the
+/// module, else an active draft carrying the language, else
+/// the first active version. A pure-draft module therefore
+/// presents its draft everywhere instead of erroring.
+fn standing_id(
+    tx: &Connection,
+    module: &str,
+    language: &str,
+    preferred: Option<&str>,
+) -> rusqlite::Result<String> {
     if let Some(hit) = latest_active_formal_version_for_language(tx, module, language, &[])? {
         return Ok(hit.version.id);
     }
-    latest_active_formal_version(tx, module)?.map(|v| v.id)
-        .ok_or_else(|| invalid("跟随最新的索引缺少可用正式版，请先调整索引引用"))
-}
-
-// Only a shared latest slot needs locking. Keep both positions and the
-// versions each module displayed before their number spaces are combined.
-fn shared_languages<'a>(
-    rows: impl Iterator<Item = (&'a str, &'a str, &'a str)>, source: &str, target: &str,
-) -> std::collections::HashSet<String> {
-    let mut left = std::collections::HashSet::new();
-    let mut right = std::collections::HashSet::new();
-    for (module, language, policy) in rows {
-        if !entry_policy_is_latest(policy) { continue; }
-        if module == source { left.insert(language.to_ascii_lowercase()); }
-        if module == target { right.insert(language.to_ascii_lowercase()); }
+    if let Some(formal) = latest_active_formal_version(tx, module)? {
+        return Ok(formal.id);
     }
-    left.intersection(&right).cloned().collect()
+    if let Some(preferred) = preferred {
+        let resolved = resolve_version_id(tx, preferred)?;
+        if get_version(tx, &resolved)?.is_some_and(|v| {
+            v.module_id == module && v.trashed_ms.is_none()
+        }) {
+            return Ok(resolved);
+        }
+    }
+    let active = list_versions(tx, module)?;
+    for version in &active {
+        if list_languages(tx, &version.id)?.iter()
+            .any(|g| g.language.eq_ignore_ascii_case(language))
+        {
+            return Ok(version.id.clone());
+        }
+    }
+    active.into_iter().next().map(|v| v.id)
+        .ok_or_else(|| invalid("跟随最新的索引缺少可用版本，请先调整索引引用"))
 }
 
 pub(super) fn refresh_latest_pins(tx: &Connection, source: &str) -> rusqlite::Result<()> {
@@ -624,39 +822,74 @@ fn update_latest_pins(tx: &Connection, source: &str, merging_into: Option<&str>)
     for index in indexes {
         if index_publish_strategy_tier(tx, &index)? != PublishStrategyTier::Latest { continue; }
         let mut stmt = tx.prepare("SELECT position,module_id,version_id,language,policy_json
-            FROM module_index_pins WHERE index_id=?1 AND module_id IN (?2,?3)")?;
-        let rows = stmt.query_map(params![index, source, merging_into], |r| Ok((
+            FROM module_index_pins WHERE index_id=?1 ORDER BY position")?;
+        let rows = stmt.query_map([&index], |r| Ok((
             r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?
         )))?.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        let shared = shared_languages(rows.iter().map(|r| (r.1.as_str(),r.3.as_str(),r.4.as_str())),
-            source, merging_into.unwrap_or_default());
-        for (position, module, version, language, policy) in rows {
-            if !entry_policy_is_latest(&policy) { continue; }
-            let lock = shared.contains(&language.to_ascii_lowercase());
-            let current = get_version(tx, &resolve_version_id(tx, &version)?)?;
-            let valid = current.is_some_and(|v| v.module_id == module
-                && v.kind == VersionKind::Formal && v.trashed_ms.is_none());
-            if !lock && (module != source || valid) { continue; }
-            let id = match standing_id(tx, &module, &language) {
-                Ok(id) => id,
-                Err(_) if module == source && merging_into.is_some() => {
-                    // Language binding already consumed the source formal.
-                    let id = resolve_version_id(tx, &version)?;
-                    let v = get_version(tx, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-                    if Some(v.module_id.as_str()) != merging_into || v.kind != VersionKind::Formal
-                        || v.trashed_ms.is_some() {
-                        return Err(invalid("演示缺少对应正式版，请先调整发布引用"));
-                    }
-                    id
+        // Dual-latest dedup (ruling 2026-12-20), pin board
+        // form: keep one keep-latest pin for the merged
+        // module — the target side's when it has one, else
+        // the first source side's — and delete the rest,
+        // whatever their languages. Never lock either side.
+        let keep_latest = merging_into.and_then(|target| {
+            rows.iter()
+                .find(|r| r.1 == target && entry_policy_is_latest(&r.4))
+                .map(|r| r.0)
+        }).or_else(|| rows.iter()
+            .find(|r| r.1 == source && entry_policy_is_latest(&r.4))
+            .map(|r| r.0));
+        for (position, module, version, language, policy) in &rows {
+            if !entry_policy_is_latest(policy) { continue; }
+            let ours = module == source
+                || merging_into.is_some_and(|target| module == target);
+            if !ours { continue; }
+            if merging_into.is_some() && keep_latest != Some(*position) {
+                {
+                    tx.execute("DELETE FROM module_index_pins WHERE index_id=?1 AND position=?2",
+                        params![index, position])?;
                 }
-                Err(e) => return Err(e),
+                continue;
+            }
+            if module != source { continue; }
+            // Source pin survives: re-anchor it. With no formal
+            // anywhere the draft anchor stands (D3); a binding
+            // that consumed the anchor resolves through the
+            // tombstone chain into the target module.
+            let home = merging_into.unwrap_or(source);
+            let resolved = resolve_version_id(tx, version)?;
+            let resolved_home = get_version(tx, &resolved)?
+                .filter(|v| v.trashed_ms.is_none())
+                .map(|v| v.module_id);
+            let id = if merging_into.is_some()
+                && resolved_home.as_deref() == merging_into
+            {
+                resolved
+            } else {
+                match standing_id(tx, source, language, Some(version)) {
+                    Ok(id) => id,
+                    Err(_) => standing_id(tx, home, language, Some(version))?,
+                }
             };
-            let home = if module == source { merging_into.unwrap_or(source) } else { &module };
-            tx.execute("UPDATE module_index_pins SET module_id=?3,version_id=?4,policy_json=?5
+            tx.execute("UPDATE module_index_pins SET module_id=?3,version_id=?4
                 WHERE index_id=?1 AND position=?2",
-                params![index, position, home, id, if lock { LOCKED } else { policy.as_str() }])?;
+                params![index, position, home, id])?;
+        }
+        if merging_into.is_some() {
+            // Compact positions after any dedup deletion.
+            let mut stmt = tx.prepare(
+                "SELECT position FROM module_index_pins WHERE index_id=?1 ORDER BY position")?;
+            let positions = stmt.query_map([&index], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (next, position) in positions.into_iter().enumerate() {
+                if position != next as i64 {
+                    tx.execute("UPDATE module_index_pins SET position=?3
+                        WHERE index_id=?1 AND position=?2",
+                        params![index, position, next as i64])?;
+                }
+            }
         }
     }
     Ok(())
