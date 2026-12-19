@@ -174,7 +174,7 @@ impl FileReader {
 // Store, so its media and template bytes share across source encodings.
 fn resource_ranges(bytes: &[u8]) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     if !bytes.starts_with(b"PK\x03\x04") { return None; }
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut zip = zip9::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let mut ranges = Vec::new();
     let mut pptx = false;
     for i in 0..zip.len() {

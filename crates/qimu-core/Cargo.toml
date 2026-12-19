@@ -76,7 +76,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # (craft-zip / craft-update), so production ships one ZIP
 # parser, not two; the dev-dependency below stays on 2
 # for the existing test fixtures.
-zip = { version = "9", default-features = false }
+# Renamed zip9: the dev-dependency zip 2 below shares
+# the crate name, and a test build linking both makes
+# plain `zip::` ambiguous (E0464). Production code
+# names zip9::, test fixtures keep zip:: (2.x).
+zip9 = { package = "zip", version = "9", default-features = false }
 
 [dev-dependencies]
 # The merge rollback tests inject faults through a second
