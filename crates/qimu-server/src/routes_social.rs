@@ -425,32 +425,252 @@ pub(crate) async fn wait_notifications(
 /// the share first. Five seconds: fingerprint reads
 /// are entry/version facts, cheap next to the deck
 /// assembly only a real change pays for.
+///
+/// Lock discipline (opt A5): the sweep used to take
+/// the one global store lock once per tick and hold
+/// it across the whole scan — both list reads, every
+/// fingerprint, and, on a change, the deck assembly,
+/// blob write and notification fan-out — so every
+/// handler queued behind the full sweep. Now:
+/// - an idle database costs one brief lock per tick:
+///   `Store::change_stamp` (this connection's row
+///   changes + SQLite data_version for other
+///   connections) gates the scan, because every fact
+///   a fingerprint hashes lives in the database, so
+///   an unmoved stamp means no fingerprint moved.
+///   A forced full sweep every
+///   `FOLLOW_FALLBACK_TICKS` ticks bounds the damage
+///   if that reasoning ever misses a writer;
+/// - the work list is snapshotted under short locks
+///   and filtered (expired / legacy kinds whose
+///   fingerprint is empty by construction) outside
+///   the lock;
+/// - detection runs in time-boxed batches, dropping
+///   the lock and yielding between them, with one
+///   fingerprint computation per distinct source no
+///   matter how many shares / links follow it;
+/// - only rows detection found changed pay the
+///   refresh seats, each under its own lock
+///   acquisition, so one deck assembly never queues
+///   behind another (a single assembly is still
+///   indivisible — it reads the store throughout);
+/// - the whole sweep runs on a blocking thread, so
+///   assembly never parks a tokio worker.
+/// The stamp remembered is the one read BEFORE the
+/// sweep: a write landing mid-sweep (or the sweep's
+/// own snapshot / notification writes) moves the
+/// stamp past it, so the next tick re-scans instead
+/// of trusting a scan that may have raced the edit.
+const FOLLOW_TICK_SECS: u64 = 5;
+/// Forced full sweep cadence when the stamp gate
+/// keeps skipping: 12 ticks x 5 s = 60 s.
+const FOLLOW_FALLBACK_TICKS: u32 = 12;
+/// Detection batch bounds: at most this many rows,
+/// and stop the batch once it has held the lock
+/// this long (one row always runs, so a single slow
+/// fingerprint cannot stall the sweep).
+const FOLLOW_BATCH_MAX_ROWS: usize = 16;
+const FOLLOW_BATCH_MAX_MS: u64 = 20;
+/// Lock-free pause between batches / applies, long
+/// enough for queued handlers to take the lock.
+const FOLLOW_YIELD_MS: u64 = 2;
+
 pub(crate) async fn share_follow_task(st: St) {
+    let mut last_stamp: Option<(u64, i64)> = None;
+    let mut ticks_since_sweep: u32 = 0;
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        let changed = {
-            let store = st.store.lock().unwrap();
-            let mut changed = false;
-            if let Ok(shares) = store.list_shares() {
-                for share in &shares {
-                    if refresh_share_snapshot_changed(&store, share).1 {
-                        changed = true;
-                    }
+        tokio::time::sleep(std::time::Duration::from_secs(FOLLOW_TICK_SECS)).await;
+        ticks_since_sweep += 1;
+        let force = ticks_since_sweep >= FOLLOW_FALLBACK_TICKS;
+        let st2 = st.clone();
+        match tokio::task::spawn_blocking(move || {
+            share_follow_sweep(&st2, last_stamp, force)
+        })
+        .await
+        {
+            Ok((stamp, ran, changed)) => {
+                last_stamp = stamp;
+                if ran {
+                    ticks_since_sweep = 0;
+                }
+                if changed {
+                    wake_notifications();
                 }
             }
-            if let Ok(links) = store.list_link_shares() {
-                for (token_hash, _row) in &links {
-                    if refresh_link_share(&store, token_hash).1 {
-                        changed = true;
-                    }
-                }
+            Err(e) => {
+                eprintln!("[qimu-server] share follow sweep failed: {e}");
             }
-            changed
-        };
-        if changed {
-            wake_notifications();
         }
     }
+}
+
+/// One follow-latest work row, snapshotted outside
+/// the lock: a share row, or a link share's token
+/// hash beside its row.
+enum FollowWork {
+    Share(Value),
+    Link(String, Value),
+}
+
+/// Whether a source kind can carry a fingerprint at
+/// all — the three arms of
+/// `Store::share_source_fingerprint`; every other
+/// (legacy) kind hashes to empty and its refresh
+/// seat is a no-op, so detection skips it outright.
+fn follow_source_kind(kind: &str) -> bool {
+    matches!(kind, "showroom" | "module_index" | "product")
+}
+
+/// One sweep: returns (stamp to remember, whether a
+/// scan actually ran, whether any package changed).
+fn share_follow_sweep(
+    st: &St,
+    last_stamp: Option<(u64, i64)>,
+    force: bool,
+) -> (Option<(u64, i64)>, bool, bool) {
+    // Snapshot phase: stamp + share rows under one
+    // brief lock, link rows under a second, so the
+    // two list reads never share one hold. A write
+    // landing between them moves the stamp past the
+    // remembered one and the next tick re-scans.
+    let (stamp, shares) = {
+        let store = st.store.lock().unwrap();
+        let stamp = store.change_stamp();
+        if !force && last_stamp == Some(stamp) {
+            return (last_stamp, false, false);
+        }
+        (stamp, store.list_shares().unwrap_or_default())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(FOLLOW_YIELD_MS));
+    let links = {
+        let store = st.store.lock().unwrap();
+        store.list_link_shares().unwrap_or_default()
+    };
+    // Filter outside the lock: expired rows and
+    // legacy / source-less rows can never refresh.
+    let now = qimu_core::auth::now_ms();
+    let mut work: Vec<FollowWork> = Vec::new();
+    for share in shares {
+        let id = share["id"].as_str().unwrap_or("");
+        let kind = share["item_kind"].as_str().unwrap_or("");
+        let item_id = share["item_id"].as_str().unwrap_or("");
+        if !id.is_empty()
+            && !item_id.is_empty()
+            && follow_source_kind(kind)
+            && !share_expired(&share)
+        {
+            work.push(FollowWork::Share(share));
+        }
+    }
+    for (token_hash, row) in links {
+        let kind = row["source_kind"].as_str().unwrap_or("");
+        let source_id = row["source_id"].as_str().unwrap_or("");
+        let expires_ms = row["expires_ms"].as_i64().unwrap_or(0);
+        if !source_id.is_empty()
+            && follow_source_kind(kind)
+            && !(expires_ms > 0 && expires_ms <= now)
+        {
+            work.push(FollowWork::Link(token_hash, row));
+        }
+    }
+    // Detection phase: fingerprint vs stored
+    // fingerprint, batched, one computation per
+    // distinct source across shares and links alike.
+    // This mirrors the refresh seats' own prechecks;
+    // they re-validate on apply, so a row that moves
+    // between detection and apply is still safe.
+    let mut fingerprints: HashMap<(String, String), String> = HashMap::new();
+    let mut changed_shares: Vec<Value> = Vec::new();
+    let mut changed_links: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < work.len() {
+        let batch_start = std::time::Instant::now();
+        {
+            let store = st.store.lock().unwrap();
+            let mut rows = 0usize;
+            while idx < work.len() && rows < FOLLOW_BATCH_MAX_ROWS {
+                match &work[idx] {
+                    FollowWork::Share(share) => {
+                        let kind = share["item_kind"].as_str().unwrap_or("");
+                        let item_id = share["item_id"].as_str().unwrap_or("");
+                        let fingerprint = fingerprints
+                            .entry((kind.to_string(), item_id.to_string()))
+                            .or_insert_with(|| {
+                                store.share_source_fingerprint(kind, item_id)
+                            })
+                            .clone();
+                        if !fingerprint.is_empty() {
+                            let stored = store
+                                .share_snapshot(share["id"].as_str().unwrap_or(""))
+                                .ok()
+                                .flatten()
+                                .map(|(_, _, fp)| fp)
+                                .unwrap_or_default();
+                            if stored != fingerprint {
+                                changed_shares.push(share.clone());
+                            }
+                        }
+                    }
+                    FollowWork::Link(token_hash, row) => {
+                        let kind = row["source_kind"].as_str().unwrap_or("");
+                        let source_id = row["source_id"].as_str().unwrap_or("");
+                        let fingerprint = fingerprints
+                            .entry((kind.to_string(), source_id.to_string()))
+                            .or_insert_with(|| {
+                                store.share_source_fingerprint(kind, source_id)
+                            })
+                            .clone();
+                        if !fingerprint.is_empty()
+                            && fingerprint
+                                != row["source_fingerprint"].as_str().unwrap_or("")
+                        {
+                            changed_links.push(token_hash.clone());
+                        }
+                    }
+                }
+                idx += 1;
+                rows += 1;
+                if batch_start.elapsed()
+                    >= std::time::Duration::from_millis(FOLLOW_BATCH_MAX_MS)
+                {
+                    break;
+                }
+            }
+        }
+        if idx < work.len() {
+            std::thread::sleep(std::time::Duration::from_millis(FOLLOW_YIELD_MS));
+        }
+    }
+    // Apply phase: the standing refresh seats, one
+    // lock acquisition per changed row.
+    let mut changed = false;
+    let applies = changed_shares.len() + changed_links.len();
+    let mut done = 0usize;
+    for share in &changed_shares {
+        {
+            let store = st.store.lock().unwrap();
+            if refresh_share_snapshot_changed(&store, share).1 {
+                changed = true;
+            }
+        }
+        done += 1;
+        if done < applies {
+            std::thread::sleep(std::time::Duration::from_millis(FOLLOW_YIELD_MS));
+        }
+    }
+    for token_hash in &changed_links {
+        {
+            let store = st.store.lock().unwrap();
+            if refresh_link_share(&store, token_hash).1 {
+                changed = true;
+            }
+        }
+        done += 1;
+        if done < applies {
+            std::thread::sleep(std::time::Duration::from_millis(FOLLOW_YIELD_MS));
+        }
+    }
+    (Some(stamp), true, changed)
 }
 
 pub(crate) fn require_reviewer_or_submitter(
