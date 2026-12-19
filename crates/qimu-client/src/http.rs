@@ -290,14 +290,33 @@ impl CallFail {
 /// is the equivalence contract, so it lives in exactly one
 /// place.
 pub(super) fn http_error_text(text: &str) -> String {
-    serde_json::from_str::<Value>(text)
+    if let Some(error) = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| {
             v.get("error")
                 .and_then(|e| e.as_str())
                 .map(|s| s.to_string())
         })
-        .unwrap_or_else(|| text.to_string())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return error;
+    }
+    let trimmed = text.trim();
+    // Q8：空响应体、HTML 错误页、无 error 字段的 JSON 都
+    // 不是给用户看的话——原文脱敏进日志，屏幕给下一步。
+    // 纯文本业务裁决（服务器的中文一句话）仍原样保留。
+    let unusable = trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[');
+    if unusable {
+        startup_log(&format!(
+            "http error body (kept off screen): {}",
+            crate::error_text::redact_sensitive(trimmed)
+        ));
+        return tr("服务器暂时出错，请稍后重试；若反复出现，请联系管理员").to_string();
+    }
+    text.to_string()
 }
 
 /// Translate a transport failure into the one human sentence
@@ -305,7 +324,9 @@ pub(super) fn http_error_text(text: &str) -> String {
 /// only. Business errors (the Http kind) never pass through
 /// here — a server's own verdict keeps its wording.
 fn humanize_transport_error(raw: &str) -> String {
-    crate::perf_log(&format!("transport error (kept off screen): {raw}"));
+    // Q8：原文进常开的 startup 日志（perf 日志默认关，
+    // 只写那里等于没记、事后无从定位）；脱敏由日志座做。
+    startup_log(&format!("transport error (kept off screen): {raw}"));
     tr("服务器不可达，请检查网络连接后重试").to_string()
 }
 
@@ -424,7 +445,15 @@ pub(super) fn raw_call_k_impl(
         None => req.call(),
     };
     match resp {
-        Ok(r) => r.into_json::<Value>().map_err(|e| CallFail::Http(e.to_string())),
+        Ok(r) => r.into_json::<Value>().map_err(|e| {
+            // Q8：成功状态却不是 JSON（代理/网关页等）——
+            // serde 原文不上屏，进日志，屏幕给下一步。
+            startup_log(&format!("http success body not json: {e}"));
+            CallFail::Http(
+                tr("服务器返回了无法识别的内容，请稍后重试；若反复出现，请联系管理员")
+                    .to_string(),
+            )
+        }),
         Err(ureq::Error::Status(401, r)) => {
             let text = r.into_string().unwrap_or_default();
             Err(CallFail::Unauthorized(http_error_text(&text)))

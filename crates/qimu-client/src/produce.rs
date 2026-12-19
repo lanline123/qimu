@@ -255,14 +255,16 @@ impl App {
             .and_then(|d| b64d(d).ok());
         match ctx {
             ProduceCtx::ShowroomExport { title } => {
-                // The sync server arm: silent when the payload
-                // carries no usable data; the gate on the
-                // exact bytes; then the dialog + write.
+                // Q8：无可用数据不再静默（用户点了导出却
+                // 什么都不发生）；与批量座同口径明说。
                 if let Some(e) = err {
                     self.msg = format!("导出失败：{e}");
                     return;
                 }
-                let Some(bytes) = bytes else { return };
+                let Some(bytes) = bytes else {
+                    self.msg = "导出失败：服务端未返回导出数据，请重试".into();
+                    return;
+                };
                 if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
                     self.msg = format!("导出失败：{e}");
                     return;
@@ -282,7 +284,10 @@ impl App {
                     self.msg = format!("导出 PDF 失败：{e}");
                     return;
                 }
-                let Some(bytes) = bytes else { return };
+                let Some(bytes) = bytes else {
+                    self.msg = "导出 PDF 失败：服务端未返回导出数据，请重试".into();
+                    return;
+                };
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name(format!("{stem}.pdf"))
                     .save_file()
@@ -413,6 +418,12 @@ impl App {
         page: Option<usize>,
         ledger: Option<(String, i64)>,
     ) {
+        // Q8：错误座位先读——此前 render 缺失时落进
+        // `_ => {}`，导出失败被静默吞掉。
+        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
+            self.msg = format!("导出 PDF 失败：{e}");
+            return;
+        }
         match report.get("render").and_then(|v| v.as_str()) {
             Some("ok") => {
                 let Some(bytes) = report
@@ -420,6 +431,7 @@ impl App {
                     .and_then(|v| v.as_str())
                     .and_then(|d| b64d(d).ok())
                 else {
+                    self.msg = "导出 PDF 失败：未返回 PDF 数据，请重试".into();
                     return;
                 };
                 if let Some(path) = rfd::FileDialog::new()
@@ -476,7 +488,9 @@ impl App {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                self.msg = "导出 PDF 失败：渲染未返回结果，请重试".into();
+            }
         }
     }
 
@@ -1122,7 +1136,7 @@ async fn deck_bytes(
         match local.assemble_showroom_deck(item_id, include_notes) {
             Some(Ok(pair)) => return Ok(pair),
             Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
             }
             None => {}
         }
@@ -1166,7 +1180,7 @@ async fn deck_pdf(
                 };
             }
             Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
             }
             None => {}
         }

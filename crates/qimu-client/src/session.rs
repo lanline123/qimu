@@ -321,7 +321,15 @@ impl App {
                 self.token = v
                     .get("token")
                     .and_then(|t| t.as_str())
+                    .filter(|t| !t.is_empty())
                     .map(|s| s.to_string());
+                // Q8：成功响应却无登录凭证，不报假成功、
+                // 不落连接记录。
+                if self.token.is_none() {
+                    startup_log("login ok response without token");
+                    self.msg = "登录失败：服务器未返回登录凭证，请重试；若反复出现，请联系管理员".into();
+                    return;
+                }
                 self.user = v.get("user").cloned();
                 self.note_must_change(&v);
                 self.msg = "登录成功".into();
@@ -748,7 +756,15 @@ impl App {
                 let token = v
                     .get("token")
                     .and_then(|t| t.as_str())
+                    .filter(|t| !t.is_empty())
                     .map(|s| s.to_string());
+                if token.is_none() {
+                    startup_log("add-server login ok response without token");
+                    self.msg =
+                        "添加服务器失败：服务器未返回登录凭证，请重试；若反复出现，请联系管理员"
+                            .into();
+                    return;
+                }
                 // This add action's one /health fetch: the
                 // display name (unless the user typed one)
                 // and the connection's protocol record.

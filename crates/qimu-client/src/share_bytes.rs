@@ -25,7 +25,7 @@ pub(super) fn local_first<T>(
     match attempt {
         Some(Ok(pair)) => Some(pair),
         Some(Err(e)) => {
-            eprintln!("[qimu] {log_prefix}：{e}");
+            startup_log(&format!("{log_prefix}：{e}"));
             None
         }
         None => None,

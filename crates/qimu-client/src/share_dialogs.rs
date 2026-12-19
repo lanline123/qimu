@@ -1965,7 +1965,7 @@ Err(error) => {
         report: &Value,
     ) {
         if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
-            state.link_error = e.to_string();
+            state.link_error = crate::error_text::humanize_error_text(e);
             self.share_dialog = Some(state);
             return;
         }
@@ -1974,13 +1974,20 @@ Err(error) => {
             .and_then(|v| v.as_str())
             .and_then(|d| b64d(d).ok())
             .unwrap_or_default();
+        // Q8：无字节不再写空文件生成假链接。
+        if bytes.is_empty() {
+            state.link_error = "生成分享链接失败：未返回分享内容，请重试".into();
+            self.share_dialog = Some(state);
+            return;
+        }
         let dir = cache_dir().join("share");
         let file_name = format!("{}.pptx", sanitize_file_stem(&state.title));
         let path = dir.join(&file_name);
         if let Err(e) = std::fs::create_dir_all(&dir)
             .and_then(|_| std::fs::write(&path, &bytes))
         {
-            state.link_error = format!("写入失败：{e}");
+            state.link_error =
+                crate::error_text::humanize_error_text(&format!("写入失败：{e}"));
             self.share_dialog = Some(state);
             return;
         }
@@ -2074,12 +2081,19 @@ Err(error) => {
         report: &Value,
     ) {
         if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
-            state.error = e.to_string();
+            state.error = crate::error_text::humanize_error_text(e);
             self.share_code_dialog = Some(state);
             return;
         }
         let title = s(report, "title");
         let path = std::path::PathBuf::from(s(report, "path"));
+        // Q8：无文件路径不再报「已保存」假成功，弹窗带
+        // 错误回来可重试。
+        if path.as_os_str().is_empty() {
+            state.error = "获取分享失败：服务器未返回分享文件，请重试".into();
+            self.share_code_dialog = Some(state);
+            return;
+        }
         let folder_id = self.content.folder_filter.clone();
         self.import_ppt_path(path, folder_id, None);
         self.msg = if open {
@@ -2147,6 +2161,8 @@ Err(error) => {
             .get("material_issues")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        // Q8：既无文件也无产品落地，不报假成功。
+        let landed_nothing = path.is_empty() && product_id.is_empty();
         if !path.is_empty()
             && (product_id.is_empty() || material_issues > 0)
         {
@@ -2157,7 +2173,9 @@ Err(error) => {
                 None,
             );
         }
-        if product_id.is_empty() {
+        if landed_nothing {
+            self.msg = "保存快照失败：服务器未返回快照内容，请重试".into();
+        } else if product_id.is_empty() {
             self.msg = format!("「{title}」快照已保存到我的库");
         } else {
             self.products.stale = true;

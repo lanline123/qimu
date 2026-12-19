@@ -2179,7 +2179,8 @@ impl App {
                         self.open_deck_for_ref("showroom", &ref_id, &title);
                     }
                 }
-                _ => {}
+                // Q8：已下线的旧材料行点击不再毫无反应。
+                _ => self.msg = "该材料为旧格式，已无法打开".into(),
             },
             // File materials open with the system default
             // program (video / Word / 3D model included —
@@ -2226,13 +2227,13 @@ impl App {
             }
             "link" => {
                 let url = s(m, "url");
-                if !url.is_empty() {
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.open_url(egui::OpenUrl::new_tab(url));
-                    }
+                if url.is_empty() {
+                    self.msg = "该材料没有链接地址".into();
+                } else if let Some(ctx) = &self.egui_ctx {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
             }
-            _ => {}
+            _ => self.msg = "该材料类型暂不支持打开".into(),
         }
     }
 

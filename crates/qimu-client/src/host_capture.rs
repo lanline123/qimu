@@ -56,6 +56,8 @@ pub(crate) enum ClipTake {
 /// the bridge's: past ~1 MB the file becomes
 /// `paste-debug.log.1`, success and failure alike.
 pub(crate) fn paste_log(step: &str, msg: &str) {
+    // Q8：与 startup_log 同一脱敏座，敏感值不入日志。
+    let msg = &crate::error_text::redact_sensitive(msg);
     static BRIDGE_PATH_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let path = qimu_home().join("paste-debug.log");
     let _ = BRIDGE_PATH_SET.get_or_init(|| {

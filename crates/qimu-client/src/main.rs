@@ -26,6 +26,7 @@ mod deck_bar;
 mod direct_show;
 mod drag;
 mod drop_import;
+mod error_text;
 mod ext_open;
 mod folders;
 mod fonts;
@@ -1807,8 +1808,9 @@ impl App {
             app.overlays.push(Overlay::Confirm(ConfirmState {
                 title: "本地库打开失败".to_string(),
                 body: format!(
-                    "本地库（{}）这次没能打开：{e}。本地内容这次不可用，模块和索引页面为空——它们没有丢，还在本地库里，只是这次打不开；组织面仍可查看。处理办法在设置页「数据目录」一节（错误详情也在那里），或先重启软件再试。",
-                    local_store::library_dir().display()
+                    "本地库（{}）这次没能打开：{}。本地内容这次不可用，模块和索引页面为空——它们没有丢，还在本地库里，只是这次打不开；组织面仍可查看。处理办法在设置页「数据目录」一节，或先重启软件再试。详细原因已写入日志 client-startup.log。",
+                    local_store::library_dir().display(),
+                    error_text::humanize_error_text(&e)
                 ),
                 confirm_label: "知道了".to_string(),
                 danger: false,
@@ -2023,6 +2025,16 @@ impl App {
     /// behaviour; action handlers route through here.
     fn say(&mut self, text: impl Into<String>) {
         let text = text.into();
+        // Q8 错误提示收敛座：技术原文不上屏（error_text），
+        // 被换掉的原文脱敏后进日志定位，屏幕只看人话。
+        let shown = error_text::humanize_error_text(&text);
+        if shown != text {
+            paste_log(
+                "say_raw",
+                &error_text::redact_sensitive(&text),
+            );
+        }
+        let text = shown;
         // Paste log P8, completed (pastefix2b): EVERY said
         // line is mirrored to paste-debug.log from this one
         // seat — pastefix2 mirrored only say_clip_miss's two
@@ -2171,6 +2183,19 @@ impl App {
     /// stamps it when it changes.
     fn toast(&mut self, ui: &mut egui::Ui, screen: egui::Rect) {
         let now = ui.ctx().input(|i| i.time);
+        // Q8：`msg` 直赋（未走 say）同样在此落座人话化，
+        // 显示 / 消息中心 / 日志三处看到的是同一句人话；
+        // 原文脱敏后留日志。
+        if self.msg != self.toast_msg || self.toast_nonce != self.toast_seen_nonce {
+            let shown = error_text::humanize_error_text(&self.msg);
+            if shown != self.msg {
+                paste_log(
+                    "msg_raw",
+                    &error_text::redact_sensitive(&self.msg),
+                );
+                self.msg = shown;
+            }
+        }
         if self.msg != self.toast_msg || self.toast_nonce != self.toast_seen_nonce {
             self.toast_msg = self.msg.clone();
             self.toast_seen_nonce = self.toast_nonce;
@@ -3658,6 +3683,7 @@ fn ensure_log_dir(dir: &std::path::Path) {
 }
 
 fn perf_append(msg: &str) {
+    let msg = &error_text::redact_sensitive(msg);
     let dir = qimu_home();
     ensure_log_dir(&dir);
     let secs = std::time::SystemTime::now()
@@ -3886,7 +3912,10 @@ fn log_gl_identity(cc: &eframe::CreationContext<'_>) {
     }
 }
 
-fn startup_log(msg: &str) {
+pub(crate) fn startup_log(msg: &str) {
+    // Q8：日志落盘前统一脱敏——密码 / token / 密钥形态
+    // 的值绝不入日志（error_text::redact_sensitive）。
+    let msg = &error_text::redact_sensitive(msg);
     let dir = qimu_home();
     ensure_log_dir(&dir);
     // Audit2 F-N6: the log used to grow without bound (one line per

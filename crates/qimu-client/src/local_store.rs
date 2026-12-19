@@ -225,7 +225,12 @@ impl LocalStore {
         match Self::open(&root) {
             Ok(s) => (Some(s), None),
             Err(e) => {
-                eprintln!("[qimu] 本地库打开失败（{}）：{e}", root.display());
+                // Q8：GUI 无控制台，原文进常开日志；用户面
+                // 由启动弹窗 + 设置页说明（main.rs）。
+                crate::startup_log(&format!(
+                    "本地库打开失败（{}）：{e}",
+                    root.display()
+                ));
                 (None, Some(e))
             }
         }

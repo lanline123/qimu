@@ -761,7 +761,7 @@ impl App {
                     return;
                 }
                 Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                    startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
                 }
                 None => {}
             }
@@ -842,7 +842,7 @@ impl App {
             }
             other => {
                 if let Some(Err(e)) = other {
-                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                    startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
                 }
                 if let Err(f) = self.submit_produce(
                     RemoteKind::ProduceShowroomPdf,

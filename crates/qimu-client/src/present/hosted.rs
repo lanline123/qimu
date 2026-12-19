@@ -31,7 +31,7 @@ impl App {
             Some(local) => match local.assemble_showroom_deck(item_id, true) {
                 Some(Ok(v)) => Some(v),
                 Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                    startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
                     None
                 }
                 None => None,
@@ -302,7 +302,7 @@ impl App {
             Ok(()) => true,
             Err(e) => {
                 self.show_models.stats.fallbacks += 1;
-                eprintln!("[qimu] 直构放映失败，回退字节路：{e}");
+                startup_log(&format!("直构放映失败，回退字节路：{e}"));
                 crate::perf_log(&format!(
                     "show.fallback title={} pages={} err={e}",
                     title,

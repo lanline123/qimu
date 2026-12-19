@@ -559,9 +559,15 @@ impl RemoteClient {
         match sent {
             Ok(r) => {
                 if r.status().is_success() {
-                    r.json::<Value>()
-                        .await
-                        .map_err(|e| CallFail::Http(e.to_string()))
+                    r.json::<Value>().await.map_err(|e| {
+                        // Q8：与 ureq 座同口径——非 JSON 成功
+                        // 体原文进日志，屏幕给下一步。
+                        startup_log(&format!("http success body not json: {e}"));
+                        CallFail::Http(
+                            tr("服务器返回了无法识别的内容，请稍后重试；若反复出现，请联系管理员")
+                                .to_string(),
+                        )
+                    })
                 } else {
                     // A body that dies mid-read degrades to the
                     // empty body here — ureq's arm does the same
@@ -1894,18 +1900,23 @@ mod tests {
     use super::*;
 
     /// The shared status-verdict extraction both engines use:
-    /// the server's `error` field wins when present, else the
-    /// raw body stands (http.rs's ureq arm and remote.rs's
-    /// reqwest arm must word a verdict identically).
+    /// the server's `error` field wins when present; a plain
+    /// text verdict stands; but an empty body, an HTML error
+    /// page or JSON without an `error` field is not user
+    /// wording (Q8) — both engines replace it with the same
+    /// next-step sentence and keep the raw body in the log.
     #[test]
     fn status_error_text_extraction() {
         assert_eq!(
             http_error_text(r#"{"error":"服务器忙"}"#),
             "服务器忙"
         );
-        assert_eq!(http_error_text(r#"{"x":1}"#), r#"{"x":1}"#);
         assert_eq!(http_error_text("plain verdict"), "plain verdict");
-        assert_eq!(http_error_text(""), "");
+        for unusable in ["", r#"{"x":1}"#, "<html>502</html>"] {
+            let shown = http_error_text(unusable);
+            assert_ne!(shown, unusable);
+            assert!(shown.contains("请稍后重试"), "{shown}");
+        }
     }
 
     /// The category contract of DESIGN §4's equivalence table:
