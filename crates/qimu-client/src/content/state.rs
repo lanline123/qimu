@@ -67,9 +67,7 @@ pub(crate) struct ContentState {
     /// dialog (module id + name draft + the description the
     /// rename write must carry back verbatim), and the create
     /// field's one-shot focus (armed by an empty folder's
-    /// 新建模块 placeholder). (A card-drop module merge
-    /// carries no standing state: the drop fires the merge
-    /// directly, user ruling 2026-12-07 13:25, line YK.)
+    /// 新建模块 placeholder).
     pub(crate) module_search: String,
     pub(crate) module_multi: Vec<String>,
     pub(crate) module_rename: Option<(String, String, String)>,
@@ -83,6 +81,17 @@ pub(crate) struct ContentState {
     /// are (module id, display name, active version count),
     /// in selection order.
     pub(crate) module_delete_confirm: Option<Vec<(String, String, usize)>>,
+    /// A module merge standing at its three-choice review
+    /// (user ruling 2026-12-20: merge popups stand — the
+    /// version-merge confirm and this module-merge
+    /// three-choice; the 2026-12-07 no-popup ruling is
+    /// overturned). Entries are (source module id, target
+    /// module id, source label with version counts, target
+    /// name, simple-bind block reason when ineligible).
+    /// Arming writes nothing; cancelling is side-effect
+    /// free; only a choice runs a merge route.
+    pub(crate) merge_review:
+        Option<(String, String, String, String, Option<String>)>,
     /// The module card drag currently running on the wall
     /// (line UF, press record restored by line WK): homegrown
     /// drag state in the version drag's posture (a payload
@@ -151,6 +160,7 @@ impl Default for ContentState {
             module_rename: None,
             module_name_focus: false,
             module_delete_confirm: None,
+            merge_review: None,
             module_card_drag: None,
             module_wall_cache: None,
             module_sections_cache: None,

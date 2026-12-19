@@ -24,7 +24,8 @@ use std::collections::HashMap;
 // reference count live on the reference side), drafts are
 // independent and multiple, formalizing asks the three-tier
 // increment, moving a formal renumbers through the same
-// dialog while merging never asks, deletion goes to the
+// dialog while merging asks confirmation, not an
+// increment (user ruling 2026-12-20), deletion goes to the
 // recycle bin and restore may renumber on collision.
 // ----------------------------------------------------------------
 

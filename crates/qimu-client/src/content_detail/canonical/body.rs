@@ -1318,11 +1318,10 @@ impl App {
                     }
                 }
                 // The drop: a dragged version released over
-                // this card's CENTRE merges into it on
-                // release (consumed = dragged, subject =
-                // this card) — no confirmation stands
-                // between the drop and the merge (user
-                // ruling 2026-12-07 13:27, line YK). The
+                // this card's CENTRE arms the merge
+                // confirmation (consumed = dragged,
+                // subject = this card) — user ruling
+                // 2026-12-20 overturning 2026-12-07. The
                 // centre/seam split is the shared
                 // centre_drop_target rule (tail line A):
                 // the card's edge zone is the reorder seam
@@ -1351,11 +1350,11 @@ impl App {
                             paint_onto_frame(ui.painter(), resp.response.rect);
                             if ui.input(|i| i.pointer.any_released())
                             {
-                                // The drop fires the merge
-                                // act directly (line YK):
-                                // subject = the dropped-on
-                                // card, consumed = the
-                                // dragged version.
+                                // The drop arms the merge
+                                // confirmation (user ruling
+                                // 2026-12-20): subject = the
+                                // dropped-on card, consumed =
+                                // the dragged version.
                                 ui.data_mut(|d| d.insert_temp(confirm_key, (src.id.clone(), vid.clone(), true)));
                             }
                         }
@@ -1493,11 +1492,11 @@ impl App {
                     }
                     // The merge pick (line WV): the
                     // subjects ride the item as a submenu,
-                    // and the pick fires the merge act
-                    // directly — the same direct execution
-                    // a version-card drop lands (line YK).
-                    // Merging never asks an increment
-                    // (§5.3).
+                    // and the pick arms the merge
+                    // confirmation — the same review a
+                    // version-card drop lands (user ruling
+                    // 2026-12-20). Merging never asks an
+                    // increment (§5.3).
                     let merge_rows: Vec<(usize, String)> = cu
                         .versions
                         .iter()
@@ -1672,10 +1671,10 @@ impl App {
                         });
                     }
                     Some(n) if usize::MAX - n < cu.versions.len() => {
-                        // The 合并到 pick fires the merge
-                        // directly, like the drop (line YK):
-                        // subject = the picked version,
-                        // consumed = this card.
+                        // The 合并到 pick arms the merge
+                        // confirmation, like the drop (user
+                        // ruling 2026-12-20): subject = the
+                        // picked version, consumed = this card.
                         let other = &cu.versions[usize::MAX - n];
                         ui.data_mut(|d| d.insert_temp(confirm_key, (vid.clone(), other.id.clone(), true)));
                     }
@@ -1861,9 +1860,9 @@ impl App {
         // shows the bare title; its first version
         // arrives through the drop import road.)
         // ---- dialogs (the standard modal family) ----
-        // (No version merge confirmation stands here: the
-        // drop and the 合并到 pick fire the merge act
-        // directly, user ruling 2026-12-07 13:27, line YK.)
+        // (The version merge confirmation stands above the
+        // version wall: the drop and the 合并到 pick arm it,
+        // user ruling 2026-12-20 overturning 2026-12-07.)
         // The page merge survivor pick (line WV): the
         // standard confirmation modal with the two
         // entities as its two answers — the primary

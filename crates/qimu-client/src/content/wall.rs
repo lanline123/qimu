@@ -435,6 +435,148 @@ impl App {
         Some((s(cover, "version_id"), s(row, "name"), pages.max(0) as usize))
     }
 
+    /// Arm the module-merge three-choice review (user
+    /// ruling 2026-12-20): probe simple-bind eligibility
+    /// and read the source detail for the counts, then
+    /// stand the review — arming writes nothing.
+    fn arm_module_merge_review(&mut self, source: &str, target: &str, target_name: &str) {
+        let body = json!({ "source_module_id": source, "target_module_id": target });
+        let probe = match self.call_work("POST", "/v1/modules/simple-bind-check", Some(body)) {
+            Ok(v) => v.get("probe").cloned().unwrap_or(Value::Null),
+            Err(e) => {
+                self.msg = format!("模块合并探针失败：{e}");
+                return;
+            }
+        };
+        let reason = if probe.get("eligible").and_then(Value::as_bool) == Some(true) {
+            None
+        } else {
+            let code = s(&probe, "blocked_code");
+            Some(if code.is_empty() {
+                "来源与目标不满足简单绑定条件".to_string()
+            } else {
+                format!("来源与目标不满足简单绑定条件（{code}）")
+            })
+        };
+        let detail = match self.call_work("GET", &format!("/v1/modules/{source}"), None) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = e;
+                return;
+            }
+        };
+        let versions = detail
+            .get("versions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let formal = versions.iter().filter(|v| s(v, "kind") == "formal").count();
+        let label = format!(
+            "{}（{} 个版本，{} 个正式版）",
+            detail.get("module").map(|m| s(m, "name")).unwrap_or_default(),
+            versions.len(),
+            formal
+        );
+        self.content.merge_review = Some((
+            source.to_string(),
+            target.to_string(),
+            label,
+            target_name.to_string(),
+            reason,
+        ));
+    }
+
+    /// The module-merge three-choice review (user ruling
+    /// 2026-12-20): combine into a new module keeping both
+    /// sources, simple-bind the languages into the target's
+    /// in-use version, or move every version in as drafts.
+    /// Wording states the standing semantics — the source
+    /// module dissolves and moved-in versions become
+    /// drafts. Cancel and dismissal write nothing.
+    fn show_merge_review(&mut self, ui: &mut egui::Ui) {
+        let Some((source, target, from, to, reason)) = self.content.merge_review.clone()
+        else {
+            return;
+        };
+        let mut action = 0;
+        let response =
+            egui::Modal::new(egui::Id::new("module-merge-review")).show(ui.ctx(), |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("选择模块处理方式");
+                ui.label(format!("{from} → {to}"));
+                if ui.button("组合成新模块 · 保留两个来源").clicked() {
+                    action = 1;
+                }
+                ui.label("每个模块取一个代表版本，共享原页面；两个来源模块都保留。");
+                ui.separator();
+                ui.label("以下操作会移除来源模块，迁入的版本将转为草稿，来源正式版不再独立保留。");
+                if let Some(block) = &reason {
+                    ui.label(format!("不能合并语言：{block}"));
+                } else if ui.button("合并语言到目标在用版本并迁入来源").clicked() {
+                    action = 2;
+                }
+                if ui.button("迁入全部版本为草稿").clicked() {
+                    action = 3;
+                }
+                if ui.button("取消").clicked() {
+                    action = 4;
+                }
+            });
+        if action == 0 && !response.should_close() {
+            return;
+        }
+        self.content.merge_review = None;
+        match action {
+            1 => match self.call_work(
+                "POST",
+                "/v1/modules/combine",
+                Some(json!({ "module_ids": [target, source] })),
+            ) {
+                Ok(_) => self.msg = "已组合为新模块，原模块保留".to_string(),
+                Err(e) => self.msg = e,
+            },
+            2 => match self.call_work(
+                "POST",
+                "/v1/modules/merge-simple-bind",
+                Some(json!({ "source_module_id": source, "target_module_id": target })),
+            ) {
+                Ok(_) => {
+                    self.after_module_absorbed(&source);
+                    self.msg = format!("已合并语言到 {to}，来源模块已移除");
+                }
+                Err(e) => self.msg = e,
+            },
+            3 => self.module_merge_into(&source, &target, &from, &to),
+            _ => {}
+        }
+    }
+
+    /// The plain module merge (the review's third choice):
+    /// every source version moves into the target as a
+    /// draft and the source module dissolves.
+    fn module_merge_into(&mut self, source: &str, target: &str, from: &str, to: &str) {
+        match self.call_work(
+            "POST",
+            "/v1/modules/merge",
+            Some(json!({ "source_module_id": source, "target_module_id": target })),
+        ) {
+            Ok(_) => {
+                self.after_module_absorbed(source);
+                self.msg = format!("已将 {from} 迁入 {to}，来源模块已移除");
+            }
+            Err(e) => self.msg = format!("模块合并失败：{e}"),
+        }
+    }
+
+    /// Selection hygiene after a source module dissolves:
+    /// drop it from the anchor and the multi set.
+    fn after_module_absorbed(&mut self, source: &str) {
+        if self.content.module_selected_id.as_deref() == Some(source) {
+            self.content.module_selected_id = None;
+        }
+        self.content.module_multi.retain(|id| id != source);
+    }
+
     /// Re-file a module under another folder (line UF): the
     /// card drop onto a folder section and the card menu's
     /// move-to-folder land on the one canonical filing route —
@@ -571,6 +713,7 @@ impl App {
     /// landings unchanged) — the wall restores the browsing
     /// gestures only (select, double-click drills to #31).
     fn module_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        self.show_merge_review(ui);
         // The list read carries each module's follow-latest card
         // presentation, resolved per language (line A2): the
         // requested language is the global content-language
@@ -1162,6 +1305,12 @@ impl App {
                         })
                         .collect();
                     self.content.module_delete_confirm = Some(armed);
+                }
+                ModuleWallAct::MergeInto { source, target } => {
+                    if source != target {
+                        let target_name = name_of(&target);
+                        self.arm_module_merge_review(&source, &target, &target_name);
+                    }
                 }
             }
         }
@@ -2761,14 +2910,11 @@ impl App {
                                                     shift,
                                                 });
                                             }
-                                            // (A dragged card released
-                                            // over this one arms the
-                                            // merge confirmation — the
-                                            // drag resolve at the end
-                                            // of this body reads the
-                                            // card's centre as the
-                                            // merge target, line WK;
-                                            // the drop itself never
+                                            // (A dragged card released over this one's centre
+                                            // arms the module-merge three-choice
+                                            // review — the drag resolve at the end
+                                            // of this body reads it, user ruling
+                                            // 2026-12-20; the drop itself never
                                             // merges.)
                                             // 菜单节点懒构建（perf P2）：节点
                                             // 树（含文件夹子菜单、语言标签、
@@ -2921,6 +3067,36 @@ impl App {
                                                     // delete arms the same
                                                     // confirm the bottom
                                                     // bar arms.
+                                                    // The merge block
+                                                    // (base 600): 合并到
+                                                    // another module arms
+                                                    // the three-choice
+                                                    // review (user ruling
+                                                    // 2026-12-20).
+                                                    let merge_targets: Vec<(String, String)> = ctx
+                                                        .sections
+                                                        .iter()
+                                                        .flat_map(|sec| sec.rows.iter())
+                                                        .map(|row| (s(row, "id"), s(row, "name")))
+                                                        .filter(|(mid, _)| mid != &id)
+                                                        .collect();
+                                                    if !merge_targets.is_empty() {
+                                                        let merge_nodes: Vec<CardMenuNode> =
+                                                            merge_targets
+                                                                .iter()
+                                                                .enumerate()
+                                                                .map(|(row, (_, label))| {
+                                                                    CardMenuNode::item(
+                                                                        600 + row,
+                                                                        label,
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                        wall_nodes.push(CardMenuNode::submenu(
+                                                            "合并到",
+                                                            merge_nodes,
+                                                        ));
+                                                    }
                                                     wall_nodes.extend(six_ability_nodes(
                                                         400,
                                                         SixAbility::new(
@@ -2980,6 +3156,25 @@ impl App {
                                                                         version_id.clone(),
                                                                         code,
                                                                     ),
+                                                                );
+                                                            }
+                                                        }
+                                                        Some(n) if n >= 600 => {
+                                                            let targets: Vec<String> = ctx
+                                                                .sections
+                                                                .iter()
+                                                                .flat_map(|sec| sec.rows.iter())
+                                                                .map(|row| s(row, "id"))
+                                                                .filter(|mid| mid != &id)
+                                                                .collect();
+                                                            if let Some(target) =
+                                                                targets.get(n - 600)
+                                                            {
+                                                                ctx.acts.push(
+                                                                    ModuleWallAct::MergeInto {
+                                                                        source: id.clone(),
+                                                                        target: target.clone(),
+                                                                    },
                                                                 );
                                                             }
                                                         }
@@ -3143,7 +3338,28 @@ impl App {
                         drag.seat.ids.len(),
                     );
                     if ctx.released {
-                        if let Some((folder, before)) = target {
+                        // A single card dropped on another
+                        // card's centre arms the module-merge
+                        // three-choice review (user ruling
+                        // 2026-12-20); the drop itself never
+                        // merges. Edge drops keep the seam.
+                        let merge_target = if drag.seat.ids.len() == 1 {
+                            ctx.card_rects
+                                .iter()
+                                .find(|(cid, _, rect)| {
+                                    cid != &drag.seat.ids[0]
+                                        && rect.shrink(24.0).contains(pos)
+                                })
+                                .map(|(cid, _, _)| cid.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(target_id) = merge_target {
+                            ctx.acts.push(ModuleWallAct::MergeInto {
+                                source: drag.seat.ids[0].clone(),
+                                target: target_id,
+                            });
+                        } else if let Some((folder, before)) = target {
                             ctx.acts.push(ModuleWallAct::DropSeat(
                                 drag.seat.ids.clone(), folder, before,
                             ));
@@ -3238,6 +3454,11 @@ enum ModuleWallAct {
     /// The segment's delete: arm the whole-module
     /// delete confirm over the effective selection.
     DeleteModules(String),
+    /// Arm the module-merge three-choice review for this
+    /// pair (user ruling 2026-12-20): the card menu's
+    /// 合并到 pick and a card dropped on another card's
+    /// centre both land here; arming writes nothing.
+    MergeInto { source: String, target: String },
 }
 
 /// Group canonical modules into folder sections for the

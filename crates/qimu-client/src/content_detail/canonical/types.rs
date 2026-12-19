@@ -171,8 +171,8 @@ pub(crate) struct TranslationLinkPanel {
 /// former panel retired into the cards' right-click menus
 /// and the standard modal family — the formalize / move
 /// increment picks are menu submenus now, the version
-/// merge picks fire their act directly with no
-/// confirmation (user ruling 2026-12-07 13:27, line YK),
+/// merge picks arm the merge confirmation (user
+/// ruling 2026-12-20, overturning 2026-12-07),
 /// the page merge pick rides
 /// `CanonicalUnit::page_merge_pick` through
 /// modal_kit::confirm, and the text-input operations ride
