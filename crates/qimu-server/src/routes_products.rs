@@ -727,18 +727,20 @@ pub(crate) async fn shelf_admin_product_h(
         return Err(forbidden());
     }
     let p = store
-        .set_product_status(&id, if req.on { "on" } else { "off" })
+        .audited_org_mutation(
+            &user,
+            if req.on {
+                "product.shelf_on"
+            } else {
+                "product.takedown"
+            },
+            || {
+                let p =
+                    store.set_product_status(&id, if req.on { "on" } else { "off" })?;
+                Ok((p, id.clone(), String::new()))
+            },
+        )
         .map_err(bad)?;
-    let _ = store.record_org_audit(
-        &user,
-        if req.on {
-            "product.shelf_on"
-        } else {
-            "product.takedown"
-        },
-        &id,
-        "",
-    );
     Ok(Json(product_json(&store, &p, true).map_err(bad)?))
 }
 

@@ -170,3 +170,67 @@ fn org_audit_records_who_what_when() {
     // The limit is honoured.
     assert_eq!(o.store.list_org_audit(1).unwrap().len(), 1);
 }
+
+#[test]
+fn audited_mutation_and_audit_row_commit_or_roll_back_together() {
+    let (root, o) = org("audit-tx");
+    let sup = o.store.user_by_id(&o.super_id).unwrap();
+    // Success: the department and its audit row land together.
+    let d = o
+        .store
+        .audited_org_mutation(&sup, "dept.create", || {
+            let d = o.store.create_department("审计部", None)?;
+            let target = d.id.clone();
+            Ok((d, target, "审计部".to_string()))
+        })
+        .unwrap();
+    assert!(o
+        .store
+        .list_departments()
+        .unwrap()
+        .iter()
+        .any(|x| x.id == d.id));
+    let rows = o.store.list_org_audit(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "dept.create");
+    assert_eq!(rows[0].target_id, d.id);
+    // Fault injection: a trigger makes every audit insert
+    // fail. The mutation must roll back with it — no
+    // department standing unaudited, no partial audit row —
+    // and the error must surface to the caller.
+    let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_org_audit BEFORE INSERT ON org_audit \
+         BEGIN SELECT RAISE(ABORT, 'audit insert blocked'); END;",
+    )
+    .unwrap();
+    let failed = o.store.audited_org_mutation(&sup, "dept.create", || {
+        let d = o.store.create_department("回滚部", None)?;
+        let target = d.id.clone();
+        Ok((d, target, "回滚部".to_string()))
+    });
+    assert!(failed.is_err());
+    assert!(!o
+        .store
+        .list_departments()
+        .unwrap()
+        .iter()
+        .any(|x| x.name == "回滚部"));
+    assert_eq!(o.store.list_org_audit(10).unwrap().len(), 1);
+    // Once the fault clears the same action retries cleanly.
+    conn.execute_batch("DROP TRIGGER fail_org_audit;").unwrap();
+    o.store
+        .audited_org_mutation(&sup, "dept.create", || {
+            let d = o.store.create_department("回滚部", None)?;
+            let target = d.id.clone();
+            Ok((d, target, "回滚部".to_string()))
+        })
+        .unwrap();
+    assert!(o
+        .store
+        .list_departments()
+        .unwrap()
+        .iter()
+        .any(|x| x.name == "回滚部"));
+    assert_eq!(o.store.list_org_audit(10).unwrap().len(), 2);
+}

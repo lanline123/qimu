@@ -776,6 +776,52 @@ impl Store {
         self.delete_folder(id, mode, &actor.id)
     }
 
+    /// Run one audited organisation-management mutation and
+    /// its audit row in a single transaction. The closure
+    /// performs the mutation and returns
+    /// `(value, target_id, detail)`; this helper appends the
+    /// `record_org_audit` row inside the same
+    /// `BEGIN IMMEDIATE` transaction, so the change and its
+    /// trail commit or roll back together. The old shape —
+    /// mutate (auto-committed), then best-effort
+    /// `let _ = record_org_audit(...)` — silently dropped
+    /// the audit row on insert failure or a crash between
+    /// the two writes, leaving e.g. a role change or a
+    /// takedown standing with no record of who did it. Now
+    /// an audit failure fails the whole operation: nothing
+    /// happened, the caller sees the error, and the action
+    /// can simply be retried. The closure must only do
+    /// store writes (rollback cannot undo external side
+    /// effects), and the connection must not already be in
+    /// a transaction — `BEGIN IMMEDIATE` then errors rather
+    /// than silently nesting (fail-closed, same shape as
+    /// the review chain's decision transaction).
+    pub fn audited_org_mutation<T>(
+        &self,
+        actor: &UserRec,
+        action: &str,
+        attempt: impl FnOnce() -> SResult<(T, String, String)>,
+    ) -> SResult<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let done = attempt().and_then(|(value, target_id, detail)| {
+            self.record_org_audit(actor, action, &target_id, &detail)?;
+            Ok(value)
+        });
+        match done {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     /// Record one organisation-management action (the relay
     /// model's audit trail, PLAN §5): who acted, what they
     /// did, on whom/what, when. `detail` is a small human

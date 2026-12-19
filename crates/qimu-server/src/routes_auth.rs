@@ -345,9 +345,12 @@ pub(crate) async fn create_dept(
         return Err(forbidden());
     }
     let d = store
-        .create_department(&req.name, req.parent_id.as_deref())
+        .audited_org_mutation(&user, "dept.create", || {
+            let d = store.create_department(&req.name, req.parent_id.as_deref())?;
+            let target = d.id.clone();
+            Ok((d, target, req.name.clone()))
+        })
         .map_err(bad)?;
-    let _ = store.record_org_audit(&user, "dept.create", &d.id, &req.name);
     Ok(Json(json!(d)))
 }
 
@@ -397,25 +400,24 @@ pub(crate) async fn create_user(
         return Err(forbidden());
     }
     let u = store
-        .create_user(
-            &req.username,
-            &req.display_name,
-            &req.password,
-            dept_owned.as_deref(),
-            role,
-        )
+        .audited_org_mutation(&user, "user.create", || {
+            let u = store.create_user(
+                &req.username,
+                &req.display_name,
+                &req.password,
+                dept_owned.as_deref(),
+                role,
+            )?;
+            let target = u.id.clone();
+            let detail = format!(
+                "{} · {} · {}",
+                u.username,
+                role,
+                dept_owned.as_deref().unwrap_or("")
+            );
+            Ok((u, target, detail))
+        })
         .map_err(bad)?;
-    let _ = store.record_org_audit(
-        &user,
-        "user.create",
-        &u.id,
-        &format!(
-            "{} · {} · {}",
-            u.username,
-            role,
-            dept_owned.as_deref().unwrap_or("")
-        ),
-    );
     Ok(Json(json!(u)))
 }
 
@@ -451,13 +453,20 @@ pub(crate) async fn disable_user(
             return Err(forbidden());
         }
     }
-    store.set_user_disabled(&id, req.disabled).map_err(bad)?;
-    let _ = store.record_org_audit(
-        &user,
-        if req.disabled { "user.disable" } else { "user.enable" },
-        &id,
-        "",
-    );
+    store
+        .audited_org_mutation(
+            &user,
+            if req.disabled {
+                "user.disable"
+            } else {
+                "user.enable"
+            },
+            || {
+                store.set_user_disabled(&id, req.disabled)?;
+                Ok(((), id.clone(), String::new()))
+            },
+        )
+        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -480,8 +489,12 @@ pub(crate) async fn rename_dept(
     if !store.actor_can_manage_dept(&user, &id).map_err(bad)? {
         return Err(forbidden());
     }
-    store.rename_department(&id, &req.name).map_err(bad)?;
-    let _ = store.record_org_audit(&user, "dept.rename", &id, &req.name);
+    store
+        .audited_org_mutation(&user, "dept.rename", || {
+            store.rename_department(&id, &req.name)?;
+            Ok(((), id.clone(), req.name.clone()))
+        })
+        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -511,18 +524,16 @@ pub(crate) async fn update_user_org(
         .filter(|s| !s.is_empty());
     let store = st.store.lock().unwrap();
     let updated = store
-        .update_user_org(&id, dept_opt, &req.role)
+        .audited_org_mutation(&user, "user.update_org", || {
+            let updated = store.update_user_org(&id, dept_opt, &req.role)?;
+            let detail = format!(
+                "{} · {}",
+                updated.role,
+                updated.dept_id.as_deref().unwrap_or("")
+            );
+            Ok((updated, id.clone(), detail))
+        })
         .map_err(bad)?;
-    let _ = store.record_org_audit(
-        &user,
-        "user.update_org",
-        &id,
-        &format!(
-            "{} · {}",
-            updated.role,
-            updated.dept_id.as_deref().unwrap_or("")
-        ),
-    );
     Ok(Json(json!(updated)))
 }
 

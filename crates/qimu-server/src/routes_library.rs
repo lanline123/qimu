@@ -234,11 +234,14 @@ pub(crate) async fn rename_showroom(
     {
         return Err(forbidden());
     }
+    // In-place admin writes leave an audit row, atomically
+    // with the write itself.
     store
-        .rename_showroom(&id, &req.name, req.lang.as_deref())
+        .audited_org_mutation(&user, "showroom.rename", || {
+            store.rename_showroom(&id, &req.name, req.lang.as_deref())?;
+            Ok(((), id.clone(), req.name.clone()))
+        })
         .map_err(bad)?;
-    // In-place admin writes leave an audit row.
-    let _ = store.record_org_audit(&user, "showroom.rename", &id, &req.name);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -264,8 +267,12 @@ pub(crate) async fn takedown_showroom(
     if !store.can_takedown_showroom(&user, &id).map_err(bad)? {
         return Err(forbidden());
     }
-    store.takedown_showroom(&id).map_err(bad)?;
-    let _ = store.record_org_audit(&user, "showroom.takedown", &id, "");
+    store
+        .audited_org_mutation(&user, "showroom.takedown", || {
+            store.takedown_showroom(&id)?;
+            Ok(((), id.clone(), String::new()))
+        })
+        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
