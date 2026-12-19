@@ -270,6 +270,25 @@ impl crate::store::Store {
     ///   shifted base references are removed, so a shared
     ///   entity elsewhere can never silently receive another
     ///   slide's content.
+    /// - Copy-on-write fork (line A2): the in-place replace
+    ///   above must never contradict the submitted deck or
+    ///   rewrite a formal version through a shared entity.
+    ///   When the paired entity is ALSO claimed by a kept
+    ///   slide in this same deck (the A,A deck edited to
+    ///   A,B), or by another changed slide carrying different
+    ///   content (A,A edited to B1,B2), or is referenced by
+    ///   any formal version, the changed slide instead forks:
+    ///   a new entity is born with the new content and THIS
+    ///   reference alone is repointed at it, leaving the
+    ///   original entity — and every other reference to it —
+    ///   untouched. Without the fork, A,A -> A,B landed as
+    ///   B,B (the kept claim was silently overwritten by its
+    ///   own duplicate), and a draft sharing a page with a
+    ///   formal version rewrote the formal version's content
+    ///   despite the formal-refusal gate below. A changed
+    ///   slide shared only with other drafts keeps the §6.3
+    ///   in-place semantics. No page revision history is
+    ///   created: the fork is an ordinary new entity.
     /// - Remaining edited slides are born as new page
     ///   entities (the import landing's title/description
     ///   extraction); remaining base references are deleted —
@@ -420,6 +439,40 @@ impl crate::store::Store {
                 })
             })
             .collect();
+        // Copy-on-write fork plan (line A2), the intra-deck
+        // half: a changed slide forks instead of replacing in
+        // place when its paired entity is claimed elsewhere
+        // in THIS deck — by a kept slide (A,A -> A,B: the
+        // kept occurrence must stay A) or by another changed
+        // slide with different content (A,A -> B1,B2: one
+        // entity cannot hold both, and sequential in-place
+        // writes would land B2,B2). Identical changed
+        // duplicates (A,A -> B,B) still replace in place
+        // once per occurrence with the same content, keeping
+        // the shared identity. The formal-reference half of
+        // the fork decision is taken inside the landing
+        // transaction below, against live reference rows.
+        let mut fork_slide = vec![false; writes.len()];
+        for i in 0..writes.len() {
+            if kept_slide[i] {
+                continue;
+            }
+            let Some(j) = assignment[i] else {
+                continue;
+            };
+            let page_id = &current[j].id;
+            fork_slide[i] = writes.iter().enumerate().any(|(k, w)| {
+                k != i
+                    && assignment[k].is_some_and(|jk| &current[jk].id == page_id)
+                    && (kept_slide[k]
+                        || w.fingerprint != writes[i].fingerprint
+                        // An empty fingerprint proves nothing
+                        // about equality, so changed duplicates
+                        // carrying one fork rather than risk
+                        // the last in-place write winning.
+                        || w.fingerprint.is_empty())
+            });
+        }
         // Content-addressed writes land before the transaction
         // opens (the import landing's order): a failed save
         // leaves at worst orphaned blobs for the storage GC,
@@ -443,28 +496,109 @@ impl crate::store::Store {
                     final_refs.push(current[j].reference_id.clone());
                 }
                 Some(j) => {
-                    // Modified in place: the entity keeps its
-                    // identity and its recorded titles (the
-                    // editor edits content, not the entity's
-                    // metadata); content, fingerprints and the
-                    // notes projection move together, exactly
-                    // as `update_module_page_content` moves
-                    // them.
                     let page = &current[j];
-                    update_page(&tx, &page.id, &hashes[i], &page.title, &page.description)
+                    // Formal-reference half of the fork plan
+                    // (line A2): this save lands on a draft,
+                    // so any formal version referencing the
+                    // paired entity is another version whose
+                    // content this draft save must not
+                    // rewrite — the formal-refusal gate at
+                    // the top of this op would be bypassed
+                    // through the shared entity. Trashed and
+                    // consumed formals count too: a restore
+                    // or a merge survivor must not resurrect
+                    // content a draft silently changed.
+                    let formal_referenced: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM module_page_references r
+                                 JOIN module_page_groups g
+                                   ON g.id = r.group_id
+                                 JOIN module_language_contents l
+                                   ON l.id = g.language_content_id
+                                 JOIN module_versions v
+                                   ON v.id = l.version_id
+                                 WHERE r.page_id = ?1
+                                   AND v.kind = 'formal')",
+                            rusqlite::params![page.id],
+                            |row| row.get(0),
+                        )
                         .map_err(|e| e.to_string())?;
-                    set_page_content_full(
-                        &tx,
-                        &page.id,
-                        &hashes[i],
-                        &w.fingerprint,
-                        &w.text_fp,
-                        &w.loose_fp,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    set_page_notes_text(&tx, &page.id, &w.notes)
+                    if fork_slide[i] || formal_referenced {
+                        // Fork: a new entity carries the new
+                        // content (keeping the paired
+                        // entity's recorded titles, as the
+                        // in-place path does) and this
+                        // reference alone is repointed at
+                        // it. The original entity and every
+                        // other reference to it — the kept
+                        // duplicate in this deck, the formal
+                        // version sharing the page — stand
+                        // untouched.
+                        let new_page_id = crate::auth::new_id("page");
+                        let now = crate::auth::now_ms();
+                        tx.execute(
+                            "INSERT INTO module_pages(
+                                 id, content_hash, title, description,
+                                 created_ms, updated_ms)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?5)",
+                            rusqlite::params![
+                                new_page_id,
+                                hashes[i],
+                                page.title,
+                                page.description,
+                                now
+                            ],
+                        )
                         .map_err(|e| e.to_string())?;
-                    final_refs.push(page.reference_id.clone());
+                        tx.execute(
+                            "INSERT INTO module_page_contents(
+                                 page_id, content_hash, fingerprint,
+                                 text_fp, loose_fp, notes_text,
+                                 updated_ms)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            rusqlite::params![
+                                new_page_id,
+                                hashes[i],
+                                w.fingerprint,
+                                w.text_fp,
+                                w.loose_fp,
+                                w.notes,
+                                now
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        tx.execute(
+                            "UPDATE module_page_references
+                             SET page_id = ?2 WHERE id = ?1",
+                            rusqlite::params![page.reference_id, new_page_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        final_refs.push(page.reference_id.clone());
+                    } else {
+                        // Modified in place: the entity keeps
+                        // its identity and its recorded titles
+                        // (the editor edits content, not the
+                        // entity's metadata); content,
+                        // fingerprints and the notes
+                        // projection move together, exactly
+                        // as `update_module_page_content`
+                        // moves them.
+                        update_page(&tx, &page.id, &hashes[i], &page.title, &page.description)
+                            .map_err(|e| e.to_string())?;
+                        set_page_content_full(
+                            &tx,
+                            &page.id,
+                            &hashes[i],
+                            &w.fingerprint,
+                            &w.text_fp,
+                            &w.loose_fp,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        set_page_notes_text(&tx, &page.id, &w.notes)
+                            .map_err(|e| e.to_string())?;
+                        final_refs.push(page.reference_id.clone());
+                    }
                 }
                 None => {
                     let page = append_page_with_content_tx(

@@ -181,7 +181,11 @@ pub struct EditorDeckSaveOutcome {
     /// Slides paired with the base page at the same position
     /// whose content changed: the entity's content was replaced
     /// in place (the §6.3 shared-entity edit semantics, the
-    /// same channel as a single-page content replace).
+    /// same channel as a single-page content replace), or —
+    /// when the paired entity was also claimed by a kept or
+    /// divergently changed slide in the same deck, or is
+    /// referenced by a formal version — forked onto a new
+    /// entity with only this reference repointed (line A2).
     pub modified: usize,
     /// Slides with no base counterpart: new page entities.
     pub added: usize,

@@ -464,6 +464,182 @@ fn local_editor_trio_claims_locks_and_replaces_a_draft_deck() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Line A2 regression: a whole-deck save must land the deck
+/// as submitted even when one page entity is referenced
+/// twice in the group, and must not rewrite a formal
+/// version through a page a draft shares with it. Before
+/// the copy-on-write fork, A,A edited to A,B landed as B,B
+/// (the fingerprint pass kept the first A, then the
+/// same-position pairing replaced the shared entity in
+/// place under both references), and a draft copied from a
+/// formal version rewrote the formal version's page on
+/// save despite the formal-refusal gate.
+#[test]
+fn local_editor_deck_save_forks_shared_pages_instead_of_rewriting_them() {
+    let root = root();
+    let local = LocalStore::open(&root).unwrap();
+    let module = call(&local, "POST", &["v1", "modules"], "", json!({
+        "name":"Fork module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+    }))["module"]
+        .clone();
+    let module_id = module["id"].as_str().unwrap().to_string();
+    let make_draft = |local: &LocalStore| -> String {
+        call(
+            local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let replace = |local: &LocalStore, version_id: &str, deck: &[u8]| -> Value {
+        let base: Vec<Value> = local
+            .store
+            .lock()
+            .unwrap()
+            .list_module_pages(version_id, "en")
+            .unwrap()
+            .iter()
+            .map(|p| {
+                json!({
+                    "reference_id": p.reference_id,
+                    "page_id": p.id,
+                    "content_hash": p.content_hash,
+                })
+            })
+            .collect();
+        call(
+            local,
+            "POST",
+            &["v1", "module-versions", version_id, "replace-deck"],
+            "",
+            json!({
+                "language": "en",
+                "data_base64": b64_encode(deck),
+                "base": base,
+            }),
+        )
+    };
+
+    // A,A -> A,B: the kept occurrence stays the original
+    // entity with its original content; only the edited
+    // occurrence moves, onto a forked entity.
+    let draft = make_draft(&local);
+    call(
+        &local,
+        "POST",
+        &["v1", "module-versions", &draft, "languages"],
+        "",
+        json!({"language":"en"}),
+    );
+    let saved = replace(&local, &draft, &deck_bytes_multi(&["Alpha"]));
+    let page_a = saved["pages"][0]["id"].as_str().unwrap().to_string();
+    let hash_a = saved["pages"][0]["content_hash"].clone();
+    call(
+        &local,
+        "POST",
+        &["v1", "module-versions", &draft, "page-references"],
+        "",
+        json!({"language":"en","page_id":page_a}),
+    );
+    let saved = replace(&local, &draft, &deck_bytes_multi(&["Alpha", "Beta"]));
+    assert_eq!(saved["kept"], 1);
+    assert_eq!(saved["modified"], 1);
+    assert_eq!(saved["pages"][0]["id"].as_str().unwrap(), page_a);
+    assert_eq!(saved["pages"][0]["content_hash"], hash_a);
+    assert_ne!(saved["pages"][1]["id"].as_str().unwrap(), page_a);
+    assert_ne!(saved["pages"][1]["content_hash"], hash_a);
+    assert_ne!(
+        saved["pages"][0]["fingerprint"], saved["pages"][1]["fingerprint"],
+        "A,A edited to A,B must not land as B,B"
+    );
+
+    // A,A -> B1,B2: divergent edits of one entity fork
+    // apart instead of the last in-place write winning.
+    let draft2 = make_draft(&local);
+    call(
+        &local,
+        "POST",
+        &["v1", "module-versions", &draft2, "languages"],
+        "",
+        json!({"language":"en"}),
+    );
+    let saved = replace(&local, &draft2, &deck_bytes_multi(&["Alpha"]));
+    let page_a2 = saved["pages"][0]["id"].as_str().unwrap().to_string();
+    call(
+        &local,
+        "POST",
+        &["v1", "module-versions", &draft2, "page-references"],
+        "",
+        json!({"language":"en","page_id":page_a2}),
+    );
+    let saved = replace(
+        &local,
+        &draft2,
+        &deck_bytes_multi(&["Beta one", "Beta two"]),
+    );
+    assert_eq!(saved["modified"], 2);
+    assert_ne!(saved["pages"][0]["id"], saved["pages"][1]["id"]);
+    assert_ne!(
+        saved["pages"][0]["fingerprint"], saved["pages"][1]["fingerprint"],
+        "A,A edited to B1,B2 must not land as B2,B2"
+    );
+
+    // Draft/formal isolation: a draft copied from a formal
+    // version shares its page entity; saving an edit on
+    // the draft forks, leaving the formal version's page
+    // identity and content untouched.
+    let source = make_draft(&local);
+    call(
+        &local,
+        "POST",
+        &["v1", "module-versions", &source, "languages"],
+        "",
+        json!({"language":"en"}),
+    );
+    let saved = replace(&local, &source, &deck_bytes_multi(&["Alpha"]));
+    let formal_page = saved["pages"][0]["id"].as_str().unwrap().to_string();
+    let formal_hash = saved["pages"][0]["content_hash"].clone();
+    call(
+        &local,
+        "POST",
+        &["v1", "module-versions", &source, "formalize"],
+        "",
+        json!({"increment":"patch"}),
+    );
+    let copied = call(
+        &local,
+        "POST",
+        &["v1", "modules", &module_id, "versions", "copy"],
+        "",
+        json!({"source_version_id": source}),
+    )["version"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let saved = replace(&local, &copied, &deck_bytes_multi(&["Beta"]));
+    assert_eq!(saved["modified"], 1);
+    assert_ne!(
+        saved["pages"][0]["id"].as_str().unwrap(), formal_page,
+        "the draft save must fork off the formal version's page"
+    );
+    let formal_pages = local
+        .store
+        .lock()
+        .unwrap()
+        .list_module_pages(&source, "en")
+        .unwrap();
+    assert_eq!(formal_pages.len(), 1);
+    assert_eq!(formal_pages[0].id, formal_page);
+    assert_eq!(formal_pages[0].content_hash, formal_hash.as_str().unwrap());
+
+    drop(local);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn local_version_routes_formalize_move_without_changing_identity_and_merge_by_subject() {
     let root = root();
