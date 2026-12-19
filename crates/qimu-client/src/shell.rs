@@ -442,6 +442,7 @@ impl App {
                 Overlay::DeckInfo(_) => id.dialog("425", "演示稿信息"),
                 Overlay::ModuleInfo(_) => id.dialog("426", "模块信息"),
                 Overlay::Assemblies(_) => id.dialog("437", "拼装"),
+                Overlay::PageRevisions(_) => id.dialog("439", "修订历史"),
                 Overlay::VisitCheck(_) => id.dialog("438", "准备客户拜访"),
                 Overlay::Confirm(st) => id.dialog("427", &st.title),
             }

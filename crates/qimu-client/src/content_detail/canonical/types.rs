@@ -312,6 +312,15 @@ pub(crate) enum CanonicalAct {
     OpenPageEditor {
         page_id: String,
     },
+    /// Open the page revision history panel (line
+    /// B1c): the page card's right-click 修订历史…
+    /// seat. Carries the entity id and the title the
+    /// card presented; the panel itself reads the
+    /// ledger through the local dispatch routes.
+    OpenPageRevisions {
+        page_id: String,
+        page_title: String,
+    },
     /// Drill into one page of a version: the #105
     /// canonical light over that version's presented
     /// group, landing on the named slot — the page

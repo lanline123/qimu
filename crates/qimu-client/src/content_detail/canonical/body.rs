@@ -566,6 +566,11 @@ impl App {
                                 tr("标记已复核"),
                                 translation_stale,
                             ),
+                            CardMenuNode::Separator,
+                            // Line B1c: this page entity's
+                            // revision ledger — list, view,
+                            // restore, pending publish seat.
+                            CardMenuNode::item(110, tr("修订历史…")),
                         ]);
                         // The six-ability segment (line S6,
                         // base 200): copy/cut/delete act on
@@ -660,6 +665,14 @@ impl App {
                                 acts.push(CanonicalAct::ReviewPageTranslations {
                                     page_id: page_id.clone(),
                                 });
+                            }
+                            Some(110) => {
+                                acts.push(
+                                    CanonicalAct::OpenPageRevisions {
+                                        page_id: page_id.clone(),
+                                        page_title: title.clone(),
+                                    },
+                                );
                             }
                             Some(n) if n == 200 + SIX_COPY || n == 200 + SIX_CUT => {
                                 if let Some(source) = cu.page_list_id() {

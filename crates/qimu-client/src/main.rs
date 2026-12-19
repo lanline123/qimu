@@ -46,6 +46,7 @@ mod migration;
 mod full_editor;
 mod page_ref_state;
 mod page_history;
+mod page_revisions;
 mod page_edit_scope;
 mod palette;
 mod present;
@@ -366,6 +367,11 @@ enum Overlay {
     /// selections on #31 — viewed, reordered, exported
     /// and deleted here; created on the #31 page wall.
     Assemblies(AssemblyPanelState),
+    /// The page revision history panel (line B1c):
+    /// one page entity's revision ledger — list, view,
+    /// restore, and the pending revision's publish
+    /// seat — opened from a #31 page card.
+    PageRevisions(page_revisions::PageRevisionsState),
     /// 「准备客户拜访」离线检查 (line C-visit, 我方新增):
     /// the read-only pre-visit readiness panel.
     VisitCheck(VisitCheckState),
@@ -3227,6 +3233,24 @@ impl App {
                     // — one press, one layer (user ruling
                     // 2026-12-07).
                 }
+                Some(Overlay::PageRevisions(st))
+                    if !st.confirm_open() =>
+                {
+                    // Line B1c: the revision panel pops
+                    // whole; a restore / publish that
+                    // landed inside it reloads the face
+                    // behind, exactly as the panel's own
+                    // 返回 seat does.
+                    let reload = st.close_reload_unit();
+                    self.overlays.pop();
+                    if let Some(unit_id) = reload {
+                        self.reload_unit_detail(&unit_id);
+                    }
+                }
+                Some(Overlay::PageRevisions(_)) => {
+                    // The restore / publish confirmation
+                    // owns this Esc — one press, one layer.
+                }
                 None => {}
             }
         }
@@ -3301,6 +3325,7 @@ impl App {
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
             Overlay::ModuleInfo(st) => self.module_info_ui(ui, st),
             Overlay::Assemblies(st) => self.assemblies_ui(ui, st),
+            Overlay::PageRevisions(st) => self.page_revisions_ui(ui, st),
             Overlay::VisitCheck(st) => self.visit_check_ui(ui, st),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
             // The content/unit condition is the original

@@ -77,6 +77,10 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-versions", version_id, "page-references"]) => post_module_versions_by_version_id_page_references(local, body, version_id),
             ("PUT", ["v1", "module-pages", page_id]) => put_module_pages_by_page_id(local, body, page_id),
             ("GET", ["v1", "module-pages", page_id, "content"]) => get_module_pages_by_page_id_content(local, page_id),
+            ("GET", ["v1", "module-pages", page_id, "revisions"]) => get_module_pages_by_page_id_revisions(local, page_id),
+            ("GET", ["v1", "module-pages", page_id, "revisions", revision_id]) => get_module_pages_by_page_id_revisions_by_revision_id(local, page_id, revision_id),
+            ("POST", ["v1", "module-pages", page_id, "revisions", revision_id, "restore"]) => post_module_pages_by_page_id_revisions_by_revision_id_restore(local, page_id, revision_id),
+            ("POST", ["v1", "module-pages", page_id, "revisions", revision_id, "publish"]) => post_module_pages_by_page_id_revisions_by_revision_id_publish(local, page_id, revision_id),
             ("GET", ["v1", "module-pages", page_id, "backrefs"]) => get_module_pages_by_page_id_backrefs(local, page_id),
             ("DELETE", ["v1", "module-page-references", reference_id]) => delete_module_page_references_by_reference_id(local, reference_id),
             ("POST", ["v1", "module-versions", version_id, "pages", "reorder"]) => post_module_versions_by_version_id_pages_reorder(local, body, version_id),
@@ -501,6 +505,62 @@ fn get_module_pages_by_page_id_content(local: &LocalStore, page_id: &str) -> Res
         "content_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
         "size": bytes.len()
     }))
+}
+
+// ---- Page revision ledger (line B1c over line B1's core) ----
+// Thin adapter routes for the revision history panel: the
+// ledger, its standing rules and every write live in
+// qimu-core's module_model revisions layer; these handlers
+// only name the page, check the revision belongs to it,
+// and hand the row back in its stored shape.
+
+fn get_module_pages_by_page_id_revisions(local: &LocalStore, page_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let revisions = store.list_module_page_revisions(page_id)?;
+    Ok(json!({ "page_id": page_id, "revisions": revisions }))
+}
+
+fn get_module_pages_by_page_id_revisions_by_revision_id(local: &LocalStore, page_id: &str, revision_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    // No single-row core seat: the ledger list is the
+    // read, and the named row is picked from it — the
+    // same rows the panel's list just showed.
+    let revision = store
+        .list_module_page_revisions(page_id)?
+        .into_iter()
+        .find(|r| r.id == revision_id)
+        .ok_or_else(|| "修订不存在".to_string())?;
+    Ok(json!({ "revision": revision }))
+}
+
+fn post_module_pages_by_page_id_revisions_by_revision_id_restore(local: &LocalStore, page_id: &str, revision_id: &str) -> Result<Value, String> {
+    let mut store = local.store.lock().unwrap();
+    // Restoring records a NEW current revision naming the
+    // restored row; no history row is ever rewritten.
+    let revision = store.restore_module_page_revision(page_id, revision_id)?;
+    Ok(json!({ "revision": revision }))
+}
+
+fn post_module_pages_by_page_id_revisions_by_revision_id_publish(local: &LocalStore, page_id: &str, revision_id: &str) -> Result<Value, String> {
+    let mut store = local.store.lock().unwrap();
+    // The pending revision's explicit publish seat: only a
+    // revision still standing pending_publish may take
+    // effect this way — a history row goes through restore,
+    // the current row is already presenting. Applying it
+    // by hand is the core's restore-of-pending act: the
+    // pending snapshot becomes current as a new
+    // revision, and the pending row itself stays in
+    // the ledger as history.
+    let pending = store
+        .list_module_page_revisions(page_id)?
+        .into_iter()
+        .find(|r| r.id == revision_id)
+        .ok_or_else(|| "修订不存在".to_string())?;
+    if pending.status != qimu_core::module_model::PageRevisionStatus::PendingPublish {
+        return Err("该修订不是待发布状态，不能发布生效".into());
+    }
+    let revision = store.restore_module_page_revision(page_id, revision_id)?;
+    Ok(json!({ "revision": revision }))
 }
 
 fn delete_module_page_references_by_reference_id(local: &LocalStore, reference_id: &str) -> Result<Value, String> {

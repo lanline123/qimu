@@ -405,6 +405,21 @@ impl App {
                     PAGE_REF_HISTORY.lock().unwrap().record(record);
                     Ok(None)
                 }
+                CanonicalAct::OpenPageRevisions {
+                    page_id,
+                    page_title,
+                } => {
+                    // Line B1c: the panel is an overlay
+                    // over this face; the unit id rides
+                    // along so closing after a restore /
+                    // publish reloads the wall.
+                    self.open_page_revisions(
+                        page_id,
+                        page_title,
+                        unit_id.to_string(),
+                    );
+                    Ok(None)
+                }
                 CanonicalAct::OpenPageEditor { page_id } => {
                     // The editor opens on the canonical
                     // content read (§ S5): the bytes route

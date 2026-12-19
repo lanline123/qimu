@@ -1620,3 +1620,31 @@
 	默认（沿现行为）	Default (current behavior)
 	撤销	Undo
 	重做	Redo
+	修订历史…	Revision history…
+	待发布	Pending publish
+	初始状态	Initial state
+	编辑器保存	Editor save
+	页面信息	Page info
+	待发布保存	Saved as pending
+	发布生效	Publish now
+	读取修订历史失败	Could not read revision history
+	读取修订失败	Could not read the revision
+	待发布修订已发布生效	Pending revision published
+	已恢复为新修订	Restored as a new revision
+	发布生效失败	Publish failed
+	待发布修订尚未生效：所有引用仍呈现当前状态，发布后才替换。	The pending revision is not in effect yet: every reference still presents the current state until it is published.
+	选择左侧修订查看	Select a revision on the left to view it
+	由恢复修订生成，源自	Created by restoring revision
+	由恢复修订生成	Created by a restore
+	内容哈希	Content hash
+	指纹	Fingerprint
+	文本指纹	Text fingerprint
+	宽松指纹	Loose fingerprint
+	恢复此修订	Restore this revision
+	当前状态，无需恢复	Current state — nothing to restore
+	待发布修订请用上方「发布生效」	Use Publish now above for the pending revision
+	恢复会生成一条新修订，原历史保留不动。	Restoring records a new revision; the existing history stays untouched.
+	恢复修订	Restore revision
+	该修订的内容将成为页面的当前状态，并记录为一条新修订；现有历史全部保留，可再恢复回来。	This revision's content becomes the page's current state, recorded as a new revision. All existing history is kept and can be restored back.
+	发布待发布修订	Publish pending revision
+	待发布修订将立即生效：所有引用该页面的版本都呈现新内容，并记录为一条新修订。	The pending revision takes effect immediately: every version referencing this page presents the new content, recorded as a new revision.
