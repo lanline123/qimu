@@ -302,13 +302,15 @@ pub(crate) async fn fetch_presentation(
 /// render + disk-cache machinery (`qimu_render::
 /// render_frag_thumbs`). The cache key is the client's
 /// `module_page_thumb` key verbatim —
-/// `mvthumb-{version_id}-{language}-{page_id}-{content_hash}`
-/// under `<root>/thumbs/deckcraft-v2/` — so a render is
-/// named the same way on both ends, and a content edit
-/// (which moves the hash) re-renders under a fresh key on
-/// both. The gate is this channel's one read gate: an
-/// item outside the caller's audience has no thumbnail
-/// either, and answers 404 like every other read here.
+/// `mvthumb-{page_id}-{content_hash}` under
+/// `<root>/thumbs/deckcraft-v2/` — so a render is named
+/// the same way on both ends, a page shared across
+/// versions or language groups renders once, and a
+/// content edit (which moves the hash) re-renders under
+/// a fresh key on both. The gate is this channel's one
+/// read gate: an item outside the caller's audience has
+/// no thumbnail either, and answers 404 like every other
+/// read here.
 pub(crate) async fn presentation_thumb(
     State(st): State<St>,
     headers: HeaderMap,
@@ -334,15 +336,11 @@ pub(crate) async fn presentation_thumb(
             )
             .map_err(bad)?;
         let sequence = presentation.page_sequence();
-        let (entry_pos, pg) = sequence.get(page).ok_or_else(not_found)?;
-        let entry = &presentation.entries[*entry_pos];
+        let (_, pg) = sequence.get(page).ok_or_else(not_found)?;
         // The client's canonical thumb key, verbatim (its
         // components are kept free of path separators the
         // same way there).
-        let key = format!(
-            "mvthumb-{}-{}-{}-{}",
-            entry.version_id, entry.language, pg.page_id, pg.content_hash
-        )
+        let key = format!("mvthumb-{}-{}", pg.page_id, pg.content_hash)
         .replace('/', "_")
         .replace('\\', "_");
         let cache_dir = store

@@ -27,9 +27,18 @@ pub(super) enum ThumbState {
 /// signature the call sites already use; `retain` mirrors
 /// HashMap::retain for the post-save purge in full_editor.
 pub(super) struct StageSlides {
-    map: std::collections::HashMap<String, ThumbState>,
-    /// Insertion/recency order, front = least recently used.
-    order: std::collections::VecDeque<String>,
+    map: std::collections::HashMap<String, (ThumbState, u64)>,
+    /// Recency clock (perf P3, 2026-12-19): every touch /
+    /// insert stamps its entry with the next tick, so
+    /// recency is a per-entry number instead of a queue
+    /// position. The queue form made touch() — called on
+    /// every Ready hit, every frame the page is drawn —
+    /// a linear scan plus a memmove over the whole order
+    /// vec, with the visible entries sitting at the far
+    /// end; the tick form is one hash lookup. Eviction
+    /// scans for the smallest tick, but only on insert
+    /// past the cap.
+    clock: u64,
 }
 
 /// Stage texture cache ceiling (entries, not bytes): twice
@@ -42,33 +51,36 @@ impl StageSlides {
     pub(super) fn new() -> Self {
         StageSlides {
             map: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            clock: 0,
         }
     }
 
     pub(super) fn get(&self, key: &str) -> Option<&ThumbState> {
-        self.map.get(key)
+        self.map.get(key).map(|(state, _)| state)
     }
 
     /// Mark `key` as most recently used (stage_slide's Ready
     /// hits: the page being looked at must age out last).
     pub(super) fn touch(&mut self, key: &str) {
-        if !self.map.contains_key(key) {
-            return;
+        self.clock += 1;
+        if let Some((_, tick)) = self.map.get_mut(key) {
+            *tick = self.clock;
         }
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.to_string());
     }
 
     pub(super) fn insert(&mut self, key: String, state: ThumbState) {
         let fresh = !self.map.contains_key(&key);
-        self.map.insert(key.clone(), state);
-        self.touch(&key);
+        self.clock += 1;
+        let tick = self.clock;
+        self.map.insert(key, (state, tick));
         if fresh {
             while self.map.len() > STAGE_SLIDES_CAP {
-                match self.order.pop_front() {
+                let victim = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (_, tick))| *tick)
+                    .map(|(k, _)| k.clone());
+                match victim {
                     Some(old) => {
                         self.map.remove(&old);
                     }
@@ -82,8 +94,7 @@ impl StageSlides {
         &mut self,
         mut f: impl FnMut(&String, &mut ThumbState) -> bool,
     ) {
-        self.map.retain(|k, v| f(k, v));
-        self.order.retain(|k| self.map.contains_key(k));
+        self.map.retain(|k, (state, _)| f(k, state));
     }
 
     /// Session-reset wipe (session.rs clears every cache on
@@ -92,7 +103,6 @@ impl StageSlides {
     /// LRU eviction above.
     pub(super) fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
     }
 }
 
@@ -115,9 +125,17 @@ impl StageSlides {
 /// `clear` keep the HashMap signatures the call sites
 /// already use.
 pub(super) struct ThumbCache {
-    map: std::collections::HashMap<String, ThumbState>,
-    /// Insertion/recency order, front = least recently used.
-    order: std::collections::VecDeque<String>,
+    map: std::collections::HashMap<String, (ThumbState, u64)>,
+    /// Recency clock, the StageSlides tick form (perf P3,
+    /// 2026-12-19): touch() runs on every Ready hit of
+    /// every visible card every frame, and the queue form
+    /// scanned + memmoved an order vec that grows to the
+    /// 2048-entry ceiling over a session — the visible
+    /// cards, touched last, sat at the far end of every
+    /// scan. A tick stamp is one hash lookup; eviction
+    /// scans for the smallest eligible tick only on an
+    /// insert that breaks a budget.
+    clock: u64,
     /// Sum of decoded bytes over the Ready entries.
     bytes: usize,
 }
@@ -151,35 +169,33 @@ impl ThumbCache {
     pub(super) fn new() -> Self {
         ThumbCache {
             map: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            clock: 0,
             bytes: 0,
         }
     }
 
     pub(super) fn get(&self, key: &str) -> Option<&ThumbState> {
-        self.map.get(key)
+        self.map.get(key).map(|(state, _)| state)
     }
 
     /// Mark `key` as most recently used (Ready hits in
     /// thumb() / sub_thumb(): the card being looked at must
     /// age out last).
     pub(super) fn touch(&mut self, key: &str) {
-        if !self.map.contains_key(key) {
-            return;
+        self.clock += 1;
+        if let Some((_, tick)) = self.map.get_mut(key) {
+            *tick = self.clock;
         }
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.to_string());
     }
 
     pub(super) fn insert(&mut self, key: String, state: ThumbState) {
         let new_bytes = thumb_state_bytes(&state);
-        if let Some(old) = self.map.insert(key.clone(), state) {
+        self.clock += 1;
+        let tick = self.clock;
+        if let Some((old, _)) = self.map.insert(key.clone(), (state, tick)) {
             self.bytes -= thumb_state_bytes(&old);
         }
         self.bytes += new_bytes;
-        self.touch(&key);
         // Evict LRU-first until both budgets hold. The
         // just-inserted key and every Loading (in-flight)
         // entry are exempt; if everything resident is
@@ -189,24 +205,21 @@ impl ThumbCache {
             || self.map.len() > THUMB_CACHE_CAP_ENTRIES
         {
             let victim = self
-                .order
+                .map
                 .iter()
-                .find(|k| {
+                .filter(|(k, (state, _))| {
                     k.as_str() != key.as_str()
-                        && !matches!(
-                            self.map.get(k.as_str()),
-                            Some(ThumbState::Loading)
-                        )
+                        && !matches!(state, ThumbState::Loading)
                 })
-                .cloned();
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone());
             match victim {
                 Some(v) => {
-                    if let Some(old) = self.map.remove(&v) {
+                    if let Some((old, _)) = self.map.remove(&v) {
                         self.bytes -= thumb_state_bytes(&old);
                     }
-                    if let Some(pos) = self.order.iter().position(|k| k == &v) {
-                        self.order.remove(pos);
-                    }
+                    THUMB_EVICTIONS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 None => break,
             }
@@ -217,9 +230,12 @@ impl ThumbCache {
         &mut self,
         mut f: impl FnMut(&String, &mut ThumbState) -> bool,
     ) {
-        self.map.retain(|k, v| f(k, v));
-        self.order.retain(|k| self.map.contains_key(k));
-        self.bytes = self.map.values().map(thumb_state_bytes).sum();
+        self.map.retain(|k, (state, _)| f(k, state));
+        self.bytes = self
+            .map
+            .values()
+            .map(|(state, _)| thumb_state_bytes(state))
+            .sum();
     }
 
     /// Session-reset wipe (sign-out / library close clears
@@ -227,24 +243,67 @@ impl ThumbCache {
     /// distinct from the per-insert LRU eviction above.
     pub(super) fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
         self.bytes = 0;
     }
 }
 
-/// Decode a rendered thumbnail PNG to raw RGBA on the worker
-/// thread (perf line P2): the decode used to run on the UI
-/// thread when the result landed, so a burst of finished
-/// thumbnails cost one frame a whole batch of PNG decodes.
-/// The thumb channel now carries the same decoded payload
-/// shape the stage channel always had, and the UI side only
-/// uploads the texture. A decode failure reports None, which
-/// the receiver lands as the usual bounded-retry Failed.
+/// Thumbnail pipeline counters (perf P3, 2026-12-19):
+/// process totals the UI drain logs under QIMU_PERF_LOG
+/// so a real-device run can read spawn / landing /
+/// eviction / hit rates off client-perf.log instead of
+/// guessing where a wall's time went. Relaxed atomics;
+/// the hit counter is UI-thread only in practice.
+pub(super) static THUMB_SPAWNS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(super) static THUMB_LAND_OK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(super) static THUMB_LAND_FAIL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(super) static THUMB_EVICTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(super) static THUMB_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Premultiply unmultiplied RGBA in place on the worker
+/// thread (perf P3, 2026-12-19): the UI drain used to run
+/// `ColorImage::from_rgba_unmultiplied`, a per-pixel
+/// conversion, over up to 8 landed thumbnails in one
+/// frame (~0.5 Mpx each at 0.75 scale). The channel now
+/// carries premultiplied pixels — the shape the stage
+/// channel always had — and the UI side only copies them
+/// into the texture. The conversion calls egui's own
+/// `Color32::from_rgba_unmultiplied`, so the landed
+/// pixels are bit-identical to the UI-side conversion;
+/// fully opaque pixels (every slide render) are already
+/// premultiplied and skip the call.
+fn premultiply_rgba(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] != 255 {
+            let c = egui::Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
+            px[0] = c.r();
+            px[1] = c.g();
+            px[2] = c.b();
+            px[3] = c.a();
+        }
+    }
+}
+
+/// Decode a rendered thumbnail PNG to premultiplied RGBA
+/// on the worker thread (perf line P2): the decode used to
+/// run on the UI thread when the result landed, so a burst
+/// of finished thumbnails cost one frame a whole batch of
+/// PNG decodes. The thumb channel now carries the same
+/// decoded payload shape the stage channel always had,
+/// and the UI side only uploads the texture. A decode
+/// failure reports None, which the receiver lands as the
+/// usual bounded-retry Failed.
 fn decode_png_rgba(bytes: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(&bytes).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Some((w, h, rgba.into_raw()))
+    let mut raw = rgba.into_raw();
+    premultiply_rgba(&mut raw);
+    Some((w, h, raw))
 }
 
 /// One bounded worker pool for every thumbnail / stage /
@@ -334,6 +393,7 @@ fn render_token_clear(key: &str, token: u64) {
 /// Enqueue one render job on the shared pool, superseding
 /// any still-queued job for the same key.
 fn spawn_render<F: FnOnce() + Send + 'static>(key: &str, job: F) {
+    THUMB_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let token = render_token_register(key);
     let key = key.to_string();
     let _ = render_pool().send(Box::new(move || {
@@ -492,6 +552,7 @@ impl App {
         match self.thumbs.get(&key) {
             Some(ThumbState::Ready(t)) => {
                 let t = t.clone();
+                THUMB_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // LRU recency (render-fix 2026-12-03): a card
                 // on screen re-asks every frame, so touching
                 // keeps the visible set resident longest.
@@ -625,7 +686,15 @@ impl App {
                                 let img = img.thumbnail(960, 960);
                                 let rgba = img.to_rgba8();
                                 let (w, h) = rgba.dimensions();
-                                Some((w, h, rgba.into_raw()))
+                                // Same premultiplied channel
+                                // shape as decode_png_rgba
+                                // (perf P3): a cover image may
+                                // carry real alpha, so the
+                                // conversion runs here, not
+                                // on the UI drain.
+                                let mut raw = rgba.into_raw();
+                                premultiply_rgba(&mut raw);
+                                Some((w, h, raw))
                             },
                         ),
                     );
@@ -729,6 +798,59 @@ impl App {
         }
     }
 
+    /// The stage key's content-hash segment, memoized
+    /// against the local library's change stamp (perf P3,
+    /// 2026-12-19). stage_slide_lang runs every frame a
+    /// stage surface is drawn (the normal view, the light
+    /// stage, its neighbour prefetches), and resolving the
+    /// hash used to walk `module_version_page` on the UI
+    /// thread each time: the store lock plus three queries,
+    /// one of them listing every page of the version's
+    /// language group. The stamp is the wall list caches'
+    /// own invalidation key (perf batch 2026-12-12) — it
+    /// moves on any write through this connection and on
+    /// any other client's commit — so a memo hit proves
+    /// the hash is still the one a fresh resolution would
+    /// return, language fallback included (a preference
+    /// write is a write). A moved stamp re-resolves once;
+    /// unchanged content re-derives the same hash, hence
+    /// the same stage key and a Ready hit, never a flash.
+    /// No stamp (no library, or the store lock contended
+    /// this instant) resolves directly, exactly as before.
+    fn stage_content_hash(
+        &mut self,
+        version_id: &str,
+        page: usize,
+        lang: Option<&str>,
+    ) -> Option<String> {
+        let resolve = |app: &Self| {
+            app.local
+                .as_ref()
+                .and_then(|l| l.version_fragment_hash(version_id, page, lang))
+                .filter(|h| !h.is_empty())
+        };
+        let Some(stamp) = self.local_change_stamp() else {
+            return resolve(self);
+        };
+        if self.stage_hash_memo_stamp != Some(stamp) {
+            self.stage_hash_memo.clear();
+            self.stage_hash_memo_stamp = Some(stamp);
+        }
+        let memo_key = format!("{version_id}\u{1}{}\u{1}{page}", lang.unwrap_or(""));
+        if let Some(hit) = self.stage_hash_memo.get(&memo_key) {
+            return hit.clone();
+        }
+        let hash = resolve(self);
+        // Bound the memo inside one stamp epoch: a long
+        // flip through thousands of pages must not pin one
+        // row per page (the stage cache itself caps at 48).
+        if self.stage_hash_memo.len() >= 512 {
+            self.stage_hash_memo.clear();
+        }
+        self.stage_hash_memo.insert(memo_key, hash.clone());
+        hash
+    }
+
     /// Full-resolution real slide stage texture for #406 (never reuses
     /// the 0.75x thumbnail cache). Renders directly from the PPTX package
     /// in a background worker at `target_px_w` (bucketed to 256px steps).
@@ -793,12 +915,7 @@ impl App {
         // `stage:{vid}:` prefix still matches — as a second
         // belt. Versions not in the local library keep the
         // bare key, exactly as before.
-        let key = match self
-            .local
-            .as_ref()
-            .and_then(|l| l.version_fragment_hash(version_id, page, lang))
-            .filter(|h| !h.is_empty())
-        {
+        let key = match self.stage_content_hash(version_id, page, lang) {
             Some(h) => match lang {
                 Some(lang) => format!("stage:{version_id}:{h}:{lang}:{page}:{bucket_px}"),
                 None => format!("stage:{version_id}:{h}:{page}:{bucket_px}"),

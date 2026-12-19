@@ -971,6 +971,11 @@ struct App {
     screenshot_done: bool,
     thumbs: ThumbCache,
     stage_slides: StageSlides,
+    /// Stage content-hash memo (perf P3, thumbs.rs
+    /// stage_content_hash): (version, language, page) ->
+    /// hash, valid only under `stage_hash_memo_stamp`.
+    stage_hash_memo: std::collections::HashMap<String, Option<String>>,
+    stage_hash_memo_stamp: Option<(u64, i64)>,
     icon_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
     thumb_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
     thumb_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
@@ -1469,6 +1474,8 @@ impl App {
             screenshot_done: false,
             thumbs: ThumbCache::new(),
             stage_slides: StageSlides::new(),
+            stage_hash_memo: std::collections::HashMap::new(),
+            stage_hash_memo_stamp: None,
             icon_tex: std::collections::HashMap::new(),
             thumb_tx,
             thumb_rx,
@@ -2218,21 +2225,45 @@ impl eframe::App for App {
         // until the queue is empty. Budgets: thumb 8 (small
         // card textures), stage 4 and pdf 4 (full-page textures,
         // the upload itself is the expensive part there).
+        let mut thumb_landed = 0usize;
         for _ in 0..8 {
             let Ok((key, rgba)) = self.thumb_rx.try_recv() else {
                 break;
             };
-            let state = rgba
-                .map(|(w, h, pixels)| {
-                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+            thumb_landed += 1;
+            // Perf P3 (2026-12-19): workers premultiply, so
+            // this side copies pixels instead of converting
+            // them one by one (from_rgba_unmultiplied) over
+            // up to 8 thumbnails in a single frame.
+            let state = match rgba {
+                Some((w, h, pixels)) => {
+                    thumbs::THUMB_LAND_OK
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let ci = egui::ColorImage::from_rgba_premultiplied(
                         [w as usize, h as usize],
                         &pixels,
                     );
                     ThumbState::Ready(ctx.load_texture(&key, ci, egui::TextureOptions::LINEAR))
-                })
-                .unwrap_or_else(|| ThumbState::Failed(std::time::Instant::now()));
+                }
+                None => {
+                    thumbs::THUMB_LAND_FAIL
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ThumbState::Failed(std::time::Instant::now())
+                }
+            };
             self.thumbs.insert(key, state);
             ctx.request_repaint();
+        }
+        if thumb_landed > 0 && perf_enabled() {
+            use std::sync::atomic::Ordering::Relaxed;
+            perf_log(&format!(
+                "thumb.land batch={thumb_landed} spawns={} ok={} fail={} evict={} hits={}",
+                thumbs::THUMB_SPAWNS.load(Relaxed),
+                thumbs::THUMB_LAND_OK.load(Relaxed),
+                thumbs::THUMB_LAND_FAIL.load(Relaxed),
+                thumbs::THUMB_EVICTIONS.load(Relaxed),
+                thumbs::THUMB_HITS.load(Relaxed),
+            ));
         }
         // Collect finished #406 high-resolution stage renders.
         for _ in 0..4 {

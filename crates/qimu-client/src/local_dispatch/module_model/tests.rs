@@ -2932,7 +2932,7 @@ fn canonical_thumb_channel_resolves_renders_and_invalidates_on_edit() {
     let rendered = crate::local_render::module_page_thumb(&local, &version_id, 0, None)
         .expect("the edited page re-renders");
     assert!(rendered.starts_with(&[0x89, b'P', b'N', b'G']));
-    let new_key = format!("mvthumb-{version_id}-{own_lang}-{page_id}-{new_hash}");
+    let new_key = format!("mvthumb-{page_id}-{new_hash}");
     let new_file = qimu_render::epoch_dir(&local.thumb_cache_dir(&new_key)).join("0.png");
     assert!(
         new_file.exists(),

@@ -118,12 +118,17 @@ pub fn page_thumb(local: &crate::local_store::LocalStore, page_id: &str) -> Opti
 /// miss) and names the page at `page` in that group; the page
 /// then renders from its canonical single-page package through
 /// the same render + disk-cache machinery as `page_thumb`.
-/// The cache key carries the version id, the resolved
-/// language, the page entity id and the page's content hash,
-/// so a content edit — which moves the hash — misses the old
-/// entry and re-renders under a fresh key (the stale directory
-/// is left for the sweep, exactly as pre-keying orphan
-/// directories always were). None when the version is not a
+/// The cache key carries the page entity id and the page's
+/// content hash — the two facts that name the pixels — so a
+/// content edit, which moves the hash, misses the old entry
+/// and re-renders under a fresh key (the stale directory is
+/// left for the sweep, exactly as pre-keying orphan
+/// directories always were). The version id and resolved
+/// language the key used to carry as well named no pixel
+/// fact: a page entity is shared across versions and reached
+/// through several language groups, and each such route
+/// re-rendered the identical package into its own directory
+/// (perf P3, 2026-12-19). None when the version is not a
 /// canonical module version in this library, no language group
 /// resolves, the page does not exist, or the entity owns no
 /// canonical content — the caller keeps its placeholder and
@@ -134,11 +139,11 @@ pub fn module_page_thumb(
     page: usize,
     language: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let (page_id, language, content_hash) =
+    let (page_id, _language, content_hash) =
         local.module_version_page(version_id, page, language)?;
     // The key becomes one directory name under the cache root:
     // keep every component free of path separators.
-    let key = format!("mvthumb-{version_id}-{language}-{page_id}-{content_hash}")
+    let key = format!("mvthumb-{page_id}-{content_hash}")
         .replace('/', "_")
         .replace('\\', "_");
     let cache_dir = local.thumb_cache_dir(&key);
