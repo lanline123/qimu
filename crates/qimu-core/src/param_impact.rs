@@ -40,12 +40,15 @@
 //!   一部分（215 不命中 2150 / 1215 / 215.5）。
 //! - 单位非空时，「值+单位」命中要求单位紧跟值之后
 //!   （中间可有空格，单位大小写不敏感，且单位后不
-//!   能再跟字母数字——V 不命中 VA）。只有值、单位
+//!   能再跟 ASCII 字母数字——V 不命中 VA；汉字紧贴
+//!   不算标识符的一部分，容量215kWh / 215kWh容量
+//!   都命中，边界口径与 numcheck 一致）。只有值、单位
 //!   不相邻的命中降为 `value_only` 一档单列：影响
 //!   报告收录（可能仍是旧值），自动发现不建议绑定
 //!   （证据不足，防误绑）。
 //! - 非数值旧值（如 IP65）按子串匹配，左右须为非
-//!   字母数字边界；单位规则同上。
+//!   ASCII 字母数字边界（防护IP65等级命中、XIP65Y
+//!   不命中）；单位规则同上。
 
 use crate::store::{db_err, SResult, Store};
 use rusqlite::params;
@@ -230,7 +233,7 @@ fn unit_follows(chars: &[char], end: usize, unit: &[char]) -> Option<usize> {
         }
     }
     let after = i + unit.len();
-    if after < chars.len() && chars[after].is_alphanumeric() {
+    if after < chars.len() && chars[after].is_ascii_alphanumeric() {
         return None;
     }
     Some(after)
@@ -295,7 +298,7 @@ pub fn find_param_hits(
                 || (chars[i] == '-'
                     && i + 1 < chars.len()
                     && chars[i + 1].is_ascii_digit()
-                    && (i == 0 || !chars[i - 1].is_alphanumeric()));
+                    && (i == 0 || !chars[i - 1].is_ascii_alphanumeric()));
             if !starts {
                 i += 1;
                 continue;
@@ -322,9 +325,9 @@ pub fn find_param_hits(
                     i += 1;
                 }
             }
-            // token 前若紧跟字母数字（如 IP65 的 65、
+            // token 前若紧跟 ASCII 字母数字（如 IP65 的 65、
             // A215），是标识符的一部分，不是参数值。
-            if start > 0 && chars[start - 1].is_alphanumeric() {
+            if start > 0 && chars[start - 1].is_ascii_alphanumeric() {
                 continue;
             }
             let token: String = chars[start..i].iter().collect();
@@ -347,9 +350,9 @@ pub fn find_param_hits(
                 .enumerate()
                 .all(|(k, n)| chars[i + k].eq_ignore_ascii_case(n));
             if matched {
-                let before_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+                let before_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
                 let after = i + needle.len();
-                let after_ok = after >= chars.len() || !chars[after].is_alphanumeric();
+                let after_ok = after >= chars.len() || !chars[after].is_ascii_alphanumeric();
                 if before_ok && after_ok {
                     push(i, after, &mut hits);
                     i = after;
@@ -806,6 +809,7 @@ mod tests {
             "容量 215.0 kWh",
             "容量 215.00 KWH",
             "容量 ２１５ kWh",
+            "215kWh容量",
         ] {
             let hits = find_param_hits(text, "215", "kWh", "body", true);
             assert_eq!(hits.len(), 1, "{text}");
@@ -836,8 +840,12 @@ mod tests {
         let bare = find_param_hits("防护 IP65 等级", "IP65", "", "body", true);
         assert_eq!(bare.len(), 1);
         assert_eq!(bare[0].tier, "value_unit");
-        // 非数值边界：XIP65Y 不命中。
+        // 非数值边界：XIP65Y 不命中，汉字紧贴命中。
         assert!(find_param_hits("XIP65Y", "IP65", "", "body", false).is_empty());
+        assert_eq!(
+            find_param_hits("防护IP65等级", "IP65", "", "body", true).len(),
+            1
+        );
     }
 
     #[test]
