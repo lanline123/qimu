@@ -212,6 +212,27 @@ pub fn list_page_translation_links(
     Ok(out)
 }
 
+/// One link by its id, stale state derived as in the list
+/// read. `None` when no such link stands. The numeric
+/// consistency check (line C) names its pair this way.
+pub fn translation_link_by_id(
+    conn: &Connection,
+    link_id: &str,
+) -> rusqlite::Result<Option<PageTranslationLink>> {
+    let pair: Option<(String, String)> = conn
+        .query_row(
+            "SELECT source_page_id, target_page_id
+             FROM module_page_translation_links WHERE id = ?1",
+            params![link_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match pair {
+        Some((source, target)) => translation_link_by_pair(conn, &source, &target),
+        None => Ok(None),
+    }
+}
+
 fn translation_link_by_pair(
     conn: &Connection,
     source_page_id: &str,
@@ -468,6 +489,18 @@ mod tests {
         )
         .unwrap();
         assert!(list_page_translation_links(&conn, &x).unwrap()[0].stale);
+    }
+
+    #[test]
+    fn link_reads_back_by_id_for_the_number_check() {
+        let (conn, a, _b, x, _y) = fixture();
+        let link = link_page_translation(&conn, &a, &x).unwrap();
+        let read = translation_link_by_id(&conn, &link.id).unwrap().unwrap();
+        assert_eq!(read.source_page_id, a);
+        assert_eq!(read.target_page_id, x);
+        assert!(translation_link_by_id(&conn, "no-such-link")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

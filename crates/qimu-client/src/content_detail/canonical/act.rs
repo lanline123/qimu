@@ -621,6 +621,40 @@ impl App {
                     self.refresh_translation_panel(st);
                     Ok(Some(tr("已标记复核").to_string()))
                 }
+                CanonicalAct::CheckTranslationNumbers { link_id } => {
+                    // Report-only (line C): read the pair's
+                    // numeric verdict and raise the report
+                    // window; neither page is edited and the
+                    // link's stale state stands.
+                    let resp = self
+                        .call_work(
+                            "GET",
+                            &format!(
+                                "/v1/module-pages/translation-links/{link_id}/number-check"
+                            ),
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let report: qimu_core::numcheck::NumCheckReport =
+                        serde_json::from_value(
+                            resp.get("report").cloned().unwrap_or(Value::Null),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let title = |key: &str| {
+                        resp.get("link")
+                            .and_then(|l| l.get(key))
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or("（无标题）")
+                            .to_string()
+                    };
+                    self.open_numcheck_report(
+                        title("source_title"),
+                        title("target_title"),
+                        report,
+                    );
+                    Ok(None)
+                }
                 CanonicalAct::ReviewPageTranslations { page_id } => {
                     self.call_work(
                         "POST",

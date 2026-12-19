@@ -108,6 +108,7 @@ mod org_floor;
 mod org_copy;
 mod org_write;
 mod modal_kit;
+mod numcheck_ui;
 use present::*;
 use share_dialogs::{
     sanitize_file_stem, PullDialogState, ShareCodeState, ShareDialogState,
@@ -1259,6 +1260,9 @@ struct App {
     login_open: bool,
     /// About dialog visibility.
     about_open: bool,
+    /// Numeric-consistency report window (line C): raised by
+    /// open_numcheck with any two page texts; report-only.
+    numcheck_ui: numcheck_ui::NumCheckUi,
     /// The in-process local library (local-first P0–P4), opened in
     /// App::new before any connection restore. None only when
     /// opening failed — the reason is kept in `local_open_error`
@@ -1661,6 +1665,7 @@ impl App {
             view_slots: view_slots::ViewSlots::new(),
             login_open: false,
             about_open: false,
+            numcheck_ui: numcheck_ui::NumCheckUi::default(),
             local,
             local_open_error,
             share_dialog: None,
@@ -3027,6 +3032,7 @@ impl eframe::App for App {
         self.toast(ui, screen);
         self.login_window(ui);
         self.about_window(ui);
+        self.numcheck_window(ui);
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
         self.module_import_plan_window(ui);

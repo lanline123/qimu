@@ -2105,6 +2105,13 @@ impl App {
                                     } else if link.stale {
                                         ui.label(tr("对方待更新"));
                                     }
+                                    if ui.button(tr("数字检查")).clicked() {
+                                        panel_acts.push(
+                                            CanonicalAct::CheckTranslationNumbers {
+                                                link_id: link.id.clone(),
+                                            },
+                                        );
+                                    }
                                     if ui.button(tr("解除关联")).clicked() {
                                         panel_acts.push(
                                             CanonicalAct::UnlinkTranslation {

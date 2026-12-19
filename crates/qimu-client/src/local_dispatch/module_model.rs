@@ -84,6 +84,7 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-pages", "translation-links"]) => post_module_pages_translation_links(local, body),
             ("DELETE", ["v1", "module-pages", "translation-links", link_id]) => delete_module_pages_translation_links_by_link_id(local, link_id),
             ("POST", ["v1", "module-pages", "translation-links", link_id, "review"]) => post_module_pages_translation_links_by_link_id_review(local, link_id),
+            ("GET", ["v1", "module-pages", "translation-links", link_id, "number-check"]) => get_module_pages_translation_links_by_link_id_number_check(local, link_id),
             ("GET", ["v1", "module-pages", page_id, "translation-links"]) => get_module_pages_by_page_id_translation_links(local, page_id),
             ("POST", ["v1", "module-pages", page_id, "translation-review"]) => post_module_pages_by_page_id_translation_review(local, page_id),
             ("GET", ["v1", "modules", module_id, "trashed-versions"]) => get_modules_by_module_id_trashed_versions(local, module_id),
@@ -709,6 +710,19 @@ fn post_module_pages_translation_links_by_link_id_review(local: &LocalStore, lin
         .review_module_page_translation_link(link_id)?
         .ok_or_else(|| "翻译关联不存在".to_string())?;
     Ok(json!({ "link": link }))
+}
+
+/// GET /v1/module-pages/translation-links/{id}/number-check
+/// — numeric consistency of the linked pair (line C):
+/// model / price / power / dimension / voltage / date /
+/// quantity facts, source against translation. Report-only:
+/// neither page is edited and the stale state is untouched.
+fn get_module_pages_translation_links_by_link_id_number_check(local: &LocalStore, link_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let (link, report) = store
+        .check_module_page_translation_numbers(link_id)?
+        .ok_or_else(|| "翻译关联不存在".to_string())?;
+    Ok(json!({ "link": link, "report": report }))
 }
 
 /// GET /v1/module-pages/{id}/translation-links — every

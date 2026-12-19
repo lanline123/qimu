@@ -1135,6 +1135,63 @@ impl crate::store::Store {
         page_translation_facts(&self.conn, page_ids).map_err(|e| e.to_string())
     }
 
+    /// One page entity's plain text for cross-language
+    /// checks: the slide's visible text plus its speaker
+    /// notes (讲稿 numbers count too). `None` when the
+    /// entity or its content bytes do not stand; a package
+    /// that does not parse reads as its notes alone, never
+    /// as a fabricated slide text.
+    pub fn module_page_plain_text(&self, page_id: &str) -> Result<Option<String>, String> {
+        let Some(bytes) = self.get_module_page_content(page_id)? else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        if let Ok(pkg) = crate::pptx::Package::load(&bytes) {
+            if let Ok(slides) = crate::pptx::slides(&pkg) {
+                if let Some(first) = slides.first() {
+                    if let Ok(xml) = pkg.get_text(&first.part) {
+                        text = crate::text::slide_full_text(&xml);
+                    }
+                }
+            }
+        }
+        if let Some(notes) = self.get_module_page_notes_text(page_id)? {
+            if !notes.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&notes);
+            }
+        }
+        Ok(Some(text))
+    }
+
+    /// Numeric consistency of one declared translation
+    /// link (line C): model / price / power / dimension /
+    /// voltage / date / quantity facts of the source page
+    /// against its translation, report-only — neither page
+    /// is edited, and the link's stale state is untouched
+    /// (checking numbers is not the review that clears
+    /// 待更新). `None` when the link does not stand.
+    pub fn check_module_page_translation_numbers(
+        &self,
+        link_id: &str,
+    ) -> Result<Option<(PageTranslationLink, crate::numcheck::NumCheckReport)>, String> {
+        let Some(link) =
+            translation_link_by_id(&self.conn, link_id).map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let source_text = self
+            .module_page_plain_text(&link.source_page_id)?
+            .unwrap_or_default();
+        let target_text = self
+            .module_page_plain_text(&link.target_page_id)?
+            .unwrap_or_default();
+        let report = crate::numcheck::compare_texts(&source_text, &target_text);
+        Ok(Some((link, report)))
+    }
+
     /// Every language present as canonical content (see
     /// `list_content_languages`): the settings base card's
     /// not-yet-ranked source. A read failure reads as no

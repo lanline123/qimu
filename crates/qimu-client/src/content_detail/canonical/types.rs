@@ -409,6 +409,12 @@ pub(crate) enum ScopedPageEdit {
     ReviewTranslationLink {
         link_id: String,
     },
+    /// Numeric-consistency check of one association from
+    /// the panel (line C): report-only, raises the report
+    /// window; edits neither page and clears no stale mark.
+    CheckTranslationNumbers {
+        link_id: String,
+    },
     /// Review every incoming association of one page
     /// (line C): the page card menu's mark-reviewed seat,
     /// clearing the card's 「待更新」 tag.
