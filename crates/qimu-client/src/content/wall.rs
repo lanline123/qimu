@@ -914,24 +914,52 @@ impl App {
         // the menu renders inside nested closures, which
         // never reach back into self (the canonical faces'
         // discipline — render from locals, collect actions).
-        let folder_menu: Vec<(String, String)> = self.folders.iter()
-            .filter(|f| s(f, "scope") == "content")
-            .filter_map(|f| {
-                let fid = s(f, "id");
-                if fid.is_empty() {
-                    None
-                } else {
-                    Some((
-                        fid,
-                        crate::index_controls::folder_chain_label(
-                            &self.folders,
-                            f,
-                            &self.lang_priority_codes(),
-                        ),
-                    ))
-                }
-            })
-            .collect();
+        // Memoized on (folders generation, language
+        // priority) (perf P2): the chain labels are a pure
+        // function of those two — the same trust the
+        // sections cache above places in `folders_gen` —
+        // and the priority is the one already derived for
+        // the partition, not re-derived per folder.
+        let folder_menu_hit = match &self.content.module_folder_menu_cache {
+            Some((gen, prio, rows))
+                if *gen == self.folders_gen && *prio == priority =>
+            {
+                Some(rows.clone())
+            }
+            _ => None,
+        };
+        let folder_menu = match folder_menu_hit {
+            Some(rows) => rows,
+            None => {
+                let rows = std::rc::Rc::new(
+                    self.folders
+                        .iter()
+                        .filter(|f| s(f, "scope") == "content")
+                        .filter_map(|f| {
+                            let fid = s(f, "id");
+                            if fid.is_empty() {
+                                None
+                            } else {
+                                Some((
+                                    fid,
+                                    crate::index_controls::folder_chain_label(
+                                        &self.folders,
+                                        f,
+                                        &priority,
+                                    ),
+                                ))
+                            }
+                        })
+                        .collect::<Vec<(String, String)>>(),
+                );
+                self.content.module_folder_menu_cache = Some((
+                    self.folders_gen,
+                    priority.clone(),
+                    rows.clone(),
+                ));
+                rows
+            }
+        };
         let merge_source_now = self.content.module_merge_module_source.clone();
         let modules_len = modules.len();
         // The 修订语言 menu's candidates (user ruling
@@ -955,6 +983,8 @@ impl App {
         let mut block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
         let mut empty_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
         let mut ctx = ModuleWallRenderCtx {
+            stamp,
+            requested_language: &requested_language,
             wall_scroll,
             wall_anchor: wall_anchor.as_deref(),
             listed,
@@ -1922,6 +1952,61 @@ impl App {
         }
     }
 
+    /// A fixed pick's version number for the session
+    /// badge, memoized on the change stamp (perf P2): a
+    /// renumber is a committed write and moves the stamp,
+    /// so a cached number can never outlive its numbering.
+    /// Without a stamp the detail read runs as before.
+    fn pick_version_number(
+        &mut self,
+        stamp: Option<(u64, i64)>,
+        module_id: &str,
+        version_id: &str,
+    ) -> Option<String> {
+        if let Some(stamp) = stamp {
+            if !matches!(
+                &self.content.module_pick_number_cache,
+                Some((s, _)) if *s == stamp
+            ) {
+                self.content.module_pick_number_cache =
+                    Some((stamp, std::collections::HashMap::new()));
+            }
+            let key = (module_id.to_string(), version_id.to_string());
+            if let Some(hit) = self
+                .content
+                .module_pick_number_cache
+                .as_ref()
+                .and_then(|(_, map)| map.get(&key))
+            {
+                return hit.clone();
+            }
+            let number = self.read_version_number(module_id, version_id);
+            if let Some((_, map)) = &mut self.content.module_pick_number_cache {
+                map.insert(key, number.clone());
+            }
+            return number;
+        }
+        self.read_version_number(module_id, version_id)
+    }
+
+    fn read_version_number(
+        &mut self,
+        module_id: &str,
+        version_id: &str,
+    ) -> Option<String> {
+        let detail = self
+            .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+            .ok();
+        detail
+            .as_ref()
+            .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .iter()
+            .find(|v| s(v, "id") == version_id)
+            .map(|v| s(v, "number"))
+            .filter(|n| !n.is_empty())
+    }
+
     /// Render the #30 module wall's scrollable folder sections
     /// inside a uniform 20px frame, matching the #20 wall's
     /// vertical-flow discipline.
@@ -1957,6 +2042,32 @@ impl App {
         // every picking session share this one body, so
         // all of them wrap to the screen alike.
         let wall_w = (ui.available_width() - 40.0).max(1.0);
+        // Counted from the viewport width measured outside
+        // the scroll area (wall_w above), never the
+        // content's own available_width — one count for
+        // every section (perf P2 hoist; the count never
+        // varied by section).
+        let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
+        // Row virtualization (perf P2): armed only under a
+        // change stamp and with no context menu open (a
+        // menu's card must stay real-built while it shows;
+        // menu-open frames are input-paced, not scroll
+        // frames). Session kind rides the key: the badge
+        // line and the insert greyed line change card
+        // heights between the wall's three postures.
+        let session_kind = if self.build_index.is_some() {
+            1
+        } else if self.insert_pick.is_some() {
+            2
+        } else {
+            0
+        };
+        let virt = self.content.module_card_heights.begin(
+            ctx.stamp
+                .map(|s| (s, card_w.to_bits(), session_kind, ctx.requested_language)),
+        ) && !ui.ctx().is_context_menu_open();
+        let perf_started = wall_perf_start();
+        let mut rendered_cards = 0usize;
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -2069,18 +2180,100 @@ impl App {
                                 // bodies — the #20 wall's posture, line UC).
                                 let prev_spacing = ui.spacing().item_spacing;
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                // Counted from the viewport
-                                // width measured outside the
-                                // scroll area (wall_w above),
-                                // never the content's own
-                                // available_width.
-                                let (columns, card_w) =
-                                    showroom_columns_for_width(wall_w, 280.0);
                                 for row in sec.rows.chunks(columns) {
+                                    // Row virtualization (perf
+                                    // P2): a row wholly outside
+                                    // the viewport + overscan,
+                                    // with every card's height
+                                    // measured under the
+                                    // standing key, allocates
+                                    // its measured height and
+                                    // synthesizes the exact
+                                    // card rects a real render
+                                    // would leave — display
+                                    // order, drag geometry and
+                                    // blank-click content all
+                                    // read identically; only
+                                    // the painting and layout
+                                    // of off-screen cards is
+                                    // skipped. A row with any
+                                    // unmeasured card renders
+                                    // whole and records it.
+                                    let row_top = ui.cursor().top();
+                                    let skip_h = if virt {
+                                        let mut h = 0.0f32;
+                                        let mut measured = true;
+                                        for module in row {
+                                            match self
+                                                .content
+                                                .module_card_heights
+                                                .height(&s(module, "id"))
+                                            {
+                                                Some(ch) => h = h.max(ch),
+                                                None => {
+                                                    measured = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if measured
+                                            && wall_row_offscreen(ui, row_top, h)
+                                        {
+                                            Some(h)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(row_h) = skip_h {
+                                        let row_left = ui.cursor().left();
+                                        ui.allocate_exact_size(
+                                            egui::vec2(wall_w, row_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        for (col, module) in
+                                            row.iter().enumerate()
+                                        {
+                                            let id = s(module, "id");
+                                            ctx.display_order.push(id.clone());
+                                            let ch = self
+                                                .content
+                                                .module_card_heights
+                                                .height(&id)
+                                                .unwrap_or(row_h);
+                                            let rect =
+                                                egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        row_left
+                                                            + col as f32
+                                                                * (card_w + 12.0),
+                                                        row_top,
+                                                    ),
+                                                    egui::vec2(card_w, ch),
+                                                );
+                                            content_rects.push(rect);
+                                            ctx.card_rects.push((
+                                                id,
+                                                {
+                                                    let f =
+                                                        s(module, "folder_id");
+                                                    if f.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(f)
+                                                    }
+                                                },
+                                                rect,
+                                            ));
+                                        }
+                                        continue;
+                                    }
                                     ui.horizontal_top(|ui| {
                                         for module in row {
                                             let id = s(module, "id");
                                             ctx.display_order.push(id.clone());
+                                            rendered_cards += 1;
                                             // In a build session the
                                             // card's selected face is
                                             // its pick state (line
@@ -2152,10 +2345,12 @@ impl App {
                                             // shared fallback mark (ruling
                                             // 2026-12-06 00:19: one mark for
                                             // both fallback kinds).
+                                            // Borrowed, not cloned
+                                            // (perf P2): the face
+                                            // reads fields only.
                                             let res = module
                                                 .get("latest_resolution")
-                                                .cloned()
-                                                .unwrap_or(Value::Null);
+                                                .filter(|v| v.is_object());
                                             // The card's tag data rides
                                             // beside the summary (user
                                             // ruling 2026-12-06 23:08):
@@ -2165,12 +2360,12 @@ impl App {
                                             // row; the summary keeps only
                                             // the version descriptor that
                                             // is none of the four tags.
-                                            let (cover, summary, fell_back, tag_draft, tag_language, tag_pages) = if res.is_object() {
+                                            let (cover, summary, fell_back, tag_draft, tag_language, tag_pages) = if let Some(res) = res {
                                                 let number = res
                                                     .get("number")
                                                     .and_then(Value::as_str)
                                                     .unwrap_or("—");
-                                                let language = s(&res, "language");
+                                                let language = s(res, "language");
                                                 let pages = res
                                                     .get("page_count")
                                                     .and_then(Value::as_u64)
@@ -2180,7 +2375,7 @@ impl App {
                                                     .and_then(Value::as_bool)
                                                     .unwrap_or(false);
                                                 (
-                                                    s(&res, "version_id"),
+                                                    s(res, "version_id"),
                                                     // The summary names
                                                     // the presented
                                                     // version's standing:
@@ -2281,27 +2476,19 @@ impl App {
                                                 {
                                                     None => tr("保持最新").to_string(),
                                                     Some(version_id) => {
-                                                        let detail = self
-                                                            .call_work(
-                                                                "GET",
-                                                                &format!("/v1/modules/{id}"),
-                                                                None,
-                                                            )
-                                                            .ok();
-                                                        let number = detail
-                                                            .as_ref()
-                                                            .and_then(|d| {
-                                                                d.get("versions")
-                                                                    .and_then(Value::as_array)
-                                                                    .cloned()
-                                                            })
-                                                            .unwrap_or_default()
-                                                            .iter()
-                                                            .find(|v| {
-                                                                s(v, "id") == version_id
-                                                            })
-                                                            .map(|v| s(v, "number"))
-                                                            .filter(|n| !n.is_empty());
+                                                        // Stamp-keyed
+                                                        // memo (perf
+                                                        // P2): the
+                                                        // detail read
+                                                        // ran per
+                                                        // picked card
+                                                        // per frame.
+                                                        let number = self
+                                                            .pick_version_number(
+                                                                ctx.stamp,
+                                                                &id,
+                                                                &version_id,
+                                                            );
                                                         match number {
                                                             Some(n) => craft_i18n::fmt(
                                                                 tr("固定 v{n}"),
@@ -2426,6 +2613,15 @@ impl App {
                                                 );
                                             }
                                             content_rects.push(resp.response.rect);
+                                            // Measured height for
+                                            // row virtualization
+                                            // (perf P2).
+                                            self.content
+                                                .module_card_heights
+                                                .record(
+                                                    &id,
+                                                    resp.response.rect.height(),
+                                                );
                                             // The drag resolve's card
                                             // geometry (line WK): the
                                             // card's rect with its
@@ -2676,313 +2872,313 @@ impl App {
                                             // merge target, line WK;
                                             // the drop itself never
                                             // merges.)
-                                            // The 修订语言 gate rides
-                                            // the list payload (user
-                                            // ruling 2026-12-06
-                                            // 23:35): Some only for a
-                                            // one-version module whose
-                                            // version wears exactly
-                                            // one language page group,
-                                            // naming the version and
-                                            // the group's language.
-                                            let revise_gate = module
-                                                .get("language_revision")
-                                                .filter(|v| v.is_object())
-                                                .map(|v| (s(v, "version_id"), s(v, "language")));
-                                            // The menu as data (line
-                                            // WS): pick ids — 0/1
-                                            // the flat entries, 100
-                                            // + row the folder
-                                            // submenu (row 0 =
-                                            // 未分类), 200 + row
-                                            // the revise-language
-                                            // submenu, 300.. the
-                                            // merge block.
-                                            let mut wall_nodes: Vec<CardMenuNode> =
-                                                Vec::new();
-                                            wall_nodes.push(CardMenuNode::item(0, "打开详情"));
-                                            wall_nodes.push(CardMenuNode::item(1, "重命名…"));
-                                            let mut folder_nodes: Vec<CardMenuNode> =
-                                                vec![CardMenuNode::item(100, "未分类")];
-                                            for (row, (_fid, label)) in
-                                                ctx.folder_menu.iter().enumerate()
+                                            // 菜单节点懒构建（perf P2）：节点
+                                            // 树（含文件夹子菜单、语言标签、
+                                            // 六能力/缝段）只在菜单真正要显示
+                                            // 的帧构建——右键按下帧或菜单已
+                                            // 打开时；其余帧每卡零构建。会话
+                                            // 中菜单永不打开（XN plan §3.3，
+                                            // 会话挂起卡菜单的写），同此门。
+                                            if !in_session
+                                                && (card_resp.secondary_clicked()
+                                                    || card_resp.context_menu_opened())
                                             {
-                                                folder_nodes.push(CardMenuNode::item(
-                                                    101 + row,
-                                                    label,
-                                                ));
-                                            }
-                                            wall_nodes.push(CardMenuNode::submenu(
-                                                "移动到文件夹",
-                                                folder_nodes,
-                                            ));
-                                                // 修订语言 (user ruling
-                                                // 2026-12-06 23:35):
-                                                // the whole page set's
-                                                // language, offered only
-                                                // where the gate stands
-                                                // open — a module with
-                                                // several versions, or
-                                                // a version with several
-                                                // page sets, shows the
-                                                // item greyed, never
-                                                // armed. The current
-                                                // language stands
-                                                // disabled in the list:
-                                                // picking it would be a
-                                                // no-op anyway. The
-                                                // current language
-                                                // always stands in the
-                                                // list, even when the
-                                                // configured list does
-                                                // not carry it.
-                                                let mut lang_labels: Vec<String> =
+                                                // The 修订语言 gate rides
+                                                // the list payload (user
+                                                // ruling 2026-12-06
+                                                // 23:35): Some only for a
+                                                // one-version module whose
+                                                // version wears exactly
+                                                // one language page group,
+                                                // naming the version and
+                                                // the group's language.
+                                                let revise_gate = module
+                                                    .get("language_revision")
+                                                    .filter(|v| v.is_object())
+                                                    .map(|v| (s(v, "version_id"), s(v, "language")));
+                                                // The menu as data (line
+                                                // WS): pick ids — 0/1
+                                                // the flat entries, 100
+                                                // + row the folder
+                                                // submenu (row 0 =
+                                                // 未分类), 200 + row
+                                                // the revise-language
+                                                // submenu, 300.. the
+                                                // merge block.
+                                                let mut wall_nodes: Vec<CardMenuNode> =
                                                     Vec::new();
-                                                match &revise_gate {
-                                                    Some((_version_id, current)) => {
-                                                        // The items wear language
-                                                        // NAMES through the one
-                                                        // helper, never codes
-                                                        // (user ruling 2026-12-07
-                                                        // 13:24, on the 01:16
-                                                        // names-not-codes rule):
-                                                        // the pair's stored name
-                                                        // is not the painted
-                                                        // text — the helper is.
-                                                        lang_labels = ctx
-                                                            .lang_options
-                                                            .iter()
-                                                            .map(|(code, _name)| {
-                                                                let name =
-                                                                    lang_display_name(code);
-                                                                if code == current {
-                                                                    format!("{name} · 当前")
-                                                                } else {
-                                                                    name
-                                                                }
-                                                            })
-                                                            .collect();
-                                                        if !ctx
-                                                            .lang_options
-                                                            .iter()
-                                                            .any(|(code, _)| code == current)
-                                                        {
-                                                            lang_labels.push(format!(
-                                                                "{} · 当前",
-                                                                lang_display_name(current)
+                                                wall_nodes.push(CardMenuNode::item(0, "打开详情"));
+                                                wall_nodes.push(CardMenuNode::item(1, "重命名…"));
+                                                let mut folder_nodes: Vec<CardMenuNode> =
+                                                    vec![CardMenuNode::item(100, "未分类")];
+                                                for (row, (_fid, label)) in
+                                                    ctx.folder_menu.iter().enumerate()
+                                                {
+                                                    folder_nodes.push(CardMenuNode::item(
+                                                        101 + row,
+                                                        label,
+                                                    ));
+                                                }
+                                                wall_nodes.push(CardMenuNode::submenu(
+                                                    "移动到文件夹",
+                                                    folder_nodes,
+                                                ));
+                                                    // 修订语言 (user ruling
+                                                    // 2026-12-06 23:35):
+                                                    // the whole page set's
+                                                    // language, offered only
+                                                    // where the gate stands
+                                                    // open — a module with
+                                                    // several versions, or
+                                                    // a version with several
+                                                    // page sets, shows the
+                                                    // item greyed, never
+                                                    // armed. The current
+                                                    // language stands
+                                                    // disabled in the list:
+                                                    // picking it would be a
+                                                    // no-op anyway. The
+                                                    // current language
+                                                    // always stands in the
+                                                    // list, even when the
+                                                    // configured list does
+                                                    // not carry it.
+                                                    let mut lang_labels: Vec<String> =
+                                                        Vec::new();
+                                                    match &revise_gate {
+                                                        Some((_version_id, current)) => {
+                                                            // The items wear language
+                                                            // NAMES through the one
+                                                            // helper, never codes
+                                                            // (user ruling 2026-12-07
+                                                            // 13:24, on the 01:16
+                                                            // names-not-codes rule):
+                                                            // the pair's stored name
+                                                            // is not the painted
+                                                            // text — the helper is.
+                                                            lang_labels = ctx
+                                                                .lang_options
+                                                                .iter()
+                                                                .map(|(code, _name)| {
+                                                                    let name =
+                                                                        lang_display_name(code);
+                                                                    if code == current {
+                                                                        format!("{name} · 当前")
+                                                                    } else {
+                                                                        name
+                                                                    }
+                                                                })
+                                                                .collect();
+                                                            if !ctx
+                                                                .lang_options
+                                                                .iter()
+                                                                .any(|(code, _)| code == current)
+                                                            {
+                                                                lang_labels.push(format!(
+                                                                    "{} · 当前",
+                                                                    lang_display_name(current)
+                                                                ));
+                                                            }
+                                                            let mut lang_nodes: Vec<CardMenuNode> =
+                                                                Vec::new();
+                                                            for (row, label) in
+                                                                lang_labels.iter().enumerate()
+                                                            {
+                                                                let enabled = row
+                                                                    < ctx.lang_options.len()
+                                                                    && ctx.lang_options[row].0
+                                                                        != *current;
+                                                                lang_nodes.push(
+                                                                    CardMenuNode::item_enabled(
+                                                                        200 + row,
+                                                                        label,
+                                                                        enabled,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            wall_nodes.push(CardMenuNode::submenu(
+                                                                "修订语言",
+                                                                lang_nodes,
                                                             ));
                                                         }
-                                                        let mut lang_nodes: Vec<CardMenuNode> =
-                                                            Vec::new();
-                                                        for (row, label) in
-                                                            lang_labels.iter().enumerate()
-                                                        {
-                                                            let enabled = row
-                                                                < ctx.lang_options.len()
-                                                                && ctx.lang_options[row].0
-                                                                    != *current;
-                                                            lang_nodes.push(
-                                                                CardMenuNode::item_enabled(
-                                                                    200 + row,
-                                                                    label,
-                                                                    enabled,
-                                                                ),
-                                                            );
+                                                        None => {
+                                                            wall_nodes.push(CardMenuNode::item_enabled(
+                                                                200,
+                                                                "修订语言",
+                                                                false,
+                                                            ));
                                                         }
-                                                        wall_nodes.push(CardMenuNode::submenu(
-                                                            "修订语言",
-                                                            lang_nodes,
-                                                        ));
                                                     }
-                                                    None => {
-                                                        wall_nodes.push(CardMenuNode::item_enabled(
-                                                            200,
-                                                            "修订语言",
-                                                            false,
-                                                        ));
+                                                    wall_nodes.push(CardMenuNode::Separator);
+                                                    if ctx.merge_source_now == Some(id.as_str()) {
+                                                        wall_nodes.push(CardMenuNode::Label("待合并来源"));
+                                                        wall_nodes.push(CardMenuNode::item(300, "取消合并"));
+                                                    } else if ctx.merge_visible && ctx.merge_source_now.is_some() {
+                                                        wall_nodes.push(CardMenuNode::item(301, "合并到此模块"));
+                                                    } else if ctx.merge_visible && ctx.modules_len > 1 {
+                                                        wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
                                                     }
-                                                }
-                                                wall_nodes.push(CardMenuNode::Separator);
-                                                if ctx.merge_source_now == Some(id.as_str()) {
-                                                    wall_nodes.push(CardMenuNode::Label("待合并来源"));
-                                                    wall_nodes.push(CardMenuNode::item(300, "取消合并"));
-                                                } else if ctx.merge_visible && ctx.merge_source_now.is_some() {
-                                                    wall_nodes.push(CardMenuNode::item(301, "合并到此模块"));
-                                                } else if ctx.merge_visible && ctx.modules_len > 1 {
-                                                    wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
-                                                }
-                                                // The six-ability segment
-                                                // (line S6, base 400):
-                                                // copy/cut register the
-                                                // selection's seat
-                                                // versions (the bottom
-                                                // bar's payload), paste
-                                                // lands a page payload
-                                                // as one new module
-                                                // (whole group, user
-                                                // ruling 2026-12-15),
-                                                // delete arms the same
-                                                // confirm the bottom
-                                                // bar arms.
-                                                wall_nodes.extend(six_ability_nodes(
-                                                    400,
-                                                    SixAbility::new(
-                                                        Some(true),
-                                                        Some(true),
-                                                        Some(
-                                                            self.clip_paste_compatible(
-                                                                crate::page_ref_state::PasteFace::ModuleWall,
+                                                    // The six-ability segment
+                                                    // (line S6, base 400):
+                                                    // copy/cut register the
+                                                    // selection's seat
+                                                    // versions (the bottom
+                                                    // bar's payload), paste
+                                                    // lands a page payload
+                                                    // as one new module
+                                                    // (whole group, user
+                                                    // ruling 2026-12-15),
+                                                    // delete arms the same
+                                                    // confirm the bottom
+                                                    // bar arms.
+                                                    wall_nodes.extend(six_ability_nodes(
+                                                        400,
+                                                        SixAbility::new(
+                                                            Some(true),
+                                                            Some(true),
+                                                            Some(
+                                                                self.clip_paste_compatible(
+                                                                    crate::page_ref_state::PasteFace::ModuleWall,
+                                                                ),
                                                             ),
+                                                            Some(true),
                                                         ),
-                                                        Some(true),
-                                                    ),
-                                                ));
-                                                // S4's seam segment
-                                                // (batch-2 line A
-                                                // wiring), base 500.
-                                                wall_nodes.extend(seam_menu_nodes(
-                                                    500,
-                                                    self.clip_paste_compatible(
-                                                        crate::page_ref_state::PasteFace::ModuleWall,
-                                                    ),
-                                                ));
-                                                match if in_session {
-                                                    // The session suspends
-                                                    // the card menu's
-                                                    // writes (XN plan
-                                                    // §3.3): the nodes
-                                                    // above are data
-                                                    // only, and in a
-                                                    // session the menu
-                                                    // never opens.
-                                                    None
-                                                } else {
-                                                    card_context_menu(
+                                                    ));
+                                                    // S4's seam segment
+                                                    // (batch-2 line A
+                                                    // wiring), base 500.
+                                                    wall_nodes.extend(seam_menu_nodes(
+                                                        500,
+                                                        self.clip_paste_compatible(
+                                                            crate::page_ref_state::PasteFace::ModuleWall,
+                                                        ),
+                                                    ));
+                                                    match card_context_menu(
                                                         &card_resp,
                                                         160.0,
                                                         &wall_nodes,
-                                                    )
-                                                } {
-                                                    Some(0) => {
-                                                        ctx.acts.push(ModuleWallAct::Open(id.clone()));
-                                                    }
-                                                    Some(1) => {
-                                                        ctx.acts.push(ModuleWallAct::Rename(
-                                                            id.clone(),
-                                                            name.clone(),
-                                                            description.clone(),
-                                                        ));
-                                                    }
-                                                    Some(n) if (100..200).contains(&n) => {
-                                                        let target = if n == 100 {
-                                                            String::new()
-                                                        } else {
-                                                            ctx.folder_menu[n - 101].0.clone()
-                                                        };
-                                                        ctx.acts.push(ModuleWallAct::MoveFolder(
-                                                            id.clone(),
-                                                            target,
-                                                        ));
-                                                    }
-                                                    Some(n) if (200..300).contains(&n) => {
-                                                        if let Some((version_id, _current)) =
-                                                            &revise_gate
-                                                        {
-                                                            let code =
-                                                                ctx.lang_options[n - 200].0.clone();
-                                                            ctx.acts.push(
-                                                                ModuleWallAct::ReviseLanguage(
-                                                                    version_id.clone(),
-                                                                    code,
-                                                                ),
-                                                            );
+                                                    ) {
+                                                        Some(0) => {
+                                                            ctx.acts.push(ModuleWallAct::Open(id.clone()));
                                                         }
-                                                    }
-                                                    Some(300) => {
-                                                        ctx.acts.push(ModuleWallAct::CancelMergeSource);
-                                                    }
-                                                    Some(301) => {
-                                                        ctx.acts.push(ModuleWallAct::MergeInto(id.clone()));
-                                                    }
-                                                    Some(302) => {
-                                                        ctx.acts.push(ModuleWallAct::MergeSource(id.clone()));
-                                                    }
-                                                    Some(n) if n == 400 + SIX_COPY => {
-                                                        ctx.acts.push(ModuleWallAct::ClipModules {
-                                                            id: id.clone(),
-                                                            cut: false,
-                                                        });
-                                                    }
-                                                    Some(n) if n == 400 + SIX_CUT => {
-                                                        ctx.acts.push(ModuleWallAct::ClipModules {
-                                                            id: id.clone(),
-                                                            cut: true,
-                                                        });
-                                                    }
-                                                    Some(n) if n == 400 + SIX_PASTE => {
-                                                        ctx.acts.push(ModuleWallAct::PasteModule(
-                                                            id.clone(),
-                                                        ));
-                                                    }
-                                                    Some(n) if n == 400 + SIX_DELETE => {
-                                                        ctx.acts.push(ModuleWallAct::DeleteModules(
-                                                            id.clone(),
-                                                        ));
-                                                    }
-                                                    Some(n @ (500 | 501)) => {
-                                                        // Locate the seam
-                                                        // before this card
-                                                        // in its folder
-                                                        // partition; the
-                                                        // paste pick then
-                                                        // lands there
-                                                        // through the
-                                                        // standing act.
-                                                        let folder =
-                                                            s(module, "folder_id");
-                                                        let group_ids: Vec<String> =
-                                                            ctx.sections
-                                                                .iter()
-                                                                .find(|sec| {
-                                                                    sec.rows
-                                                                        .iter()
-                                                                        .any(|row| {
-                                                                            s(row, "id")
-                                                                                == *id
-                                                                        })
-                                                                })
-                                                                .map(|sec| {
-                                                                    sec.rows
-                                                                        .iter()
-                                                                        .map(|row| {
-                                                                            s(row, "id")
-                                                                        })
-                                                                        .collect()
-                                                                })
-                                                                .unwrap_or_default();
-                                                        locate_seam_before(
-                                                            &mut self.page_ref.target,
-                                                            crate::page_ref_state::ListId::module_wall(
-                                                                &folder,
-                                                            ),
-                                                            &group_ids,
-                                                            id.as_str(),
-                                                        );
-                                                        if seam_menu_pick(
-                                                            Some(n),
-                                                            500,
-                                                        ) == Some(
-                                                            SeamMenuPick::Paste,
-                                                        ) {
-                                                            ctx.acts.push(
-                                                                ModuleWallAct::PasteModule(
-                                                                    id.clone(),
-                                                                ),
-                                                            );
+                                                        Some(1) => {
+                                                            ctx.acts.push(ModuleWallAct::Rename(
+                                                                id.clone(),
+                                                                name.clone(),
+                                                                description.clone(),
+                                                            ));
                                                         }
+                                                        Some(n) if (100..200).contains(&n) => {
+                                                            let target = if n == 100 {
+                                                                String::new()
+                                                            } else {
+                                                                ctx.folder_menu[n - 101].0.clone()
+                                                            };
+                                                            ctx.acts.push(ModuleWallAct::MoveFolder(
+                                                                id.clone(),
+                                                                target,
+                                                            ));
+                                                        }
+                                                        Some(n) if (200..300).contains(&n) => {
+                                                            if let Some((version_id, _current)) =
+                                                                &revise_gate
+                                                            {
+                                                                let code =
+                                                                    ctx.lang_options[n - 200].0.clone();
+                                                                ctx.acts.push(
+                                                                    ModuleWallAct::ReviseLanguage(
+                                                                        version_id.clone(),
+                                                                        code,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                        Some(300) => {
+                                                            ctx.acts.push(ModuleWallAct::CancelMergeSource);
+                                                        }
+                                                        Some(301) => {
+                                                            ctx.acts.push(ModuleWallAct::MergeInto(id.clone()));
+                                                        }
+                                                        Some(302) => {
+                                                            ctx.acts.push(ModuleWallAct::MergeSource(id.clone()));
+                                                        }
+                                                        Some(n) if n == 400 + SIX_COPY => {
+                                                            ctx.acts.push(ModuleWallAct::ClipModules {
+                                                                id: id.clone(),
+                                                                cut: false,
+                                                            });
+                                                        }
+                                                        Some(n) if n == 400 + SIX_CUT => {
+                                                            ctx.acts.push(ModuleWallAct::ClipModules {
+                                                                id: id.clone(),
+                                                                cut: true,
+                                                            });
+                                                        }
+                                                        Some(n) if n == 400 + SIX_PASTE => {
+                                                            ctx.acts.push(ModuleWallAct::PasteModule(
+                                                                id.clone(),
+                                                            ));
+                                                        }
+                                                        Some(n) if n == 400 + SIX_DELETE => {
+                                                            ctx.acts.push(ModuleWallAct::DeleteModules(
+                                                                id.clone(),
+                                                            ));
+                                                        }
+                                                        Some(n @ (500 | 501)) => {
+                                                            // Locate the seam
+                                                            // before this card
+                                                            // in its folder
+                                                            // partition; the
+                                                            // paste pick then
+                                                            // lands there
+                                                            // through the
+                                                            // standing act.
+                                                            let folder =
+                                                                s(module, "folder_id");
+                                                            let group_ids: Vec<String> =
+                                                                ctx.sections
+                                                                    .iter()
+                                                                    .find(|sec| {
+                                                                        sec.rows
+                                                                            .iter()
+                                                                            .any(|row| {
+                                                                                s(row, "id")
+                                                                                    == *id
+                                                                            })
+                                                                    })
+                                                                    .map(|sec| {
+                                                                        sec.rows
+                                                                            .iter()
+                                                                            .map(|row| {
+                                                                                s(row, "id")
+                                                                            })
+                                                                            .collect()
+                                                                    })
+                                                                    .unwrap_or_default();
+                                                            locate_seam_before(
+                                                                &mut self.page_ref.target,
+                                                                crate::page_ref_state::ListId::module_wall(
+                                                                    &folder,
+                                                                ),
+                                                                &group_ids,
+                                                                id.as_str(),
+                                                            );
+                                                            if seam_menu_pick(
+                                                                Some(n),
+                                                                500,
+                                                            ) == Some(
+                                                                SeamMenuPick::Paste,
+                                                            ) {
+                                                                ctx.acts.push(
+                                                                    ModuleWallAct::PasteModule(
+                                                                        id.clone(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                        _ => {}
                                                     }
-                                                    _ => {}
-                                                }
+                                            }
                                         }
                                     });
                                 }
@@ -3131,6 +3327,7 @@ impl App {
                 }
             }
         }
+        wall_perf_log("#30", ctx.listed, rendered_cards, perf_started);
     }
 }
 
@@ -3144,6 +3341,11 @@ impl App {
 // ---------------------------------------------------------------------------
 
 struct ModuleWallRenderCtx<'a> {
+    /// The library change stamp this frame read under
+    /// (perf P2): keys the card-height cache and the
+    /// pick-badge number cache; None disables both.
+    stamp: Option<(u64, i64)>,
+    requested_language: &'a str,
     wall_scroll: Option<Option<String>>,
     wall_anchor: Option<&'a str>,
     listed: usize,

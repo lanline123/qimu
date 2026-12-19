@@ -211,20 +211,21 @@ impl App {
         // the probe, exactly as before.
         let facts_fresh = stamp.is_some()
             && self.index.canonical_wall_facts_stamp == stamp;
-        let mut wall_facts: std::collections::HashMap<String, CanonicalWallFact> =
-            std::collections::HashMap::new();
+        // Ensure the memo holds every listed fact (perf
+        // P2): canonical_wall_fact inserts into the memo
+        // itself, so the wall render below takes the memo
+        // out whole and puts it back after — no per-frame
+        // HashMap rebuild and no fact deep-clone per card.
+        // The probe-call discipline is unchanged: fresh
+        // memo hits skip the probe, everything else probes.
         for sec in sections.iter() {
             for index in &sec.rows {
                 let id = s(index, "id");
-                let fact = if facts_fresh {
-                    match self.index.canonical_wall_facts.get(&id) {
-                        Some(fact) => fact.clone(),
-                        None => self.canonical_wall_fact(&id),
-                    }
-                } else {
-                    self.canonical_wall_fact(&id)
-                };
-                wall_facts.insert(id, fact);
+                if !facts_fresh
+                    || !self.index.canonical_wall_facts.contains_key(&id)
+                {
+                    self.canonical_wall_fact(&id);
+                }
             }
         }
         if stamp.is_some() && reads_ok {
@@ -271,13 +272,15 @@ impl App {
         let wall_multi = self.index.canonical_wall_multi.clone();
         // The wall's display order (sections in render
         // order, rows within): the Shift-range's chain
-        // for the shared wall model, collected once per
-        // frame and cloned into a click action only when
-        // a card is actually clicked.
-        let wall_order: Vec<String> = sections
-            .iter()
-            .flat_map(|sec| sec.rows.iter().map(|r| s(r, "id")))
-            .collect();
+        // for the shared wall model, collected only when
+        // a card is actually clicked (perf P2 — it was a
+        // Vec<String> of the whole wall every frame).
+        let wall_order = || -> Vec<String> {
+            sections
+                .iter()
+                .flat_map(|sec| sec.rows.iter().map(|r| s(r, "id")))
+                .collect()
+        };
         // The drill form (user ruling 2026-12-06, line UG):
         // the original's whole-page drill in place of the
         // split columns this face opened with — no OPEN
@@ -359,6 +362,17 @@ impl App {
             // placeholder frames and cards are content;
             // a click landing on none of them clears the
             // wall selection.
+            // The facts memo, taken out for the render and
+            // put back at the branch's end (perf P2): the
+            // render borrows facts while holding &mut self
+            // for the cards, and nothing inside the branch
+            // reads the memo through self (canonical_wall_
+            // fact is its only other reader, called above).
+            let wall_facts = std::mem::take(&mut self.index.canonical_wall_facts);
+            let perf_started = wall_perf_start();
+            let mut rendered_cards = 0usize;
+            let listed_cards: usize =
+                sections.iter().map(|sec| sec.rows.len()).sum();
             let mut wall_content_rects: Vec<egui::Rect> = Vec::new();
             // The drag machine's geometry, collected with
             // the render below: every card's id, its home
@@ -375,6 +389,17 @@ impl App {
             // inside a uniform 20px frame, so the group
             // headers, the card grid and the empty-folder
             // placeholders never touch the page edges.
+            // The drag payload, read once for the whole
+            // render (perf P2): payload::<T> clones the id
+            // list, and the card loop read it per card.
+            // Nothing inside the render sets or clears it
+            // (the housekeeping above is its writer), so
+            // one snapshot serves every card — the same
+            // snapshot the release-frame comment below
+            // already relies on.
+            let drag_payload_ids: Option<Vec<String>> =
+                egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx())
+                    .map(|p| p.ids.clone());
             egui::Frame::new()
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
@@ -388,6 +413,25 @@ impl App {
                         .id_salt("canonical-index-list")
                         .show(ui, |ui| {
                             ui.set_max_width(wall_w);
+                            // One column count for every
+                            // section (perf P2 hoist) and
+                            // the row-virtualization arm:
+                            // stamp-keyed measured heights,
+                            // stood down while a context
+                            // menu is open (its card stays
+                            // real-built).
+                            let (columns, card_w) =
+                                showroom_columns_for_width(wall_w, 280.0);
+                            let pref = self.pref_lang();
+                            let virt = self
+                                .index
+                                .canonical_card_heights
+                                .begin(
+                                    stamp.map(|s| {
+                                        (s, card_w.to_bits(), 0, pref.as_str())
+                                    }),
+                                )
+                                && !ui.ctx().is_context_menu_open();
                             // The scroll landing (see the take at
                             // the top): Some(None) rides to the top;
                             // a named folder's section header
@@ -510,11 +554,93 @@ impl App {
                                 // render, with the sections.
                                 let prev_spacing = ui.spacing().item_spacing;
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
                                 for row in sec.rows.chunks(columns) {
+                                    // Row virtualization (perf
+                                    // P2, the #30 wall's
+                                    // discipline): an
+                                    // off-screen row with all
+                                    // heights measured
+                                    // allocates its measured
+                                    // height and synthesizes
+                                    // the exact card rects —
+                                    // drag geometry, seam seat
+                                    // and blank-click content
+                                    // read identically.
+                                    let row_top = ui.cursor().top();
+                                    let skip_h = if virt {
+                                        let mut h = 0.0f32;
+                                        let mut measured = true;
+                                        for index in row {
+                                            match self
+                                                .index
+                                                .canonical_card_heights
+                                                .height(&s(index, "id"))
+                                            {
+                                                Some(ch) => h = h.max(ch),
+                                                None => {
+                                                    measured = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if measured
+                                            && wall_row_offscreen(ui, row_top, h)
+                                        {
+                                            Some(h)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(row_h) = skip_h {
+                                        let row_left = ui.cursor().left();
+                                        ui.allocate_exact_size(
+                                            egui::vec2(wall_w, row_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        for (col, index) in
+                                            row.iter().enumerate()
+                                        {
+                                            let id = s(index, "id");
+                                            let ch = self
+                                                .index
+                                                .canonical_card_heights
+                                                .height(&id)
+                                                .unwrap_or(row_h);
+                                            let rect =
+                                                egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        row_left
+                                                            + col as f32
+                                                                * (card_w + 12.0),
+                                                        row_top,
+                                                    ),
+                                                    egui::vec2(card_w, ch),
+                                                );
+                                            wall_content_rects.push(rect);
+                                            wall_drag_rects.push((
+                                                id,
+                                                {
+                                                    let f =
+                                                        s(index, "folder_id");
+                                                    if f.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(f)
+                                                    }
+                                                },
+                                                rect,
+                                            ));
+                                        }
+                                        sec_bottom =
+                                            sec_bottom.max(row_top + row_h);
+                                        continue;
+                                    }
                                     ui.horizontal_top(|ui| {
                                         for index in row {
                                             let id = s(index, "id");
+                                            rendered_cards += 1;
                                             let selected = selection_contains(
                                                 &wall_selected_id,
                                                 &wall_multi,
@@ -526,10 +652,12 @@ impl App {
                                             let cover = fact
                                                 .map(|f| f.cover_version_id.as_str())
                                                 .unwrap_or_default();
-                                            let entry_vids: Vec<String> = fact
-                                                .map(|f| f.entry_version_ids.clone())
+                                            // Borrowed from the
+                                            // fact (perf P2), not
+                                            // cloned per card.
+                                            let entry_vids: &[String] = fact
+                                                .map(|f| f.entry_version_ids.as_slice())
                                                 .unwrap_or_default();
-                                            let card_index_id = id.clone();
                                             let entry_count =
                                                 fact.map(|f| f.entry_count).unwrap_or(0);
                                             let fell_back =
@@ -591,8 +719,8 @@ impl App {
                                                         // `missing` field).
                                                         app.paint_propagated_review_chip(
                                                             ui,
-                                                            &entry_vids,
-                                                            &card_index_id,
+                                                            entry_vids,
+                                                            &id,
                                                             "",
                                                             "",
                                                         );
@@ -617,6 +745,12 @@ impl App {
                                                 },
                                             );
                                             wall_content_rects.push(resp.response.rect);
+                                            self.index
+                                                .canonical_card_heights
+                                                .record(
+                                                    &id,
+                                                    resp.response.rect.height(),
+                                                );
                                             // The drag machine's
                                             // geometry: the card's
                                             // id and its home
@@ -722,10 +856,11 @@ impl App {
                                             // overview's
                                             // discipline).
                                             let card_drag_armed = press_armed
-                                                || egui::DragAndDrop::payload::<IndexFolderDrag>(
-                                                    ui.ctx(),
-                                                )
-                                                .is_some_and(|p| p.ids.iter().any(|t| t == &id));
+                                                || drag_payload_ids
+                                                    .as_ref()
+                                                    .is_some_and(|ids| {
+                                                        ids.iter().any(|t| t == &id)
+                                                    });
                                             if card_drag_armed {
                                             } else if card_signals.open {
                                                 actions
@@ -756,7 +891,7 @@ impl App {
                                                 actions.push(CanonicalAction::WallSelectIndex {
                                                     id: id.clone(),
                                                     mods: ui.input(|inp| inp.modifiers),
-                                                    order: wall_order.clone(),
+                                                    order: wall_order(),
                                                 });
                                             }
                                             // Right-click selects first
@@ -776,7 +911,7 @@ impl App {
                                                     CanonicalAction::WallSelectIndex {
                                                         id: id.clone(),
                                                         mods: egui::Modifiers::NONE,
-                                                        order: wall_order.clone(),
+                                                        order: wall_order(),
                                                     },
                                                 );
                                             }
@@ -791,36 +926,48 @@ impl App {
                                                 // landing yet. S4's
                                                 // seam segment rides
                                                 // at base 10.
-                                                let mut nodes = vec![
-                                                    CardMenuNode::item(0, "重命名"),
-                                                    CardMenuNode::item(1, "编辑备注"),
-                                                    CardMenuNode::item(2, "移动到文件夹"),
-                                                ];
-                                                nodes.extend(six_ability_nodes(
-                                                    100,
-                                                    SixAbility::new(
-                                                        Some(true),
-                                                        Some(true),
-                                                        Some(
-                                                            self.clip_paste_compatible(
-                                                                crate::page_ref_state::PasteFace::IndexWall,
+                                                // 菜单节点懒构建（perf P2）：
+                                                // 只在右键帧/菜单已打开时构建。
+                                                let pick = if card_signals
+                                                    .response
+                                                    .secondary_clicked()
+                                                    || card_signals
+                                                        .response
+                                                        .context_menu_opened()
+                                                {
+                                                    let mut nodes = vec![
+                                                        CardMenuNode::item(0, "重命名"),
+                                                        CardMenuNode::item(1, "编辑备注"),
+                                                        CardMenuNode::item(2, "移动到文件夹"),
+                                                    ];
+                                                    nodes.extend(six_ability_nodes(
+                                                        100,
+                                                        SixAbility::new(
+                                                            Some(true),
+                                                            Some(true),
+                                                            Some(
+                                                                self.clip_paste_compatible(
+                                                                    crate::page_ref_state::PasteFace::IndexWall,
+                                                                ),
                                                             ),
+                                                            Some(true),
+                                                        )
+                                                        .delete_label(tr("删除索引")),
+                                                    ));
+                                                    nodes.extend(seam_menu_nodes(
+                                                        10,
+                                                        self.clip_paste_compatible(
+                                                            crate::page_ref_state::PasteFace::IndexWall,
                                                         ),
-                                                        Some(true),
+                                                    ));
+                                                    card_context_menu(
+                                                        &card_signals.response,
+                                                        140.0,
+                                                        &nodes,
                                                     )
-                                                    .delete_label(tr("删除索引")),
-                                                ));
-                                                nodes.extend(seam_menu_nodes(
-                                                    10,
-                                                    self.clip_paste_compatible(
-                                                        crate::page_ref_state::PasteFace::IndexWall,
-                                                    ),
-                                                ));
-                                                let pick = card_context_menu(
-                                                    &card_signals.response,
-                                                    140.0,
-                                                    &nodes,
-                                                );
+                                                } else {
+                                                    None
+                                                };
                                                 if seam_menu_pick(pick, 10).is_some() {
                                                     // S4 seam segment:
                                                     // locate in front of
@@ -1071,6 +1218,8 @@ impl App {
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.index.canonical_wall_press = None;
             }
+            self.index.canonical_wall_facts = wall_facts;
+            wall_perf_log("#20", listed_cards, rendered_cards, perf_started);
         }
         if let Some(index_id) = selected_id.clone() {
             // ── The drill page's shell (line YD, user ruling

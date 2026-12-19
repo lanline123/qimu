@@ -497,6 +497,109 @@ pub(super) fn showroom_columns_for_width(available: f32, minimum_width: f32) -> 
     (columns, width.max(1.0))
 }
 
+/// ============================================================
+/// 墙面行虚拟化（perf P2, 2026-12-19, 我方新增·性能）：
+/// #30/#20 两面墙的卡片行在视口外（加 overscan）时不再逐卡
+/// 渲染，只占位一行实测高度并合成与真实渲染逐像素一致的
+/// 卡 rect，供拖拽/seam/空白点击的几何消费方照常读取。
+/// 卡高不是常量（摘要行、标签行折行、备注折行都会撑高），
+/// 所以高度只能实测缓存：第一次（或数据/宽度/语言/会话
+/// 形态变化后）全量渲染并记录每卡高度，之后滚动帧只渲染
+/// 视口附近的行。缓存键 =（库 change stamp, 卡宽 bits,
+/// 会话形态, 呈现语言）——任一变化整表失效重测；无 stamp
+/// （无库/写锁竞争）时不虚拟化，行为与从前逐帧一致。
+/// ============================================================
+
+/// 视口上下各多渲染的距离（约三行卡），快速滚动时行在
+/// 进入视口前已经实建，不出现空白占位闪烁。
+pub(super) const WALL_ROW_OVERSCAN: f32 = 800.0;
+
+#[derive(Default)]
+pub(super) struct CardHeightCache {
+    key: Option<((u64, i64), u32, u8, String)>,
+    heights: std::collections::HashMap<String, f32>,
+}
+
+impl CardHeightCache {
+    /// 本帧的缓存键；键变化（或无键）整表失效。返回 true
+    /// 表示本帧可虚拟化（键在且与记录同键）。
+    pub(super) fn begin(
+        &mut self,
+        key: Option<((u64, i64), u32, u8, &str)>,
+    ) -> bool {
+        let same = match (&self.key, &key) {
+            (Some((s, w, k, lang)), Some((s2, w2, k2, lang2))) => {
+                s == s2 && w == w2 && k == k2 && lang == lang2
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.heights.clear();
+            self.key = key.map(|(s, w, k, lang)| (s, w, k, lang.to_string()));
+        }
+        self.key.is_some()
+    }
+
+    pub(super) fn height(&self, id: &str) -> Option<f32> {
+        self.heights.get(id).copied()
+    }
+
+    pub(super) fn record(&mut self, id: &str, height: f32) {
+        if self.key.is_some() && height > 0.0 {
+            self.heights.insert(id.to_string(), height);
+        }
+    }
+}
+
+/// 一行卡是否完全落在视口 + overscan 之外（row_top 为该行
+/// 在当前帧屏幕坐标下的顶边，滚动区内 cursor 即此坐标系，
+/// 与 clip_rect 同系）。
+pub(super) fn wall_row_offscreen(ui: &egui::Ui, row_top: f32, row_h: f32) -> bool {
+    let clip = ui.clip_rect();
+    row_top + row_h < clip.top() - WALL_ROW_OVERSCAN
+        || row_top > clip.bottom() + WALL_ROW_OVERSCAN
+}
+
+/// 墙面帧计时日志（perf P2，真机验用）：环境变量
+/// QIMU_PERF_LOG=1 时每 30 帧向 stderr 打一行
+/// `[qimu-perf] wall=#30 cards=总/实建 ms=墙渲染耗时`。
+/// 未设置时只有一次 OnceLock 读，零分配。
+pub(super) fn wall_perf_start() -> Option<std::time::Instant> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("QIMU_PERF_LOG").is_some()) {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    }
+}
+
+pub(super) fn wall_perf_log(
+    wall: &str,
+    total: usize,
+    rendered: usize,
+    started: Option<std::time::Instant>,
+) {
+    let Some(started) = started else { return };
+    static FRAMES: [std::sync::atomic::AtomicUsize; 3] = [
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+    ];
+    let slot = match wall {
+        "#30" => 0,
+        "#20" => 1,
+        _ => 2,
+    };
+    let frame = FRAMES[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if frame % 30 == 0 {
+        eprintln!(
+            "[qimu-perf] wall={wall} cards={total}/{rendered} ms={:.2}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 pub(super) fn client_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

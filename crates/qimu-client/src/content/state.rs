@@ -109,6 +109,28 @@ pub(crate) struct ContentState {
         ((u64, i64), String, u64, Option<String>, String, Vec<String>),
         std::rc::Rc<Vec<super::wall::ModuleSection>>,
     )>,
+    /// The card context menu's folder submenu rows (perf
+    /// P2): (folders generation, language priority, rows)
+    /// — the chain labels are a pure function of the
+    /// folder table and the priority, the same trust the
+    /// sections cache places in `folders_gen`, so the wall
+    /// stops rebuilding them (and re-deriving the priority
+    /// per folder) every frame.
+    pub(crate) module_folder_menu_cache:
+        Option<(u64, Vec<String>, std::rc::Rc<Vec<(String, String)>>)>,
+    /// Picking-session badge numbers (perf P2): the fixed
+    /// pick's version number by (module id, version id),
+    /// keyed on the change stamp — a renumber is a
+    /// committed write and moves the stamp, so the badge
+    /// stops paying a detail dispatch per picked card per
+    /// frame.
+    pub(crate) module_pick_number_cache: Option<(
+        (u64, i64),
+        std::collections::HashMap<(String, String), Option<String>>,
+    )>,
+    /// Measured card heights for row virtualization
+    /// (perf P2, see widgets::CardHeightCache).
+    pub(crate) module_card_heights: CardHeightCache,
     pub(crate) stack: NavStack<ContentFrame>,
 }
 
@@ -132,6 +154,9 @@ impl Default for ContentState {
             module_card_drag: None,
             module_wall_cache: None,
             module_sections_cache: None,
+            module_folder_menu_cache: None,
+            module_pick_number_cache: None,
+            module_card_heights: CardHeightCache::default(),
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }

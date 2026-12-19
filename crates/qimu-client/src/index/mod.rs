@@ -1018,6 +1018,9 @@ pub(super) struct IndexState {
     /// per-index branches probe read is skipped and the
     /// memo serves directly.
     pub(super) canonical_wall_facts_stamp: Option<(u64, i64)>,
+    /// Measured card heights for row virtualization
+    /// (perf P2, see widgets::CardHeightCache).
+    pub(super) canonical_card_heights: CardHeightCache,
     /// The wall card drag's press (line WJ): ONE press
     /// serves both of the wall's drags — the in-wall reseat
     /// and the move-to-folder filing the sidebar tree
@@ -1081,6 +1084,7 @@ impl Default for IndexState {
             canonical_wall_cache: None,
             canonical_sections_cache: None,
             canonical_wall_facts_stamp: None,
+            canonical_card_heights: CardHeightCache::default(),
             canonical_wall_press: None,
             canonical_entry_press: None,
             canonical_entry_anchor: None,
