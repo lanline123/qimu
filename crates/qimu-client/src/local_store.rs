@@ -1723,39 +1723,84 @@ impl LocalStore {
             String,
         >,
     > {
-        let store = self.store.lock().unwrap();
-        store.get_module_version(version_id).ok()??;
-        let requested = if language.trim().is_empty() {
-            store.content_language()
-        } else {
-            language.trim().to_string()
+        // Perf line P6 (editor-open freeze): this assembly
+        // used to run entirely under the store Mutex — the
+        // per-page package unzip, the whole-deck assemble,
+        // the notes alignment and the final zip deflate all
+        // held the client's single serialization point, so
+        // every UI-thread dispatch seat (blocking
+        // store.lock()) and the edit-lock heartbeat queued
+        // behind a seconds-scale assembly on a large module
+        // and the frame loop read as frozen behind the
+        // «正在打开» face. The lock now covers only the
+        // snapshot fetch (resolve + page list + raw package
+        // bytes) — the atomicity the opening stamp needs —
+        // and everything computed from those owned bytes
+        // runs after the guard drops. Cross-process
+        // consistency never came from this Mutex (each
+        // window holds its own); the save's stamp gate
+        // remains the guard, unchanged. One visible
+        // ordering change: a missing page content is now
+        // reported before a corrupt earlier package, since
+        // all fetches precede all package loads.
+        let t_fetch = std::time::Instant::now();
+        let fetched = {
+            let store = self.store.lock().unwrap();
+            store.get_module_version(version_id).ok()??;
+            let requested = if language.trim().is_empty() {
+                store.content_language()
+            } else {
+                language.trim().to_string()
+            };
+            let fetch = || -> Result<
+                (Vec<qimu_core::module_model::Page>, Vec<Vec<u8>>, String),
+                String,
+            > {
+                let resolved = store
+                    .resolve_module_language_with_fallback(version_id, &requested, None)?
+                    .ok_or_else(|| "当前版本没有可编辑的语言组".to_string())?;
+                let pages = store.list_module_pages(version_id, &resolved.language)?;
+                if pages.is_empty() {
+                    return Err("这个版本在该语言下没有页面，无法打开全屏编辑器".to_string());
+                }
+                let mut raw_pkgs: Vec<Vec<u8>> = Vec::with_capacity(pages.len());
+                for page in &pages {
+                    let bytes = store
+                        .get_module_page_content(&page.id)?
+                        .ok_or_else(|| format!("页面内容不存在：{}", page.id))?;
+                    raw_pkgs.push(bytes);
+                }
+                Ok((pages, raw_pkgs, resolved.language))
+            };
+            fetch()
         };
+        let fetch_ms = t_fetch.elapsed().as_millis();
+        let (pages, raw_pkgs, resolved_language) = match fetched {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let src_bytes: usize = raw_pkgs.iter().map(|b| b.len()).sum();
         let run = || -> Result<(Vec<u8>, i64, String, Vec<(String, String, String)>), String> {
-            let resolved = store
-                .resolve_module_language_with_fallback(version_id, &requested, None)?
-                .ok_or_else(|| "当前版本没有可编辑的语言组".to_string())?;
-            let pages = store.list_module_pages(version_id, &resolved.language)?;
-            if pages.is_empty() {
-                return Err("这个版本在该语言下没有页面，无法打开全屏编辑器".to_string());
-            }
-            let mut pkgs: Vec<Package> = Vec::with_capacity(pages.len());
-            for page in &pages {
-                let bytes = store
-                    .get_module_page_content(&page.id)?
-                    .ok_or_else(|| format!("页面内容不存在：{}", page.id))?;
-                pkgs.push(Package::load(&bytes)?);
+            let t_assemble = std::time::Instant::now();
+            let mut pkgs: Vec<Package> = Vec::with_capacity(raw_pkgs.len());
+            for bytes in &raw_pkgs {
+                pkgs.push(Package::load(bytes)?);
             }
             let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
+            let assemble_ms = t_assemble.elapsed().as_millis();
             // Notes alignment (see above): the recorded
             // notes win over a stale package in both
             // directions.
+            let t_notes = std::time::Instant::now();
             let slide_refs = qimu_core::pptx::slides(&assembled).map_err(|e| e.to_string())?;
+            let mut notes_written = 0usize;
             for (idx, page) in pages.iter().enumerate() {
                 let current = slide_refs
                     .get(idx)
                     .map(|r| qimu_core::text::notes_text(&assembled, &r.part))
                     .unwrap_or_default();
                 if current != page.notes_text {
+                    notes_written += 1;
                     qimu_core::pptx::set_notes_text_or_create(
                         &mut assembled,
                         idx,
@@ -1763,6 +1808,7 @@ impl LocalStore {
                     );
                 }
             }
+            let notes_ms = t_notes.elapsed().as_millis();
             let base: Vec<(String, String, String)> = pages
                 .iter()
                 .map(|p| {
@@ -1773,8 +1819,21 @@ impl LocalStore {
                     )
                 })
                 .collect();
+            let t_zip = std::time::Instant::now();
             let bytes = assembled.to_bytes()?;
-            Ok((bytes, pages.len() as i64, resolved.language, base))
+            crate::perf_log(&format!(
+                "editor.assemble version={} pages={} src_bytes={} fetch_ms={} assemble_ms={} notes_ms={} notes_written={} zip_ms={} out_bytes={}",
+                version_id,
+                pages.len(),
+                src_bytes,
+                fetch_ms,
+                assemble_ms,
+                notes_ms,
+                notes_written,
+                t_zip.elapsed().as_millis(),
+                bytes.len()
+            ));
+            Ok((bytes, pages.len() as i64, resolved_language, base))
         };
         Some(run())
     }

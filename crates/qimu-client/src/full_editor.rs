@@ -572,23 +572,46 @@ fn run_editor_open_job(
         });
         return;
     };
+    // Perf line P6: the load leg was the one open segment
+    // with neither a begin mark nor a duration (claim,
+    // parse, adopt, start and first_ui all carry both), so
+    // an open that wedged or timed out inside the deck
+    // assembly could not be told apart from the segments
+    // around it in the perf log. The begin mark is written
+    // before the segment starts — perf_log appends
+    // synchronously — exactly as parse/adopt do.
+    crate::perf_log("editor.load begin");
+    let t_load = std::time::Instant::now();
     let (bytes, canon_base) = match local.as_ref().and_then(|l| {
         l.assemble_module_version_editor_deck(&spec.version_id, &spec.language)
     }) {
-        Some(Ok((bytes, _count, resolved, base))) => {
+        Some(Ok((bytes, count, resolved, base))) => {
             crate::perf_log(&format!(
-                "editor.load version={} canonical outcome=hit bytes={} language={}",
+                "editor.load version={} canonical outcome=hit bytes={} pages={} language={} load_ms={}",
                 spec.version_id,
                 bytes.len(),
-                resolved
+                count,
+                resolved,
+                t_load.elapsed().as_millis()
             ));
             (bytes, Some((resolved, base)))
         }
         Some(Err(e)) => {
+            crate::perf_log(&format!(
+                "editor.load version={} canonical outcome=err load_ms={} err={}",
+                spec.version_id,
+                t_load.elapsed().as_millis(),
+                e
+            ));
             let _ = tx.send(EditorOpenOutcome::Failed { msg: e, held });
             return;
         }
         None => {
+            crate::perf_log(&format!(
+                "editor.load version={} canonical outcome=absent load_ms={}",
+                spec.version_id,
+                t_load.elapsed().as_millis()
+            ));
             let _ = tx.send(EditorOpenOutcome::Failed {
                 msg: "本地库中没有这个模块版本".to_string(),
                 held,
