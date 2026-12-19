@@ -130,6 +130,7 @@ pub(crate) fn server_caps() -> Value {
         "migration": true,
         "products": true,
         "storage": true,
+        "transfer": true,
     })
 }
 
@@ -431,6 +432,7 @@ mod routes_showroom;
 mod routes_social;
 mod routes_stats;
 mod routes_storage;
+mod routes_transfer;
 
 pub(crate) use routes_ai::*;
 pub(crate) use routes_auth::*;
@@ -445,6 +447,7 @@ pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
 pub(crate) use routes_stats::*;
 pub(crate) use routes_storage::*;
+pub(crate) use routes_transfer::*;
 
 // ---------------- main ----------------
 
@@ -969,6 +972,14 @@ async fn main() {
             "/v1/custom-groups/:id/members/remove",
             post(remove_custom_group_member),
         )
+        .route("/v1/transfers", post(create_transfer))
+        .route("/v1/transfers/:id", get(get_transfer))
+        .route(
+            "/v1/transfers/:id/chunks/:seq",
+            axum::routing::put(put_transfer_chunk).get(get_transfer_chunk),
+        )
+        .route("/v1/transfers/:id/complete", post(complete_transfer))
+        .route("/v1/transfers/:id/cancel", post(cancel_transfer))
         .route("/v1/shares", post(create_share))
         .route("/v1/shares/inbox", get(list_inbox))
         .route("/v1/shares/resolve", post(resolve_share))
@@ -1000,33 +1011,6 @@ async fn main() {
         .route("/v1/products/:id/delete", post(delete_product_h))
         .route("/v1/products/:id/duplicate", post(duplicate_product_h))
         .route("/v1/products/:id/materials", post(add_product_material_h))
-        // Server material tree + cover image (line T4):
-        // the local dispatch's exact shapes, owner-gated
-        // writes, detail-funnel reads.
-        .route(
-            "/v1/products/:id/material-folders",
-            get(list_material_folders_h).post(create_material_folder_h),
-        )
-        .route(
-            "/v1/products/:id/material-folders/:fid",
-            patch(patch_material_folder_h),
-        )
-        .route(
-            "/v1/products/:id/material-folders/:fid/delete",
-            post(delete_material_folder_h),
-        )
-        .route(
-            "/v1/products/:id/materials/reorder",
-            post(reorder_product_materials_h),
-        )
-        .route(
-            "/v1/products/:id/materials/:mid",
-            patch(patch_product_material_h),
-        )
-        .route(
-            "/v1/products/:id/cover",
-            get(get_product_cover_h).post(set_product_cover_h),
-        )
         .route(
             "/v1/products/:id/materials/file",
             post(upload_product_material_file_h),
@@ -1088,33 +1072,6 @@ async fn main() {
         .route(
             "/v1/admin/product-folders/:id/delete",
             post(delete_admin_product_folder_h),
-        )
-        // Admin material tree + dispatched cover image
-        // (line T4): super only, origin='admin' only.
-        .route(
-            "/v1/admin/products/:id/material-folders",
-            get(list_admin_material_folders_h)
-                .post(create_admin_material_folder_h),
-        )
-        .route(
-            "/v1/admin/products/:id/material-folders/:fid",
-            patch(patch_admin_material_folder_h),
-        )
-        .route(
-            "/v1/admin/products/:id/material-folders/:fid/delete",
-            post(delete_admin_material_folder_h),
-        )
-        .route(
-            "/v1/admin/products/:id/materials/reorder",
-            post(reorder_admin_product_materials_h),
-        )
-        .route(
-            "/v1/admin/products/:id/materials/:mid",
-            patch(patch_admin_product_material_h),
-        )
-        .route(
-            "/v1/admin/products/:id/cover",
-            post(set_admin_product_cover_h),
         )
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(axum::middleware::from_fn(peer_ip_layer))

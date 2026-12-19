@@ -281,11 +281,36 @@ pub(crate) async fn fetch_presentation(
             json!({ "content_hash": content_hash, "data_base64": b64e(&bytes) })
         })
         .collect();
-    Ok(Json(json!({
+    let bundle = json!({
         "item_id": item.id,
         "manifest": manifest,
         "files": files,
-    })))
+    });
+    // 组织下发与分享共用分片通路（旧尾 T5）：客户端声明
+    // transfer=1 且整包大于一片时，bundle 序列化后分片
+    // 下发（逐片校验/断点续传），响应只带描述符；否则
+    // 保持既有整包形状。描述符只在上面的访问闸过后才发。
+    if q.get("transfer").map(|v| v == "1").unwrap_or(false) {
+        let payload = serde_json::to_vec(&bundle).unwrap_or_default();
+        if payload.len() as u64 > qimu_core::transfer::TRANSFER_THRESHOLD {
+            let owner = user
+                .as_ref()
+                .map(|u| u.id.clone())
+                .unwrap_or_else(|| "guest".to_string());
+            match materialize_transfer(&st, &owner, "org_fetch", &payload) {
+                Ok(desc) => {
+                    return Ok(Json(json!({
+                        "item_id": item.id,
+                        "transfer": desc,
+                    })));
+                }
+                Err(e) => {
+                    eprintln!("[qimu-server] org transfer materialize failed: {e}");
+                }
+            }
+        }
+    }
+    Ok(Json(bundle))
 }
 
 /// GET /v1/presentations/:id/thumb/:page — one page of
@@ -302,15 +327,13 @@ pub(crate) async fn fetch_presentation(
 /// render + disk-cache machinery (`qimu_render::
 /// render_frag_thumbs`). The cache key is the client's
 /// `module_page_thumb` key verbatim —
-/// `mvthumb-{page_id}-{content_hash}` under
-/// `<root>/thumbs/deckcraft-v2/` — so a render is named
-/// the same way on both ends, a page shared across
-/// versions or language groups renders once, and a
-/// content edit (which moves the hash) re-renders under
-/// a fresh key on both. The gate is this channel's one
-/// read gate: an item outside the caller's audience has
-/// no thumbnail either, and answers 404 like every other
-/// read here.
+/// `mvthumb-{version_id}-{language}-{page_id}-{content_hash}`
+/// under `<root>/thumbs/deckcraft-v2/` — so a render is
+/// named the same way on both ends, and a content edit
+/// (which moves the hash) re-renders under a fresh key on
+/// both. The gate is this channel's one read gate: an
+/// item outside the caller's audience has no thumbnail
+/// either, and answers 404 like every other read here.
 pub(crate) async fn presentation_thumb(
     State(st): State<St>,
     headers: HeaderMap,
@@ -336,11 +359,15 @@ pub(crate) async fn presentation_thumb(
             )
             .map_err(bad)?;
         let sequence = presentation.page_sequence();
-        let (_, pg) = sequence.get(page).ok_or_else(not_found)?;
+        let (entry_pos, pg) = sequence.get(page).ok_or_else(not_found)?;
+        let entry = &presentation.entries[*entry_pos];
         // The client's canonical thumb key, verbatim (its
         // components are kept free of path separators the
         // same way there).
-        let key = format!("mvthumb-{}-{}", pg.page_id, pg.content_hash)
+        let key = format!(
+            "mvthumb-{}-{}-{}-{}",
+            entry.version_id, entry.language, pg.page_id, pg.content_hash
+        )
         .replace('/', "_")
         .replace('\\', "_");
         let cache_dir = store

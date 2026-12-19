@@ -1,5 +1,30 @@
 use super::*;
 
+/// 大文件分片通路（旧尾 T5）：客户端声明要分片且载荷
+/// 大于一片时，响应只带 transfer 描述符（客户端逐片
+/// 下载、断点续传）；否则保持既有 data_base64 整包形状，
+/// 旧客户端/小包互通不变。物化失败回退整包并记日志，
+/// 不让分片通路的故障变成领取失败。
+pub(crate) fn transfer_or_b64(
+    st: &St,
+    owner: &str,
+    purpose: &str,
+    bytes: &[u8],
+    want_transfer: bool,
+) -> (Value, String) {
+    if want_transfer
+        && bytes.len() as u64 > qimu_core::transfer::TRANSFER_THRESHOLD
+    {
+        match materialize_transfer(st, owner, purpose, bytes) {
+            Ok(desc) => return (desc, String::new()),
+            Err(e) => {
+                eprintln!("[qimu-server] transfer materialize failed: {e}");
+            }
+        }
+    }
+    (Value::Null, b64e(bytes))
+}
+
 // ---------------- submissions (local-first P3, design §6.3) ----------------
 // The real-byte submission chain, replacing reference-style
 // showroom submission for content that lives in a submitter's
@@ -25,10 +50,6 @@ pub(crate) struct SubmissionReq {
     /// The submitter-side local index id (provenance for the
     /// submitter's own client; never resolved server-side).
     source_index_id: Option<String>,
-    /// The source server/library the package's modules came
-    /// from (line B3 source mapping); absent/empty = the
-    /// submitter's own local library.
-    source_server: Option<String>,
     /// Showroom folder to file the landed item under.
     folder_id: Option<String>,
     /// The folder NAME the content lived under on the
@@ -267,12 +288,6 @@ pub(crate) async fn create_submission(
         created_ms: qimu_core::auth::now_ms(),
         supersedes: req.supersedes.clone(),
         source_index_id: req.source_index_id.clone(),
-        source_server: req
-            .source_server
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string(),
         landed_index_id: None,
         landed_showroom_id: None,
         entry_count: manifest.commit.entries.len() as i64,
@@ -1803,6 +1818,7 @@ pub(crate) async fn claim_share_snapshot(
     State(st): State<St>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
@@ -1865,20 +1881,36 @@ pub(crate) async fn claim_share_snapshot(
                 } else {
                     store.file_get(deck_hash).unwrap_or_default()
                 };
+                let (transfer, data_base64) = transfer_or_b64(
+                    &st,
+                    &user.id,
+                    "share_snapshot",
+                    &deck,
+                    q.get("transfer").map(|v| v == "1").unwrap_or(false),
+                );
                 return Ok(Json(json!({
                     "title": share["title"],
                     "file_name": format!("{}.pptx", share["title"].as_str().unwrap_or("产品")),
-                    "data_base64": b64e(&deck),
+                    "data_base64": data_base64,
+                    "transfer": transfer,
                     "product_snapshot": manifest,
                     "blobs": Value::Object(blobs),
                 })));
             }
         }
     }
+    let (transfer, data_base64) = transfer_or_b64(
+        &st,
+        &user.id,
+        "share_snapshot",
+        &bytes,
+        q.get("transfer").map(|v| v == "1").unwrap_or(false),
+    );
     Ok(Json(json!({
         "title": share["title"],
         "file_name": file_name,
-        "data_base64": b64e(&bytes),
+        "data_base64": data_base64,
+        "transfer": transfer,
     })))
 }
 
@@ -2101,7 +2133,10 @@ pub(crate) struct CreateLinkShareReq {
     kind: String, // deck | module_index | module_version | pages | product
     note: Option<String>,
     file_name: Option<String>,
-    data_base64: String,
+    // 大文件分片通路（旧尾 T5）：大包先分片上传，建分享
+    // 时凭 transfer_id 取整包；小包仍走 data_base64。
+    data_base64: Option<String>,
+    transfer_id: Option<String>,
     // Share architecture (2026-12-15): optional
     // lifetime in days (absent = the standing 30 days,
     // non-positive = never expires), optional
@@ -2131,7 +2166,10 @@ pub(crate) async fn create_link_share(
             "kind 只能是 deck、module_index、module_version、pages 或 product",
         ));
     }
-    let bytes = b64d(&req.data_base64)?;
+    let bytes = match req.transfer_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(tid) => read_completed_transfer(&st, &user.id, tid).map_err(bad)?,
+        None => b64d(req.data_base64.as_deref().unwrap_or(""))?,
+    };
     if bytes.is_empty() {
         return Err(bad("分享包为空"));
     }
@@ -2237,6 +2275,7 @@ pub(crate) async fn create_link_share(
 pub(crate) struct LinkTokenReq {
     token: String,
     password: Option<String>,
+    transfer: Option<bool>,
 }
 
 /// Shared lookup for resolve / claim: extract the token,
@@ -2405,17 +2444,26 @@ pub(crate) async fn claim_link_share(
     let bytes = store
         .file_get(share["file_hash"].as_str().unwrap_or(""))
         .map_err(bad)?;
+    let (transfer, data_base64) = transfer_or_b64(
+        &st,
+        &user.id,
+        "share_claim",
+        &bytes,
+        req.transfer.unwrap_or(false),
+    );
     Ok(Json(json!({
         "title": share["title"],
         "kind": share["kind"],
         "file_name": share["file_name"],
-        "data_base64": b64e(&bytes),
+        "data_base64": data_base64,
+        "transfer": transfer,
     })))
 }
 
 #[derive(Deserialize)]
 pub(crate) struct LinkUpdateClaimReq {
     ref_id: String,
+    transfer: Option<bool>,
 }
 
 /// POST /v1/link-shares/claim-update — the saved
@@ -2462,12 +2510,20 @@ pub(crate) async fn claim_link_share_update(
     }
     let bytes = store.file_get(file_hash).map_err(bad)?;
     let _ = store.claim_link_share_record(token_hash, &user.id, &device_id, file_hash);
+    let (transfer, data_base64) = transfer_or_b64(
+        &st,
+        &user.id,
+        "share_claim",
+        &bytes,
+        req.transfer.unwrap_or(false),
+    );
     Ok(Json(json!({
         "updated": true,
         "title": share["title"],
         "kind": share["kind"],
         "file_name": share["file_name"],
-        "data_base64": b64e(&bytes),
+        "data_base64": data_base64,
+        "transfer": transfer,
     })))
 }
 
@@ -3219,6 +3275,7 @@ mod share_route_tests {
             State(st.clone()),
             headers(&bob_token),
             Path(share_id.clone()),
+            Query(HashMap::new()),
         )
         .await
         .unwrap();
@@ -3227,6 +3284,7 @@ mod share_route_tests {
             State(st.clone()),
             headers(&carol_token),
             Path(share_id.clone()),
+            Query(HashMap::new()),
         )
         .await
         .is_err());
@@ -3306,6 +3364,7 @@ mod share_route_tests {
             State(st.clone()),
             headers(&bob_token),
             Path(share_id.clone()),
+            Query(HashMap::new()),
         )
         .await
         .is_err());
@@ -3397,7 +3456,8 @@ mod share_route_tests {
                 kind: "module_index".to_string(),
                 note: None,
                 file_name: Some("链接分享.pptx".to_string()),
-                data_base64: b64e(&pkg),
+                data_base64: Some(b64e(&pkg)),
+                transfer_id: None,
                 valid_days: Some(0),
                 password: Some("link-pw".to_string()),
                 source_kind: Some("module_index".to_string()),
@@ -3413,6 +3473,7 @@ mod share_route_tests {
             Json(LinkTokenReq {
                 token: token.clone(),
                 password: Some("link-pw".to_string()),
+                transfer: None,
             }),
         )
         .await
@@ -3424,6 +3485,7 @@ mod share_route_tests {
             headers(&bob_token),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash.clone(),
+                transfer: None,
             }),
         )
         .await
@@ -3444,6 +3506,7 @@ mod share_route_tests {
             headers(&carol_token),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash.clone(),
+                transfer: None,
             }),
         )
         .await
@@ -3453,6 +3516,7 @@ mod share_route_tests {
             headers(&bob_token),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash.clone(),
+                transfer: None,
             }),
         )
         .await
@@ -3465,6 +3529,7 @@ mod share_route_tests {
             headers(&bob_token),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash,
+                transfer: None,
             }),
         )
         .await
@@ -3524,7 +3589,8 @@ mod share_route_tests {
                 kind: "module_index".to_string(),
                 note: None,
                 file_name: Some("双机链接分享.pptx".to_string()),
-                data_base64: b64e(&pkg),
+                data_base64: Some(b64e(&pkg)),
+                transfer_id: None,
                 valid_days: Some(0),
                 password: None,
                 source_kind: Some("module_index".to_string()),
@@ -3541,6 +3607,7 @@ mod share_route_tests {
             Json(LinkTokenReq {
                 token: token.clone(),
                 password: None,
+                transfer: None,
             }),
         )
         .await
@@ -3552,6 +3619,7 @@ mod share_route_tests {
             headers(&bob_a),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash.clone(),
+                transfer: None,
             }),
         )
         .await
@@ -3572,6 +3640,7 @@ mod share_route_tests {
             headers(&bob_a),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash.clone(),
+                transfer: None,
             }),
         )
         .await
@@ -3584,6 +3653,7 @@ mod share_route_tests {
             headers(&bob_b),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash.clone(),
+                transfer: None,
             }),
         )
         .await
@@ -3613,6 +3683,7 @@ mod share_route_tests {
             headers(&carol_token),
             Json(LinkUpdateClaimReq {
                 ref_id: token_hash,
+                transfer: None,
             }),
         )
         .await

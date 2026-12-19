@@ -44,6 +44,7 @@ pub mod store_units;
 #[cfg(test)]
 mod test_fixtures;
 pub mod text;
+pub mod transfer;
 pub mod translate;
 
 pub use semver::{Increment, SemVer};

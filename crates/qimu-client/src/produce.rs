@@ -540,6 +540,37 @@ impl App {
 /// through the reqwest engine (Rest) or the Work channel
 /// (exec_work_once — the local dispatch / REST fallback seat,
 /// whose error strings are the sync call_work strings).
+/// 大文件分片通路（旧尾 T5）：响应带 transfer 描述符时
+/// 逐片下载（断点续传/逐片校验/进度取消在 transfer 服务
+/// 内），把字节填回 data_base64 座，下游既有处理不变；
+/// 无描述符（小包/旧服务器）原样返回。
+async fn materialize_transfer_response(
+    snap: &RouteSnap,
+    response: &mut Value,
+    label: &str,
+) -> Result<(), String> {
+    let Some(desc) = response
+        .get("transfer")
+        .filter(|v| v.is_object())
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let server = snap.server.clone();
+    let token = snap.token.clone();
+    let label = label.to_string();
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::transfer::download_payload(&server, token.as_deref(), &label, &desc)
+    })
+    .await
+    .map_err(|e| format!("传输任务失败：{e}"))??;
+    response["data_base64"] = json!(b64e(&bytes));
+    if let Some(obj) = response.as_object_mut() {
+        obj.remove("transfer");
+    }
+    Ok(())
+}
+
 pub(super) async fn exec_produce(
     client: RemoteClient,
     snap: RouteSnap,
@@ -666,6 +697,40 @@ pub(super) async fn exec_produce(
                         };
                         let file_name =
                             format!("{}.pptx", sanitize_file_stem(&title));
+                        // 大包分片上传（旧尾 T5）：断点续传/
+                        // 逐片校验/进度取消；旧服务器无此
+                        // 通路（建会话 404）时回退整包。
+                        let mut transfer_id: Option<String> = None;
+                        let mut upload_failed: Option<String> = None;
+                        if crate::transfer::should_transfer(bytes.len()) {
+                            let server = snap.server.clone();
+                            let token = snap.token.clone();
+                            let payload = bytes.clone();
+                            let up = tokio::task::spawn_blocking(move || {
+                                crate::transfer::upload_payload(
+                                    &server,
+                                    token.as_deref(),
+                                    "share_upload",
+                                    "正在上传分享包",
+                                    &payload,
+                                )
+                            })
+                            .await;
+                            knocked = true;
+                            match up {
+                                Ok(Ok(tid)) => transfer_id = Some(tid),
+                                Ok(Err(e)) if e == "不存在" => {}
+                                Ok(Err(e)) => upload_failed = Some(e),
+                                Err(e) => {
+                                    upload_failed =
+                                        Some(format!("传输任务失败：{e}"))
+                                }
+                            }
+                        }
+                        if let Some(e) = upload_failed {
+                            report["upload_error"] = json!(e);
+                            report
+                        } else {
                         let r = client
                             .call(
                                 &snap.server,
@@ -677,7 +742,12 @@ pub(super) async fn exec_produce(
                                     "kind": kind,
                                     "note": note,
                                     "file_name": file_name,
-                                    "data_base64": b64e(&bytes),
+                                    "data_base64": if transfer_id.is_some() {
+                                        String::new()
+                                    } else {
+                                        b64e(&bytes)
+                                    },
+                                    "transfer_id": transfer_id,
                                     "valid_days": valid_days,
                                     "password": password,
                                     "source_kind": source_kind,
@@ -695,6 +765,8 @@ pub(super) async fn exec_produce(
                                 report["upload_error"] = json!(f.into_string());
                             }
                         }
+                        report
+                        }
                     }
                     report
                 }
@@ -708,10 +780,25 @@ pub(super) async fn exec_produce(
                     snap.token.as_deref(),
                     "POST",
                     "/v1/link-shares/claim",
-                    Some(json!({ "token": token, "password": password })),
+                    Some(json!({ "token": token, "password": password, "transfer": true })),
                 )
                 .await;
             knocked = true;
+            let r = match r {
+                Ok(mut response) => {
+                    match materialize_transfer_response(
+                        &snap,
+                        &mut response,
+                        "正在下载分享包",
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(response),
+                        Err(e) => Err(CallFail::Http(e)),
+                    }
+                }
+                Err(f) => Err(f),
+            };
             match r {
                 Ok(response) => {
                     let title = s(&response, "title");
@@ -755,11 +842,26 @@ pub(super) async fn exec_produce(
                     &snap.server,
                     snap.token.as_deref(),
                     "POST",
-                    &format!("/v1/shares/{share_id}/snapshot"),
+                    &format!("/v1/shares/{share_id}/snapshot?transfer=1"),
                     Some(json!({})),
                 )
                 .await;
             knocked = true;
+            let r = match r {
+                Ok(mut response) => {
+                    match materialize_transfer_response(
+                        &snap,
+                        &mut response,
+                        "正在下载分享快照",
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(response),
+                        Err(e) => Err(CallFail::Http(e)),
+                    }
+                }
+                Err(f) => Err(f),
+            };
             match r {
                 Ok(response) => {
                     let title = s(&response, "title");
@@ -885,10 +987,25 @@ pub(super) async fn exec_produce(
                     snap.token.as_deref(),
                     "POST",
                     "/v1/link-shares/claim-update",
-                    Some(json!({ "ref_id": ref_id })),
+                    Some(json!({ "ref_id": ref_id, "transfer": true })),
                 )
                 .await;
             knocked = true;
+            let r = match r {
+                Ok(mut response) => {
+                    match materialize_transfer_response(
+                        &snap,
+                        &mut response,
+                        "正在下载分享更新",
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(response),
+                        Err(e) => Err(CallFail::Http(e)),
+                    }
+                }
+                Err(f) => Err(f),
+            };
             match r {
                 Ok(response) => {
                     if response["updated"] != true {
@@ -954,11 +1071,33 @@ async fn canon_land(
         .local
         .as_ref()
         .ok_or_else(|| tr("本地库未打开，无法落地").to_string())?;
-    let path = crate::canon_present::presentation_fetch_path(item_id, "");
-    let payload = client
+    let path = format!(
+        "{}?transfer=1",
+        crate::canon_present::presentation_fetch_path(item_id, "")
+    );
+    let mut payload = client
         .call(&snap.server, snap.token.as_deref(), "GET", &path, None)
         .await
         .map_err(|f| f.into_string())?;
+    // 组织下发与分享共用分片通路（旧尾 T5）：大包时
+    // bundle 序列化字节分片下载，填回后按原形状解析。
+    if payload.get("transfer").is_some_and(|v| v.is_object()) {
+        let desc = payload["transfer"].clone();
+        let server = snap.server.clone();
+        let token = snap.token.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            crate::transfer::download_payload(
+                &server,
+                token.as_deref(),
+                "正在下载组织演示",
+                &desc,
+            )
+        })
+        .await
+        .map_err(|e| format!("传输任务失败：{e}"))??;
+        payload = serde_json::from_slice(&bytes)
+            .map_err(|_| "组织演示包数据损坏".to_string())?;
+    }
     let (manifest, files) =
         crate::canon_present::fetch_bundle_from_wire(&payload)?;
     let landing = local.land_canon_presentation(&manifest, &files)?;

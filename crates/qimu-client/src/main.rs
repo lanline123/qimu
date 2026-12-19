@@ -72,6 +72,7 @@ mod sidebar;
 mod stats_hello;
 mod thumbs;
 mod toolbar;
+mod transfer;
 mod translate_service;
 mod trash;
 mod update_check;
@@ -2019,6 +2020,69 @@ impl App {
             let text = self.msg.clone();
             self.persist_system_message(&text);
         }
+        // 大文件传输进度/取消（旧尾 T5）：接同一 toast 提示
+        // 体系——传输进行中在 toast 位画进度条与取消钮，
+        // 普通 toast 顺延到其下方；取消只翻引擎的旗，已
+        // 确认分片保留可续传。
+        let transfer = crate::transfer::active_transfer();
+        if let Some(active) = &transfer {
+            let done = active
+                .done_bytes
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let frac = if active.total_bytes == 0 {
+                1.0
+            } else {
+                done as f32 / active.total_bytes as f32
+            };
+            let mut cancel_clicked = false;
+            egui::Area::new(egui::Id::new("qimu_transfer_toast"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 82.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(palette_color(PRESSED_BG))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            palette_color(FIELD_BORDER),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 12,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(320.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {:.1} / {:.1} MB",
+                                    active.label,
+                                    done as f64 / 1_000_000.0,
+                                    active.total_bytes as f64 / 1_000_000.0
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(240.0)
+                                        .show_percentage(),
+                                );
+                                if ui.button(tr("取消")).clicked() {
+                                    cancel_clicked = true;
+                                }
+                            });
+                        });
+                });
+            if cancel_clicked {
+                active.control.cancel();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if self.toast_msg.is_empty() || now - self.toast_since > 3.4 {
             return;
         }
@@ -2035,7 +2099,10 @@ impl App {
         // 16px side margins gets what remains.
         let text_max = 420.0f32.min((screen.width() - 32.0).max(80.0)) - 32.0;
         egui::Area::new(egui::Id::new("qimu_toast"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 82.0))
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                egui::vec2(-16.0, if transfer.is_some() { 176.0 } else { 82.0 }),
+            )
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
