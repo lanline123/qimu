@@ -3787,7 +3787,7 @@ mod share_route_tests {
         .await
         .unwrap();
         let token = link["token"].as_str().unwrap().to_string();
-        claim_link_share(
+        let Json(claimed) = claim_link_share(
             State(st.clone()),
             headers(&bob_token),
             Json(LinkTokenReq {
@@ -3799,6 +3799,35 @@ mod share_route_tests {
         .await
         .unwrap();
         let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+        // T5: the first claim only OFFERED the package —
+        // until the landed download acks, the auto door
+        // offers the same package again (a cancelled or
+        // failed first download never loses it).
+        let Json(reoffered) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+                transfer: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reoffered["updated"], true);
+        assert_eq!(reoffered["file_hash"], claimed["file_hash"]);
+        // The client lands the first package and acks
+        // (produce.rs LinkClaim); only then is the
+        // cursor at the standing package.
+        ack_link_share_claim(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkClaimAckReq {
+                ref_id: token_hash.clone(),
+                file_hash: claimed["file_hash"].as_str().unwrap().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
         // Nothing new yet: the auto door answers quiet.
         let Json(none) = claim_link_share_update(
             State(st.clone()),
@@ -3932,7 +3961,7 @@ mod share_route_tests {
         .unwrap();
         let token = link["token"].as_str().unwrap().to_string();
         // Machine A makes the first claim with the link.
-        claim_link_share(
+        let Json(claimed_a) = claim_link_share(
             State(st.clone()),
             headers(&bob_a),
             Json(LinkTokenReq {
@@ -3944,6 +3973,18 @@ mod share_route_tests {
         .await
         .unwrap();
         let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+        // A lands the first package and acks it (T5:
+        // claiming alone never advances the cursor).
+        ack_link_share_claim(
+            State(st.clone()),
+            headers(&bob_a),
+            Json(LinkClaimAckReq {
+                ref_id: token_hash.clone(),
+                file_hash: claimed_a["file_hash"].as_str().unwrap().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
         // Nothing new yet on the claiming machine.
         let Json(none) = claim_link_share_update(
             State(st.clone()),

@@ -1375,10 +1375,11 @@ impl Store {
     ///   the subtree move into the module bin (`delete_module`
     ///   semantics — versions binned under one batch, fixed
     ///   entries converted; a module already binned stays as
-    ///   it was), canonical indexes are physically deleted
-    ///   (indexes have no bin — the single-index delete's own
-    ///   caliber), and showroom items anchored on those
-    ///   indexes get trash_items showroom rows. Then the folder rows
+    ///   it was). Canonical indexes have no bin, so a Trash
+    ///   delete whose subtree holds one refuses whole before
+    ///   writing anything — the user lifts (只删除文件夹) or
+    ///   moves the index out first, and a "移到回收站" delete
+    ///   never physically destroys an index. Then the folder rows
     ///   themselves are deleted. Trashed overlay objects keep
     ///   their (now dangling) folder_id, exactly like the trash
     ///   overlay treats every other field — restoring one brings
@@ -1501,10 +1502,11 @@ impl Store {
                     return Err(format!("目录内有 {} 个索引，无法随文件夹回收。请使用「只删除文件夹」或先移出索引。", canon_index_ids.len()));
                 }
                 let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-                // Canonical modules into the bin, canonical
-                // indexes physically deleted — same
+                // Canonical modules into the bin — same
                 // transaction as the folder rows, so the
-                // subtree delete is atomic. A module already
+                // subtree delete is atomic (indexes cannot
+                // be present: the guard above refused). A
+                // module already
                 // binned keeps its own batch (its versions
                 // were binned individually or by an earlier
                 // module delete; this delete does not adopt
@@ -1843,9 +1845,12 @@ impl Store {
                 // gathered as delete_folder gathers them:
                 // modules (had_trash_row = already binned
                 // before the delete), module indexes
-                // (physically deleted — recorded so the undo
-                // can refuse by name), and the showroom items
-                // anchored on those indexes.
+                // (recorded so a snapshot naming one can
+                // refuse restore by name — delete_folder
+                // itself refuses Trash while one is inside,
+                // so such a snapshot never legitimately
+                // pairs with a completed delete), and the
+                // showroom items anchored on those indexes.
                 let mut canon_index_ids: Vec<String> = Vec::new();
                 for fid in &subtree_ids {
                     let mut stmt = self
@@ -1970,9 +1975,10 @@ impl Store {
     /// semantics; modules binned before the delete stay
     /// binned and are only re-filed), and files the unfiled
     /// products back into the restored subtree. A snapshot
-    /// naming a canonical index refuses whole: indexes have
-    /// no bin and the delete destroyed it — that part of the
-    /// delete is not undoable (retire batch 5).
+    /// naming a canonical index refuses whole, defensively:
+    /// indexes have no bin and delete_folder refuses Trash
+    /// while one sits in the subtree, so no completed delete
+    /// should ever present such a snapshot (retire batch 5).
     pub fn restore_folder_delete(&self, snap: &FolderDeleteSnapshot) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
@@ -1991,7 +1997,7 @@ impl Store {
             for c in &snap.contents {
                 if c.kind == "module_index" {
                     return Err(format!(
-                        "「{}」为索引，删除文件夹时已彻底删除（索引无回收站），无法撤回删除文件夹",
+                        "「{}」为索引（索引无回收站），无法撤回删除文件夹",
                         if c.title.is_empty() {
                             c.object_id.clone()
                         } else {

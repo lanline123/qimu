@@ -15,9 +15,10 @@ pub(crate) fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqli
     tx.commit()
 }
 
-/// The cascade itself, inside the caller's transaction —
-/// `delete_folder`'s trash arm deletes canonical indexes in
-/// the same transaction as the folder rows (retire batch 5).
+/// The cascade itself, inside the caller's transaction.
+/// (Folder Trash no longer reaches here: it refuses whole
+/// while an index sits in the subtree, since indexes have
+/// no bin.)
 pub(crate) fn delete_index_rows_in_tx(
     tx: &Connection,
     index_id: &str,
