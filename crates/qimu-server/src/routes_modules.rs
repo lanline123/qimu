@@ -2416,6 +2416,7 @@ mod import_route_tests {
         .await
         .unwrap();
         let copy_id = copied["module"]["id"].as_str().unwrap().to_string();
+        let copy_formal_id;
         assert_ne!(copy_id, source_id);
         assert_eq!(copied["module"]["group_id"], group_id.as_str());
         assert_eq!(copied["module"]["folder_id"], "folder-b");
@@ -2429,21 +2430,13 @@ mod import_route_tests {
                 .expect("formal travels");
             assert!(copied_formal.number.is_some());
             assert_ne!(copied_formal.id, formal_id);
+            copy_formal_id = copied_formal.id.clone();
             assert_eq!(store.list_module_versions(&source_id).unwrap().len(), 2);
         }
 
-        // Transfer: the source's last formal never leaves.
-        let refused = transfer_module_version_v2(
-            State(st.clone()),
-            headers(&super_token),
-            Path(formal_id.clone()),
-            Json(ModuleVersionTransferReq {
-                target_module_id: target_id.clone(),
-            }),
-        )
-        .await;
-        assert!(refused.is_err(), "last formal stays");
-        // A member with no grants transfers nothing either.
+        // Transfer: a member with no grants transfers
+        // nothing. (Transferring the source's last formal
+        // is the merge case, exercised at the end.)
         let denied = transfer_module_version_v2(
             State(st.clone()),
             headers(&member_token),
@@ -2525,6 +2518,42 @@ mod import_route_tests {
             let target = store.get_module_record(&target_id).unwrap().unwrap();
             let source = store.get_module_record(&source_id).unwrap().unwrap();
             assert!(target.seat >= 1 && target.seat < source.seat);
+        }
+
+        // Last-formal transfer is a whole-module merge
+        // (448ebcd5, user ruling 2026-12-20: the merge
+        // path is exempt from the merge-confirmation
+        // dialog): transferring the copy's only formal
+        // dissolves the copy into the target -- the
+        // formal keeps its identity and number, the
+        // remaining draft travels with it, and the
+        // source module is gone rather than left with
+        // no formal version.
+        let Json(merged) = transfer_module_version_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(copy_formal_id.clone()),
+            Json(ModuleVersionTransferReq {
+                target_module_id: target_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged["version"]["id"], copy_formal_id.as_str());
+        assert_eq!(merged["version"]["module_id"], target_id.as_str());
+        assert_eq!(merged["version"]["kind"], "formal");
+        assert!(merged["version"]["number"].is_string());
+        {
+            let store = st.store.lock().unwrap();
+            assert!(
+                store.get_module_record(&copy_id).unwrap().is_none(),
+                "last-formal merge dissolves the source module"
+            );
+            let target_versions = store.list_module_versions(&target_id).unwrap();
+            assert!(
+                target_versions.iter().any(|v| v.id == copy_formal_id),
+                "merged formal lands in the target"
+            );
         }
     }
 

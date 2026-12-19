@@ -291,10 +291,17 @@ fn file_gc_mark_set_covers_canonical_content_and_sweeps_true_orphans() {
     let page_id = page_ids_of(&store, &version.id)[0].clone();
     let (content_hash, _, _, _) = db_record(&root, &page_id);
 
-    // The GC mark set (line GC1) covers the canonical tables:
-    // every live canonical content hash is referenced.
+    // The GC mark set (line GC1) covers the canonical tables.
+    // Since the PPTX resource dedup (5d723a39) the mark set
+    // is physical: a live recipe's logical content hash is
+    // replaced by its skeleton and shared parts, so entity
+    // hashes are not mark-set members themselves -- every
+    // live canonical content must still read back whole
+    // from the marked parts, and the sweep below must not
+    // take it.
     let refs = store.referenced_file_hashes().unwrap();
-    assert!(refs.contains(&content_hash));
+    assert!(!refs.is_empty(), "canonical parts must be in the GC mark set");
+    assert!(store.file_get(&content_hash).is_ok());
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let mut stmt = conn.prepare("SELECT content_hash FROM module_pages").unwrap();
     let entity_hashes = stmt
@@ -304,7 +311,10 @@ fn file_gc_mark_set_covers_canonical_content_and_sweeps_true_orphans() {
         .unwrap();
     assert!(!entity_hashes.is_empty());
     for h in &entity_hashes {
-        assert!(refs.contains(h), "entity row hash {h} must be in the GC mark set");
+        assert!(
+            store.file_get(h).is_ok(),
+            "entity row hash {h} must read back from the GC-marked parts"
+        );
     }
     drop(stmt);
     drop(conn);

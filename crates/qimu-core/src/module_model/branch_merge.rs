@@ -926,6 +926,32 @@ pub fn create_import_auto_index(
     if blocks.is_empty() {
         return Ok(None);
     }
+    // A block's language is a factual claim -- the language
+    // its first page actually landed in -- not a presentation
+    // preference. General follow-latest entries may name a
+    // language the anchor version does not carry yet (the
+    // resolution falls back per language), but an auto-index
+    // block that does so means the import's own record moved
+    // under it: fail the build so the caller records a
+    // retryable failure instead of silently presenting the
+    // fallback language as the landed one.
+    for block in blocks {
+        let language = normalize_language_code(&block.language).ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName(
+                "index entries require an explicit language".into(),
+            )
+        })?;
+        let has_language: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_language_contents WHERE version_id=?1 AND language=?2)",
+            params![block.version_id, language],
+            |r| r.get(0),
+        )?;
+        if !has_language {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "index entry language does not exist in the referenced version".into(),
+            ));
+        }
+    }
     let stem = stem.trim();
     if stem.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName(
