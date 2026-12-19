@@ -700,45 +700,62 @@ impl App {
                 }
             }
         }
+        // The versions have landed by here; a reseat failure
+        // must not report the paste itself as failed (the
+        // caller would keep the cut state and a retry would
+        // duplicate copies / re-transfer landed versions).
+        // It rides the success message as a warning instead,
+        // and the clipboard outcome below still consumes.
+        let mut reseat_warning: Option<String> = None;
         if let Some(landing) = &landing {
             // 缝位 reseat：当前版本序读回，落批逐个移到缝
             // 后邻居之前（卡目标落其后一位）——每步是单卡
             // 移动形（reorder_versions 只收单卡移动的排列）。
-            if let Ok(detail) =
-                self.call_work("GET", &format!("/v1/modules/{unit_id}"), None)
-            {
-                let mut order: Vec<String> = detail
-                    .get("versions")
-                    .and_then(Value::as_array)
-                    .map(|rows| rows.iter().map(|row| s(row, "id")).collect())
-                    .unwrap_or_default();
-                let before = match (&landing.after, &landing.card) {
-                    (Some(after), _) => Some(after.clone()),
-                    (None, Some(card)) => order
-                        .iter()
-                        .position(|id| id == card)
-                        .and_then(|pos| order.get(pos + 1).cloned()),
-                    (None, None) => None,
-                };
-                for id in &landed_ids {
-                    let Some(from) = order.iter().position(|v| v == id) else {
-                        continue;
+            match self.call_work("GET", &format!("/v1/modules/{unit_id}"), None) {
+                Err(e) => {
+                    reseat_warning = Some(format!(
+                        "版本已放入，但落点排序未完成，请直接调整顺序：{e}"
+                    ));
+                }
+                Ok(detail) => {
+                    let mut order: Vec<String> = detail
+                        .get("versions")
+                        .and_then(Value::as_array)
+                        .map(|rows| rows.iter().map(|row| s(row, "id")).collect())
+                        .unwrap_or_default();
+                    let before = match (&landing.after, &landing.card) {
+                        (Some(after), _) => Some(after.clone()),
+                        (None, Some(card)) => order
+                            .iter()
+                            .position(|id| id == card)
+                            .and_then(|pos| order.get(pos + 1).cloned()),
+                        (None, None) => None,
                     };
-                    order.remove(from);
-                    let at = before
-                        .as_ref()
-                        .and_then(|b| order.iter().position(|v| v == b))
-                        .unwrap_or(order.len());
-                    order.insert(at, id.clone());
-                    self.call_work(
-                        "POST",
-                        &format!("/v1/modules/{unit_id}/versions/reorder"),
-                        Some(json!({
-                            "moved_version_id": id,
-                            "ordered_version_ids": order,
-                            "increment": Value::Null,
-                        })),
-                    ).map_err(|e| format!("版本已放入，排序失败，请直接调整顺序：{e}"))?;
+                    for id in &landed_ids {
+                        let Some(from) = order.iter().position(|v| v == id) else {
+                            continue;
+                        };
+                        order.remove(from);
+                        let at = before
+                            .as_ref()
+                            .and_then(|b| order.iter().position(|v| v == b))
+                            .unwrap_or(order.len());
+                        order.insert(at, id.clone());
+                        if let Err(e) = self.call_work(
+                            "POST",
+                            &format!("/v1/modules/{unit_id}/versions/reorder"),
+                            Some(json!({
+                                "moved_version_id": id,
+                                "ordered_version_ids": order,
+                                "increment": Value::Null,
+                            })),
+                        ) {
+                            reseat_warning = Some(format!(
+                                "版本已放入，但落点排序失败，请直接调整顺序：{e}"
+                            ));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -746,11 +763,15 @@ impl App {
             ClipOp::Copy => PasteOutcome::CopySucceeded,
             ClipOp::Cut => PasteOutcome::CutMoveSucceeded,
         });
-        Ok(match clip.op {
+        let done = match clip.op {
             ClipOp::Copy => format!("已创建 {landed} 个草稿，页面与来源共享"),
             ClipOp::Cut => {
                 format!("已放置 {landed} 个版本。同模块保留版本号，跨模块转为草稿")
             }
+        };
+        Ok(match reseat_warning {
+            Some(warning) => format!("{done}；{warning}"),
+            None => done,
         })
     }
 

@@ -208,6 +208,53 @@ pub(super) fn copy_version_mode(
             )?;
         }
     }
+    if independent {
+        // Translation associations whose BOTH ends were copied
+        // travel with the draft, remapped onto the copied
+        // entities: the draft is independent of the source
+        // version, but its own language groups keep the
+        // declared associations between them (a shared copy
+        // keeps them through the shared entities). Links to
+        // pages outside this version do not travel -- they
+        // name the source entities, not the copies.
+        let links = {
+            let mut stmt = tx.prepare(
+                "SELECT source_page_id,target_page_id,source_stamp,created_ms,reviewed_ms
+                 FROM module_page_translation_links",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (source_page, target_page, stamp, created_ms, reviewed_ms) in links {
+            if let (Some(new_source), Some(new_target)) =
+                (copies.get(&source_page), copies.get(&target_page))
+            {
+                if new_source != new_target {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO module_page_translation_links
+                             (id,source_page_id,target_page_id,source_stamp,created_ms,reviewed_ms)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![
+                            crate::auth::new_id("tlink"),
+                            new_source,
+                            new_target,
+                            stamp,
+                            created_ms,
+                            reviewed_ms
+                        ],
+                    )?;
+                }
+            }
+        }
+    }
     tx.commit()?;
     Ok(copied)
 }

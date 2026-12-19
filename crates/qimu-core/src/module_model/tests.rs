@@ -6138,3 +6138,135 @@
         assert_eq!(entries[0].policy_json, r#"{"mode":"locked"}"#,
             "frozen fixed entry must not convert to follow-latest on deletion");
     }
+    #[test]
+    fn move_index_entries_atomic_moves_both_heads_in_one_transaction() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        diff_fixture(&conn);
+        let source = create_index(&mut conn, "Src").unwrap();
+        let target = create_index(&mut conn, "Dst").unwrap();
+        commit_index_entries(&mut conn, &source, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("w100", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        commit_index_entries(&mut conn, &target, "main", "tester", "c1", &[
+            slot_entry("v200", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        let read = |conn: &Connection, index: &str| {
+            let head = get_index_branch_head(conn, index, "main").unwrap().unwrap();
+            read_index_entries(conn, &head).unwrap()
+        };
+        let source_before = read(&conn, &source);
+        let target_before = read(&conn, &target);
+        move_index_entries_atomic(&mut conn, &IndexMoveRequest {
+            source: source.clone(),
+            source_branch: "main".into(),
+            target: target.clone(),
+            target_branch: "main".into(),
+            source_before,
+            target_before,
+            positions: vec![0],
+            at: 1,
+        }, "tester").unwrap();
+        let source_after = read(&conn, &source);
+        let target_after = read(&conn, &target);
+        assert_eq!(source_after.len(), 1);
+        assert_eq!(source_after[0].version_id, "w100");
+        assert_eq!(target_after.len(), 2);
+        assert_eq!(target_after[0].version_id, "v200");
+        assert_eq!(target_after[1].version_id, "v100");
+    }
+
+    #[test]
+    fn move_index_entries_atomic_slot_collision_and_stale_heads_roll_back() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        diff_fixture(&conn);
+        let source = create_index(&mut conn, "Src").unwrap();
+        let target = create_index(&mut conn, "Dst").unwrap();
+        // Both heads hold the module's follow-latest slot: the
+        // move would create a second one in the target.
+        commit_index_entries(&mut conn, &source, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"latest"}"#),
+        ]).unwrap();
+        commit_index_entries(&mut conn, &target, "main", "tester", "c1", &[
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+        ]).unwrap();
+        let heads = |conn: &Connection| (
+            get_index_branch_head(conn, &source, "main").unwrap(),
+            get_index_branch_head(conn, &target, "main").unwrap(),
+        );
+        let read = |conn: &Connection, index: &str| {
+            let head = get_index_branch_head(conn, index, "main").unwrap().unwrap();
+            read_index_entries(conn, &head).unwrap()
+        };
+        let before = heads(&conn);
+        let req = IndexMoveRequest {
+            source: source.clone(),
+            source_branch: "main".into(),
+            target: target.clone(),
+            target_branch: "main".into(),
+            source_before: read(&conn, &source),
+            target_before: read(&conn, &target),
+            positions: vec![0],
+            at: 0,
+        };
+        assert!(move_index_entries_atomic(&mut conn, &req, "tester").is_err(),
+            "a latest-slot collision refuses the whole move");
+        assert_eq!(heads(&conn), before, "neither head moved on collision");
+        // A stale expected set refuses before any write, too.
+        let stale = IndexMoveRequest { source_before: Vec::new(), ..req };
+        assert!(move_index_entries_atomic(&mut conn, &stale, "tester").is_err());
+        assert_eq!(heads(&conn), before, "neither head moved on a stale cut");
+    }
+
+    #[test]
+    fn independent_version_copy_forks_pages_and_remaps_translation_links() {
+        use super::versions::copy_version_mode;
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "Deck", "").unwrap();
+        let draft = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let zh = append_page(&mut conn, &draft.id, "zh", "hash-zh", "中文页", "").unwrap();
+        let en = append_page(&mut conn, &draft.id, "en", "hash-en", "English page", "").unwrap();
+        conn.execute(
+            "INSERT INTO module_page_contents(page_id,content_hash,fingerprint)
+             VALUES(?1,'hash-zh','fp-zh')",
+            params![zh.id],
+        ).unwrap();
+        link_page_translation(&conn, &zh.id, &en.id).unwrap();
+        let copied = copy_version_mode(
+            &mut conn, &draft.id, &module.id, VersionKind::Draft, None, true,
+        ).unwrap();
+        assert_eq!(copied.kind, VersionKind::Draft);
+        assert_eq!(copied.number, None);
+        let copied_zh = list_pages(&conn, &copied.id, "zh").unwrap();
+        let copied_en = list_pages(&conn, &copied.id, "en").unwrap();
+        assert_eq!(copied_zh.len(), 1);
+        assert_eq!(copied_en.len(), 1);
+        assert_ne!(copied_zh[0].id, zh.id, "independent copy forks the entity");
+        assert_ne!(copied_en[0].id, en.id);
+        assert_ne!(copied_zh[0].id, copied_en[0].id);
+        // The content record travelled with the fork.
+        let fingerprint: String = conn.query_row(
+            "SELECT fingerprint FROM module_page_contents WHERE page_id=?1",
+            params![copied_zh[0].id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(fingerprint, "fp-zh");
+        // The zh<->en association was remapped onto the copies,
+        // not left pointing at the source entities.
+        let links = list_page_translation_links(&conn, &copied_zh[0].id).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].source_page_id, copied_zh[0].id);
+        assert_eq!(links[0].target_page_id, copied_en[0].id);
+        // Editing the copy does not touch the source entity.
+        conn.execute(
+            "UPDATE module_pages SET title='改过的副本' WHERE id=?1",
+            params![copied_zh[0].id],
+        ).unwrap();
+        let source_title: String = conn.query_row(
+            "SELECT title FROM module_pages WHERE id=?1",
+            params![zh.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(source_title, "中文页");
+    }

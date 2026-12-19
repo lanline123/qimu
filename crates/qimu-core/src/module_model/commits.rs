@@ -339,3 +339,72 @@ fn commit_index_entries_tx_impl(
     )?;
     Ok(commit_id)
 }
+
+/// Move entries between two index heads (two indexes, or two
+/// branches of one index) in ONE transaction: the core door
+/// behind the cross-index cut-paste (Codex 279ce4c0). The
+/// request carries both sides' expected entry sets; either
+/// head having moved since the cut refuses the whole move.
+/// Both commits land or neither does -- the target splice
+/// (with the ordinary commit validations: version slots,
+/// fixed purity, language existence) and the source removal
+/// share this transaction, so a slot collision in the target
+/// leaves the source head untouched. Moved entries are new
+/// entries in the target head (the ordinary parent-head ID
+/// rule mints fresh IDs there; the source IDs retire with
+/// the removal), exactly as the two-commit road behaved.
+pub fn move_index_entries_atomic(
+    conn: &mut Connection,
+    req: &IndexMoveRequest,
+    author: &str,
+) -> rusqlite::Result<()> {
+    if req.source == req.target && req.source_branch == req.target_branch {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "请选择另一索引或分支".into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    for (id, branch, expected) in [
+        (&req.source, &req.source_branch, &req.source_before),
+        (&req.target, &req.target_branch, &req.target_before),
+    ] {
+        let current = match get_index_branch_head(&tx, id, branch)? {
+            Some(head) => read_index_entries(&tx, &head)?,
+            None => Vec::new(),
+        };
+        if &current != expected {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "索引已变更，请刷新后重新剪切".into(),
+            ));
+        }
+    }
+    let mut taken = std::collections::HashSet::new();
+    let mut moved = Vec::new();
+    for &i in &req.positions {
+        if !taken.insert(i) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "移动条目重复".into(),
+            ));
+        }
+        moved.push(req.source_before.get(i).cloned().ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("来源条目已变更".into())
+        })?);
+    }
+    if moved.is_empty() || req.at > req.target_before.len() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "移动位置无效".into(),
+        ));
+    }
+    let remaining = req
+        .source_before
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !taken.contains(i))
+        .map(|(_, r)| r.clone())
+        .collect::<Vec<_>>();
+    let mut target = req.target_before.clone();
+    target.splice(req.at..req.at, moved);
+    commit_index_entries_tx(&tx, &req.target, &req.target_branch, author, "移入索引条目", &target)?;
+    commit_index_entries_tx(&tx, &req.source, &req.source_branch, author, "移出索引条目", &remaining)?;
+    tx.commit()
+}
