@@ -22,6 +22,7 @@ mod company;
 mod enterprise;
 mod lang;
 mod objstore;
+mod governance;
 pub(crate) use personal::*;
 pub(crate) use storage::*;
 pub(crate) use org::*;
@@ -29,6 +30,7 @@ pub(crate) use company::*;
 pub(crate) use enterprise::*;
 pub(crate) use lang::*;
 pub(crate) use objstore::*;
+pub(crate) use governance::*;
 
 fn role_label(role: &str) -> &'static str {
     match role {
@@ -131,7 +133,7 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
         // section shows its LOCAL card — this machine's own
         // key and glossary — while the organization card
         // inside stays signed-in-only.
-        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言", "AI 翻译"];
+        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"];
     }
     let mut sections: Vec<&'static str> = vec![
         "个人偏好",
@@ -142,10 +144,20 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
         "我的提交",
         "本地迁移",
     ];
+    // 企业内容中心五区与治理策略对所有登录角色可见
+    // （C 组织治理线）：普通成员只读，管理员可配。
+    // 位置须与 SETTINGS_SECTIONS_ALL 的子序列口径一致：
+    // member 在此收尾，dept/super 其后接组织分区——故
+    // 组织三区在 ALL 中排在本区之前时，super 构造序
+    // 须先组织后本区，见下。
+    if role == "member" {
+        sections.push("企业内容中心");
+    }
     if role != "member" {
         sections.push("组织管理");
         sections.push("内容组与授权");
         sections.push("审批队列");
+        sections.push("企业内容中心");
     }
     if role == "super" {
         sections.push("高级功能与备份");
@@ -185,6 +197,7 @@ pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
     "组织管理",
     "内容组与授权",
     "审批队列",
+    "企业内容中心",
     "高级功能与备份",
     "企业订阅",
     "对象存储",
@@ -222,6 +235,7 @@ pub(super) fn settings_section_no(name: &str) -> Option<String> {
         "企业订阅" => "92.15",
         "本地迁移" => "92.16",
         "对象存储" => "92.17",
+        "企业内容中心" => "92.18",
         _ => return None,
     };
     Some(no.to_string())
@@ -666,6 +680,7 @@ impl App {
                     ("组织管理", ChromeIcon::Lineage),
                     ("内容组与授权", ChromeIcon::Directory),
                     ("审批队列", ChromeIcon::Active),
+                    ("企业内容中心", ChromeIcon::Directory),
                 ],
             ),
             (
@@ -858,6 +873,7 @@ impl App {
                         "企业订阅" => self.settings_enterprise(ui),
                         "对象存储" => self.settings_objstore(ui),
                         "本地迁移" => self.settings_local_migration(ui),
+                        "企业内容中心" => self.settings_governance(ui),
                         _ => {}
                     }
                 });
@@ -904,7 +920,7 @@ mod tests {
         let anon = sections_for_context(false, "member");
         assert_eq!(
             anon,
-            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言", "AI 翻译"]
+            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"]
         );
 
         let member = sections_for_context(true, "member");
@@ -994,6 +1010,10 @@ mod tests {
 #[derive(Default)]
 pub(super) struct SettingsState {
     pub(super) section: usize,
+    /// 企业内容中心（C 组织治理线）：五区缓存（None=未读，
+    /// 进分区时读本机库）与当前选区下标。
+    pub(super) gov_zones: Option<Vec<qimu_core::governance::GovernanceZone>>,
+    pub(super) gov_zone_sel: usize,
     pub(super) ai_provider: String,
     pub(super) ai_endpoint: String,
     pub(super) ai_model: String,
