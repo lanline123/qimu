@@ -63,6 +63,11 @@ pub fn formalize_version(conn: &mut Connection, version_id: &str, increment: Inc
         return Err(rusqlite::Error::InvalidParameterName("a draft in the recycle bin cannot be formalized; restore it first".into()));
     }
     let number = next_module_number(&tx, &current.module_id, increment)?;
+    // Publish action (line B1): pending page revisions of
+    // this version's pages take effect as the version
+    // formalizes, in the same transaction — before the
+    // formal number exists, no reference presented them.
+    publish_pending_page_revisions_for_version_tx(&tx, version_id)?;
     tx.execute("UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1", params![version_id, number])?;
     tx.commit()?;
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)

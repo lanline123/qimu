@@ -19,7 +19,7 @@ pub(crate) const MIGRATION_BASE_VERSION: i64 = 13;
 /// test pins the chain's top to SCHEMA_VERSION, so a bump
 /// without its migration step fails CI instead of wiping the
 /// libraries of everyone who installs the new package.
-pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22)];
+pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22), (22, 23)];
 
 /// Schema 22 (line B2b): the complete-freeze manifest —
 /// one index's actual displayed list captured at
@@ -300,6 +300,47 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_page_merges(loser_id);
          CREATE INDEX IF NOT EXISTS module_page_merges_winner
             ON module_page_merges(winner_id);
+         -- Schema 23 (line B1): the page revision ledger.
+         -- One row per content state a page entity has stood
+         -- in (revision number, content hash, fingerprints,
+         -- titles, notes, time, source) with its standing:
+         -- 'current' (exactly one per page), 'pending_publish'
+         -- (at most one; a saved edit no reference presents
+         -- until a publish action applies it) or 'history'
+         -- (superseded, never deleted by the layer; restore
+         -- records a new row). The entity identity never
+         -- moves. ON DELETE CASCADE ties the ledger to the
+         -- entity row, so the storage layer's orphan
+         -- reclamation removes both, as it removes the
+         -- canonical content record. Rows are born lazily:
+         -- a page with no rows snapshots its standing state
+         -- as revision 1 at its first recorded edit or
+         -- listing, so the migration itself writes nothing.
+         CREATE TABLE IF NOT EXISTS module_page_revisions (
+            id TEXT PRIMARY KEY,
+            page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
+            revision_no INTEGER NOT NULL CHECK(revision_no>=1),
+            status TEXT NOT NULL
+                CHECK(status IN ('current','pending_publish','history')),
+            source TEXT NOT NULL DEFAULT '',
+            content_hash TEXT NOT NULL DEFAULT '',
+            fingerprint TEXT NOT NULL DEFAULT '',
+            text_fp TEXT NOT NULL DEFAULT '',
+            loose_fp TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            notes_text TEXT NOT NULL DEFAULT '',
+            has_content_record INTEGER NOT NULL DEFAULT 0,
+            restored_from_revision_id TEXT,
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(page_id, revision_no)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS module_page_revisions_one_current
+            ON module_page_revisions(page_id) WHERE status='current';
+         CREATE UNIQUE INDEX IF NOT EXISTS module_page_revisions_one_pending
+            ON module_page_revisions(page_id) WHERE status='pending_publish';
+         CREATE INDEX IF NOT EXISTS module_page_revisions_by_page
+            ON module_page_revisions(page_id, revision_no);
          -- The note column rides schema 13 (line DF4, gap
          -- G4): the index wall shows it as the small text
          -- following the index name, the legacy wall's
@@ -599,7 +640,8 @@ fn run_migration_chain(conn: &Connection, from: i64) -> rusqlite::Result<()> {
 /// lightweight assembly ledgers (line ZC), 19→20 the version
 /// card name, 20→21 the optional page translation links
 /// (line C), 21→22 the complete-freeze manifest ledgers
-/// (line B2b). Every
+/// (line B2b), 22→23 the page revision ledger (line B1).
+/// Every
 /// statement is idempotent, so a library that somehow already
 /// carries part of a step still migrates cleanly.
 fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
@@ -711,6 +753,41 @@ fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
         // through unchanged. The DDL is install's own
         // constant, so the two shapes cannot diverge.
         21 => conn.execute_batch(FROZEN_MANIFEST_DDL),
+        22 => {
+            // The page revision ledger (line B1): one new
+            // table plus its indexes, every existing row
+            // untouched. No backfill: a page's baseline
+            // revision is snapshotted lazily at its first
+            // recorded edit or listing, so the migration
+            // itself writes no revision rows.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS module_page_revisions (
+                    id TEXT PRIMARY KEY,
+                    page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
+                    revision_no INTEGER NOT NULL CHECK(revision_no>=1),
+                    status TEXT NOT NULL
+                        CHECK(status IN ('current','pending_publish','history')),
+                    source TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    text_fp TEXT NOT NULL DEFAULT '',
+                    loose_fp TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    notes_text TEXT NOT NULL DEFAULT '',
+                    has_content_record INTEGER NOT NULL DEFAULT 0,
+                    restored_from_revision_id TEXT,
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(page_id, revision_no)
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS module_page_revisions_one_current
+                    ON module_page_revisions(page_id) WHERE status='current';
+                 CREATE UNIQUE INDEX IF NOT EXISTS module_page_revisions_one_pending
+                    ON module_page_revisions(page_id) WHERE status='pending_publish';
+                 CREATE INDEX IF NOT EXISTS module_page_revisions_by_page
+                    ON module_page_revisions(page_id, revision_no);",
+            )
+        }
         _ => Err(rusqlite::Error::InvalidParameterName(format!(
             "no canonical migration step from schema {from}"
         ))),

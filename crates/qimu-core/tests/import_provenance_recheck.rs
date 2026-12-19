@@ -82,11 +82,13 @@ fn schema_v11_carries_the_provenance_column() {
     // v19 (line ZC) only the assembly ledgers,
     // v20 only the version card name column,
     // v21 (line C) only the optional page translation
-    // links table, and v22 (line B2b) only the
-    // complete-freeze manifest ledgers, so the version pin
+    // links table, v22 (line B2b) only the
+    // complete-freeze manifest ledgers, and v23 (line
+    // B1) only the page revision ledger table, so the
+    // version pin
     // follows the bumps and the provenance assertions below
     // stand as written.
-    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 22);
+    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 23);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let version: String = conn
         .query_row(
@@ -95,7 +97,7 @@ fn schema_v11_carries_the_provenance_column() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "22");
+    assert_eq!(version, "23");
     let failure_table: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='module_import_index_failures'",

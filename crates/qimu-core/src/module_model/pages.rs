@@ -887,6 +887,10 @@ pub fn replace_page_notes(
     notes_text: &str,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    // Revision ledger (line B1): the pre-edit state is
+    // snapshotted before the entity moves, the new state
+    // recorded after, in this same transaction.
+    ensure_page_revision_baseline(&tx, page_id)?;
     tx.execute(
         "UPDATE module_pages SET content_hash=?2, updated_ms=?3 WHERE id=?1",
         params![page_id, content_hash, crate::auth::now_ms()],
@@ -896,6 +900,7 @@ pub fn replace_page_notes(
         "UPDATE module_page_contents SET notes_text=?2, updated_ms=?3 WHERE page_id=?1",
         params![page_id, notes_text, crate::auth::now_ms()],
     )?;
+    record_page_revision_after_edit(&tx, page_id, "notes")?;
     tx.commit()
 }
 
@@ -913,11 +918,19 @@ pub fn mark_page_fingerprint_pending(
     page_id: &str,
     notes_text: &str,
 ) -> rusqlite::Result<()> {
+    // A record-less entity has nothing to mark (the
+    // standing no-op); the revision ledger is not seeded
+    // for a write that changes nothing.
+    if page_notes_text(conn, page_id)?.is_none() {
+        return Ok(());
+    }
+    ensure_page_revision_baseline(conn, page_id)?;
     conn.execute(
         "UPDATE module_page_contents SET fingerprint='', text_fp='', loose_fp='',
             notes_text=?2, updated_ms=?3 WHERE page_id=?1",
         params![page_id, notes_text, crate::auth::now_ms()],
     )?;
+    record_page_revision_after_edit(conn, page_id, "notes")?;
     Ok(())
 }
 
@@ -933,8 +946,10 @@ pub fn replace_page_content(
     description: &str,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    ensure_page_revision_baseline(&tx, page_id)?;
     update_page(&tx, page_id, content_hash, title, description)?;
     set_page_content(&tx, page_id, content_hash, fingerprint)?;
+    record_page_revision_after_edit(&tx, page_id, "edit")?;
     tx.commit()
 }
 
@@ -985,8 +1000,10 @@ pub fn replace_page_content_full(
     description: &str,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    ensure_page_revision_baseline(&tx, page_id)?;
     update_page(&tx, page_id, content_hash, title, description)?;
     set_page_content_full(&tx, page_id, content_hash, fingerprint, text_fp, loose_fp)?;
+    record_page_revision_after_edit(&tx, page_id, "edit")?;
     tx.commit()
 }
 

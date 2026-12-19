@@ -478,7 +478,16 @@ pub fn set_index_pins(
     commit_id: &str,
     base_languages: &[String],
 ) -> rusqlite::Result<ModuleIndexPinSet> {
+    // Publish action (line B1): pending page revisions of
+    // the resolved versions' pages take effect as the
+    // board freezes, in the same transaction. The
+    // submission landing calls set_index_pins_tx directly
+    // and deliberately does not publish pending revisions:
+    // it reproduces a state reviewers already saw.
+    let resolved = read_index_entries_resolved_for_language(conn, commit_id, None, base_languages)?;
+    let version_ids: Vec<String> = resolved.iter().map(|e| e.version_id.clone()).collect();
     let tx = conn.transaction()?;
+    publish_pending_page_revisions_for_versions_tx(&tx, &version_ids)?;
     set_index_pins_tx(&tx, index_id, commit_id, base_languages)?;
     tx.commit()?;
     list_index_pins(conn, index_id).map(|set| set.expect("pin board was just written"))

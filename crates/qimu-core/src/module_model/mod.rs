@@ -33,6 +33,7 @@ mod trash;
 mod smart_confirm;
 mod backrefs;
 mod translation_links;
+mod revisions;
 mod store_impl;
 
 pub use types::*;
@@ -51,6 +52,11 @@ pub use trash::*;
 pub use smart_confirm::*;
 pub use backrefs::*;
 pub use translation_links::*;
+pub use revisions::*;
+pub(crate) use revisions::{
+    publish_pending_page_revisions_for_version_tx,
+    publish_pending_page_revisions_for_versions_tx, seed_page_revision_baseline,
+};
 
 #[cfg(test)]
 mod tests;

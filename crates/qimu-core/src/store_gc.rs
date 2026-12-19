@@ -169,6 +169,11 @@ impl Store {
             // to keep presenting.
             ("module_index_frozen_pages", "content_hash"),
             ("module_index_frozen_pages", "notes_hash"),
+            // Page revision ledger (line B1): a history or
+            // pending-publish state's bytes must survive
+            // while its row stands, or restore / publish
+            // would land on swept content.
+            ("module_page_revisions", "content_hash"),
             // Conservative (module docs): media originals
             // are not standalone files today, but a hash in
             // this domain is treated as in use on doubt.

@@ -1681,6 +1681,14 @@ impl Store {
         // ---- the one transaction ----
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for p in &active {
+            // Revision ledger (line B1): the pre-compression
+            // state enters the page's history before the
+            // compressed content replaces it in place, so
+            // the compression is restorable per page. No
+            // draft or version is born (the standing media
+            // ruling); only the ledger row is.
+            crate::module_model::ensure_page_revision_baseline(&tx, &p.page_id)
+                .map_err(db_err)?;
             crate::module_model::update_page(
                 &tx,
                 &p.page_id,
@@ -1696,6 +1704,12 @@ impl Store {
                 &p.new_fingerprint,
                 &p.new_text_fp,
                 &p.new_loose_fp,
+            )
+            .map_err(db_err)?;
+            crate::module_model::record_page_revision_after_edit(
+                &tx,
+                &p.page_id,
+                "media_compress",
             )
             .map_err(db_err)?;
         }

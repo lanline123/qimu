@@ -213,6 +213,48 @@ impl crate::store::Store {
     /// the old one is exactly the divergence the rule forbids.
     pub fn update_module_page_content(&mut self, page_id: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str) -> Result<String, String> {
         let _ = fingerprint;
+        // The standing entry is the scoped edit at its
+        // default scope (line B1): update every reference,
+        // exactly the pre-B1 behaviour. A route-level notes
+        // field, when also sent, is applied afterwards by
+        // set_module_page_notes_text and wins over the
+        // package's own notes projection.
+        let outcome = self.update_module_page_content_with_scope(
+            page_id,
+            None,
+            PageEditScope::UpdateAll,
+            bytes,
+            title,
+            description,
+            None,
+        )?;
+        Ok(outcome.revision.snapshot.content_hash)
+    }
+
+    /// The scoped content edit (line B1): the same
+    /// fingerprint-freshness discipline as
+    /// `update_module_page_content` — all three fingerprints
+    /// recomputed from the bytes being stored, single-slide
+    /// packages only — landed under the caller's scope
+    /// choice. The bytes are stored through the
+    /// content-addressed file store under every scope, so a
+    /// pending revision's content is already resolvable
+    /// when a publish action applies it, and a forked
+    /// entity's content reads through the standing channel.
+    /// `notes_override` replaces the package's own notes
+    /// projection inside the edit's snapshot: under the
+    /// non-default scopes the notes must ride the snapshot,
+    /// never a follow-up write to the original entity.
+    pub fn update_module_page_content_with_scope(
+        &mut self,
+        page_id: &str,
+        reference_id: Option<&str>,
+        scope: PageEditScope,
+        bytes: &[u8],
+        title: &str,
+        description: &str,
+        notes_override: Option<&str>,
+    ) -> Result<PageEditOutcome, String> {
         let package = crate::pptx::Package::load(bytes).map_err(|e| e.to_string())?;
         let slides = crate::pptx::slides(&package).map_err(|e| e.to_string())?;
         if slides.len() != 1 {
@@ -221,21 +263,102 @@ impl crate::store::Store {
                 slides.len()
             ));
         }
-        let fingerprint = slides[0].fingerprint.clone();
-        let text_fp = crate::store::page_text_fp(bytes);
-        let loose_fp = crate::store::page_loose_fp(bytes);
-        let notes = crate::text::notes_text(&package, &slides[0].part);
-        let hash = self.file_put(bytes)?;
-        replace_page_content_full(
-            &mut self.conn, page_id, &hash, &fingerprint, &text_fp, &loose_fp, title, description,
-        ).map_err(|e| e.to_string())?;
-        // The stored package is the content truth: the
-        // recorded notes re-project from it in the same edit.
-        // A route-level notes field, when also sent, is
-        // applied afterwards by set_module_page_notes_text and
-        // wins over this projection.
-        set_page_notes_text(&self.conn, page_id, &notes).map_err(|e| e.to_string())?;
-        Ok(hash)
+        let snapshot = PageContentSnapshot {
+            content_hash: self.file_put(bytes)?,
+            fingerprint: slides[0].fingerprint.clone(),
+            text_fp: crate::store::page_text_fp(bytes),
+            loose_fp: crate::store::page_loose_fp(bytes),
+            title: title.to_string(),
+            description: description.to_string(),
+            notes_text: notes_override
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::text::notes_text(&package, &slides[0].part)),
+            has_content_record: true,
+        };
+        let source = match scope {
+            PageEditScope::UpdateAll => "edit",
+            PageEditScope::CurrentPositionOnly => "fork",
+            PageEditScope::PendingPublish => "pending",
+        };
+        edit_page_with_scope(
+            &mut self.conn,
+            page_id,
+            reference_id,
+            scope,
+            &snapshot,
+            source,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// The scoped metadata edit (line B1): title /
+    /// description / speaker notes under a scope choice,
+    /// the content state otherwise standing. The snapshot
+    /// is the entity's current state with the metadata
+    /// replaced, so a pending metadata edit publishes
+    /// exactly the metadata and a fork carries the same
+    /// content bytes under its new entity.
+    pub fn edit_module_page_meta_with_scope(
+        &mut self,
+        page_id: &str,
+        reference_id: Option<&str>,
+        scope: PageEditScope,
+        title: &str,
+        description: &str,
+        notes_text: &str,
+    ) -> Result<PageEditOutcome, String> {
+        let mut snapshot =
+            page_content_snapshot(&self.conn, page_id).map_err(|e| e.to_string())?;
+        snapshot.title = title.to_string();
+        snapshot.description = description.to_string();
+        snapshot.notes_text = notes_text.to_string();
+        let source = match scope {
+            PageEditScope::UpdateAll => "metadata",
+            PageEditScope::CurrentPositionOnly => "fork",
+            PageEditScope::PendingPublish => "pending",
+        };
+        edit_page_with_scope(
+            &mut self.conn,
+            page_id,
+            reference_id,
+            scope,
+            &snapshot,
+            source,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Every revision of one page, newest first (line B1).
+    /// See `list_page_revisions`.
+    pub fn list_module_page_revisions(
+        &self,
+        page_id: &str,
+    ) -> Result<Vec<PageRevision>, String> {
+        list_page_revisions(&self.conn, page_id).map_err(|e| e.to_string())
+    }
+
+    /// Restore one revision as a new current revision
+    /// (line B1). See `restore_page_revision`.
+    pub fn restore_module_page_revision(
+        &mut self,
+        page_id: &str,
+        revision_id: &str,
+    ) -> Result<PageRevision, String> {
+        restore_page_revision(&mut self.conn, page_id, revision_id, "restore")
+            .map_err(|e| e.to_string())
+    }
+
+    /// Apply one version's pages' pending revisions as an
+    /// explicit publish seat (line B1). Formalize and the
+    /// index pin freeze already run this inside their own
+    /// transactions; this entry serves publish actions
+    /// that are neither.
+    pub fn publish_module_pending_page_revisions(
+        &mut self,
+        version_id: &str,
+    ) -> Result<usize, String> {
+        publish_pending_page_revisions_for_version(&mut self.conn, version_id)
+            .map_err(|e| e.to_string())
     }
 
     /// Canonical whole-deck editor save (#106 canonical trio,
@@ -497,6 +620,12 @@ impl crate::store::Store {
                 }
                 Some(j) => {
                     let page = &current[j];
+                    // Revision ledger (line B1): the paired
+                    // entity's standing state enters its
+                    // history before this save either forks
+                    // away from it or writes through it.
+                    ensure_page_revision_baseline(&tx, &page.id)
+                        .map_err(|e| e.to_string())?;
                     // Formal-reference half of the fork plan
                     // (line A2): this save lands on a draft,
                     // so any formal version referencing the
@@ -574,6 +703,11 @@ impl crate::store::Store {
                             rusqlite::params![page.reference_id, new_page_id],
                         )
                         .map_err(|e| e.to_string())?;
+                        // Revision ledger (line B1): the
+                        // forked entity's first state is its
+                        // revision 1, sourced to this save.
+                        seed_page_revision_baseline(&tx, &new_page_id, "editor_deck")
+                            .map_err(|e| e.to_string())?;
                         final_refs.push(page.reference_id.clone());
                     } else {
                         // Modified in place: the entity keeps
@@ -596,6 +730,8 @@ impl crate::store::Store {
                         )
                         .map_err(|e| e.to_string())?;
                         set_page_notes_text(&tx, &page.id, &w.notes)
+                            .map_err(|e| e.to_string())?;
+                        record_page_revision_after_edit(&tx, &page.id, "editor_deck")
                             .map_err(|e| e.to_string())?;
                         final_refs.push(page.reference_id.clone());
                     }
@@ -1085,7 +1221,14 @@ impl crate::store::Store {
                 );
             }
         }
-        update_page(&self.conn, page_id, content_hash, title, description).map_err(|e| e.to_string())
+        // Revision ledger (line B1): a metadata edit is a
+        // content state too — baseline before, record after.
+        ensure_page_revision_baseline(&self.conn, page_id).map_err(|e| e.to_string())?;
+        update_page(&self.conn, page_id, content_hash, title, description)
+            .map_err(|e| e.to_string())?;
+        record_page_revision_after_edit(&self.conn, page_id, "metadata")
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn delete_module_page_reference(&mut self, reference_id: &str) -> Result<(), String> {
