@@ -368,6 +368,42 @@ pub(crate) enum CanonicalAct {
         description: String,
         notes_text: String,
     },
+    /// Open the translation-link panel on one page (line
+    /// C): the runner reads the page's associations and
+    /// the version's other-group candidates, then arms
+    /// the panel in the session state.
+    OpenTranslationLinks {
+        page_id: String,
+        page_title: String,
+    },
+    /// Declare one association from the panel (line C):
+    /// source = original, target = its translation. The
+    /// panel stays open on refreshed rows.
+    LinkTranslation {
+        source_page_id: String,
+        target_page_id: String,
+    },
+    /// Remove one association from the panel (line C).
+    UnlinkTranslation {
+        link_id: String,
+    },
+    /// Review one association from the panel (line C):
+    /// clears that link's stale state.
+    ReviewTranslationLink {
+        link_id: String,
+    },
+    /// Numeric-consistency check of one association from
+    /// the panel (line C): report-only, raises the report
+    /// window; edits neither page and clears no stale mark.
+    CheckTranslationNumbers {
+        link_id: String,
+    },
+    /// Review every incoming association of one page
+    /// (line C): the page card menu's mark-reviewed seat,
+    /// clearing the card's 「待更新」 tag.
+    ReviewPageTranslations {
+        page_id: String,
+    },
 }
 
 /// A shared-page edit held for its scope pick (line B1b):
@@ -441,6 +477,18 @@ impl ScopedPageEdit {
             Self::SaveMeta { title, .. } | Self::ReplaceContent { title, .. } => {
                 title
             }
+            Self::OpenTranslationLinks { page_title, .. } => page_title,
+            // The remaining translation requests carry no
+            // page title (only ids); the scope dialog's
+            // subtitle reads empty for them. They never
+            // park for a scope pick in practice — the
+            // panel and card-menu seats fire the matching
+            // CanonicalAct directly.
+            Self::LinkTranslation { .. } => "",
+            Self::UnlinkTranslation { .. } => "",
+            Self::ReviewTranslationLink { .. } => "",
+            Self::CheckTranslationNumbers { .. } => "",
+            Self::ReviewPageTranslations { .. } => "",
         }
     }
 
@@ -479,6 +527,35 @@ impl ScopedPageEdit {
                 description,
                 notes_text,
             },
+            // Translation requests carry no edit scope:
+            // they forward to the same-named act as-is
+            // (the picked scope does not apply).
+            Self::OpenTranslationLinks {
+                page_id,
+                page_title,
+            } => CanonicalAct::OpenTranslationLinks {
+                page_id,
+                page_title,
+            },
+            Self::LinkTranslation {
+                source_page_id,
+                target_page_id,
+            } => CanonicalAct::LinkTranslation {
+                source_page_id,
+                target_page_id,
+            },
+            Self::UnlinkTranslation { link_id } => {
+                CanonicalAct::UnlinkTranslation { link_id }
+            }
+            Self::ReviewTranslationLink { link_id } => {
+                CanonicalAct::ReviewTranslationLink { link_id }
+            }
+            Self::CheckTranslationNumbers { link_id } => {
+                CanonicalAct::CheckTranslationNumbers { link_id }
+            }
+            Self::ReviewPageTranslations { page_id } => {
+                CanonicalAct::ReviewPageTranslations { page_id }
+            }
         }
     }
 }
