@@ -916,7 +916,7 @@ pub struct ProductFolderRec {
 /// One row of the product_materials table: one related
 /// material of a product. `kind` says what it is and which
 /// reference field carries it: ppt -> ref_kind (deck | index)
-/// + ref_id; pdf / video / word / model3d -> path (a local
+/// + ref_id; pdf / video / word / excel / model3d -> path (a local
 /// file path, reference only — the file itself is never
 /// copied into the store, opened with the system default
 /// program); link -> url; intro -> body (the product
@@ -925,7 +925,7 @@ pub struct ProductFolderRec {
 pub struct ProductMaterialRec {
     pub id: String,
     pub product_id: String,
-    pub kind: String, // ppt | pdf | link | video | word | model3d | intro
+    pub kind: String, // ppt | pdf | link | video | word | excel | model3d | intro
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -2144,4 +2144,97 @@ mod product_tests {
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(root2).unwrap();
     }
+
+    #[test]
+    fn product_excel_material_roundtrip_and_snapshot_blob() {
+        // Excel material kind (line C, user ruling
+        // 2026-12-19): the eighth material kind beside the
+        // standing seven — a file material like Word, so
+        // it rides the blob path, opens with the system
+        // default program, and travels in the product
+        // snapshot manifest by blob. No new open ability.
+        assert!(crate::store_misc::product_material_is_file_kind("excel"));
+        let (store, root) = store();
+        let p = store
+            .create_product("储能柜", "", "personal", "alice", None)
+            .unwrap();
+        // Blob form (.xlsx) and legacy path form (.xls).
+        let xlsx_hash = store.file_put(b"xlsx-bytes").unwrap();
+        let xlsx = store
+            .add_product_material(
+                &p.id,
+                "excel",
+                "参数表",
+                "",
+                "",
+                &crate::store_misc::product_material_blob_path(
+                    &xlsx_hash,
+                    "params.xlsx",
+                ),
+                "",
+            )
+            .unwrap();
+        let xls_path = root.join("legacy.xls");
+        std::fs::write(&xls_path, b"xls-bytes").unwrap();
+        let xls = store
+            .add_product_material(
+                &p.id,
+                "excel",
+                "旧参数表",
+                "",
+                "",
+                &xls_path.display().to_string(),
+                "",
+            )
+            .unwrap();
+        // Roundtrip: rows read back verbatim, display
+        // name is the original file name for the blob form.
+        let mats = store.list_product_materials(&p.id).unwrap();
+        assert_eq!(mats.len(), 2);
+        assert!(mats.iter().all(|m| m.kind == "excel"));
+        assert_eq!(
+            crate::store_misc::product_material_display_path(&xlsx.path),
+            "params.xlsx"
+        );
+        // Snapshot manifest carries both Excel blobs; the
+        // legacy .xls row is ingested and rewritten to
+        // the blob form like every file material.
+        let (manifest, blobs) =
+            store.product_snapshot_manifest(&p.id).unwrap().unwrap();
+        assert!(blobs.contains(&xlsx_hash));
+        let xls_row = store.get_product_material(&xls.id).unwrap();
+        let (xls_hash, xls_name) =
+            crate::store_misc::product_material_blob_ref(&xls_row.path)
+                .unwrap();
+        assert_eq!(xls_name, "legacy.xls");
+        assert!(blobs.contains(&xls_hash));
+        assert_eq!(store.file_get(&xls_hash).unwrap(), b"xls-bytes");
+        let rows = manifest["materials"].as_array().unwrap();
+        assert_eq!(rows.iter().filter(|m| m["kind"] == "excel").count(), 2);
+        // Landing into a fresh store keeps the kind and
+        // the bytes; a material copy carries the row whole.
+        let (store2, root2) = self::store();
+        let blob_bytes: Vec<(String, Vec<u8>)> = blobs
+            .iter()
+            .map(|h| (h.clone(), store.file_get(h).unwrap()))
+            .collect();
+        let landed = store2
+            .land_product_snapshot_manifest(&manifest, &blob_bytes, "bob")
+            .unwrap();
+        let landed_mats = store2.list_product_materials(&landed.id).unwrap();
+        assert_eq!(
+            landed_mats.iter().filter(|m| m.kind == "excel").count(),
+            2
+        );
+        assert_eq!(store2.file_get(&xlsx_hash).unwrap(), b"xlsx-bytes");
+        let dup = store.duplicate_product_material(&xlsx.id, &p.id).unwrap();
+        assert_eq!(dup.kind, "excel");
+        assert_eq!(dup.path, xlsx.path);
+
+        drop(store);
+        drop(store2);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root2).unwrap();
+    }
+
 }

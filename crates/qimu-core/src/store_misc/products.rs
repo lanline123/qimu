@@ -18,7 +18,7 @@ use rusqlite::params;
 pub const PRODUCT_REF_MODULE_INDEX: &str = "module_index";
 pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
 
-/// File materials (video / PDF / Word / 3D) travel by
+/// File materials (video / PDF / Word / Excel / 3D) travel by
 /// blob, not by machine path (product snapshot line,
 /// 2026-12-15): the `path` column carries
 /// `blob:<sha256>:<file_name>` once the file's bytes
@@ -31,7 +31,7 @@ pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
 /// keep their URL verbatim and intro materials their
 /// body; neither ever becomes a blob.
 pub fn product_material_is_file_kind(kind: &str) -> bool {
-    matches!(kind, "pdf" | "video" | "word" | "model3d")
+    matches!(kind, "pdf" | "video" | "word" | "excel" | "model3d")
 }
 
 /// Parse the blob form of a file material's path:
@@ -1041,7 +1041,7 @@ impl Store {
     /// contribute the concatenated deck package (the
     /// standing snapshot deck, unchanged) as a blob, so
     /// the PPT content stands even when the source is
-    /// gone. File materials (video / PDF / Word / 3D)
+    /// gone. File materials (video / PDF / Word / Excel / 3D)
     /// ride as blobs: a blob-form row contributes its
     /// hash when the bytes stand in this store, and a
     /// legacy path-form row whose file this machine can

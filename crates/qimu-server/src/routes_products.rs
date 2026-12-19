@@ -402,7 +402,7 @@ pub(crate) async fn delete_product_h(
 
 #[derive(Deserialize)]
 pub(crate) struct ProductMaterialReq {
-    kind: String, // ppt | pdf | link | video | word | model3d | intro
+    kind: String, // ppt | pdf | link | video | word | excel | model3d | intro
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -441,7 +441,7 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
                 return Err(bad("PPT 材料必须指向一个索引或模块版本"));
             }
         }
-        "pdf" | "video" | "word" | "model3d" => {
+        "pdf" | "video" | "word" | "excel" | "model3d" => {
             if req.path.trim().is_empty() {
                 return Err(bad("文件材料必须带文件路径"));
             }
@@ -458,7 +458,7 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
         }
         _ => {
             return Err(bad(
-                "材料类型只能是 ppt、pdf、link、video、word、model3d 或 intro",
+                "材料类型只能是 ppt、pdf、link、video、word、excel、model3d 或 intro",
             ))
         }
     }

@@ -1581,6 +1581,7 @@ impl App {
                 ("video", "{n} 视频"),
                 ("pdf", "{n} 文档"),
                 ("word", "{n} Word"),
+                ("excel", "{n} Excel"),
                 ("model3d", "{n} 3D"),
                 ("link", "{n} 链接"),
             ] {
@@ -2072,7 +2073,7 @@ impl App {
                 }
                 Err(e) => self.msg = e,
             },
-            "video" | "word" | "model3d" => {
+            "video" | "word" | "excel" | "model3d" => {
                 match self.pd_material_file(st, m) {
                     Ok(path) => {
                         if let Err(e) = spawn_open(&path) {
@@ -2829,6 +2830,7 @@ impl App {
                                 ("video", "视频"),
                                 ("pdf", "文档"),
                                 ("word", "Word"),
+                                ("excel", "Excel"),
                                 ("model3d", "3D"),
                                 ("link", "链接"),
                             ] {
@@ -3309,6 +3311,7 @@ impl App {
                             "视频",
                             "PDF",
                             "Word",
+                            "Excel",
                             "3D 模型",
                             "网址",
                         ],
@@ -3326,7 +3329,8 @@ impl App {
                             2 => self.pd_add_file(ui, st, "video"),
                             3 => self.pd_add_pdf(ui, st),
                             4 => self.pd_add_file(ui, st, "word"),
-                            5 => self.pd_add_file(ui, st, "model3d"),
+                            5 => self.pd_add_file(ui, st, "excel"),
+                            6 => self.pd_add_file(ui, st, "model3d"),
                             _ => self.pd_add_link(ui, st),
                         });
                 },
@@ -3846,6 +3850,7 @@ impl App {
             "pdf" => (ChromeIcon::Pdf, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "video" => (ChromeIcon::Play, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "word" => (ChromeIcon::Doc, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
+            "excel" => (ChromeIcon::Doc, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "model3d" => (ChromeIcon::Content, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "intro" => (ChromeIcon::Notes, s(m, "title"), s(m, "body")),
             _ => (ChromeIcon::Link, s(m, "url"), s(m, "url")),
@@ -3905,6 +3910,7 @@ impl App {
             "video" => tr("视频"),
             "pdf" => tr("PDF"),
             "word" => tr("Word"),
+            "excel" => tr("Excel"),
             "model3d" => tr("3D 模型"),
             _ => tr("网址"),
         };
@@ -4489,7 +4495,7 @@ impl App {
         }
     }
 
-    /// Add a file material (video / Word / 3D model): a
+    /// Add a file material (video / Word / Excel / 3D model): a
     /// local file path reference, opened with the system
     /// default program — no built-in viewer (user ruling
     /// 2026-12-13).
@@ -4507,6 +4513,12 @@ impl App {
                     &["doc", "docx", "rtf", "odt"],
                     tr("选择 Word 文件…"),
                     tr("添加 Word"),
+                ),
+                "excel" => (
+                    tr("Excel 表格"),
+                    &["xlsx", "xls"],
+                    tr("选择 Excel 文件…"),
+                    tr("添加 Excel"),
                 ),
                 _ => (
                     tr("3D 模型"),
@@ -4819,7 +4831,7 @@ pub(super) struct ProductDetailState {
     pub(super) intro_open: Option<String>,
     pub(super) intro_title_draft: String,
     pub(super) intro_body_draft: String,
-    /// File-material add drafts (video / word / model3d
+    /// File-material add drafts (video / word / excel / model3d
     /// share the pdf form's shape).
     pub(super) file_path: String,
     pub(super) file_title: String,
