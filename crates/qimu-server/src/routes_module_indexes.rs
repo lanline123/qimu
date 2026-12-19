@@ -507,56 +507,44 @@ pub(crate) async fn export_module_index_h(
     body: Option<Json<ModuleIndexImageExportReq>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let index = store
-        .get_module_index(&index_id)
-        .map_err(bad)?
-        .ok_or_else(not_found)?;
-    if !store.module_index_access(&user, &index).map_err(bad)? {
-        return Err(forbidden());
-    }
-    let material = qimu_core::store::ProductMaterialRec {
-        id: String::new(),
-        product_id: String::new(),
-        kind: "ppt".to_string(),
-        title: String::new(),
-        ref_kind: "module_index".to_string(),
-        ref_id: index_id.clone(),
-        path: String::new(),
-        url: String::new(),
-        body: String::new(),
-        folder_id: String::new(),
-        sort: 0,
-        created_ms: 0,
-    };
-    let Some((pkgs, _bindings, binding_scripts)) =
-        store.product_material_export(&material, None).map_err(bad)?
-    else {
-        return Err(bad("该索引不是 canonical 引用"));
-    };
-    if pkgs.is_empty() {
-        return Err(bad("没有可导出的页面"));
-    }
-    let image_quality = body.map(|Json(req)| req.image_quality).unwrap_or_default();
-    let derivative_plan = store.media_derivative_plan(&pkgs, image_quality).map_err(bad)?;
-    drop(store);
-    let page_count = pkgs.len();
-    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
-    qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
-    let mut cursor = 0usize;
-    for scripts in &binding_scripts {
-        for script in scripts {
-            if !script.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
-            }
-            cursor += 1;
+    let (pkgs, binding_scripts, derivative_plan) = {
+        let store = st.store.lock().unwrap();
+        let index = store
+            .get_module_index(&index_id)
+            .map_err(bad)?
+            .ok_or_else(not_found)?;
+        if !store.module_index_access(&user, &index).map_err(bad)? {
+            return Err(forbidden());
         }
-    }
-    let deck = assembled.to_bytes().map_err(bad)?;
-    Ok(Json(json!({
-        "data_base64": b64e(&deck),
-        "page_count": page_count,
-    })))
+        let material = qimu_core::store::ProductMaterialRec {
+            id: String::new(),
+            product_id: String::new(),
+            kind: "ppt".to_string(),
+            title: String::new(),
+            ref_kind: "module_index".to_string(),
+            ref_id: index_id.clone(),
+            path: String::new(),
+            url: String::new(),
+            body: String::new(),
+            folder_id: String::new(),
+            sort: 0,
+            created_ms: 0,
+        };
+        let Some((pkgs, _bindings, binding_scripts)) =
+            store.product_material_export(&material, None).map_err(bad)?
+        else {
+            return Err(bad("该索引不是 canonical 引用"));
+        };
+        if pkgs.is_empty() {
+            return Err(bad("没有可导出的页面"));
+        }
+        let image_quality = body.map(|Json(req)| req.image_quality).unwrap_or_default();
+        let derivative_plan = store.media_derivative_plan(&pkgs, image_quality).map_err(bad)?;
+        (pkgs, binding_scripts, derivative_plan)
+    };
+    tokio::task::spawn_blocking(move || finish_material_deck(pkgs, binding_scripts, derivative_plan))
+        .await
+        .map_err(|e| bad(e.to_string()))?
 }
 
 /// Index duplicate body (tail line C): `folder_id` absent

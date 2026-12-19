@@ -3037,7 +3037,7 @@ pub(crate) async fn export_showroom(
     let entries_blk = entries.clone();
     let kind_blk = kind.to_string();
     let include_notes = req.include_notes.unwrap_or(false);
-    let (deck, manifest, page_count) = tokio::task::spawn_blocking(move || {
+    let (deck, manifest, page_count, degraded) = tokio::task::spawn_blocking(move || {
         build_export_canon(
             &st_blk,
             exporter_blk.as_ref(),
@@ -3053,6 +3053,7 @@ pub(crate) async fn export_showroom(
     Ok(Json(json!({
         "page_count": page_count,
         "manifest": manifest,
+        "image_quality_degraded": degraded,
         "data_base64": b64e(&deck),
     })))
 }
@@ -3138,9 +3139,9 @@ pub(crate) async fn export_showroom_pdf(
     let kind_blk = kind.to_string();
     let pdf_form = form.clone();
     let page_opt = req.page;
-    let (pdf, page_count) = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<u8>, i64), (StatusCode, Json<Value>)> {
-            let (deck, _manifest, page_count) = build_export_canon(
+    let (pdf, page_count, degraded) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, i64, usize), (StatusCode, Json<Value>)> {
+            let (deck, _manifest, page_count, degraded) = build_export_canon(
                 &st_blk,
                 exporter_blk.as_ref(),
                 &entries_blk,
@@ -3155,7 +3156,7 @@ pub(crate) async fn export_showroom_pdf(
                 }
             }
             let pdf = deck_to_pdf(&deck, &pdf_form, page_opt).map_err(bad)?;
-            Ok((pdf, page_count))
+            Ok((pdf, page_count, degraded))
         },
     )
     .await
@@ -3163,6 +3164,7 @@ pub(crate) async fn export_showroom_pdf(
     Ok(Json(json!({
         "page_count": if req.page.is_some() { 1 } else { page_count },
         "form": form,
+        "image_quality_degraded": degraded,
         "data_base64": b64e(&pdf),
     })))
 }

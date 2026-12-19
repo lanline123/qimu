@@ -824,7 +824,6 @@
 	高清 220 PPI	High quality · 220 PPI
 	标准 150 PPI	Standard · 150 PPI
 	小文件 96 PPI	Smaller file · 96 PPI
-	只复用当前档位且尺寸足够的压缩副本；没有合适的副本时保留当前页面图片。	Reuse compressed copies only if they match the tier and meet the required size. If no eligible copy exists, keep the current page image.
 	开始压缩	Start Compression
 	压缩原件 · 确认	Compress Originals · Confirm
 	正在核查受影响范围…	Checking the impact scope…
@@ -1873,3 +1872,8 @@
 	当前使用在线材料。外出前请在产品列表准备离线副本。	Online materials in use. Prepare an offline copy from the product list before going out.
 	已发布的本地演示 · 添加当前放映快照	Published local decks · add a snapshot of the current presentation
 	保留本次放映的页面与讲稿，不随原索引后续发布改变；页面与原页共享，之后改原页会同步到这份副本。	Keeps this presentation's pages and speaker notes; later publishes of the source index do not move it. Pages stay shared with the originals, so editing an original page updates this copy too.
+	优先复用合格的压缩副本，否则按需生成；无法安全压缩的图片保持不变。	Reuse eligible compressed copies or generate them when needed. Keep images that cannot be safely compressed unchanged.
+	。其中 {n} 张图片此前已压缩，沿用现有品质，未放大。	. Kept {n} previously compressed images at their existing quality without enlarging them.
+	。部分图片此前已压缩，沿用现有品质，未放大。	. Kept previously compressed images at their existing quality without enlarging them.
+	。其中 {n} 个文件沿用了此前压缩的图片，未放大。	. In {n} files, previously compressed images were kept without enlargement.
+	产品暂无可导出的 PPT 材料，请先添加演示或索引	This product has no exportable PPT material. Add a presentation or an index first.

@@ -126,7 +126,7 @@ pub(crate) fn build_export_canon(
     kind: &str,
     include_notes: bool,
     image_quality: qimu_core::store_media::ExportImageQuality,
-) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
+) -> Result<(Vec<u8>, Manifest, i64, usize), (StatusCode, Json<Value>)> {
     let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
         let store = st.store.lock().unwrap();
         let (pkgs, bindings, binding_scripts) =
@@ -152,7 +152,8 @@ pub(crate) fn build_export_canon(
             user_profile,
         )
     };
-    finish_export(
+    let degraded = derivative_plan.degraded_images();
+    let (deck, manifest, count) = finish_export(
         user,
         pkgs,
         bindings,
@@ -163,7 +164,36 @@ pub(crate) fn build_export_canon(
         source,
         kind,
         include_notes,
-    )
+    )?;
+    Ok((deck, manifest, count, degraded))
+}
+
+/// Shared tail for direct index and product material exports; callers run
+/// it on the blocking pool, outside the Store mutex.
+pub(crate) fn finish_material_deck(
+    pkgs: Vec<Package>,
+    binding_scripts: Vec<Vec<String>>,
+    derivative_plan: qimu_core::store_media::MediaDerivativePlan,
+) -> Api<Value> {
+    let page_count = pkgs.len();
+    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
+    qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
+    let mut cursor = 0;
+    for scripts in &binding_scripts {
+        for script in scripts {
+            if !script.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
+            }
+            cursor += 1;
+        }
+    }
+    let deck = assembled.to_bytes().map_err(bad)?;
+    qimu_core::pptx::check_exportable(&deck).map_err(bad)?;
+    Ok(Json(json!({
+        "data_base64": b64e(&deck),
+        "page_count": page_count,
+        "image_quality_degraded": derivative_plan.degraded_images(),
+    })))
 }
 
 /// The showroom export request shape: edition kind and

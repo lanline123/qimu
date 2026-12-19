@@ -40,11 +40,10 @@
 //!   these columns. Three media-hash columns are counted
 //!   as references beyond their strict need —
 //!   `media_derivatives.orig_hash` and
-//!   `media_inplace_log`'s two hashes: original media
-//!   bytes are not stored standalone today (they live
-//!   inside fragment packages), but if any legacy build
-//!   ever put one, deleting it would be unrecoverable,
-//!   so the doubt resolves to "in use".
+//!   `media_inplace_log`'s destination and original hashes.
+//!   Only an explicitly confirmed permanent edit omits a
+//!   source pin from its audit row. All other roots still
+//!   mark the same bytes, including through PPTX recipes.
 //! * `fragment_media` is deliberately NOT a reference
 //!   source: it is a derived scan cache over fragment
 //!   contents (its `fragment_hash` duplicates the
@@ -184,7 +183,6 @@ impl Store {
             // are not standalone files today, but a hash in
             // this domain is treated as in use on doubt.
             ("media_derivatives", "orig_hash"),
-            ("media_inplace_log", "orig_hash"),
             ("media_inplace_log", "new_hash"),
         ];
         let mut set = HashSet::new();
@@ -198,6 +196,31 @@ impl Store {
                 let v = v.map_err(db_err)?;
                 if is_file_hash(&v) {
                     set.insert(v);
+                }
+            }
+        }
+        {
+            // Existing audit rows and normal in-place compression stay
+            // conservative. Only the explicit permanent path writes 0;
+            // all other tables still mark their own protected references.
+            let has_keep_source: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('media_inplace_log')
+                               WHERE name='keep_source')",
+                [],
+                |r| r.get(0),
+            ).map_err(db_err)?;
+            let sql = if has_keep_source {
+                "SELECT DISTINCT orig_hash FROM media_inplace_log WHERE keep_source<>0"
+            } else {
+                // Read-only opens of older libraries do not apply migrations.
+                "SELECT DISTINCT orig_hash FROM media_inplace_log"
+            };
+            let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+            for row in rows {
+                let hash = row.map_err(db_err)?;
+                if is_file_hash(&hash) {
+                    set.insert(hash);
                 }
             }
         }
@@ -311,6 +334,25 @@ impl Store {
             }
             _ => Ok(HashMap::new()),
         }
+    }
+
+    /// Explicit release must not inherit an orphan age from before a file
+    /// became live again. Keep unrelated candidates, and let the next
+    /// ordinary sweep begin the full grace period for these files.
+    pub(crate) fn reset_file_gc_candidates<'a>(
+        &self,
+        hashes: impl Iterator<Item = &'a String>,
+    ) -> SResult<()> {
+        let mut candidates = self.file_gc_candidates()?;
+        let original_count = candidates.len();
+        for hash in hashes {
+            candidates.remove(hash);
+        }
+        if candidates.len() != original_count {
+            let json = serde_json::to_string(&candidates).map_err(|e| e.to_string())?;
+            self.set_setting(FILE_GC_CANDIDATES_KEY, &json)?;
+        }
+        Ok(())
     }
 
     /// One sweep pass at an explicit clock (the open-time

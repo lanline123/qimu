@@ -1247,7 +1247,7 @@ CREATE TABLE IF NOT EXISTS product_materials(id TEXT PRIMARY KEY, product_id TEX
 CREATE TABLE IF NOT EXISTS product_material_folders(id TEXT PRIMARY KEY, product_id TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS fragment_media(fragment_hash TEXT NOT NULL, media_hash TEXT NOT NULL, part_name TEXT NOT NULL, format TEXT NOT NULL, bytes INTEGER NOT NULL, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, max_disp_w_emu INTEGER NOT NULL DEFAULT 0, max_disp_h_emu INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(fragment_hash, media_hash, part_name));
 CREATE TABLE IF NOT EXISTS media_derivatives(orig_hash TEXT NOT NULL, tier TEXT NOT NULL, derived_hash TEXT NOT NULL, format TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, derived_bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY(orig_hash, tier));
-CREATE TABLE IF NOT EXISTS media_inplace_log(orig_hash TEXT NOT NULL, new_hash TEXT NOT NULL, tier TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, new_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', PRIMARY KEY(orig_hash, new_hash));
+CREATE TABLE IF NOT EXISTS media_inplace_log(orig_hash TEXT NOT NULL, new_hash TEXT NOT NULL, tier TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, new_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', keep_source INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(orig_hash, new_hash));
 CREATE INDEX IF NOT EXISTS idx_media_inplace_new ON media_inplace_log(new_hash);
 CREATE TABLE IF NOT EXISTS client_installs(install_id TEXT PRIMARY KEY, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, last_ip TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '', last_username TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_client_installs_last_seen ON client_installs(last_seen_ms);
@@ -1276,6 +1276,7 @@ pub(crate) const RETIRED_TABLES: [&str; 20] = [
 /// the detector that decides whether a pre-migration backup is
 /// owed reads exactly the list the migration applies.
 pub(crate) const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("media_inplace_log", "keep_source", "INTEGER NOT NULL DEFAULT 1"),
     ("exports", "deck_id", "TEXT NOT NULL DEFAULT ''"),
     ("exports", "manifest_json", "TEXT NOT NULL DEFAULT ''"),
     ("folders", "main_index_id", "TEXT"),

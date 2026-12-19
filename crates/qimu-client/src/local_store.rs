@@ -1334,7 +1334,8 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
-        self.assemble_showroom_deck_with_quality(item_id, include_notes, qimu_core::store_media::ExportImageQuality::Original)
+        self.assemble_showroom_deck_inner(item_id, include_notes, None)
+            .map(|result| result.map(|(bytes, pages, _)| (bytes, pages)))
     }
 
     pub fn assemble_showroom_deck_with_quality(
@@ -1342,7 +1343,16 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
         image_quality: qimu_core::store_media::ExportImageQuality,
-    ) -> Option<Result<(Vec<u8>, i64), String>> {
+    ) -> Option<Result<(Vec<u8>, i64, usize), String>> {
+        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality))
+    }
+
+    fn assemble_showroom_deck_inner(
+        &self,
+        item_id: &str,
+        include_notes: bool,
+        image_quality: Option<qimu_core::store_media::ExportImageQuality>,
+    ) -> Option<Result<(Vec<u8>, i64, usize), String>> {
         let store = self.lock_timed("assemble_showroom_deck");
         let item = match store.get_showroom(item_id) {
             Ok(Some(it)) => it,
@@ -1382,7 +1392,10 @@ impl LocalStore {
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
-            let derivative_plan = store.media_derivative_plan(&pkgs, image_quality)?;
+            let derivative_plan = match image_quality {
+                Some(quality) => store.media_derivative_plan(&pkgs, quality)?,
+                None => qimu_core::store_media::MediaDerivativePlan::default(),
+            };
             // Personal binding (§3.14), kind "personal" with
             // the library owner as the exporter (the server
             // substitutes the requesting user; in the local
@@ -1405,7 +1418,7 @@ impl LocalStore {
                 Err(e) => return Some(Err(e)),
             };
         drop(store);
-        let run = || -> Result<(Vec<u8>, i64), String> {
+        let run = || -> Result<(Vec<u8>, i64, usize), String> {
             let page_count = pkgs.len() as i64;
             let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
             // Media compression (derivative line): registered
@@ -1462,7 +1475,7 @@ impl LocalStore {
                 bindings,
             };
             let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
-            Ok((deck, page_count))
+            Ok((deck, page_count, derivative_plan.degraded_images()))
         };
         let out = run();
         crate::perf_log(&format!(
@@ -1576,6 +1589,26 @@ impl LocalStore {
             Ok((bytes, page_count))
         };
         Some(run())
+    }
+
+    /// Apply export quality to the exact assembled page set. The Original
+    /// choice is byte-preserving; the export can cache reusable derivatives
+    /// but never writes back changes to page content or its references.
+    pub fn prepare_export_pptx(
+        &self,
+        bytes: Vec<u8>,
+        quality: qimu_core::store_media::ExportImageQuality,
+    ) -> Result<(Vec<u8>, usize), String> {
+        use qimu_core::store_media::apply_media_derivative_plan;
+        let mut package = qimu_core::pptx::Package::load(&bytes)?;
+        let plan = self.lock_timed("prepare_export_pptx")
+            .media_derivative_plan(std::slice::from_ref(&package), quality)?;
+        if apply_media_derivative_plan(&mut package, &plan) == 0 {
+            return Ok((bytes, plan.degraded_images()));
+        }
+        let prepared = package.to_bytes()?;
+        qimu_core::pptx::check_exportable(&prepared)?;
+        Ok((prepared, plan.degraded_images()))
     }
 
     /// One lightweight assembly as deck bytes (line ZC):

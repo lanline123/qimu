@@ -312,7 +312,7 @@ pub(super) enum RemoteKind {
     /// Single showroom PPTX export (showroom.rs
     /// `export_showroom_pptx`'s server/local production):
     /// res_key = the item id; the tail rides `App::produce_ctx`.
-    ProduceShowroomPptx,
+    ProducePptx,
     /// Single showroom PDF export (`export_showroom_pdf` /
     /// `try_pdf_local` production): res_key = the item id.
     ProduceShowroomPdf,
@@ -381,7 +381,7 @@ pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
 pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
     matches!(
         kind,
-        RemoteKind::ProduceShowroomPptx
+        RemoteKind::ProducePptx
             | RemoteKind::ProduceShowroomPdf
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen
@@ -1867,7 +1867,7 @@ impl App {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
-            RemoteKind::ProduceShowroomPptx
+            RemoteKind::ProducePptx
             | RemoteKind::ProduceShowroomPdf
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen

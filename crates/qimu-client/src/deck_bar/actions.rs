@@ -1394,6 +1394,16 @@ impl App {
         // longer queue a second full production (and a
         // second save dialog) behind the first.
         let (single_pdf, single_pptx) = self.single_export_in_flight();
+        let product_export = match &share_target {
+            Some(crate::share_dialogs::ShareSubject::Product { title, product_id, .. })
+                if !product_id.is_empty() => Some((product_id.clone(), title.clone())),
+            _ => None,
+        };
+        let product_export_live = product_export.is_some()
+            && self.export_batch.is_none()
+            && !single_pdf
+            && !single_pptx;
+
         // The canonical seats (line WC) gate on the same
         // flight discipline as every other export context.
         let canon_export_live = self.export_batch.is_none()
@@ -1454,10 +1464,12 @@ impl App {
             }
         }
         if ChromeIcons
-            .tool(ui, ChromeIcon::Export, pptx_label, export_enabled, false, true)
+            .tool(ui, ChromeIcon::Export, pptx_label, (export_enabled || product_export_live) && self.pptx_export.is_none(), false, true)
             .clicked()
         {
-            if self.export_canon_seat(
+            if let Some((id, title)) = product_export {
+                self.begin_pptx_export(PptxExportTarget::Product { id, title });
+            } else if self.export_canon_seat(
                 "pptx",
                 &canon_light,
                 &canon_unit_export,
@@ -2477,7 +2489,7 @@ impl App {
                 if kind == "pdf" {
                     self.export_canon_bytes_pdf(bytes, &stem, ledger);
                 } else {
-                    self.export_canon_pptx_with_ledger(&bytes, &stem, ledger);
+                    self.begin_pptx_export(PptxExportTarget::Canonical { bytes, stem, ledger });
                 }
             }
             Err(e) => {

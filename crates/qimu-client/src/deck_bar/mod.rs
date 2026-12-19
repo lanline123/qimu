@@ -30,7 +30,7 @@ pub(crate) use delete::*;
 /// multi-selection exports one file per card in wall
 /// display order).
 #[derive(Clone)]
-pub(super) enum WallExportItem {
+pub(crate) enum WallExportItem {
     /// A showroom deck resolved from a #10 wall card: the
     /// item the existing deck export chains key on (its id
     /// and title are all they read).
@@ -56,10 +56,12 @@ impl WallExportItem {
 pub(super) struct ExportBatch {
     /// "pptx" | "pdf" — every file in a batch shares a kind.
     pub(super) kind: &'static str,
+    pub(super) image_quality: qimu_core::store_media::ExportImageQuality,
     pub(super) dir: std::path::PathBuf,
     pub(super) queue: std::collections::VecDeque<(WallExportItem, std::path::PathBuf)>,
     pub(super) total: usize,
     pub(super) done: usize,
+    pub(super) degraded_files: usize,
     pub(super) failed: Vec<(String, String)>,
 }
 

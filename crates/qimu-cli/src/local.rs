@@ -1002,6 +1002,10 @@ fn assemble_deck(
     }
     let page_count = pkgs.len() as i64;
     let derivative_plan = store.media_derivative_plan(&pkgs, image_quality)?;
+    let degraded = derivative_plan.degraded_images();
+    if degraded > 0 {
+        eprintln!("提示：{degraded} 张图片此前已经压缩，导出沿用现有品质，没有放大。");
+    }
     let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
     qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
     // Layout pruning (user ruling 2026-12-02): the same pruning

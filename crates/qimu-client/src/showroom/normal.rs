@@ -727,96 +727,30 @@ impl App {
     /// same discipline as the external-open group (user
     /// ruling 2026-11-30).
     pub(crate) fn export_showroom_pptx(&mut self, item: &Value) {
-        self.showroom.pptx_export = Some((item.clone(), qimu_core::store_media::ExportImageQuality::Original));
+        self.begin_pptx_export(crate::deck_bar::PptxExportTarget::Showroom(item.clone()));
     }
 
-    pub(crate) fn showroom_pptx_export_ui(&mut self, ctx: &egui::Context) {
-        use qimu_core::store_media::ExportImageQuality::*;
-        let Some((item, mut quality)) = self.showroom.pptx_export.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut start = false;
-        let mut cancel = false;
-        egui::Window::new(tr("导出 PPTX：图片品质"))
-            .id(egui::Id::new("showroom_pptx_image_quality"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.radio_value(&mut quality, Original, tr("原始品质"));
-                ui.radio_value(&mut quality, Ppi220, tr("高清 220 PPI"));
-                ui.radio_value(&mut quality, Ppi150, tr("标准 150 PPI"));
-                ui.radio_value(&mut quality, Ppi96, tr("小文件 96 PPI"));
-                ui.label(tr("只复用当前档位且尺寸足够的压缩副本；没有合适的副本时保留当前页面图片。"));
-                ui.horizontal(|ui| {
-                    start = ui.button(tr("导出")).clicked();
-                    cancel = ui.button(tr("取消")).clicked();
-                });
-            });
-        if start {
-            self.save_showroom_pptx(&item, quality);
-        } else if open && !cancel {
-            self.showroom.pptx_export = Some((item, quality));
-        }
-    }
-
-    fn save_showroom_pptx(&mut self, item: &Value, image_quality: qimu_core::store_media::ExportImageQuality) {
-        // Local-first P4: a deck that lives in the local library
-        // is assembled in-process (the same LocalStore assembly
-        // the PDF path uses since T1) — standalone sharing depends
-        // on it, there being no server to assemble for us. A local
-        // assembly failure falls back to the server path below,
-        // unchanged (T1 discipline).
-        if let Some(local) = &self.local {
-            match local.assemble_showroom_deck_with_quality(&s(item, "id"), true, image_quality) {
-                Some(Ok((bytes, _page_count))) => {
-                    // Export gate, taken at the write point: the
-                    // local assembly funnel is shared with the PDF
-                    // path, whose renderer tolerates what PowerPoint
-                    // rejects, so the structural verdict belongs
-                    // here, on the exact bytes about to be saved. A
-                    // refusal is final — no server fallback, the
-                    // server would assemble the same package from
-                    // the same pages.
-                    if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
-                        self.msg = format!("导出失败：{e}");
-                        return;
-                    }
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name(format!("{}.pptx", s(&item, "title")))
-                        .save_file()
-                    {
-                        // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
-                        self.msg = match std::fs::write(path, bytes) {
-                            Ok(()) => "已保存".into(),
-                            Err(e) => format!("保存失败：{e}"),
-                        };
-                    }
-                    return;
-                }
-                Some(Err(e)) => {
-                    startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
-                }
-                None => {}
-            }
-        }
-        // Async P3: the server arm rides a TM production
-        // flight; its landing runs the same gate + dialog +
-        // write seats (produce.rs, ShowroomExport).
-        match self.submit_produce(
-            RemoteKind::ProduceShowroomPptx,
+    pub(crate) fn save_showroom_pptx(
+        &mut self,
+        item: &Value,
+        image_quality: qimu_core::store_media::ExportImageQuality,
+    ) {
+        // The same job serves single and batch PPTX. Worker assembly is
+        // local-first, then falls back to the server; the landing opens the
+        // save dialog only after validating the completed deck.
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProducePptx,
             &format!("showroom-pptx:{}", s(item, "id")),
-            ProduceJob::ShowroomExport {
+            ProduceJob::DeckPptx {
                 item_id: s(item, "id"),
                 image_quality,
             },
-            ProduceCtx::ShowroomExport {
+            ProduceCtx::PptxExport {
                 title: s(item, "title"),
+                ledger: None,
             },
         ) {
-            Ok(()) => {}
-            Err(f) => self.msg = format!("导出失败：{}", f.into_string()),
+            self.msg = format!("导出失败：{}", f.into_string());
         }
     }
 
