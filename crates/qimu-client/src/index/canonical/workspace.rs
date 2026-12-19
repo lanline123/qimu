@@ -1332,6 +1332,11 @@ impl App {
                                                 ui.close();
                                             }
                                         }
+                                        // 分支新建/合并是高级入口
+                                        // （role_visibility 矩阵）：
+                                        // 成员只见分支切换，发起项
+                                        // 不渲染；管理员全显。
+                                        if app.shows_advanced(AdvancedEntry::BranchMerge) {
                                         ui.separator();
                                         if btn_default(ui, "新建分支").clicked() {
                                             actions.push(CanonicalAction::OpenBranchCreate {
@@ -1352,6 +1357,7 @@ impl App {
                                         if btn_default(ui, "合并分支").clicked() {
                                             actions.push(CanonicalAction::OpenMergeFace);
                                             ui.close();
+                                        }
                                         }
                                     },
                                 );

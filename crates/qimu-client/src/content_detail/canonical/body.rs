@@ -502,12 +502,19 @@ impl App {
                         ),
                         CardMenuNode::item(102, tr("编辑…")),
                         CardMenuNode::item(103, tr("移除引用")),
-                        CardMenuNode::Separator,
-                        CardMenuNode::item_enabled(
+                    ];
+                    // 页面合并是高级入口（role_visibility
+                    // 矩阵）：成员菜单里整项不渲染，入口
+                    // 代码保留，切回管理员即恢复。
+                    if self.shows_advanced(AdvancedEntry::BranchMerge) {
+                        page_nodes.push(CardMenuNode::Separator);
+                        page_nodes.push(CardMenuNode::item_enabled(
                             104,
                             tr("合并所选两页"),
                             distinct_sel.len() == 2,
-                        ),
+                        ));
+                    }
+                    page_nodes.extend([
                         CardMenuNode::Separator,
                         CardMenuNode::item(105, tr("新建页面…")),
                         CardMenuNode::item(106, tr("引用已有页面…")),
@@ -530,7 +537,7 @@ impl App {
                             tr("标记已复核"),
                             page.translation_stale,
                         ),
-                    ];
+                    ]);
                     // The six-ability segment (line S6,
                     // base 200): copy/cut/delete act on
                     // the effective selection through the
@@ -873,7 +880,14 @@ impl App {
             .filter(|p| cu.versions.iter().any(|v| v.id == *p && v.is_formal()))
             .map(str::to_string);
         let pin_stands = pinned_id.is_some();
+        let version_ops_visible = self.shows_advanced(AdvancedEntry::ModuleVersion);
+        let merge_visible = self.shows_advanced(AdvancedEntry::BranchMerge);
         group_header(ui, tr("版本管理"), None, 0, |ui| {
+            // 保持最新是版本管理高级座位：成员不渲染
+            // （版本卡与使用/在用照常），管理员全显。
+            if !version_ops_visible {
+                return;
+            }
             // While a pin stands the button is live and
             // clears it — the module's in-use version
             // derives again （保持最新）. In the automatic
@@ -1214,7 +1228,7 @@ impl App {
                             vid.clone(),
                         );
                     }
-                    if cu.version_drag.is_none() {
+                    if cu.version_drag.is_none() && (version_ops_visible || merge_visible) {
                         // The drag's initiation (line B):
                         // a fresh press seats the shared
                         // long-press watch.
@@ -1340,7 +1354,7 @@ impl App {
                         tr("标记")
                     },
                 ));
-                if !v.is_formal() {
+                if version_ops_visible && !v.is_formal() {
                     // The three-tier increment pick
                     // rides the item as a submenu (line
                     // WV — the inline panel this
@@ -1358,7 +1372,7 @@ impl App {
                             .collect(),
                     ));
                 }
-                if v.is_formal() {
+                if version_ops_visible && v.is_formal() {
                     // A formal move renumbers (move !=
                     // merge, handover §4.5): the
                     // increment pick rides the item as
@@ -1394,7 +1408,7 @@ impl App {
                             })
                             .collect(),
                     ));
-                } else {
+                } else if version_ops_visible {
                     version_nodes.push(CardMenuNode::item_enabled(
                         210,
                         tr("上移"),
@@ -1423,11 +1437,13 @@ impl App {
                     .iter()
                     .map(|(n, label)| CardMenuNode::item(usize::MAX - n, label))
                     .collect();
-                version_nodes.push(CardMenuNode::submenu_enabled(
-                    tr("合并到"),
-                    order.len() > 1,
-                    merge_nodes,
-                ));
+                if merge_visible {
+                    version_nodes.push(CardMenuNode::submenu_enabled(
+                        tr("合并到"),
+                        order.len() > 1,
+                        merge_nodes,
+                    ));
+                }
                 // The card name's seat (user ruling
                 // 2026-12-11): rename rides the same
                 // group-input modal as the other text
@@ -1454,7 +1470,9 @@ impl App {
                         Some(true),
                     ),
                 ));
-                version_nodes.push(CardMenuNode::Separator);
+                if version_ops_visible {
+                    version_nodes.push(CardMenuNode::Separator);
+                }
                 // Language-group seats (line WV —
                 // the thumbnail section's retired
                 // input row): the add names its
@@ -1465,13 +1483,15 @@ impl App {
                 // group, so it stands only on the
                 // ACTIVE version's card, while a
                 // group is shown.
-                version_nodes.push(CardMenuNode::item(503, tr("添加语言组…")));
+                if version_ops_visible {
+                    version_nodes.push(CardMenuNode::item(503, tr("添加语言组…")));
+                }
                 let drop_lang_label = format!(
                     "{}「{}」",
                     tr("删除语言组"),
                     cu.pages_language
                 );
-                if vid == selected_id && !cu.pages_language.is_empty() {
+                if version_ops_visible && vid == selected_id && !cu.pages_language.is_empty() {
                     version_nodes.push(CardMenuNode::item(
                         504,
                         &drop_lang_label,
@@ -1779,6 +1799,9 @@ impl App {
         // keeps the first-selected entity, the alt keeps
         // the second; merging never auto-picks (design
         // V2 §2). Every dismissal clears the arm.
+        if cu.page_merge_pick.is_some() && !merge_visible {
+            cu.page_merge_pick = None;
+        }
         if let Some((first_id, second_id)) = cu.page_merge_pick.clone() {
             let title_of = |id: &str| {
                 cu.pages

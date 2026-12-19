@@ -144,29 +144,32 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
         "我的提交",
         "本地迁移",
     ];
+    // 审核/治理分区走显隐矩阵单源（role_visibility，
+    // B/C 线 C）：部门级治理与审批队列同档，超级级
+    // 治理只归超级管理员；成员两档皆隐。
     // 企业内容中心五区与治理策略对所有登录角色可见
-    // （C 组织治理线）：普通成员只读，管理员可配。
-    // 位置须与 SETTINGS_SECTIONS_ALL 的子序列口径一致：
-    // member 在此收尾，dept/super 其后接组织分区——故
-    // 组织三区在 ALL 中排在本区之前时，super 构造序
-    // 须先组织后本区，见下。
-    if role == "member" {
+    // （C 组织治理线）：普通成员只读，管理员可配——
+    // 它不是高级入口，成员在此收尾，dept/super 在
+    // 审批队列后接（子序列口径，见下）。
+    if !advanced_entry_visible(true, role, AdvancedEntry::Governance) {
         sections.push("企业内容中心");
     }
-    if role != "member" {
+    if advanced_entry_visible(true, role, AdvancedEntry::Governance) {
         sections.push("组织管理");
         sections.push("内容组与授权");
+    }
+    if advanced_entry_visible(true, role, AdvancedEntry::Review) {
         sections.push("审批队列");
         sections.push("企业内容中心");
     }
-    if role == "super" {
+    if advanced_entry_visible(true, role, AdvancedEntry::GovernanceSuper) {
         sections.push("高级功能与备份");
         sections.push("企业订阅");
         sections.push("对象存储");
     }
-    if role == "super" {
+    if advanced_entry_visible(true, role, AdvancedEntry::GovernanceSuper) {
         sections.extend(["公司公共资料", "内容语言", "AI 翻译", "离线缓存策略"]);
-    } else if role != "member" {
+    } else if advanced_entry_visible(true, role, AdvancedEntry::Governance) {
         // 公司公共资料 follows its write gate (audit G7): the
         // server PUT is super-only, so a dept head who could
         // open the section but never save through it was a

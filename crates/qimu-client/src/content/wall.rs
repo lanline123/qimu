@@ -962,6 +962,7 @@ impl App {
             folder_menu: &folder_menu,
             lang_options: &lang_options,
             merge_source_now: merge_source_now.as_deref(),
+            merge_visible: self.shows_advanced(AdvancedEntry::BranchMerge),
             modules_len,
             released,
             drag_source: &mut drag_source,
@@ -2805,9 +2806,9 @@ impl App {
                                                 if ctx.merge_source_now == Some(id.as_str()) {
                                                     wall_nodes.push(CardMenuNode::Label("待合并来源"));
                                                     wall_nodes.push(CardMenuNode::item(300, "取消合并"));
-                                                } else if ctx.merge_source_now.is_some() {
+                                                } else if ctx.merge_visible && ctx.merge_source_now.is_some() {
                                                     wall_nodes.push(CardMenuNode::item(301, "合并到此模块"));
-                                                } else if ctx.modules_len > 1 {
+                                                } else if ctx.merge_visible && ctx.modules_len > 1 {
                                                     wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
                                                 }
                                                 // The six-ability segment
@@ -3051,9 +3052,10 @@ impl App {
                         .iter()
                         .map(|(id, _, r)| (id.clone(), *r))
                         .collect();
-                    if let CardDropTarget::Centre(hid) =
-                        centre_drop_target(&centre_cards, pos, &drag.seat.ids)
-                    {
+                    if let (true, CardDropTarget::Centre(hid)) = (
+                        ctx.merge_visible,
+                        centre_drop_target(&centre_cards, pos, &drag.seat.ids),
+                    ) {
                         if let Some((_, _, hrect)) =
                             ctx.card_rects.iter().find(|(id, _, _)| id == &hid)
                         {
@@ -3149,6 +3151,9 @@ struct ModuleWallRenderCtx<'a> {
     folder_menu: &'a [(String, String)],
     lang_options: &'a [(String, String)],
     merge_source_now: Option<&'a str>,
+    /// 分支/模块合并发起入口显隐（role_visibility 矩阵）：
+    /// 成员隐发起项与中心拖放合并，取消已武装合并恒显。
+    merge_visible: bool,
     modules_len: usize,
     released: bool,
     drag_source: &'a mut Option<ModuleCardDrag>,

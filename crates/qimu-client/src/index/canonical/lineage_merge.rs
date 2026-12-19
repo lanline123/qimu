@@ -598,6 +598,13 @@ impl App {
         module_names: &std::collections::HashMap<String, String>,
         actions: &mut Vec<CanonicalAction>,
     ) {
+        // 高级入口显隐（role_visibility 矩阵）：合并面
+        // 打开期间切到成员角色，面即收起回工作面；
+        // 切回管理员从分支菜单重新进入，入口未删。
+        if !self.shows_advanced(AdvancedEntry::BranchMerge) {
+            self.index.canonical_merge = None;
+            return;
+        }
         let target_branch = self.index.canonical_branch.clone();
         ui.label(panel_title_text(format!("合并分支到「{target_branch}」")));
         let branches = self
