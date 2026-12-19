@@ -82,6 +82,7 @@ impl App {
             clip_version_selection: Vec::new(),
             page_merge_pick: None,
             group_input: None,
+            edit_scope_pick: None,
             version_drag: None,
             version_move_pick: None,
             page_drag: None,

@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::page_edit_scope::PageEditScopeChoice;
+
 /// One language group of one canonical version, as the #31
 /// face needs it: the language code and its page-group id.
 #[derive(Clone)]
@@ -333,6 +335,15 @@ pub(crate) enum CanonicalAct {
     },
     SavePageMeta {
         page_id: String,
+        /// The reference the edit was made from (line B1b):
+        /// the scope adapter names it on the wire, and the
+        /// core requires it for a current-position-only
+        /// landing.
+        reference_id: String,
+        /// The picked edit scope (line B1b): update-all by
+        /// default and for a singly-referenced page, else
+        /// whatever the three-way dialog confirmed.
+        scope: PageEditScopeChoice,
         content_hash: String,
         title: String,
         description: String,
@@ -340,6 +351,35 @@ pub(crate) enum CanonicalAct {
     },
     ReplacePageContent {
         page_id: String,
+        reference_id: String,
+        scope: PageEditScopeChoice,
+        data_base64: String,
+        title: String,
+        description: String,
+        notes_text: String,
+    },
+}
+
+/// A shared-page edit held for its scope pick (line B1b):
+/// the save the editor panel was about to fire, parked
+/// while the three-way dialog stands. Confirming fires the
+/// same act with the picked scope; cancelling drops the
+/// request and saves nothing. Only a page with more than
+/// one reference parks here — a singly-referenced page
+/// saves directly, as before.
+#[derive(Clone)]
+pub(crate) enum ScopedPageEdit {
+    SaveMeta {
+        page_id: String,
+        reference_id: String,
+        content_hash: String,
+        title: String,
+        description: String,
+        notes_text: String,
+    },
+    ReplaceContent {
+        page_id: String,
+        reference_id: String,
         data_base64: String,
         title: String,
         description: String,
@@ -375,6 +415,56 @@ pub(crate) enum CanonicalAct {
     ReviewPageTranslations {
         page_id: String,
     },
+}
+
+impl ScopedPageEdit {
+    /// The edited page's title as the request carries it,
+    /// for the scope dialog's subtitle.
+    pub(crate) fn title(&self) -> &str {
+        match self {
+            Self::SaveMeta { title, .. } | Self::ReplaceContent { title, .. } => {
+                title
+            }
+        }
+    }
+
+    /// The act this request fires once its scope is picked.
+    pub(crate) fn into_act(self, scope: PageEditScopeChoice) -> CanonicalAct {
+        match self {
+            Self::SaveMeta {
+                page_id,
+                reference_id,
+                content_hash,
+                title,
+                description,
+                notes_text,
+            } => CanonicalAct::SavePageMeta {
+                page_id,
+                reference_id,
+                scope,
+                content_hash,
+                title,
+                description,
+                notes_text,
+            },
+            Self::ReplaceContent {
+                page_id,
+                reference_id,
+                data_base64,
+                title,
+                description,
+                notes_text,
+            } => CanonicalAct::ReplacePageContent {
+                page_id,
+                reference_id,
+                scope,
+                data_base64,
+                title,
+                description,
+                notes_text,
+            },
+        }
+    }
 }
 
 /// One armed card drag's press record on the canonical
@@ -454,6 +544,13 @@ pub(crate) struct CanonicalUnit {
     /// `new_language` / `new_page_title` / `ref_page_id`
     /// fields below.
     pub group_input: Option<CanonicalGroupInput>,
+    /// A shared-page edit awaiting its scope pick (line
+    /// B1b): the parked request, the page's live reference
+    /// count as the editor panel read it (the dialog's
+    /// impact sizing), and the current pick, defaulting to
+    /// update-all. A transient prompt like `group_input`:
+    /// it does not survive a snapshot reload.
+    pub edit_scope_pick: Option<(ScopedPageEdit, i64, PageEditScopeChoice)>,
     /// The version card being dragged (line VB), as its
     /// press record (line WK): set at drag start, spent by
     /// the drop check over another version card, cleared
@@ -548,6 +645,7 @@ impl CanonicalUnit {
             clip_version_selection: Vec::new(),
             page_merge_pick: None,
             group_input: None,
+            edit_scope_pick: None,
             version_drag: None,
             version_move_pick: None,
             page_drag: None,
@@ -672,6 +770,7 @@ impl CanonicalUnit {
         self.purge_armed = None;
         self.page_merge_pick = None;
         self.group_input = None;
+        self.edit_scope_pick = None;
         self.version_drag = None;
         self.page_drag = None;
         self.clip_version_selection.clear();

@@ -45,6 +45,7 @@ mod migration;
 mod full_editor;
 mod page_ref_state;
 mod page_history;
+mod page_edit_scope;
 mod palette;
 mod present;
 mod produce;

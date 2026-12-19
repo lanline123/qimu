@@ -2188,7 +2188,7 @@ impl App {
                                 "{} {} {}",
                                 tr("此页面正在被多个位置引用（共"),
                                 page.reference_count,
-                                tr("处）。修改页面内容后，其他引用位置也会同步受到影响。")
+                                tr("处）。保存时可选择更新所有引用、仅改当前位置，或存为待发布修订。")
                             ))
                             .color(egui::Color32::from_rgb(0xb0, 0x6a, 0x00)),
                         );
@@ -2217,14 +2217,33 @@ impl App {
                             .desired_rows(4),
                     );
                     ui.horizontal(|ui| {
+                        // Line B1b: a shared page's save parks
+                        // for the three-way scope pick first
+                        // (update-all default / current
+                        // position only / pending-publish
+                        // revision); a singly-referenced page
+                        // saves directly under the default,
+                        // as before.
                         if ui.button(tr("保存信息")).clicked() {
-                            acts.push(CanonicalAct::SavePageMeta {
+                            let request = ScopedPageEdit::SaveMeta {
                                 page_id: pid.clone(),
+                                reference_id: page.reference_id.clone(),
                                 content_hash: page.content_hash.clone(),
                                 title: cu.edit_title.trim().to_string(),
                                 description: cu.edit_desc.trim().to_string(),
                                 notes_text: cu.edit_notes.clone(),
-                            });
+                            };
+                            if crate::page_edit_scope::needs_scope_choice(
+                                page.reference_count,
+                            ) {
+                                cu.edit_scope_pick = Some((
+                                    request,
+                                    page.reference_count,
+                                    Default::default(),
+                                ));
+                            } else {
+                                acts.push(request.into_act(Default::default()));
+                            }
                         }
                         if ui.button(tr("从文件替换内容…")).clicked() {
                             if let Some(path) = rfd::FileDialog::new()
@@ -2233,9 +2252,12 @@ impl App {
                             {
                                 match std::fs::read(&path) {
                                     Ok(bytes) => {
-                                        acts.push(
-                                            CanonicalAct::ReplacePageContent {
+                                        let request =
+                                            ScopedPageEdit::ReplaceContent {
                                                 page_id: pid.clone(),
+                                                reference_id: page
+                                                    .reference_id
+                                                    .clone(),
                                                 data_base64: b64e(&bytes),
                                                 title: cu
                                                     .edit_title
@@ -2246,8 +2268,21 @@ impl App {
                                                     .trim()
                                                     .to_string(),
                                                 notes_text: cu.edit_notes.clone(),
-                                            },
-                                        );
+                                            };
+                                        if crate::page_edit_scope::needs_scope_choice(
+                                            page.reference_count,
+                                        ) {
+                                            cu.edit_scope_pick = Some((
+                                                request,
+                                                page.reference_count,
+                                                Default::default(),
+                                            ));
+                                        } else {
+                                            acts.push(
+                                                request
+                                                    .into_act(Default::default()),
+                                            );
+                                        }
                                     }
                                     Err(e) => {
                                         self.say(format!(
@@ -2273,6 +2308,31 @@ impl App {
             if cu.edit_panel_scroll_pending {
                 cu.edit_panel_scroll_pending = false;
                 ui.scroll_to_rect(panel_rect, Some(egui::Align::Min));
+            }
+        }
+
+        // The shared-page scope pick (line B1b): the
+        // parked save stands behind the three-way dialog
+        // until the user confirms a scope — which fires
+        // the same act the panel button would have fired,
+        // carrying the pick — or dismisses it, which saves
+        // nothing and leaves the editor panel as it was.
+        if let Some((request, reference_count, mut picked)) =
+            cu.edit_scope_pick.take()
+        {
+            match crate::page_edit_scope::show_scope_dialog(
+                ui.ctx(),
+                request.title(),
+                reference_count,
+                &mut picked,
+            ) {
+                crate::page_edit_scope::ScopeDialogOutcome::Confirmed(scope) => {
+                    acts.push(request.into_act(scope));
+                }
+                crate::page_edit_scope::ScopeDialogOutcome::Cancelled => {}
+                crate::page_edit_scope::ScopeDialogOutcome::Pending => {
+                    cu.edit_scope_pick = Some((request, reference_count, picked));
+                }
             }
         }
 

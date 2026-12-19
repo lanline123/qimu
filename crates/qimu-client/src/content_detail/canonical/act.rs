@@ -489,44 +489,82 @@ impl App {
                 }
                 CanonicalAct::SavePageMeta {
                     page_id,
+                    reference_id,
+                    scope,
                     content_hash,
                     title,
                     description,
                     notes_text,
                 } => {
-                    self.call_work(
-                        "PUT",
-                        &format!("/v1/module-pages/{page_id}"),
-                        Some(json!({
-                            "content_hash": content_hash,
-                            "title": title,
-                            "description": description,
-                            "notes_text": notes_text,
-                        })),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(Some(tr("已保存页面信息").to_string()))
+                    // Line B1b: the picked scope rides the
+                    // same PUT through the page_edit_scope
+                    // adapter; a narrower scope counts as
+                    // landed only on the backend's echo.
+                    let mut body = json!({
+                        "content_hash": content_hash,
+                        "title": title,
+                        "description": description,
+                        "notes_text": notes_text,
+                    });
+                    crate::page_edit_scope::merge_scope_fields(
+                        &mut body,
+                        scope,
+                        &reference_id,
+                    );
+                    let response = self
+                        .call_work(
+                            "PUT",
+                            &format!("/v1/module-pages/{page_id}"),
+                            Some(body),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if !crate::page_edit_scope::scope_acknowledged(
+                        &response, scope,
+                    ) {
+                        return Err(tr(
+                            "后端尚未确认所选保存范围，这次修改可能已按「更新所有引用」生效，请核对其他引用位置。",
+                        )
+                        .to_string());
+                    }
+                    Ok(Some(scope.landed_message(false)))
                 }
                 CanonicalAct::ReplacePageContent {
                     page_id,
+                    reference_id,
+                    scope,
                     data_base64,
                     title,
                     description,
                     notes_text,
                 } => {
-                    self.call_work(
-                        "PUT",
-                        &format!("/v1/module-pages/{page_id}"),
-                        Some(json!({
-                            "data_base64": data_base64,
-                            "fingerprint": "",
-                            "title": title,
-                            "description": description,
-                            "notes_text": notes_text,
-                        })),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(Some(tr("已替换页面内容").to_string()))
+                    let mut body = json!({
+                        "data_base64": data_base64,
+                        "fingerprint": "",
+                        "title": title,
+                        "description": description,
+                        "notes_text": notes_text,
+                    });
+                    crate::page_edit_scope::merge_scope_fields(
+                        &mut body,
+                        scope,
+                        &reference_id,
+                    );
+                    let response = self
+                        .call_work(
+                            "PUT",
+                            &format!("/v1/module-pages/{page_id}"),
+                            Some(body),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if !crate::page_edit_scope::scope_acknowledged(
+                        &response, scope,
+                    ) {
+                        return Err(tr(
+                            "后端尚未确认所选保存范围，这次修改可能已按「更新所有引用」生效，请核对其他引用位置。",
+                        )
+                        .to_string());
+                    }
+                    Ok(Some(scope.landed_message(true)))
                 }
                 CanonicalAct::OpenTranslationLinks {
                     page_id,
