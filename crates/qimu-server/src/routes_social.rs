@@ -4,18 +4,22 @@ use super::*;
 /// 大于一片时，响应只带 transfer 描述符（客户端逐片
 /// 下载、断点续传）；否则保持既有 data_base64 整包形状，
 /// 旧客户端/小包互通不变。物化失败回退整包并记日志，
-/// 不让分片通路的故障变成领取失败。
+/// 不让分片通路的故障变成领取失败。会话绑源
+/// (source_kind, source_id)：下载前按源现行状态复检，
+/// 分享撤回/下架后描述符失效（T5 安全修复）。
 pub(crate) fn transfer_or_b64(
     st: &St,
     owner: &str,
     purpose: &str,
+    source_kind: &str,
+    source_id: &str,
     bytes: &[u8],
     want_transfer: bool,
 ) -> (Value, String) {
     if want_transfer
         && bytes.len() as u64 > qimu_core::transfer::TRANSFER_THRESHOLD
     {
-        match materialize_transfer(st, owner, purpose, bytes) {
+        match materialize_transfer(st, owner, purpose, source_kind, source_id, bytes) {
             Ok(desc) => return (desc, String::new()),
             Err(e) => {
                 eprintln!("[qimu-server] transfer materialize failed: {e}");
@@ -2083,6 +2087,8 @@ pub(crate) async fn claim_share_snapshot(
                     &st,
                     &user.id,
                     "share_snapshot",
+                    "share",
+                    &id,
                     &deck,
                     q.get("transfer").map(|v| v == "1").unwrap_or(false),
                 );
@@ -2101,6 +2107,8 @@ pub(crate) async fn claim_share_snapshot(
         &st,
         &user.id,
         "share_snapshot",
+        "share",
+        &id,
         &bytes,
         q.get("transfer").map(|v| v == "1").unwrap_or(false),
     );
@@ -2131,6 +2139,11 @@ pub(crate) async fn dismiss_share(
     if !store.dismiss_share(&id, &user.id).map_err(bad)? {
         return Err(not_found());
     }
+    drop(store);
+    // 删记录即停收（2026-12-15）：本人凭这份分享
+    // 物化的下载会话当场失效，他人的不受影响；
+    // 已缓存副本不动。
+    revoke_source_transfers(&st, "share", &id, Some(&user.id));
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2174,6 +2187,10 @@ pub(crate) async fn withdraw_share(
                 }
             }
             drop(store);
+            // 撤回即失效（T5 安全修复）：凭这份分享
+            // 物化的全部下载会话当场清掉，未缓存的
+            // 接收方再也下不到；已缓存副本不受影响。
+            revoke_source_transfers(&st, "share", &id, None);
             wake_notifications();
             Ok(Json(json!({ "ok": true })))
         }
@@ -2196,9 +2213,24 @@ pub(crate) async fn withdraw_my_shares(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
+    let share_ids: Vec<String> = store
+        .list_shares()
+        .map_err(bad)?
+        .into_iter()
+        .filter(|s| {
+            s["from_user"] == user.id.as_str()
+                && s["item_kind"] == req.item_kind.as_str()
+                && s["item_id"] == req.item_id.as_str()
+        })
+        .filter_map(|s| s["id"].as_str().map(|v| v.to_string()))
+        .collect();
     let n = store
         .withdraw_my_shares_of(&req.item_kind, &req.item_id, &user)
         .map_err(bad)?;
+    drop(store);
+    for share_id in &share_ids {
+        revoke_source_transfers(&st, "share", share_id, None);
+    }
     Ok(Json(json!({ "ok": true, "withdrawn": n })))
 }
 
@@ -2635,16 +2667,26 @@ pub(crate) async fn claim_link_share(
     let store = st.store.lock().unwrap();
     let (token, share) =
         live_link_share(&store, &req.token, req.password.as_deref().unwrap_or(""))?;
-    // Record the claimer and the delivered package
-    // hash: the follow-latest push's addressee, and
-    // the auto-update cursor (tail D).
+    // Register the claimer (the follow-latest push's
+    // addressee) WITHOUT advancing the delivery
+    // cursor (T5 安全修复): the cursor moves only
+    // when the client acks a landed download
+    // (claim-ack below), so cancelling or failing
+    // this download never loses the package — the
+    // next claim / claim-update offers it again.
+    // An existing cursor (re-claim by token) stands.
     let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
     let device_id = device_id_of(&store, &headers);
+    let standing = store
+        .link_claim_delivered(&token_hash, &user.id, &device_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let _ = store.claim_link_share_record(
         &token_hash,
         &user.id,
         &device_id,
-        share["file_hash"].as_str().unwrap_or(""),
+        &standing,
     );
     let bytes = store
         .file_get(share["file_hash"].as_str().unwrap_or(""))
@@ -2653,6 +2695,8 @@ pub(crate) async fn claim_link_share(
         &st,
         &user.id,
         "share_claim",
+        "link_share",
+        &token_hash,
         &bytes,
         req.transfer.unwrap_or(false),
     );
@@ -2662,6 +2706,8 @@ pub(crate) async fn claim_link_share(
         "file_name": share["file_name"],
         "data_base64": data_base64,
         "transfer": transfer,
+        "ref_id": token_hash,
+        "file_hash": share["file_hash"],
     })))
 }
 
@@ -2679,7 +2725,11 @@ pub(crate) struct LinkUpdateClaimReq {
 /// re-paste, no password re-ask. The notification's
 /// ref_id names the link; only a claimer of THAT
 /// link may use it, and each new package is
-/// delivered exactly once PER DEVICE (old-tail T6):
+/// delivered exactly once PER DEVICE (old-tail T6)
+/// once the client acks the landed download
+/// (claim-ack; T5 安全修复 — claiming alone never
+/// advances the cursor, so a cancelled/failed
+/// download is offered again):
 /// the same account's other machines keep their own
 /// cursor, so the first machine to claim never
 /// consumes the update for the rest, and a machine
@@ -2714,11 +2764,17 @@ pub(crate) async fn claim_link_share_update(
         return Ok(Json(json!({ "updated": false, "title": share["title"] })));
     }
     let bytes = store.file_get(file_hash).map_err(bad)?;
-    let _ = store.claim_link_share_record(token_hash, &user.id, &device_id, file_hash);
+    // No cursor advance here (T5 安全修复): the
+    // package is only offered; claim-ack after the
+    // client's landed download moves the cursor.
+    // Cancel/failure leaves `delivered` standing, so
+    // the next claim-update offers the same package.
     let (transfer, data_base64) = transfer_or_b64(
         &st,
         &user.id,
         "share_claim",
+        "link_share",
+        token_hash,
         &bytes,
         req.transfer.unwrap_or(false),
     );
@@ -2729,7 +2785,66 @@ pub(crate) async fn claim_link_share_update(
         "file_name": share["file_name"],
         "data_base64": data_base64,
         "transfer": transfer,
+        "ref_id": token_hash,
+        "file_hash": file_hash,
     })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LinkClaimAckReq {
+    ref_id: String,
+    file_hash: String,
+}
+
+/// POST /v1/link-shares/claim-ack — the landed-
+/// download acknowledgement (T5 安全修复): only
+/// now does this device's delivery cursor advance
+/// to the acked package. Claiming (claim /
+/// claim-update) merely offers the package; a
+/// cancelled or failed download never acks, so the
+/// new version is offered again instead of being
+/// silently consumed. Only a recorded claimer of
+/// THAT link may ack, and only while the link
+/// stands unexpired; acking an older package than
+/// the standing one is honest (the package advanced
+/// mid-download) — the next claim-update then
+/// offers the newer one.
+pub(crate) async fn ack_link_share_claim(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<LinkClaimAckReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let token_hash = req.ref_id.trim();
+    let file_hash = req.file_hash.trim();
+    if file_hash.is_empty() {
+        return Err(bad("file_hash 为空"));
+    }
+    let device_id = device_id_of(&store, &headers);
+    if store
+        .link_claim_delivered(token_hash, &user.id, &device_id)
+        .map_err(bad)?
+        .is_none()
+    {
+        return Err(forbidden());
+    }
+    let share = store
+        .get_link_share(token_hash)
+        .map_err(bad)?
+        .ok_or_else(|| bad("链接无效或已被删除"))?;
+    if share["expires_ms"].as_i64().unwrap_or(0) > 0
+        && share["expires_ms"].as_i64().unwrap_or(0) <= qimu_core::auth::now_ms()
+    {
+        let _ = store.delete_link_share(token_hash);
+        drop(store);
+        revoke_source_transfers(&st, "link_share", token_hash, None);
+        return Err(bad("分享已过期"));
+    }
+    store
+        .claim_link_share_record(token_hash, &user.id, &device_id, file_hash)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -3728,7 +3843,18 @@ mod share_route_tests {
         .unwrap();
         assert_eq!(upd["updated"], true);
         assert!(!upd["data_base64"].as_str().unwrap().is_empty());
-        // Exactly once: the cursor advanced.
+        // Exactly once: the landed download acks and
+        // only then the cursor advances (T5 安全修复).
+        ack_link_share_claim(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkClaimAckReq {
+                ref_id: token_hash.clone(),
+                file_hash: upd["file_hash"].as_str().unwrap().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
         let Json(again) = claim_link_share_update(
             State(st.clone()),
             headers(&bob_token),
@@ -3868,7 +3994,20 @@ mod share_route_tests {
             "second device of the same account must still land the new package"
         );
         assert_eq!(upd_a["data_base64"], upd_b["data_base64"]);
-        // Repeat claims are idempotent on both machines.
+        // Both machines ack their landed download;
+        // repeat claims are then idempotent (T5).
+        for tok in [&bob_a, &bob_b] {
+            ack_link_share_claim(
+                State(st.clone()),
+                headers(tok),
+                Json(LinkClaimAckReq {
+                    ref_id: token_hash.clone(),
+                    file_hash: upd_a["file_hash"].as_str().unwrap().to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+        }
         for tok in [&bob_a, &bob_b] {
             let Json(again) = claim_link_share_update(
                 State(st.clone()),
@@ -4093,4 +4232,244 @@ mod share_route_tests {
         .await
         .is_err());
     }
+    /// T5 安全修复 route level: a materialized
+    /// transfer descriptor is not a standing
+    /// credential — withdrawing the share, taking
+    /// the showroom item down, or letting the
+    /// session expire closes chunk downloads at
+    /// once (uncached recipients receive nothing;
+    /// cached copies stand, untouched here), the
+    /// expiry sweep reclaims the directory, and
+    /// the link-claim cursor advances only on the
+    /// landed-download ack, so a cancelled/failed
+    /// claim is offered the new package again.
+    #[tokio::test]
+    async fn t5_transfer_recheck_expiry_and_claim_ack_cursor() {
+        let (st, _group, root_token, bob_token, carol_token, bob_id, index_id, item_id) =
+            fixture("t5fix");
+        let payload = vec![7u8; 1024];
+
+        // Identity share root -> bob; bob's snapshot
+        // session downloads while the share stands,
+        // a bystander never reads bob's session.
+        let created = create_share_h(&st, &root_token, "showroom", &item_id, &bob_id)
+            .await
+            .unwrap();
+        let share_id = created["share_id"].as_str().unwrap().to_string();
+        let desc = materialize_transfer(
+            &st, &bob_id, "share_snapshot", "share", &share_id, &payload,
+        )
+        .unwrap();
+        let tid = desc["transfer_id"].as_str().unwrap().to_string();
+        assert!(desc["expires_ms"].as_i64().unwrap() > 0);
+        assert!(get_transfer_chunk(
+            State(st.clone()),
+            headers(&bob_token),
+            Path((tid.clone(), 0)),
+        )
+        .await
+        .is_ok());
+        assert!(get_transfer_chunk(
+            State(st.clone()),
+            headers(&carol_token),
+            Path((tid.clone(), 0)),
+        )
+        .await
+        .is_err());
+
+        // Withdrawal closes it at once: descriptor
+        // in hand, every further chunk refuses.
+        withdraw_share(
+            State(st.clone()),
+            headers(&root_token),
+            Path(share_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            get_transfer_chunk(
+                State(st.clone()),
+                headers(&bob_token),
+                Path((tid.clone(), 0)),
+            )
+            .await
+            .is_err(),
+            "withdrawn share must not keep downloading"
+        );
+        assert!(get_transfer(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(tid.clone()),
+        )
+        .await
+        .is_err());
+
+        // Org takedown: a showroom-sourced session
+        // dies when the item leaves live, even
+        // though the descriptor is unexpired.
+        let desc = materialize_transfer(
+            &st, &bob_id, "org_fetch", "showroom", &item_id, &payload,
+        )
+        .unwrap();
+        let org_tid = desc["transfer_id"].as_str().unwrap().to_string();
+        assert!(get_transfer_chunk(
+            State(st.clone()),
+            headers(&bob_token),
+            Path((org_tid.clone(), 0)),
+        )
+        .await
+        .is_ok());
+        st.store
+            .lock()
+            .unwrap()
+            .set_showroom_state(&item_id, "rejected")
+            .unwrap();
+        assert!(
+            get_transfer_chunk(
+                State(st.clone()),
+                headers(&bob_token),
+                Path((org_tid.clone(), 0)),
+            )
+            .await
+            .is_err(),
+            "taken-down item must not keep downloading"
+        );
+        st.store
+            .lock()
+            .unwrap()
+            .set_showroom_state(&item_id, "live")
+            .unwrap();
+
+        // Expiry: an already-expired session refuses
+        // reads, and the sweep reclaims its directory
+        // (GC), leaving nothing to fill the disk.
+        let created = create_share_h(&st, &root_token, "showroom", &item_id, &bob_id)
+            .await
+            .unwrap();
+        let share2_id = created["share_id"].as_str().unwrap().to_string();
+        let desc = materialize_transfer_ttl(
+            &st, &bob_id, "share_snapshot", "share", &share2_id, &payload, -1_000,
+        )
+        .unwrap();
+        let exp_tid = desc["transfer_id"].as_str().unwrap().to_string();
+        assert!(get_transfer_chunk(
+            State(st.clone()),
+            headers(&bob_token),
+            Path((exp_tid.clone(), 0)),
+        )
+        .await
+        .is_err());
+        let exp_dir = st.data_dir.join("transfers").join(&exp_tid);
+        assert!(exp_dir.exists());
+        assert!(sweep_expired_transfers(&st) >= 1);
+        assert!(!exp_dir.exists(), "sweep must reclaim expired session");
+
+        // Link cursor: claim offers, ack advances.
+        // A claim-update whose download is cancelled
+        // or fails (no ack) is offered again.
+        let pkg = page_package("T5链接页");
+        let Json(link) = create_link_share(
+            State(st.clone()),
+            headers(&root_token),
+            Json(CreateLinkShareReq {
+                title: "T5链接分享".to_string(),
+                kind: "module_index".to_string(),
+                note: None,
+                file_name: Some("T5链接分享.pptx".to_string()),
+                data_base64: Some(b64e(&pkg)),
+                transfer_id: None,
+                valid_days: Some(0),
+                password: None,
+                source_kind: Some("module_index".to_string()),
+                source_id: Some(index_id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        let token = link["token"].as_str().unwrap().to_string();
+        let Json(claimed) = claim_link_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkTokenReq {
+                token: token.clone(),
+                password: None,
+                transfer: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+        assert_eq!(claimed["ref_id"], token_hash.as_str());
+        // Advance the follow package; bob is offered
+        // it, "cancels" (no ack), and is offered the
+        // same package again — not consumed.
+        {
+            let store = st.store.lock().unwrap();
+            let bytes = page_package("T5链接新版页");
+            let hash = store.file_put(&bytes).unwrap();
+            assert!(store
+                .update_link_share_package(&token_hash, &hash, bytes.len() as i64, "fp-t5")
+                .unwrap());
+        }
+        let Json(upd) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+                transfer: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd["updated"], true);
+        let Json(reoffered) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+                transfer: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reoffered["updated"], true,
+            "un-acked (cancelled/failed) download must be offered again"
+        );
+        assert_eq!(reoffered["file_hash"], upd["file_hash"]);
+        // A non-claimer cannot ack (or claim) it away.
+        assert!(ack_link_share_claim(
+            State(st.clone()),
+            headers(&carol_token),
+            Json(LinkClaimAckReq {
+                ref_id: token_hash.clone(),
+                file_hash: upd["file_hash"].as_str().unwrap().to_string(),
+            }),
+        )
+        .await
+        .is_err());
+        // Landed download acks: now exactly once.
+        ack_link_share_claim(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkClaimAckReq {
+                ref_id: token_hash.clone(),
+                file_hash: upd["file_hash"].as_str().unwrap().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(again) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash,
+                transfer: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["updated"], false);
+    }
+
 }

@@ -992,6 +992,10 @@ async fn main() {
             "/v1/link-shares/claim-update",
             post(claim_link_share_update),
         )
+        .route(
+            "/v1/link-shares/claim-ack",
+            post(ack_link_share_claim),
+        )
         .route("/v1/shares/:id/accept", post(accept_share))
         .route("/v1/shares/:id/unlock", post(unlock_share))
         .route("/v1/shares/:id/snapshot", post(claim_share_snapshot))

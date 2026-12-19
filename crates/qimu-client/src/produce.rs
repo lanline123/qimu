@@ -585,6 +585,37 @@ async fn materialize_transfer_response(
     Ok(())
 }
 
+/// 落地确认（T5 安全修复）：链接分享的领取游标只在
+/// 下载成功并写进本地分享缓存后才推进——领取本身
+/// 只是「提供」，取消/失败不 ack，新版下次还会再
+/// 提供，不会先推进游标后丢新版。ack 失败不推翻
+/// 已落地的包（下次重复提供一份，导入幂等面
+/// 既有），只记进报告。
+async fn ack_link_claim_landed(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    response: &Value,
+) -> Option<String> {
+    let ref_id = response.get("ref_id").and_then(|v| v.as_str())?;
+    let file_hash = response.get("file_hash").and_then(|v| v.as_str())?;
+    if ref_id.is_empty() || file_hash.is_empty() {
+        return None;
+    }
+    match client
+        .call(
+            &snap.server,
+            snap.token.as_deref(),
+            "POST",
+            "/v1/link-shares/claim-ack",
+            Some(json!({ "ref_id": ref_id, "file_hash": file_hash })),
+        )
+        .await
+    {
+        Ok(_) => None,
+        Err(f) => Some(f.into_string()),
+    }
+}
+
 pub(super) async fn exec_produce(
     client: RemoteClient,
     snap: RouteSnap,
@@ -833,10 +864,17 @@ pub(super) async fn exec_produce(
                                 match std::fs::create_dir_all(&dir)
                                     .and_then(|_| std::fs::write(&path, &bytes))
                                 {
-                                    Ok(()) => json!({
-                                        "title": title,
-                                        "path": path.display().to_string(),
-                                    }),
+                                    Ok(()) => {
+                                        let ack_error = ack_link_claim_landed(
+                                            &client, &snap, &response,
+                                        )
+                                        .await;
+                                        json!({
+                                            "title": title,
+                                            "path": path.display().to_string(),
+                                            "ack_error": ack_error,
+                                        })
+                                    }
                                     Err(e) => {
                                         json!({ "error": format!("写入失败：{e}") })
                                     }
@@ -1044,11 +1082,18 @@ pub(super) async fn exec_produce(
                                 match std::fs::create_dir_all(&dir)
                                     .and_then(|_| std::fs::write(&path, &bytes))
                                 {
-                                    Ok(()) => json!({
-                                        "updated": true,
-                                        "title": title,
-                                        "path": path.display().to_string(),
-                                    }),
+                                    Ok(()) => {
+                                        let ack_error = ack_link_claim_landed(
+                                            &client, &snap, &response,
+                                        )
+                                        .await;
+                                        json!({
+                                            "updated": true,
+                                            "title": title,
+                                            "path": path.display().to_string(),
+                                            "ack_error": ack_error,
+                                        })
+                                    }
                                     Err(e) => {
                                         json!({ "error": format!("写入失败：{e}") })
                                     }

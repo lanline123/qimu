@@ -297,7 +297,14 @@ pub(crate) async fn fetch_presentation(
                 .as_ref()
                 .map(|u| u.id.clone())
                 .unwrap_or_else(|| "guest".to_string());
-            match materialize_transfer(&st, &owner, "org_fetch", &payload) {
+            match materialize_transfer(
+                &st,
+                &owner,
+                "org_fetch",
+                "showroom",
+                &item.id,
+                &payload,
+            ) {
                 Ok(desc) => {
                     return Ok(Json(json!({
                         "item_id": item.id,
