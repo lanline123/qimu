@@ -1406,7 +1406,7 @@ fn pending_open_migration(conn: &Connection) -> SResult<bool> {
         }
     }
     for (table, col, _) in ADDITIVE_COLUMNS {
-        if existing.contains(table)
+        if existing.contains(*table)
             && !cached_columns(table)?.iter().any(|c| c == col)
         {
             return Ok(true);
