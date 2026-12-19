@@ -302,6 +302,7 @@ impl Store {
                         client_ip: r.get(2)?,
                         created_ms: r.get(3)?,
                         last_seen_ms: r.get(4)?,
+                        install_id: r.get(5)?,
                     },
                     r.get::<_, Option<String>>(5)?,
                 ))

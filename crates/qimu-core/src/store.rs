@@ -1095,6 +1095,13 @@ pub struct SessionRec {
     pub client_ip: Option<String>,
     pub created_ms: i64,
     pub last_seen_ms: i64,
+    /// The installation this session logged in from, when
+    /// the client carried its install fields (contract
+    /// §4.2). Read back as the device key for per-device
+    /// delivery cursors (old-tail T6): the value already
+    /// rides the login body, so no request gains a new
+    /// field and the handshake set stays closed.
+    pub install_id: Option<String>,
 }
 
 /// One row of client_installs (install statistics, contract §6.1):
@@ -1177,6 +1184,7 @@ CREATE TABLE IF NOT EXISTS share_dismissals(share_id TEXT NOT NULL, user_id TEXT
 CREATE TABLE IF NOT EXISTS share_unlocks(share_id TEXT NOT NULL, user_id TEXT NOT NULL, unlocked_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
 CREATE TABLE IF NOT EXISTS link_shares(token_hash TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'deck', note TEXT NOT NULL DEFAULT '', from_user TEXT NOT NULL, file_hash TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0, password_hash TEXT NOT NULL DEFAULT '', source_kind TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS link_share_claims(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, delivered_hash TEXT NOT NULL DEFAULT '', PRIMARY KEY(token_hash, user_id));
+CREATE TABLE IF NOT EXISTS link_share_deliveries(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '', delivered_hash TEXT NOT NULL DEFAULT '', delivered_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token_hash, user_id, device_id));
 CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL, share_id TEXT NOT NULL DEFAULT '', snapshot_hash TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);

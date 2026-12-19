@@ -2320,6 +2320,27 @@ pub(crate) fn refresh_link_share(
     (fresh.or(Some(share)), changed)
 }
 
+/// The device key behind this request (old-tail T6):
+/// the installation the session logged in from, read
+/// back from the session row — the install fields
+/// already ride the login body (contract §4.2), so no
+/// claim request gains a field and the handshake set
+/// stays closed. A session without one (older client,
+/// CLI, standalone owner) reads as the empty device,
+/// the legacy shared bucket. Per-device delivery
+/// cursors key on this, so one machine of an account
+/// claiming a share's new package never consumes it
+/// for the account's other machines.
+pub(crate) fn device_id_of(store: &Store, headers: &HeaderMap) -> String {
+    let Some(token) = bearer_token(headers) else {
+        return String::new();
+    };
+    match store.session_by_token(&token) {
+        Ok(Some(s)) => s.install_id.unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 /// Resolve a true link to its summary (DESIGN §2): the
 /// token is the credential; any named org member holding
 /// it may resolve. Nothing is recorded — possession is
@@ -2364,9 +2385,11 @@ pub(crate) async fn claim_link_share(
     // hash: the follow-latest push's addressee, and
     // the auto-update cursor (tail D).
     let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+    let device_id = device_id_of(&store, &headers);
     let _ = store.claim_link_share_record(
         &token_hash,
         &user.id,
+        &device_id,
         share["file_hash"].as_str().unwrap_or(""),
     );
     let bytes = store
@@ -2393,7 +2416,11 @@ pub(crate) struct LinkUpdateClaimReq {
 /// re-paste, no password re-ask. The notification's
 /// ref_id names the link; only a claimer of THAT
 /// link may use it, and each new package is
-/// delivered exactly once (delivered_hash cursor).
+/// delivered exactly once PER DEVICE (old-tail T6):
+/// the same account's other machines keep their own
+/// cursor, so the first machine to claim never
+/// consumes the update for the rest, and a machine
+/// that was offline claims it when it returns.
 /// The client lands the new package through its
 /// import pipeline as a fresh copy — the copy the
 /// user already edits is never overwritten (each
@@ -2406,8 +2433,9 @@ pub(crate) async fn claim_link_share_update(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let token_hash = req.ref_id.trim();
+    let device_id = device_id_of(&store, &headers);
     let delivered = store
-        .link_claim_delivered(token_hash, &user.id)
+        .link_claim_delivered(token_hash, &user.id, &device_id)
         .map_err(bad)?
         .ok_or_else(|| forbidden())?;
     let (share, _changed) = refresh_link_share(&store, token_hash);
@@ -2423,7 +2451,7 @@ pub(crate) async fn claim_link_share_update(
         return Ok(Json(json!({ "updated": false, "title": share["title"] })));
     }
     let bytes = store.file_get(file_hash).map_err(bad)?;
-    let _ = store.claim_link_share_record(token_hash, &user.id, file_hash);
+    let _ = store.claim_link_share_record(token_hash, &user.id, &device_id, file_hash);
     Ok(Json(json!({
         "updated": true,
         "title": share["title"],
@@ -3432,5 +3460,152 @@ mod share_route_tests {
         .await
         .unwrap();
         assert_eq!(again["updated"], false);
+    }
+
+    /// Old-tail T6: the same account on two machines
+    /// lands a link share's new package on BOTH. The
+    /// delivery cursor is per device (the installation
+    /// each session logged in from), so the first
+    /// machine to claim never consumes the update for
+    /// the second — including a second machine that
+    /// was offline and only returns after the first
+    /// already claimed — and each machine's repeat
+    /// claim stays idempotent.
+    #[tokio::test]
+    async fn link_update_claims_per_device_same_account() {
+        let (st, _group, root_token, _bob_token, carol_token, _bob_id, index_id, _item_id) =
+            fixture("t6-devices");
+        // Bob's two machines: same account, two
+        // installations carried in at login.
+        let (bob_a, bob_b) = {
+            let store = st.store.lock().unwrap();
+            let (a, _) = store
+                .login_with_ip_carry(
+                    "bob",
+                    "test-password",
+                    None,
+                    Some(InstallCarry {
+                        install_id: "inst-bob-a",
+                        app_version: "0",
+                        os: "test",
+                    }),
+                )
+                .unwrap();
+            let (b, _) = store
+                .login_with_ip_carry(
+                    "bob",
+                    "test-password",
+                    None,
+                    Some(InstallCarry {
+                        install_id: "inst-bob-b",
+                        app_version: "0",
+                        os: "test",
+                    }),
+                )
+                .unwrap();
+            (a, b)
+        };
+        let pkg = page_package("双机链接页");
+        let Json(link) = create_link_share(
+            State(st.clone()),
+            headers(&root_token),
+            Json(CreateLinkShareReq {
+                title: "双机链接分享".to_string(),
+                kind: "module_index".to_string(),
+                note: None,
+                file_name: Some("双机链接分享.pptx".to_string()),
+                data_base64: b64e(&pkg),
+                valid_days: Some(0),
+                password: None,
+                source_kind: Some("module_index".to_string()),
+                source_id: Some(index_id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        let token = link["token"].as_str().unwrap().to_string();
+        // Machine A makes the first claim with the link.
+        claim_link_share(
+            State(st.clone()),
+            headers(&bob_a),
+            Json(LinkTokenReq {
+                token: token.clone(),
+                password: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+        // Nothing new yet on the claiming machine.
+        let Json(none) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_a),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none["updated"], false);
+        // The follow package advances while B is away.
+        {
+            let store = st.store.lock().unwrap();
+            let bytes = page_package("双机链接新版页");
+            let hash = store.file_put(&bytes).unwrap();
+            assert!(store
+                .update_link_share_package(&token_hash, &hash, bytes.len() as i64, "fp-t6")
+                .unwrap());
+        }
+        // A claims the new package first...
+        let Json(upd_a) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_a),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd_a["updated"], true);
+        // ...and B, returning later, still claims it:
+        // A's claim did not consume B's copy.
+        let Json(upd_b) = claim_link_share_update(
+            State(st.clone()),
+            headers(&bob_b),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            upd_b["updated"], true,
+            "second device of the same account must still land the new package"
+        );
+        assert_eq!(upd_a["data_base64"], upd_b["data_base64"]);
+        // Repeat claims are idempotent on both machines.
+        for tok in [&bob_a, &bob_b] {
+            let Json(again) = claim_link_share_update(
+                State(st.clone()),
+                headers(tok),
+                Json(LinkUpdateClaimReq {
+                    ref_id: token_hash.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(again["updated"], false);
+        }
+        // An account that never claimed is still refused,
+        // on any device.
+        assert!(claim_link_share_update(
+            State(st.clone()),
+            headers(&carol_token),
+            Json(LinkUpdateClaimReq {
+                ref_id: token_hash,
+            }),
+        )
+        .await
+        .is_err());
     }
 }

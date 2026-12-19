@@ -737,40 +737,85 @@ impl Store {
     /// what lets a later follow-latest update reach
     /// this user by identity alone — no link re-paste,
     /// no password re-ask (both were presented at the
-    /// first claim) — and `delivered_hash` is the
-    /// exactly-once cursor for that auto-delivery.
+    /// first claim).
+    ///
+    /// The exactly-once cursor is PER DEVICE (old-tail
+    /// T6): the same account on two machines must land
+    /// the new package on both, so the delivery record
+    /// keys on (token_hash, user_id, device_id) — the
+    /// device being the installation the session logged
+    /// in from. The account-level claim row stays as
+    /// the authorization registry (who may claim by
+    /// identity at all) and keeps its `delivered_hash`
+    /// as the last package delivered to any device,
+    /// for downgrade compatibility; it no longer gates
+    /// delivery. A session carrying no install id
+    /// (older client, CLI) lands in the empty-device
+    /// bucket, which keeps the legacy one-cursor
+    /// behaviour among such sessions only.
     pub fn claim_link_share_record(
         &self,
         token_hash: &str,
         user_id: &str,
+        device_id: &str,
         delivered_hash: &str,
     ) -> SResult<()> {
+        let now = now_ms();
         self.conn
             .execute(
                 "INSERT INTO link_share_claims(token_hash, user_id, claimed_ms, delivered_hash) VALUES(?1,?2,?3,?4) ON CONFLICT(token_hash, user_id) DO UPDATE SET delivered_hash=excluded.delivered_hash",
-                params![token_hash, user_id, now_ms(), delivered_hash],
+                params![token_hash, user_id, now, delivered_hash],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO link_share_deliveries(token_hash, user_id, device_id, delivered_hash, delivered_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(token_hash, user_id, device_id) DO UPDATE SET delivered_hash=excluded.delivered_hash, delivered_ms=excluded.delivered_ms",
+                params![token_hash, user_id, device_id, delivered_hash, now],
             )
             .map_err(db_err)?;
         Ok(())
     }
 
-    /// The package hash last delivered to this claimer,
-    /// or None when they never claimed the link (the
-    /// auto-update door then refuses: identity alone
-    /// grants nothing without the first claim).
+    /// The package hash last delivered to THIS DEVICE
+    /// of this claimer (old-tail T6), or None when the
+    /// account never claimed the link (the auto-update
+    /// door then refuses: identity alone grants nothing
+    /// without the first claim). A claimed account on a
+    /// device with no delivery row yet — a second
+    /// machine, or one that was offline when the update
+    /// landed elsewhere — reads as an empty cursor:
+    /// the standing package is new to that device and
+    /// claimable exactly once there, whenever it comes
+    /// online. One device claiming never advances
+    /// another device's cursor.
     pub fn link_claim_delivered(
         &self,
         token_hash: &str,
         user_id: &str,
+        device_id: &str,
     ) -> SResult<Option<String>> {
-        self.conn
+        let claimed: Option<String> = self
+            .conn
             .query_row(
                 "SELECT delivered_hash FROM link_share_claims WHERE token_hash=?1 AND user_id=?2",
                 params![token_hash, user_id],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(db_err)
+            .map_err(db_err)?;
+        if claimed.is_none() {
+            return Ok(None);
+        }
+        let delivered: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT delivered_hash FROM link_share_deliveries WHERE token_hash=?1 AND user_id=?2 AND device_id=?3",
+                params![token_hash, user_id, device_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(Some(delivered.unwrap_or_default()))
     }
 
     /// Every link share carrying a follow source, as
