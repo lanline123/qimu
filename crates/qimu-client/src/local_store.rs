@@ -1668,9 +1668,14 @@ impl LocalStore {
             // here: the standing order raises it only after
             // the page reads have had their say.
             let values = personal_values(&store, &self.owner);
+            // A page whose reader cannot even be captured
+            // (damaged recipe row, database error) steps
+            // the whole deck aside to the byte road below,
+            // exactly like an unreadable page package —
+            // never a hard error out of the direct road.
             let readers = presentation.page_sequence().into_iter()
-                .map(|(_, page)| store.file_reader(&page.content_hash))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|(_, page)| store.file_reader(&page.content_hash).ok())
+                .collect::<Vec<_>>();
             Ok((presentation, values, readers))
         })();
         let (presentation, values, readers) = match snapshot {
@@ -1686,6 +1691,9 @@ impl LocalStore {
                 if page.page_id.is_empty() || page.content_hash.is_empty() {
                     return Ok(None);
                 }
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
                 let Ok(bytes) = reader.read() else {
                     return Ok(None);
                 };

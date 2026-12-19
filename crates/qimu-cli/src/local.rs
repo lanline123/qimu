@@ -1173,10 +1173,22 @@ fn dispatch(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String>
             unreachable!("restore runs before LibCtx::open")
         }
         LibCommand::DedupPptx => {
-            let (converted, skipped) = store.dedup_existing_pages()?;
+            let (converted, skipped, failed) = store.dedup_existing_pages()?;
+            let mut human = format!(
+                "已转换 {converted} 个单页文件，跳过 {skipped} 个无可拆分资源的文件。旧文件将在回收宽限期后清理。"
+            );
+            if !failed.is_empty() {
+                human.push_str(&format!(
+                    "\n{} 个文件未能转换（其余已继续，可修复后重跑）：",
+                    failed.len()
+                ));
+                for entry in &failed {
+                    human.push_str(&format!("\n  {entry}"));
+                }
+            }
             out.emit(
-                &json!({ "ok": true, "converted": converted, "skipped": skipped }),
-                format!("已转换 {converted} 个单页文件，跳过 {skipped} 个无可拆分资源的文件。旧文件将在回收宽限期后清理。"),
+                &json!({ "ok": true, "converted": converted, "skipped": skipped, "failed": failed }),
+                human,
             );
             Ok(0)
         }

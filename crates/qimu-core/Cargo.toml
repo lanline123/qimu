@@ -69,8 +69,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # as dev-dependencies, so production builds of core/server/cli stay
 # DeckCraft-free until P1. P1 will promote render/engine/ui-egui
 # path deps into qimu-client (reserved block there).
-# Raw offsets only. OPC parsing and all package writing stay in craft-opc.
-zip = { version = "2", default-features = false }
+# Raw offsets only, for PPTX resource dedup (store_files):
+# central-directory names and payload ranges, never
+# extraction. OPC parsing and all package writing stay in
+# craft-opc. Version 9 is the copy already in the graph
+# (craft-zip / craft-update), so production ships one ZIP
+# parser, not two; the dev-dependency below stays on 2
+# for the existing test fixtures.
+zip = { version = "9", default-features = false }
 
 [dev-dependencies]
 # The merge rollback tests inject faults through a second

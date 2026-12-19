@@ -66,7 +66,15 @@
 //!   later sweep deletes it only if it is still
 //!   unreferenced and the window has elapsed, and drops
 //!   it from the candidates the moment any reference
-//!   reappears. The window replaces file mtimes as the
+//!   reappears. Because several clients may hold one
+//!   library open, the mark set is re-read before any
+//!   expired candidate is actually deleted (in batches,
+//!   so a mass expiry does not rescan per file): a hash
+//!   another client re-referenced after the mark phase
+//!   — a revived recipe's shared part above all, where
+//!   one deletion would break a batch of pages — is
+//!   rescued instead of deleted on a stale mark. The
+//!   window replaces file mtimes as the
 //!   clock (mtimes lie after library copies and backup
 //!   restores; the candidate ledger is the honest
 //!   record) and swallows every put→register race —
@@ -339,6 +347,18 @@ impl Store {
         // the local backend this pass behaves exactly as
         // the pre-abstraction disk walk did.
         let stored = self.blob().list()?;
+        // Delete-time recheck set, read lazily before the
+        // first expired candidate is deleted and refreshed
+        // every batch of deletions: the mark set above is
+        // a snapshot, and another client holding the same
+        // library may have re-referenced a candidate
+        // (re-imported the deck, revived its recipe)
+        // while this pass enumerated the store. Objects
+        // of recipes no sweep has aged yet count as
+        // referenced too — their root may not be
+        // registered by the publishing caller yet.
+        let mut fresh: Option<HashSet<String>> = None;
+        let mut deletions_since_fresh = 0usize;
         for hash in stored {
             report.scanned += 1;
             if refs.contains(&hash) {
@@ -350,6 +370,19 @@ impl Store {
             }
             match candidates.get(&hash) {
                 Some(&first_seen) if now - first_seen >= FILE_GC_GRACE_MS => {
+                    if fresh.is_none() || deletions_since_fresh >= 32 {
+                        let mut set = self.referenced_file_hashes()?;
+                        set.extend(self.unaged_recipe_objects()?);
+                        fresh = Some(set);
+                        deletions_since_fresh = 0;
+                    }
+                    if fresh.as_ref().is_some_and(|set| set.contains(&hash)) {
+                        // Re-referenced since the mark
+                        // phase: rescued, candidacy ends.
+                        candidates.remove(&hash);
+                        continue;
+                    }
+                    deletions_since_fresh += 1;
                     // The freed size comes from the object
                     // itself: the backend interface has no
                     // stat call, and a post-grace orphan is

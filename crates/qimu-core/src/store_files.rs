@@ -118,13 +118,39 @@ pub struct FileReader {
     backend: Arc<dyn BlobStore>,
     hash: String,
     recipe: Option<Recipe>,
+    // A recipe row that no longer decodes. The read still
+    // tries the whole-file object first (it survives the
+    // conversion grace window, and any library that ever
+    // held the file whole) and only reports this error
+    // when no verified whole file stands either.
+    recipe_error: Option<String>,
 }
 
 impl FileReader {
     pub fn read(&self) -> SResult<Vec<u8>> {
-        match &self.recipe {
-            Some(recipe) => recipe.assemble(self.backend.as_ref(), &self.hash),
-            None => self.backend.get(&self.hash),
+        let assembled = match (&self.recipe, &self.recipe_error) {
+            (Some(recipe), _) => recipe.assemble(self.backend.as_ref(), &self.hash),
+            (None, Some(error)) => Err(error.clone()),
+            (None, None) => return self.backend.get(&self.hash),
+        };
+        match assembled {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                // Read fallback: a missing/corrupt part or a
+                // damaged recipe must not make the page
+                // unreadable while the original whole file
+                // is still in the store (conversion grace
+                // window, or a whole copy from before the
+                // recipe existed). The fallback is accepted
+                // only when it hashes to the logical hash;
+                // otherwise the assembly error stands.
+                if let Ok(bytes) = self.backend.get(&self.hash) {
+                    if sha256_hex(&bytes) == self.hash {
+                        return Ok(bytes);
+                    }
+                }
+                Err(error)
+            }
         }
     }
 }
@@ -139,8 +165,8 @@ fn resource_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
     let mut pptx = false;
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i).ok()?;
-        let name = entry.name();
-        if name == "ppt/presentation.xml" { pptx = true; }
+        let name = entry.name().ok()?;
+        if &*name == "ppt/presentation.xml" { pptx = true; }
         if entry.compressed_size() == 0 || ![
             "ppt/media/", "ppt/embeddings/", "ppt/slideMasters/", "ppt/slideLayouts/",
             "ppt/theme/", "ppt/notesMasters/", "ppt/handoutMasters/", "ppt/fonts/",
@@ -158,6 +184,29 @@ fn resource_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
 }
 
 impl Store {
+    /// Store one physical object, verifying any object
+    /// already standing under its hash. The plain CAS
+    /// exists-short-circuit would publish a recipe over a
+    /// corrupt or truncated part and only fail at read
+    /// time, where one bad shared part breaks every page
+    /// naming it; here a mismatched standing object is
+    /// replaced with the bytes in hand (delete first:
+    /// the local backend's put is a no-op over an
+    /// existing object).
+    fn ensure_object(&self, bytes: &[u8]) -> SResult<String> {
+        let hash = sha256_hex(bytes);
+        let blob = self.blob();
+        if blob.exists(&hash)? {
+            if blob.get(&hash).is_ok_and(|standing| standing == bytes) {
+                return Ok(hash);
+            }
+            eprintln!("[qimu-core] repairing corrupt file object {hash}");
+            blob.delete(&hash)?;
+        }
+        blob.put(&hash, bytes)?;
+        Ok(hash)
+    }
+
     /// Publish a recipe only after every object is available. Identical
     /// payloads reuse the existing object even when a slide renamed them.
     pub fn put_pptx(&self, bytes: &[u8]) -> SResult<String> {
@@ -166,16 +215,17 @@ impl Store {
         let mut skeleton = Vec::new();
         let mut resources = Vec::with_capacity(ranges.len());
         let mut cursor = 0;
-        for range in ranges {
+        for range in &ranges {
             skeleton.extend_from_slice(&bytes[cursor..range.start]);
             cursor = range.end;
             resources.push(Resource {
-                offset: range.start, size: range.len(), hash: self.file_put(&bytes[range])?,
+                offset: range.start, size: range.len(),
+                hash: self.ensure_object(&bytes[range.clone()])?,
             });
         }
         skeleton.extend_from_slice(&bytes[cursor..]);
         let recipe = Recipe {
-            size: bytes.len(), resources, skeleton: self.file_put(&skeleton)?,
+            size: bytes.len(), resources, skeleton: self.ensure_object(&skeleton)?,
         };
         let json = serde_json::to_string(&recipe).map_err(|e| e.to_string())?;
         self.conn.execute(
@@ -184,6 +234,18 @@ impl Store {
              WHERE recipe<>excluded.recipe OR unused_since IS NOT NULL",
             rusqlite::params![hash, json],
         ).map_err(db_err)?;
+        // Publish-then-verify: a concurrent client's sweep
+        // may have reclaimed a long-orphaned part between
+        // the ensure above and this recipe landing (the
+        // part was an expired candidate and this revival
+        // was not yet visible to its mark set). Re-ensure
+        // every object now that the recipe stands, so the
+        // sweep's delete-time recheck and this repair
+        // close the race from both sides.
+        for range in &ranges {
+            self.ensure_object(&bytes[range.clone()])?;
+        }
+        self.ensure_object(&skeleton)?;
         Ok(hash)
     }
 
@@ -194,19 +256,33 @@ impl Store {
     }
 
     pub fn file_reader(&self, hash: &str) -> SResult<FileReader> {
-        let recipe = if self.has_recipes()? {
-            self.conn.prepare_cached("SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1")
+        let mut recipe = None;
+        let mut recipe_error = None;
+        if self.has_recipes()? {
+            let row = self.conn.prepare_cached("SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1")
                 .map_err(db_err)?.query_row([hash], |r| r.get::<_, String>(0))
-                .optional().map_err(db_err)?.as_deref().map(Recipe::decode).transpose()?
-        } else { None };
-        Ok(FileReader { backend: self.blob(), hash: hash.into(), recipe })
+                .optional().map_err(db_err)?;
+            if let Some(json) = row {
+                match Recipe::decode(&json) {
+                    Ok(decoded) => recipe = Some(decoded),
+                    // Not raised here: the read falls back
+                    // to a verified whole file when one
+                    // stands (see FileReader::read).
+                    Err(error) => recipe_error = Some(error),
+                }
+            }
+        }
+        Ok(FileReader { backend: self.blob(), hash: hash.into(), recipe, recipe_error })
     }
 
     pub(crate) fn file_available_locally(&self, hash: &str) -> bool {
         let present = |key: &str| std::fs::metadata(self.file_path(key))
             .is_ok_and(|m| m.is_file() && m.len() > 0);
         match self.file_reader(hash) {
-            Ok(FileReader { recipe: Some(recipe), .. }) => recipe.objects().all(present),
+            // The whole file counts as well: the read
+            // falls back to it when a part is missing.
+            Ok(FileReader { recipe: Some(recipe), .. }) =>
+                present(hash) || recipe.objects().all(present),
             Ok(_) => present(hash),
             Err(_) => false,
         }
@@ -230,14 +306,28 @@ impl Store {
             if let Some(now) = sweep_time {
                 let since: Option<i64> = row.get(2).map_err(db_err)?;
                 match (live, since) {
-                    (true, Some(_)) => ages.push((hash, None)),
-                    (false, None) => ages.push((hash, Some(now))),
+                    (true, Some(_)) => ages.push((hash.clone(), None)),
+                    (false, None) => ages.push((hash.clone(), Some(now))),
                     _ => {}
                 }
             }
             if live {
-                let recipe = Recipe::decode(&row.get::<_, String>(1).map_err(db_err)?)?;
-                parts.extend(recipe.objects().map(str::to_owned));
+                // One damaged live recipe must not stall
+                // the whole sweep or fail a cloud backup:
+                // log it, keep the logical hash itself
+                // referenced (protecting a standing whole
+                // file, which the read path falls back
+                // to), and expand every other recipe as
+                // usual. Its parts are unknown, so they
+                // age as ordinary candidates.
+                match row.get::<_, String>(1).map_err(db_err)
+                    .and_then(|json| Recipe::decode(&json)) {
+                    Ok(recipe) => parts.extend(recipe.objects().map(str::to_owned)),
+                    Err(error) => {
+                        eprintln!("[qimu-core] damaged PPTX recipe {hash} isolated: {error}");
+                        parts.insert(hash);
+                    }
+                }
             }
         }
         drop(rows);
@@ -253,45 +343,102 @@ impl Store {
         roots.extend(parts);
         Ok(roots)
     }
+
+    /// Objects named by recipes no sweep has aged yet
+    /// (`unused_since IS NULL`): a recipe published or
+    /// revived moments ago whose logical root may not be
+    /// registered by its caller yet. The sweep's
+    /// delete-time recheck treats these as referenced,
+    /// so a part that was an expired orphan candidate
+    /// survives its own revival. A damaged recipe is
+    /// logged and skipped, never fatal.
+    pub(crate) fn unaged_recipe_objects(&self) -> SResult<HashSet<String>> {
+        let mut objects = HashSet::new();
+        if !self.has_recipes()? { return Ok(objects); }
+        let mut stmt = self.conn.prepare(
+            "SELECT file_hash,recipe FROM pptx_file_recipes WHERE unused_since IS NULL",
+        ).map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let hash: String = row.get(0).map_err(db_err)?;
+            match row.get::<_, String>(1).map_err(db_err)
+                .and_then(|json| Recipe::decode(&json)) {
+                Ok(recipe) => objects.extend(recipe.objects().map(str::to_owned)),
+                Err(error) => {
+                    eprintln!("[qimu-core] damaged PPTX recipe {hash} isolated: {error}");
+                }
+            }
+        }
+        Ok(objects)
+    }
 }
 
 impl Store {
     /// Optional upgrade for an existing library. Commit one verified mapping
     /// at a time. Never unlink the original: normal GC handles it after grace.
-    pub fn dedup_existing_pages(&self) -> SResult<(usize, usize)> {
+    /// A single missing or damaged page never stalls the
+    /// batch: it is reported in the third return value
+    /// (`"<hash>: <reason>"`) and the rest continue, so a
+    /// rerun converts whatever remains convertible instead
+    /// of hitting the same bad hash forever. The second
+    /// value counts pages with nothing to split out.
+    pub fn dedup_existing_pages(&self) -> SResult<(usize, usize, Vec<String>)> {
         let hashes = self.conn.prepare(
             "SELECT content_hash FROM module_pages
              UNION SELECT content_hash FROM module_page_contents
              UNION SELECT content_hash FROM module_page_revisions
              UNION SELECT content_hash FROM module_index_frozen_pages
-             EXCEPT SELECT file_hash FROM pptx_file_recipes"
+             EXCEPT SELECT file_hash FROM pptx_file_recipes
+             ORDER BY 1"
         ).map_err(db_err)?.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?
             .collect::<Result<Vec<_>, _>>().map_err(db_err)?;
         let mut converted = 0;
         let mut skipped = 0;
+        let mut failed: Vec<String> = Vec::new();
         for hash in hashes {
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                skipped += 1;
+            // Logical hashes are lowercase hex; anything
+            // else (including uppercase, which can never
+            // match the recomputed hash) is reported, not
+            // silently counted as nothing-to-split.
+            if hash.len() != 64 || !hash.bytes().all(|b|
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                failed.push(format!("{hash}: 不是小写文件哈希"));
                 continue;
             }
-            let bytes = self.file_get(&hash)?;
+            let bytes = match self.file_get(&hash) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failed.push(format!("{hash}: 原单页文件不可读：{error}"));
+                    continue;
+                }
+            };
             if sha256_hex(&bytes) != hash {
-                return Err(format!("原单页文件校验失败，停止转换：{hash}"));
-            }
-            let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-            self.put_pptx(&bytes)?;
-            let reader = self.file_reader(&hash)?;
-            if reader.recipe.is_none() {
-                skipped += 1;
+                failed.push(format!("{hash}: 原单页文件校验失败"));
                 continue;
             }
-            if reader.read()? != bytes {
-                return Err(format!("资源重建与原文件不一致，已取消此页转换：{hash}"));
+            // One page, one transaction; any failure rolls
+            // this page back (dropping the transaction)
+            // and the batch moves on.
+            let outcome = (|| -> SResult<bool> {
+                let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+                self.put_pptx(&bytes)?;
+                let reader = self.file_reader(&hash)?;
+                if reader.recipe.is_none() {
+                    return Ok(false);
+                }
+                if reader.read()? != bytes {
+                    return Err("资源重建与原文件不一致".into());
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            })();
+            match outcome {
+                Ok(true) => converted += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => failed.push(format!("{hash}: {error}")),
             }
-            tx.commit().map_err(db_err)?;
-            converted += 1;
         }
-        Ok((converted, skipped))
+        Ok((converted, skipped, failed))
     }
 }
 
@@ -375,5 +522,164 @@ mod resource_tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(backup).unwrap();
+    }
+
+    #[test]
+    fn damaged_part_or_recipe_falls_back_to_the_whole_file() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-fallback"));
+        let store = Store::open(&root).unwrap();
+        let bytes = slide(1);
+        // Whole file first (the conversion-grace state),
+        // then the recipe over it.
+        let hash = store.file_put(&bytes).unwrap();
+        assert_eq!(store.put_pptx(&bytes).unwrap(), hash);
+        let part = store.file_reader(&hash).unwrap().recipe.unwrap()
+            .resources[0].hash.clone();
+        // A corrupt shared part: assembly fails, the
+        // verified whole file answers instead.
+        std::fs::write(store.file_path(&part), b"corrupt").unwrap();
+        assert_eq!(store.file_get(&hash).unwrap(), bytes);
+        // Re-putting repairs the standing part, so the
+        // page reads by assembly once the whole file is
+        // reclaimed.
+        store.put_pptx(&bytes).unwrap();
+        std::fs::remove_file(store.file_path(&hash)).unwrap();
+        assert_eq!(store.file_get(&hash).unwrap(), bytes);
+        // A damaged recipe row likewise falls back while
+        // a whole file stands, and errors once it is gone.
+        store.file_put(&bytes).unwrap();
+        store.conn.execute(
+            "UPDATE pptx_file_recipes SET recipe='not json' WHERE file_hash=?1",
+            [&hash],
+        ).unwrap();
+        assert_eq!(store.file_get(&hash).unwrap(), bytes);
+        std::fs::remove_file(store.file_path(&hash)).unwrap();
+        assert!(store.file_get(&hash).is_err());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conversion_skips_bad_pages_reports_and_reruns() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-convert-skip"));
+        let mut store = Store::open(&root).unwrap();
+        let bytes = slide(1);
+        let good = store.file_put(&bytes).unwrap();
+        let missing = sha256_hex(&slide(2));
+        let module = store.create_module_record("source", "").unwrap();
+        let draft = store.create_module_version(&module.id, VersionKind::Draft, None).unwrap();
+        store.append_module_page(&draft.id, "zh", &good, "good", "").unwrap();
+        store.append_module_page(&draft.id, "zh", &missing, "missing", "").unwrap();
+        store.append_module_page(&draft.id, "zh", &"A".repeat(64), "uppercase", "").unwrap();
+        let (converted, _skipped, failed) = store.dedup_existing_pages().unwrap();
+        assert_eq!(converted, 1);
+        assert_eq!(failed.len(), 2);
+        assert!(failed.iter().any(|entry| entry.starts_with(&missing)));
+        assert!(failed.iter().any(|entry| entry.starts_with(&"A".repeat(64))));
+        assert_eq!(store.file_get(&good).unwrap(), bytes);
+        // Rerun: nothing left to convert, the same two
+        // bad pages are reported again instead of
+        // stalling the batch at the first of them.
+        let (converted, _skipped, failed) = store.dedup_existing_pages().unwrap();
+        assert_eq!(converted, 0);
+        assert_eq!(failed.len(), 2);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_live_recipe_is_isolated_from_gc_and_backup_set() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-bad-recipe"));
+        let store = Store::open(&root).unwrap();
+        let bytes = slide(1);
+        let hash = store.file_put(&bytes).unwrap();
+        store.put_pptx(&bytes).unwrap();
+        store.conn.execute(
+            "INSERT INTO module_pending_imports(id,deck_hash,created_ms,updated_ms)
+             VALUES('pending',?1,1,1)", [&hash],
+        ).unwrap();
+        store.conn.execute(
+            "UPDATE pptx_file_recipes SET recipe='not json' WHERE file_hash=?1",
+            [&hash],
+        ).unwrap();
+        // Neither the backup reference set nor the sweep
+        // may fail wholesale on the one damaged row; the
+        // logical hash stays referenced so the standing
+        // whole file is protected.
+        let refs = store.referenced_file_hashes().unwrap();
+        assert!(refs.contains(&hash));
+        let now = crate::auth::now_ms();
+        store.sweep_orphan_files_at(now).unwrap();
+        store.sweep_orphan_files_at(now + FILE_GC_GRACE_MS).unwrap();
+        assert_eq!(store.file_get(&hash).unwrap(), bytes);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Blob backend that revives the deck through a
+    /// second Store on the same library the first time
+    /// the sweep enumerates objects — i.e. after the
+    /// mark phase, exactly where a concurrent client's
+    /// re-import lands in the race.
+    struct ReviveOnList {
+        root: PathBuf,
+        bytes: Vec<u8>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl BlobStore for ReviveOnList {
+        fn put(&self, hash: &str, bytes: &[u8]) -> SResult<()> {
+            crate::blob::LocalBlobStore::new(&self.root).put(hash, bytes)
+        }
+        fn get(&self, hash: &str) -> SResult<Vec<u8>> {
+            crate::blob::LocalBlobStore::new(&self.root).get(hash)
+        }
+        fn exists(&self, hash: &str) -> SResult<bool> {
+            crate::blob::LocalBlobStore::new(&self.root).exists(hash)
+        }
+        fn delete(&self, hash: &str) -> SResult<()> {
+            crate::blob::LocalBlobStore::new(&self.root).delete(hash)
+        }
+        fn list(&self) -> SResult<Vec<String>> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let other = Store::open(&self.root).unwrap();
+                let hash = other.put_pptx(&self.bytes).unwrap();
+                other.conn.execute(
+                    "INSERT INTO module_pending_imports(id,deck_hash,created_ms,updated_ms)
+                     VALUES('revived',?1,1,1)", [&hash],
+                ).unwrap();
+            }
+            crate::blob::LocalBlobStore::new(&self.root).list()
+        }
+        fn describe(&self) -> String { "local".into() }
+    }
+
+    #[test]
+    fn sweep_recheck_rescues_parts_rereferenced_after_the_mark() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-gc-recheck"));
+        let store = Store::open(&root).unwrap();
+        let bytes = slide(1);
+        let hash = store.put_pptx(&bytes).unwrap();
+        let parts = store.file_reader(&hash).unwrap().recipe.unwrap()
+            .objects().map(str::to_owned).collect::<HashSet<_>>();
+        // Unreferenced: parts become candidates and the
+        // recipe starts aging.
+        let now = crate::auth::now_ms();
+        store.sweep_orphan_files_at(now).unwrap();
+        // A full grace later the candidates are expired,
+        // but another client re-imports the same deck
+        // after this sweep's mark phase. The delete-time
+        // recheck must rescue every shared part.
+        store.replace_blob_backend(std::sync::Arc::new(ReviveOnList {
+            root: root.clone(),
+            bytes: bytes.clone(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }));
+        let report = store.sweep_orphan_files_at(now + FILE_GC_GRACE_MS).unwrap();
+        assert_eq!(report.deleted, 0);
+        assert!(parts.iter().all(|part| store.file_path(part).exists()));
+        assert_eq!(store.file_get(&hash).unwrap(), bytes);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

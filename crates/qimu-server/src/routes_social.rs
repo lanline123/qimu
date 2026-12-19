@@ -1500,17 +1500,30 @@ pub(crate) async fn create_share(
     // for every target kind; a source that presents no
     // pages simply leaves the share reference-only.
     let mut has_snapshot = false;
-    if let Ok(Some(bytes)) = store.share_snapshot_bytes_confined(&req.item_kind, &req.item_id) {
-        if let Ok(file_hash) = store.put_pptx(&bytes) {
-            let fingerprint = store.share_source_fingerprint(&req.item_kind, &req.item_id);
-            let _ = store.set_share_snapshot(
-                &id,
-                &file_hash,
-                &share_snapshot_name(&req.item_kind, &title),
-                &fingerprint,
-            );
-            has_snapshot = true;
-        }
+    match store.share_snapshot_bytes_confined(&req.item_kind, &req.item_id) {
+        Ok(Some(bytes)) => match store.put_pptx(&bytes) {
+            Ok(file_hash) => {
+                let fingerprint = store.share_source_fingerprint(&req.item_kind, &req.item_id);
+                let _ = store.set_share_snapshot(
+                    &id,
+                    &file_hash,
+                    &share_snapshot_name(&req.item_kind, &title),
+                    &fingerprint,
+                );
+                has_snapshot = true;
+            }
+            // Soft failure, but never silent: the share
+            // stands reference-only and recipients may
+            // not reach the content while the sharer is
+            // offline.
+            Err(e) => eprintln!(
+                "[qimu-server] share {id} snapshot store failed, share is reference-only: {e}"
+            ),
+        },
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "[qimu-server] share {id} snapshot assembly failed, share is reference-only: {e}"
+        ),
     }
     // Instant delivery (tail D): identity recipients
     // learn of the share at once through the instant
@@ -1615,11 +1628,20 @@ pub(crate) fn refresh_share_snapshot_changed(
     if stored == fingerprint {
         return (share.clone(), false);
     }
-    let Ok(Some(bytes)) = store.share_snapshot_bytes_confined(item_kind, item_id) else {
-        return (share.clone(), false);
+    let bytes = match store.share_snapshot_bytes_confined(item_kind, item_id) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return (share.clone(), false),
+        Err(e) => {
+            eprintln!("[qimu-server] share {share_id} snapshot refresh assembly failed, standing snapshot kept: {e}");
+            return (share.clone(), false);
+        }
     };
-    let Ok(file_hash) = store.put_pptx(&bytes) else {
-        return (share.clone(), false);
+    let file_hash = match store.put_pptx(&bytes) {
+        Ok(file_hash) => file_hash,
+        Err(e) => {
+            eprintln!("[qimu-server] share {share_id} snapshot refresh store failed, standing snapshot kept: {e}");
+            return (share.clone(), false);
+        }
     };
     let title = share["title"].as_str().unwrap_or("");
     match store.set_share_snapshot(
@@ -2624,11 +2646,20 @@ pub(crate) fn refresh_link_share(
     {
         return (Some(share), false);
     }
-    let Ok(Some(bytes)) = store.share_deck_bytes(source_kind, source_id) else {
-        return (Some(share), false);
+    let bytes = match store.share_deck_bytes(source_kind, source_id) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return (Some(share), false),
+        Err(e) => {
+            eprintln!("[qimu-server] link share snapshot refresh assembly failed, standing package kept: {e}");
+            return (Some(share), false);
+        }
     };
-    let Ok(file_hash) = store.put_pptx(&bytes) else {
-        return (Some(share), false);
+    let file_hash = match store.put_pptx(&bytes) {
+        Ok(file_hash) => file_hash,
+        Err(e) => {
+            eprintln!("[qimu-server] link share snapshot refresh store failed, standing package kept: {e}");
+            return (Some(share), false);
+        }
     };
     let changed = store
         .update_link_share_package(
