@@ -66,6 +66,7 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-versions", version_id, "page-references"]) => post_module_versions_by_version_id_page_references(local, body, version_id),
             ("PUT", ["v1", "module-pages", page_id]) => put_module_pages_by_page_id(local, body, page_id),
             ("GET", ["v1", "module-pages", page_id, "content"]) => get_module_pages_by_page_id_content(local, page_id),
+            ("GET", ["v1", "module-pages", page_id, "backrefs"]) => get_module_pages_by_page_id_backrefs(local, page_id),
             ("DELETE", ["v1", "module-page-references", reference_id]) => delete_module_page_references_by_reference_id(local, reference_id),
             ("POST", ["v1", "module-versions", version_id, "pages", "reorder"]) => post_module_versions_by_version_id_pages_reorder(local, body, version_id),
             ("POST", ["v1", "module-versions", version_id, "edit-lock"]) => post_module_versions_by_version_id_edit_lock(local, body, version_id),
@@ -643,6 +644,20 @@ fn get_module_pages_suspected_pairs(local: &LocalStore) -> Result<Value, String>
     let store = local.store.lock().unwrap();
     let pairs = store.suspected_module_page_pairs()?;
     Ok(json!({ "pairs": serde_json::to_value(pairs).map_err(|e| e.to_string())? }))
+}
+
+/// Reverse references for one page entity (line C1): the
+/// impact-analysis read behind the shared-page notice —
+/// versions, assemblies, index faces, showroom, products
+/// and shares presenting the entity, with counts. Read
+/// from the local library's own database; the share layer
+/// therefore names only share rows this library carries
+/// (the authoritative recipient record is the
+/// organization server's).
+fn get_module_pages_by_page_id_backrefs(local: &LocalStore, page_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let backrefs = store.page_backrefs(page_id)?;
+    Ok(json!({ "backrefs": serde_json::to_value(backrefs).map_err(|e| e.to_string())? }))
 }
 
 fn post_modules_by_module_id_versions_reorder(local: &LocalStore, body: &Value, module_id: &str) -> Result<Value, String> {

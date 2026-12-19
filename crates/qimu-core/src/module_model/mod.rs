@@ -30,6 +30,7 @@ mod pending;
 mod index_read;
 mod formalize;
 mod trash;
+mod backrefs;
 mod store_impl;
 
 pub use types::*;
@@ -45,6 +46,7 @@ pub use pending::*;
 pub use index_read::*;
 pub use formalize::*;
 pub use trash::*;
+pub use backrefs::*;
 
 #[cfg(test)]
 mod tests;
