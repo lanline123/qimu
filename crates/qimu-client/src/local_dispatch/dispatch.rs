@@ -1536,6 +1536,7 @@ impl LocalStore {
                         if f.product_id != *id {
                             return Err(NOT_FOUND.to_string());
                         }
+                    }
                     // Line C-demo: a showroom reference may
                     // only be created against a currently
                     // published demo in THIS library (the
