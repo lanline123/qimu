@@ -1070,8 +1070,11 @@ impl Store {
                     // other state publishes as before.
                     self.conn
                         .execute(
-                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
-                            params![entry.id, sub.title, sub.intro, index_id, commit_id],
+                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, scope=?6, folder_id=?7, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
+                            params![
+                                entry.id, sub.title, sub.intro, index_id, commit_id,
+                                sub.scope, landing_item_folder.as_deref(),
+                            ],
                         )
                         .map_err(db_err)?;
                     // A trashed entry comes back as the source's
