@@ -2,18 +2,33 @@ use super::*;
 use std::collections::HashMap;
 
 impl App {
-    pub(super) fn canonical_commit_graph(
-        &mut self,
+    /// Shared commit-graph read (audit B5): one cached copy
+    /// for the graph / lineage / compare faces instead of a
+    /// synchronous re-read every frame (or every 3 s).
+    /// Successes stand 30 s, failures 3 s; the graph face's
+    /// refresh button forces a re-read. The cache key holds
+    /// a hash of the session token, never the token itself.
+    pub(super) fn canonical_commit_graph_cached(
+        &self,
         ui: &mut egui::Ui,
         index_id: &str,
-        actions: &mut Vec<CanonicalAction>,
-    ) {
+        force_refresh: bool,
+    ) -> std::sync::Arc<Result<Value, String>> {
         type Cached = (std::time::Instant, std::sync::Arc<Result<Value, String>>);
-        let key = ui.id().with(("graph-data", &self.server, &self.token, self.active, index_id));
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.token.hash(&mut hasher);
+        let key = ui.id().with((
+            "graph-data", &self.server, hasher.finish(), self.active, index_id,
+        ));
         let cached = ui.data_mut(|d| d.get_temp::<Cached>(key));
-        let refresh = ui.small_button("刷新提交图").clicked();
-        let response = match cached {
-            Some((when, result)) if !refresh && when.elapsed().as_secs() < 3 => result,
+        match cached {
+            Some((when, result))
+                if !force_refresh
+                    && canonical_cache_fresh(result.is_ok(), when.elapsed().as_secs(), 30) =>
+            {
+                result
+            }
             _ => {
                 let result = std::sync::Arc::new(self.call_work(
                     "GET", &format!("/v1/module-indexes/{index_id}/commit-graph"), None,
@@ -21,7 +36,17 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(key, (std::time::Instant::now(), result.clone())));
                 result
             }
-        };
+        }
+    }
+
+    pub(super) fn canonical_commit_graph(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let refresh = ui.small_button("刷新提交图").clicked();
+        let response = self.canonical_commit_graph_cached(ui, index_id, refresh);
         let graph = match response.as_ref() {
             Ok(graph) => graph,
             Err(error) => {

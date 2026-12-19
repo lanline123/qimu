@@ -431,8 +431,18 @@ pub(crate) async fn transfer_module_versions_v2(
     State(st): State<St>,
     headers: HeaderMap,
     Path(target): Path<String>,
-    Json(req): Json<qimu_core::module_model::VersionTransferBatch>,
+    Json(mut body): Json<Value>,
 ) -> Api<Value> {
+    // Audit C5: landing fields default to "no seat" when an
+    // older client omits them, instead of a 422.
+    if let Some(obj) = body.as_object_mut() {
+        for field in ["card", "before", "after"] {
+            obj.entry(field).or_insert(Value::Null);
+        }
+        obj.entry("at_gap").or_insert(json!(false));
+    }
+    let req: qimu_core::module_model::VersionTransferBatch =
+        serde_json::from_value(body).map_err(|e| bad(e.to_string()))?;
     let user = auth(&st, &headers)?;
     module_for_access(&st, &user, &req.source_module_id, "publish")?;
     module_for_access(&st, &user, &target, "publish")?;

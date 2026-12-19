@@ -888,7 +888,8 @@ pub(super) struct IndexState {
     /// face (line YQ): this index's records in the new
     /// submission system, the restored 提交图 tab.
     pub(super) canonical_submissions_open: bool,
-    // Session-scoped, short-lived ledger. Never store the server token in this cache.
+    // Session-scoped, short-lived ledger. The cache key holds a
+    // hash of the server token, never the token itself.
     pub(super) submission_ledger: Option<(egui::Id, std::time::Instant, Result<Value, String>)>,
     /// Whether the canonical surface shows the export
     /// ledger face (line YQ): the restored 导出记录 tab,

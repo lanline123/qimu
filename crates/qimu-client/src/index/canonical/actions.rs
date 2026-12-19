@@ -112,6 +112,11 @@ impl App {
     }
 
     pub(super) fn canonical_leave_entry_wall(&mut self) {
+        // Audit B11: leaving the wall cancels an in-flight
+        // insert pick — say so instead of dropping it silently.
+        if self.index.canonical_pick_open {
+            self.msg = "已取消插入选页".to_string();
+        }
         self.page_ref.target.leave_workspace();
         self.index.canonical_entry_anchor = None;
         self.index.canonical_entry_multi.clear();
@@ -273,6 +278,9 @@ impl App {
                 "expected_heads": [fresh["target_head"], fresh["source_head"]],
             })),
         ) {
+            Ok(v) if !v["outcome"].is_object() => {
+                self.msg = "合并结果未确认：服务器未返回合并结果，请刷新后核对".to_string();
+            }
             Ok(v) => {
                 let outcome = v.get("outcome").cloned().unwrap_or(Value::Null);
                 if outcome.get("up_to_date").and_then(Value::as_bool) == Some(true) {
@@ -520,9 +528,11 @@ impl App {
             self.index.canonical_branch_create = Some(dialog);
             return;
         }
-        // Branch names are used as a single path segment in the local router.
-        if name.chars().any(|c| matches!(c, '/' | '?' | '#') || c.is_control()) {
-            self.msg = "分支名称不能包含 /、?、# 或控制字符".to_string();
+        // Branch names ride as a single raw URL path segment
+        // (audit B8): %, spaces, & and friends would make the
+        // branch unreadable after creation.
+        if !canonical_branch_name_valid(&name) {
+            self.msg = "分支名称不能包含空格、%、&、/、?、#、+、= 或控制字符".to_string();
             self.index.canonical_branch_create = Some(dialog);
             return;
         }
@@ -537,6 +547,10 @@ impl App {
             &format!("/v1/module-indexes/{}/branches", dialog.index_id),
             Some(body),
         ) {
+            Ok(v) if !canonical_response_ok_flag(&v) => {
+                self.msg = "创建分支结果未确认：服务器未确认，请刷新后核对".to_string();
+                self.index.canonical_branch_create = Some(dialog);
+            }
             Ok(_) => {
                 // A created branch is entered at
                 // once: it forks the branch the
@@ -1033,17 +1047,24 @@ impl App {
     }
 
     fn canonical_action_publish_pins(&mut self, commit_id: String, strategy: Option<String>) {
-        let mut body = json!({ "commit_id": commit_id });
-        if let Some(strategy) = strategy {
-            body["publish_strategy"] = Value::String(strategy);
-        }
+        // Default tier is 始终最新 (ruling 2026-12-20): a
+        // publish that names no strategy publishes as latest
+        // explicitly instead of leaving the stored policy to
+        // decide silently (audit B4).
+        let strategy = strategy.unwrap_or_else(|| "latest".to_string());
+        let body = json!({ "commit_id": commit_id, "publish_strategy": strategy });
         let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
         match self.call_work(
             "POST",
             &format!("/v1/module-indexes/{index_id}/pins"),
             Some(body),
         ) {
-            Ok(_) => self.msg = "已发布到钉板".to_string(),
+            Ok(v) if canonical_publish_response_ok(&v, &commit_id, Some(&strategy)) => {
+                self.msg = "已发布到钉板".to_string();
+            }
+            Ok(_) => {
+                self.msg = "发布结果未确认：服务器未返回钉板信息，请刷新后核对".to_string();
+            }
             Err(e) => self.msg = format!("发布失败：{e}"),
         }
     }
@@ -1051,7 +1072,8 @@ impl App {
     fn canonical_action_clear_pins(&mut self) {
         let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
         match self.call_work("DELETE", &format!("/v1/module-indexes/{index_id}/pins"), None) {
-            Ok(_) => self.msg = "钉板已清除".to_string(),
+            Ok(v) if canonical_response_ok_flag(&v) => self.msg = "钉板已清除".to_string(),
+            Ok(_) => self.msg = "清除结果未确认：服务器未确认，请刷新后核对".to_string(),
             Err(e) => self.msg = format!("清除钉板失败：{e}"),
         }
     }

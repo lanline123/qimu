@@ -74,6 +74,17 @@ impl App {
     pub(crate) fn canonical_index_deck_with_snapshot(
         &self, index_id: &str,
     ) -> Result<(Vec<u8>, i64, Value), String> {
+        // Audit B1: an organization index this library does
+        // not hold exports/plays through the server export
+        // leg (same branch/commit/pin/language selection),
+        // never a local-only "找不到此索引的提交".
+        let held_locally = self.local.as_ref().is_some_and(|local| {
+            local.store.lock().unwrap()
+                .get_module_index(index_id).ok().flatten().is_some()
+        });
+        if !held_locally {
+            return self.canonical_index_deck_from_server(index_id);
+        }
         let local = self.local.as_ref().ok_or("本地库未打开")?;
         let lang = self.pref_lang();
         let requested = (!lang.is_empty()).then_some(lang.as_str());
@@ -139,6 +150,49 @@ impl App {
         Ok((deck.to_bytes()?, packages.len() as i64, snapshot))
     }
 
+    /// Server leg of the index deck (audit B1): the export
+    /// route assembles the same selection the local leg
+    /// would — pin board, opened history commit, or the
+    /// standing branch head — and returns the deck plus the
+    /// version snapshot for the export ledger.
+    fn canonical_index_deck_from_server(
+        &self, index_id: &str,
+    ) -> Result<(Vec<u8>, i64, Value), String> {
+        let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
+        let pins = detail && self.index.canonical_pins_open;
+        let commit_id = if detail && !pins && self.index.canonical_history.is_some() {
+            let id = self.index.canonical_history.clone().unwrap_or_default();
+            if id.is_empty() || self.index.canonical_compare.is_some() {
+                return Err("请先打开一个历史版本".to_string());
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let branch = if detail { self.index.canonical_branch.clone() } else { "main".to_string() };
+        let lang = self.pref_lang();
+        let response = self.call(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/export"),
+            Some(json!({
+                "branch": branch,
+                "commit_id": commit_id,
+                "pins": pins,
+                "language": (!lang.is_empty()).then_some(lang.as_str()),
+            })),
+        )?;
+        let bytes = crate::share_bytes::server_export_bytes(
+            &response, "服务端导出未返回文件内容",
+        )?;
+        let count = response.get("page_count").and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .ok_or("服务端导出未返回页数")?;
+        let snapshot = response.get("snapshot").cloned()
+            .filter(Value::is_object)
+            .ok_or("服务端导出未返回版本快照")?;
+        Ok((bytes, count, snapshot))
+    }
+
     /// The bottom bar's view target over one index (line
     /// WC): the index's whole presented page sequence —
     /// every head entry's resolved version contributing
@@ -153,7 +207,7 @@ impl App {
     /// collision-free across entries). `None` when the
     /// index presents no page at all.
     pub(crate) fn canonical_index_view_parts(
-        &self,
+        &mut self,
         index_id: &str,
     ) -> Option<(
         String,
@@ -181,17 +235,26 @@ impl App {
             (String, usize),
             crate::CanonNoteRef,
         > = std::collections::HashMap::new();
+        // Audit B2: one unreadable entry is skipped with a
+        // summary note, never the whole preview.
+        let mut failed_entries = 0usize;
         for resolved_entry in resolved {
             let version_id = s(&resolved_entry, "version_id");
             if version_id.is_empty() {
                 continue;
             }
             let presentation = s(&resolved_entry, "language");
-            let resp = self.call_work(
+            let resp = match self.call_work(
                 "GET",
                 &format!("/v1/module-versions/{version_id}/pages?language={presentation}"),
                 None,
-            ).ok()?;
+            ) {
+                Ok(resp) => resp,
+                Err(_) => {
+                    failed_entries += 1;
+                    continue;
+                }
+            };
             let (resolved_lang, _, entry_pages) =
                 crate::content_detail::canonical_pages_from(&resp);
             for (slot, p) in entry_pages.into_iter().enumerate() {
@@ -213,6 +276,11 @@ impl App {
                     },
                 );
             }
+        }
+        if failed_entries > 0 {
+            self.msg = format!(
+                "{failed_entries} 个条目读取失败，已跳过，其余条目照常预览"
+            );
         }
         if pages.is_empty() {
             return None;

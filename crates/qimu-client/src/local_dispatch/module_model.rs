@@ -108,8 +108,18 @@ pub(super) fn dispatch(
             ("GET", ["v1", "modules", module_id, "trashed-versions"]) => get_modules_by_module_id_trashed_versions(local, module_id),
             ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => post_modules_by_module_id_versions_reorder(local, body, module_id),
             ("POST", ["v1", "modules", target, "versions", "transfer-batch"]) => {
+                // Audit C5: landing fields default to "no seat"
+                // when an older client omits them, instead of a
+                // deserialization refusal.
+                let mut body = body.clone();
+                if let Some(obj) = body.as_object_mut() {
+                    for field in ["card", "before", "after"] {
+                        obj.entry(field).or_insert(Value::Null);
+                    }
+                    obj.entry("at_gap").or_insert(json!(false));
+                }
                 let req: qimu_core::module_model::VersionTransferBatch =
-                    serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                    serde_json::from_value(body).map_err(|e| e.to_string())?;
                 let mut store = local.store.lock().unwrap();
                 match (store.get_module_record(&req.source_module_id)?.is_some(),
                        store.get_module_record(target)?.is_some()) {

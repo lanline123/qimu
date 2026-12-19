@@ -26,7 +26,13 @@ impl App {
         if !lang.is_empty() {
             head_path.push_str(&format!("?language={lang}"));
         }
-        let head = self.call_work("GET", &head_path, None).ok();
+        // Audit B6: a malformed Ok (missing entry arrays) is a
+        // read failure, never an empty wall — inserting over
+        // a fabricated empty set could overwrite the branch.
+        let head = self.call_work("GET", &head_path, None).ok().filter(|h| {
+            h.get("stored_entries").is_some_and(Value::is_array)
+                && h.get("entries").is_some_and(Value::is_array)
+        });
         if head.is_none() {
             self.index.canonical_entry_press = None;
             index_notice(ui, "无法读取索引条目", "请检查当前分支是否仍然存在，或稍后重新打开索引。");

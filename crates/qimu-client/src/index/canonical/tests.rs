@@ -1235,3 +1235,41 @@
         assert_eq!(f(false, false, false, false, false, true, false), Lineage);
         assert_eq!(f(false, false, false, false, false, false, true), Merge);
     }
+
+    #[test]
+    fn strategy_label_never_fakes_the_default() {
+        assert_eq!(canonical_strategy_label("latest"), "始终最新");
+        assert_eq!(canonical_strategy_label("reviewed"), "跟随审核版");
+        assert_eq!(canonical_strategy_label("frozen"), "完全冻结");
+        assert_eq!(canonical_strategy_label(""), "策略未知（旧数据）");
+        assert_eq!(canonical_strategy_label("bogus"), "策略未知（旧数据）");
+    }
+
+    #[test]
+    fn branch_name_refuses_path_breakers() {
+        for ok in ["main", "dev-1", "分支甲", "v1.2"] {
+            assert!(canonical_branch_name_valid(ok), "{ok}");
+        }
+        for bad in ["", " a", "a ", "a b", "a%b", "a&b", "a/b", "a?b", "a#b", "..", "a..b", "a+b", "a=b"] {
+            assert!(!canonical_branch_name_valid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cache_errors_expire_fast_successes_stand() {
+        assert!(canonical_cache_fresh(true, 29, 30));
+        assert!(!canonical_cache_fresh(true, 30, 30));
+        assert!(canonical_cache_fresh(false, 2, 30));
+        assert!(!canonical_cache_fresh(false, 3, 30));
+    }
+
+    #[test]
+    fn publish_response_must_carry_pin_set_and_strategy() {
+        let good = json!({"pin_set": {"commit_id": "c1"}, "publish_strategy": "frozen"});
+        assert!(canonical_publish_response_ok(&good, "c1", Some("frozen")));
+        assert!(!canonical_publish_response_ok(&good, "c2", Some("frozen")));
+        assert!(!canonical_publish_response_ok(&good, "c1", Some("latest")));
+        assert!(!canonical_publish_response_ok(&json!({"ok": true}), "c1", None));
+        assert!(canonical_response_ok_flag(&json!({"ok": true})));
+        assert!(!canonical_response_ok_flag(&json!({})));
+    }

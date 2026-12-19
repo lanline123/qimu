@@ -303,7 +303,7 @@ pub(super) fn paint_repo_node(
 pub(super) fn index_notice(ui: &mut egui::Ui, title: &str, detail: &str) {
     egui::Frame::new()
         .inner_margin(egui::Margin::same(16))
-        .corner_radius(10)
+        .corner_radius(6)
         .fill(palette_color(PANEL_BG))
         .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
         .show(ui, |ui| {

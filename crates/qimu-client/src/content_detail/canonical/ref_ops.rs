@@ -708,38 +708,92 @@ impl App {
         let landing = self
             .clip_landing(&format!("versions:{unit_id}"))
             .filter(|landing| landing.suffix.is_empty());
-        if clip.op == ClipOp::Cut {
-            let source = &versions[0].module_id;
-            if versions.iter().any(|v| &v.module_id != source) {
-                return Err("请从同一个模块剪切版本".into());
+        if clip.op == ClipOp::Cut
+            && versions.iter().any(|v| v.module_id != unit_id)
+        {
+            // Mixed-source cuts (audit C4): group by source
+            // module in clipboard order and transfer each
+            // group as its own batch — the pre-batch behaviour
+            // could move these, so refusing the whole paste
+            // was a regression. Versions already in the target
+            // stay for the same-module reseat below only when
+            // nothing cross-module moved; a mixed paste that
+            // includes target versions moves the cross-module
+            // groups and reports the target ones as unmoved.
+            // Ruling 2026-12-20 (exemption): when a group
+            // carries its source's last formal version the
+            // source module merges whole WITHOUT a merge
+            // confirmation dialog — the cut-time notice is
+            // the告知, this path is exempt from the standing
+            // merge-dialog rule.
+            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+            for v in &versions {
+                if v.module_id == unit_id {
+                    continue;
+                }
+                match groups.iter_mut().find(|(src, _)| *src == v.module_id) {
+                    Some((_, ids)) => ids.push(v.version_id.clone()),
+                    None => groups.push((v.module_id.clone(), vec![v.version_id.clone()])),
+                }
             }
-            if source != unit_id {
+            let in_target = versions.iter().filter(|v| v.module_id == unit_id).count();
+            let mut moved = 0usize;
+            let mut merged_sources = 0usize;
+            for (group_index, (source, ids)) in groups.iter().enumerate() {
+                // Only the first group takes the named landing
+                // seat; later groups append after it in order.
+                let seat = (group_index == 0).then_some(landing.as_ref()).flatten();
                 let result = self.call_work(
                     "POST",
                     &format!("/v1/modules/{unit_id}/versions/transfer-batch"),
                     Some(json!({
                         "source_module_id": source,
-                        "version_ids": versions.iter().map(|v| &v.version_id).collect::<Vec<_>>(),
-                        "card": landing.as_ref().and_then(|l| l.card.as_ref()),
-                        "before": landing.as_ref().and_then(|l| l.before.as_ref()),
-                        "after": landing.as_ref().and_then(|l| l.after.as_ref()),
-                        "at_gap": landing.as_ref().is_some_and(|l| l.card.is_none()),
+                        "version_ids": ids,
+                        "card": seat.and_then(|l| l.card.as_ref()),
+                        "before": seat.and_then(|l| l.before.as_ref()),
+                        "after": seat.and_then(|l| l.after.as_ref()),
+                        "at_gap": seat.is_some_and(|l| l.card.is_none()),
                     })),
                 );
-                let response = match result {
-                    Ok(value) => value,
+                match result {
+                    Ok(response)
+                        if response.get("merged").and_then(Value::as_bool).is_some() =>
+                    {
+                        moved += ids.len();
+                        if response.get("merged").and_then(Value::as_bool) == Some(true) {
+                            merged_sources += 1;
+                        }
+                    }
+                    Ok(_) => {
+                        self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                        return Err(format!(
+                            "移动结果未确认：已移动 {moved} 个版本，请刷新后核对再决定是否重试"
+                        ));
+                    }
                     Err(error) => {
                         self.page_ref.on_paste_outcome(PasteOutcome::Failed);
-                        return Err(error);
+                        return Err(if moved > 0 {
+                            format!("已移动 {moved} 个版本，其余未移动：{error}")
+                        } else {
+                            error
+                        });
                     }
-                };
-                self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
-                return Ok(if response.get("merged").and_then(Value::as_bool) == Some(true) {
-                    "来源模块已整体合并，正式版和草稿均已保留，共同跟随的同语言条目已锁定".into()
-                } else {
-                    format!("已移动 {} 个版本，移入后为草稿", versions.len())
-                });
+                }
             }
+            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+            let mut note = if merged_sources > 0 {
+                format!(
+                    "已移动 {moved} 个版本，其中 {merged_sources} 个来源模块已整体合并（末版合并豁免确认弹窗），正式版和草稿均已保留，共同跟随的同语言条目已锁定"
+                )
+            } else {
+                format!("已移动 {moved} 个版本，移入后为草稿")
+            };
+            if in_target > 0 {
+                note.push_str(&format!(
+                    "；另有 {in_target} 个版本本就在此模块，未移动"
+                ));
+            }
+            return Ok(note);
         }
         // Same-module cut paste (§4.5, ruling 2026-12-20):
         // a formal card reseated inside its own list is a

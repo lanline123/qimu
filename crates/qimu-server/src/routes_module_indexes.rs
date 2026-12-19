@@ -380,10 +380,12 @@ pub(crate) async fn set_module_index_pins_v2(
         ),
         None => None,
     };
-    let pin_set = st.store.lock().unwrap()
+    let mut store = st.store.lock().unwrap();
+    let pin_set = store
         .set_module_index_pins_with_strategy(&index_id, &req.commit_id, strategy)
         .map_err(bad)?;
-    Ok(Json(json!({ "pin_set": pin_set })))
+    let publish_strategy = store.get_module_index_publish_strategy(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "pin_set": pin_set, "publish_strategy": publish_strategy.as_str() })))
 }
 
 pub(crate) async fn get_module_index_pins_v2(
@@ -458,7 +460,10 @@ pub(crate) async fn record_module_index_export_v2(
     Json(req): Json<ModuleIndexExportReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    module_index_for_access(&st, &user, &index_id, "publish")?;
+    // Ruling 2026-12-20: recording one's own export needs
+    // only read — a read-only exporter must not be told the
+    // export failed to reach the ledger.
+    module_index_for_access(&st, &user, &index_id, "read")?;
     let mut store = st.store.lock().unwrap();
     let row = match req.snapshot.as_ref().filter(|v| v.is_object()) {
         Some(snapshot) => store.record_index_export_snapshot(
@@ -494,10 +499,23 @@ pub(crate) async fn get_module_index_lineage_v2(
 /// index's group visibility, or a live share of the index
 /// reaching the caller — anything the caller may open
 /// through a share, they may take as a file here.
+#[derive(Deserialize, Default)]
+pub(crate) struct ModuleIndexExportDeckReq {
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    pins: bool,
+    #[serde(default)]
+    language: Option<String>,
+}
+
 pub(crate) async fn export_module_index_h(
     State(st): State<St>,
     headers: HeaderMap,
     Path(index_id): Path<String>,
+    Json(req): Json<ModuleIndexExportDeckReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
@@ -508,25 +526,79 @@ pub(crate) async fn export_module_index_h(
     if !store.module_index_access(&user, &index).map_err(bad)? {
         return Err(forbidden());
     }
-    let material = qimu_core::store::ProductMaterialRec {
-        id: String::new(),
-        product_id: String::new(),
-        kind: "ppt".to_string(),
-        title: String::new(),
-        ref_kind: "module_index".to_string(),
-        ref_id: index_id.clone(),
-        path: String::new(),
-        url: String::new(),
-        body: String::new(),
-        folder_id: String::new(),
-        sort: 0,
-        created_ms: 0,
+    // Audit B1: when the caller names a selection (pin
+    // board / history commit / branch), assemble exactly
+    // that — the organization-index leg of the client's
+    // current-view export/play — and return the version
+    // snapshot for the export ledger. A bare {} keeps the
+    // legacy share leg (standing material export).
+    let named_selection = req.pins || req.commit_id.is_some() || req.branch.is_some();
+    let (pkgs, bindings, binding_scripts, snapshot) = if named_selection {
+        let requested = req.language.as_deref().filter(|s| !s.is_empty());
+        let branch = req.branch.as_deref().unwrap_or("main");
+        let commit_id = if req.pins {
+            store.list_module_index_pins(&index_id).map_err(bad)?
+                .ok_or_else(|| bad("尚未发布到钉板"))?.commit_id
+        } else if let Some(id) = &req.commit_id {
+            id.clone()
+        } else {
+            store.get_module_index_branch_head(&index_id, branch).map_err(bad)?
+                .ok_or_else(|| bad("当前分支还没有提交"))?
+        };
+        let commit = store.get_module_index_commit(&commit_id).map_err(bad)?
+            .filter(|c| c.index_id == index_id)
+            .ok_or_else(|| bad("找不到此索引的提交"))?;
+        let entries = if req.pins {
+            store.read_module_index_pins_resolved_for_surface(
+                &index_id, qimu_core::module_model::StrategySurface::Showroom, requested,
+            ).map_err(bad)?
+        } else {
+            store.read_module_index_entries_resolved_for_language(&commit_id, requested)
+                .map_err(bad)?
+        };
+        let (pkgs, bindings, scripts) = if req.pins {
+            store.strategy_export_material(&index_id, &entries).map_err(bad)?
+        } else {
+            store.canon_export_material(&entries).map_err(bad)?
+        };
+        let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
+            "module_id": binding.unit_id,
+            "module_name": store.get_module_record(&binding.unit_id)
+                .ok().flatten().map(|m| m.name).unwrap_or_default(),
+            "version_id": binding.version_id,
+            "number": binding.version_semver,
+            "language": entries.get(i).map(|e| e.language.as_str()).unwrap_or_default(),
+            "page_count": binding.page_fps.len(),
+        })).collect();
+        let snapshot = json!({
+            "branch": if req.pins || req.commit_id.is_some() { commit.branch.as_str() } else { branch },
+            "commit_id": commit_id,
+            "entries": rows,
+        });
+        (pkgs, bindings, scripts, snapshot)
+    } else {
+        let material = qimu_core::store::ProductMaterialRec {
+            id: String::new(),
+            product_id: String::new(),
+            kind: "ppt".to_string(),
+            title: String::new(),
+            ref_kind: "module_index".to_string(),
+            ref_id: index_id.clone(),
+            path: String::new(),
+            url: String::new(),
+            body: String::new(),
+            folder_id: String::new(),
+            sort: 0,
+            created_ms: 0,
+        };
+        let Some((pkgs, bindings, binding_scripts)) =
+            store.product_material_export(&material, req.language.as_deref()).map_err(bad)?
+        else {
+            return Err(bad("该索引不是 canonical 引用"));
+        };
+        (pkgs, bindings, binding_scripts, json!({ "branch": "", "commit_id": "", "entries": [] }))
     };
-    let Some((pkgs, _bindings, binding_scripts)) =
-        store.product_material_export(&material, None).map_err(bad)?
-    else {
-        return Err(bad("该索引不是 canonical 引用"));
-    };
+    let _ = &bindings;
     if pkgs.is_empty() {
         return Err(bad("没有可导出的页面"));
     }
@@ -545,6 +617,7 @@ pub(crate) async fn export_module_index_h(
     Ok(Json(json!({
         "data_base64": b64e(&deck),
         "page_count": page_count,
+        "snapshot": snapshot,
     })))
 }
 

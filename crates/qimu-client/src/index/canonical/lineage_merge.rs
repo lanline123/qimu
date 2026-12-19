@@ -42,10 +42,20 @@ impl App {
             self.canonical_open_submission_pick();
         }
         ui.add_space(6.0);
-        let key = egui::Id::new((&self.server, &self.token, self.active, index_id, self.org_online()));
+        // Cache key carries a token hash, never the token
+        // itself (audit B12).
+        let token_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.token.hash(&mut hasher);
+            hasher.finish()
+        };
+        let key = egui::Id::new((&self.server, token_hash, self.active, index_id, self.org_online()));
         let refresh = btn_default(ui, "刷新投稿记录").clicked();
-        if refresh || !self.index.submission_ledger.as_ref().is_some_and(|(scope, when, _)| {
-            *scope == key && when.elapsed() < std::time::Duration::from_secs(30)
+        // Failures expire in 3 s, successes stand 30 s (B12):
+        // a transient disconnect must not pin the error face.
+        if refresh || !self.index.submission_ledger.as_ref().is_some_and(|(scope, when, result)| {
+            *scope == key && canonical_cache_fresh(result.is_ok(), when.elapsed().as_secs(), 30)
         }) {
             let result = self.call("GET", "/v1/submissions?mine=1", None);
             self.index.submission_ledger = Some((key, std::time::Instant::now(), result));
@@ -129,7 +139,7 @@ impl App {
                             top: 9,
                             bottom: 9,
                         })
-                        .corner_radius(10)
+                        .corner_radius(6)
                         .fill(egui::Color32::TRANSPARENT)
                         .stroke(egui::Stroke::new(1.0, egui::Color32::TRANSPARENT))
                         .show(ui, |ui| {
@@ -394,9 +404,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        let graph = self.call_work(
-            "GET", &format!("/v1/module-indexes/{index_id}/commit-graph"), None,
-        );
+        let graph = self.canonical_commit_graph_cached(ui, index_id, false);
         egui::ScrollArea::vertical()
             .id_salt(("canonical-lineage", index_id))
             .content_margin(egui::Margin {
@@ -406,7 +414,7 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                match &graph {
+                match graph.as_ref() {
                     Ok(data) => index_branch_tree(
                         ui, index_id, &self.index.canonical_branch, data, actions,
                     ),
@@ -583,7 +591,7 @@ impl App {
                                                         top: 8,
                                                         bottom: 8,
                                                     })
-                                                    .corner_radius(8)
+                                                    .corner_radius(6)
                                                     .fill(palette_color(HOVER_BG))
                                                     .stroke(egui::Stroke::new(
                                                         1.0,

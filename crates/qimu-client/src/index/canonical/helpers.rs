@@ -796,3 +796,62 @@ pub(in crate::index) fn canonical_pair_entries(stored: &[Value], resolved: &[Val
     }
     pairs
 }
+
+/// Pin-board publish strategy label (audit B3, ruling
+/// 2026-12-20: frozen tier open, default 始终最新). Only a
+/// known spelling earns its label; a missing/unknown field
+/// (old server, legacy row) must say so instead of
+/// masquerading as the default tier.
+pub(in crate::index) fn canonical_strategy_label(strategy: &str) -> &'static str {
+    match strategy {
+        "latest" => "始终最新",
+        "reviewed" => "跟随审核版",
+        "frozen" => "完全冻结",
+        _ => "策略未知（旧数据）",
+    }
+}
+
+/// Branch-name validity (audit B8): names ride as one raw
+/// URL path segment everywhere, so anything that would
+/// change meaning in a path/query (`%`, space, `&`, `+`,
+/// `=`, `?`, `#`, `/`, `\`, control) or read as a dot
+/// segment is refused at creation instead of creating a
+/// branch that cannot be read back.
+pub(in crate::index) fn canonical_branch_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '/' | '\\' | '?' | '#' | '%' | '&' | '+' | '=')
+        })
+}
+
+/// Cache freshness (audits B5/B12): successes may stand
+/// for the full TTL; failures only briefly, so a transient
+/// disconnect does not pin an error face for the whole
+/// window while still not re-knocking every frame.
+pub(in crate::index) fn canonical_cache_fresh(ok: bool, elapsed_secs: u64, ttl_secs: u64) -> bool {
+    if ok { elapsed_secs < ttl_secs } else { elapsed_secs < 3 }
+}
+
+/// Response-shape checks (audit B9): an `Ok` transport
+/// result is not success until the body carries the field
+/// the seat is about to claim.
+pub(in crate::index) fn canonical_response_ok_flag(v: &Value) -> bool {
+    v.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
+pub(in crate::index) fn canonical_publish_response_ok(
+    v: &Value,
+    commit_id: &str,
+    strategy: Option<&str>,
+) -> bool {
+    let pin_set = &v["pin_set"];
+    pin_set.is_object()
+        && s(pin_set, "commit_id") == commit_id
+        && strategy.map_or(true, |want| s(v, "publish_strategy") == want)
+}

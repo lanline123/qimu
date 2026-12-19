@@ -189,7 +189,7 @@ impl App {
                     let source = crate::page_ref_state::ListId::versions(unit_id);
                     self.page_ref.clipboard.set_cut_versions(versions, source);
                     Ok(Some(format!(
-                        "已剪切 {count} 个版本。移走最后一个正式版会合并整个模块（含剩余草稿），其他跨模块移动转为草稿。粘贴到索引只添加引用"
+                        "已剪切 {count} 个版本。移走最后一个正式版会直接合并整个模块（此路径豁免合并确认弹窗）（含剩余草稿），其他跨模块移动转为草稿。粘贴到索引只添加引用"
                     )))
                 }
                 CanonicalAct::IndependentDraft(source) => {

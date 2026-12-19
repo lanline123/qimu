@@ -299,9 +299,8 @@ impl App {
         let Some(entries) = self.canonical_detail_rows(
             ui, &path, "entries", "历史条目读取失败",
         ) else {
-            if btn_default(ui, "返回历史版本").clicked() {
-                actions.push(CanonicalAction::OpenHistoryList);
-            }
+            // No in-face return button (audit B7): the bottom
+            // bar's rightmost return is the only page return.
             return;
         };
         let mut rows: Vec<(String, String, String, bool, usize)> = Vec::new();
@@ -381,9 +380,29 @@ impl App {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            if btn_default_enabled(ui, !rows.is_empty(), "发布此提交到钉板").clicked() {
-                                actions.push(CanonicalAction::PublishPins(open.clone()));
-                            }
+                            // Same strategy choice as the pin
+                            // board (audit B4): publishing from
+                            // history must not silently keep or
+                            // reset the standing strategy.
+                            // Default tier is 始终最新 (ruling
+                            // 2026-12-20).
+                            ui.add_enabled_ui(!rows.is_empty(), |ui| {
+                                ui.menu_button("发布此提交到钉板", |ui| {
+                                    for (key, title) in [
+                                        ("latest", "始终最新（默认）· 保留条目的版本锁定"),
+                                        ("reviewed", "跟随审核版 · 按已发布版本展示"),
+                                        ("frozen", "完全冻结 · 保留发布时的快照"),
+                                    ] {
+                                        if ui.button(title).clicked() {
+                                            actions.push(CanonicalAction::PublishPinsWithStrategy {
+                                                commit_id: open.clone(),
+                                                strategy: key.to_owned(),
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
                         },
                     );
                 });
@@ -437,12 +456,10 @@ impl App {
         let Some((from_id, to_id)) = self.index.canonical_compare.clone() else {
             return;
         };
-        let commits = self
-            .call_work(
-                "GET",
-                &format!("/v1/module-indexes/{index_id}/commit-graph"),
-                None,
-            )
+        let graph = self.canonical_commit_graph_cached(ui, index_id, false);
+        let commits = graph
+            .as_ref()
+            .as_ref()
             .ok()
             .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
             .unwrap_or_default();
@@ -674,11 +691,7 @@ impl App {
         );
         let current = s(&pin_set, "commit_id");
         let strategy = pins.as_ref().map(|v| s(v, "publish_strategy")).unwrap_or_default();
-        let strategy_label = match strategy.as_str() {
-            "reviewed" => "跟随审核版",
-            "frozen" => "完全冻结",
-            _ => "始终最新",
-        };
+        let strategy_label = canonical_strategy_label(&strategy);
         if pin_set.is_null() {
             index_notice(ui, "尚未发布到钉板", "选择当前分支的发布策略，或从历史版本中选择要发布的提交。");
         } else {
@@ -697,7 +710,7 @@ impl App {
                             ui.label("选择策略后将替换现有钉板。");
                         }
                         for (key, title) in [
-                            ("latest", "始终最新 · 保留条目的版本锁定"),
+                            ("latest", "始终最新（默认）· 保留条目的版本锁定"),
                             ("reviewed", "跟随审核版 · 按已发布版本展示"),
                             ("frozen", "完全冻结 · 保留发布时的快照"),
                         ] {
