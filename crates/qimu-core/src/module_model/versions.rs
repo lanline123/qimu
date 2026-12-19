@@ -370,7 +370,7 @@ pub(crate) fn active_formal_versions(conn: &Connection, module_id: &str) -> rusq
 /// versions whose stored number cannot be parsed are skipped rather
 /// than failing the lookup, and ties break by creation time, then
 /// id, so the answer is deterministic (ruling 2026-12-05 23:26).
-fn greatest_numbered_version(versions: &[ModuleVersion]) -> Option<ModuleVersion> {
+pub(crate) fn greatest_numbered_version(versions: &[ModuleVersion]) -> Option<ModuleVersion> {
     let mut best: Option<(SemVer, &ModuleVersion)> = None;
     for version in versions {
         let Some(parsed) = version.number.as_deref().and_then(SemVer::parse_lenient) else { continue };

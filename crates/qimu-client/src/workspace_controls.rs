@@ -91,12 +91,51 @@ pub(super) fn query_component(input: &str) -> String {
 /// index by name / note) carried to the walls' own rows.
 /// An empty query matches everything: clearing the search
 /// term is the exit from a wall's search state.
-pub(super) fn wall_search_hit(query: &str, texts: &[&str]) -> bool {
-    let query = query.trim().to_lowercase();
-    query.is_empty()
+///
+/// The wall search's query, trimmed and lowercased ONCE
+/// per filter pass (perf line P5): the standing form
+/// lowercased the query — and every candidate text —
+/// again for every row of every frame the search stood.
+/// Callers filtering a list compute this once and test
+/// each row with `wall_search_hit_lowered`; the match
+/// caliber is unchanged.
+pub(super) fn wall_search_query(query: &str) -> String {
+    query.trim().to_lowercase()
+}
+
+/// `wall_search_hit` against an already-lowered query
+/// (see `wall_search_query`). An empty query matches
+/// everything, as before.
+pub(super) fn wall_search_hit_lowered(query_lower: &str, texts: &[&str]) -> bool {
+    query_lower.is_empty()
         || texts
             .iter()
-            .any(|text| text.to_lowercase().contains(&query))
+            .any(|text| search_text_contains(text, query_lower))
+}
+
+/// Case-insensitive substring with the search's exact
+/// caliber — `text.to_lowercase()` contains the
+/// already-lowered `needle` — without allocating a
+/// lowercased copy of every candidate (perf line P5; the
+/// core search's `search_text_contains` is the same
+/// rule): a verbatim hit and the pure-ASCII case answer
+/// allocation-free, only a non-ASCII miss pays the
+/// original allocation. Identical result for every
+/// input.
+pub(super) fn search_text_contains(text: &str, needle: &str) -> bool {
+    if needle.is_empty() || text.contains(needle) {
+        return true;
+    }
+    if text.is_ascii() && needle.is_ascii() {
+        if needle.len() > text.len() {
+            return false;
+        }
+        return text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    text.to_lowercase().contains(needle)
 }
 
 /// Where a canonical search hit drills to (line VL, VG
@@ -167,6 +206,14 @@ pub(super) struct WorkspaceControls {
     /// origin.
     pub(super) search_from: Option<Page>,
     pub(super) search_hits: Vec<SearchHit>,
+    /// How many hits the results page has revealed so far
+    /// (perf line P5): a fresh search reveals its cards a
+    /// batch per frame instead of laying out the full
+    /// 150-card cap (and warming every cover) on the
+    /// landing frame. Reset by every search run; the
+    /// final page — hits, order, selection, gestures —
+    /// is exactly the standing one.
+    search_revealed: usize,
     /// The search wall's selection: the shared model's
     /// (anchor, multi) pair over hit positions (as ids),
     /// display order = the grouped sections' order.
@@ -902,6 +949,7 @@ impl App {
             }
         }
         self.workspace_controls.search_hits = hits;
+        self.workspace_controls.search_revealed = 0;
         self.workspace_controls.search_anchor = None;
         self.workspace_controls.search_multi.clear();
         // The results land on a content page of their own
@@ -1059,24 +1107,43 @@ impl App {
         let error = self.workspace_controls.search_error.clone();
         let mut anchor = self.workspace_controls.search_anchor.clone();
         let mut multi = self.workspace_controls.search_multi.clone();
-        // Display order: the grouped sections' positions.
-        let order: Vec<String> = {
-            let kinds: [fn(&SearchTarget) -> bool; 3] = [
-                |t| matches!(t, SearchTarget::Module(_)),
-                |t| matches!(t, SearchTarget::Index(_)),
-                |t| matches!(t, SearchTarget::Page { .. }),
-            ];
-            kinds
-                .iter()
-                .flat_map(|is_kind| {
-                    hits.iter()
-                        .enumerate()
-                        .filter(|(_, hit)| is_kind(&hit.target))
-                        .map(|(position, _)| position.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        };
+        // The grouped sections' positions, computed once
+        // (perf line P5: the standing form re-filtered the
+        // hits per kind for the display order and again
+        // per section inside the scroll render). Display
+        // order is the sections' positions flattened.
+        let groups: [(&str, fn(&SearchTarget) -> bool); 3] = [
+            ("模块", |t| matches!(t, SearchTarget::Module(_))),
+            ("索引", |t| matches!(t, SearchTarget::Index(_))),
+            ("页面", |t| matches!(t, SearchTarget::Page { .. })),
+        ];
+        let grouped: Vec<Vec<usize>> = groups
+            .iter()
+            .map(|(_, is_kind)| {
+                hits.iter()
+                    .enumerate()
+                    .filter(|(_, hit)| is_kind(&hit.target))
+                    .map(|(position, _)| position)
+                    .collect()
+            })
+            .collect();
+        let order: Vec<String> = grouped
+            .iter()
+            .flat_map(|positions| positions.iter().map(|position| position.to_string()))
+            .collect();
+        // Batched reveal (perf line P5): the landing frame
+        // lays out the first batch of cards — more than a
+        // viewport at the standing card size — and each
+        // following frame reveals one batch more until the
+        // full result stands. Selection order and the
+        // final page are unchanged; only the first frames
+        // after a search spread the layout/cover cost.
+        const SEARCH_REVEAL_STEP: usize = 36;
+        let reveal = self
+            .workspace_controls
+            .search_revealed
+            .max(SEARCH_REVEAL_STEP)
+            .min(hits.len().max(SEARCH_REVEAL_STEP));
         let mut drill: Option<SearchTarget> = None;
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
@@ -1102,23 +1169,21 @@ impl App {
                         // One section per hit kind, in the
                         // module / index / page order, under
                         // the shared group header; a kind with
-                        // no hits shows no section.
-                        let groups: [(&str, fn(&SearchTarget) -> bool); 3] = [
-                            ("模块", |t| matches!(t, SearchTarget::Module(_))),
-                            ("索引", |t| matches!(t, SearchTarget::Index(_))),
-                            ("页面", |t| matches!(t, SearchTarget::Page { .. })),
-                        ];
+                        // no hits shows no section. The reveal
+                        // budget (above) caps how many cards
+                        // this frame lays out, sections in
+                        // order; a section past the budget
+                        // waits for its frame whole, header
+                        // included.
                         let mut first_section = true;
-                        for (name, is_kind) in groups {
-                            let positions: Vec<usize> = hits
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, hit)| is_kind(&hit.target))
-                                .map(|(position, _)| position)
-                                .collect();
-                            if positions.is_empty() {
+                        let mut budget = reveal;
+                        for ((name, _), positions) in groups.iter().zip(grouped.iter()) {
+                            if positions.is_empty() || budget == 0 {
                                 continue;
                             }
+                            let shown = positions.len().min(budget);
+                            budget -= shown;
+                            let positions = &positions[..shown];
                             if !first_section {
                                 ui.add_space(8.0);
                             }
@@ -1277,6 +1342,14 @@ impl App {
             });
         self.workspace_controls.search_anchor = anchor;
         self.workspace_controls.search_multi = multi;
+        // Advance the batched reveal one step per frame
+        // until the full result stands (perf line P5).
+        if reveal < hits.len() {
+            self.workspace_controls.search_revealed = reveal + SEARCH_REVEAL_STEP;
+            ui.ctx().request_repaint();
+        } else {
+            self.workspace_controls.search_revealed = reveal;
+        }
         // 模块/索引命中删除的确认（旧尾 T2）：统一执行只
         // 武装 #30 整模块进回收站确认 / #20 索引删除确认，
         // 两确认的渲染座位原在各自面——搜索页武装时必须在

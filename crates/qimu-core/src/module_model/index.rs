@@ -610,6 +610,39 @@ pub struct ModuleSearchHit {
     pub cover_version_id: String,
 }
 
+/// Case-insensitive substring test with the canonical
+/// search's exact caliber — `text.to_lowercase()` contains
+/// the already-trimmed, already-lowercased `needle` — but
+/// without allocating a lowercased copy of every candidate
+/// text (perf line P5): a verbatim hit and the pure-ASCII
+/// case both answer allocation-free, and only a non-ASCII
+/// text that misses verbatim pays the original
+/// `to_lowercase` allocation. The result is identical to
+/// the allocating form for every input: a verbatim
+/// occurrence survives lowercasing (lowercase output is a
+/// fixed point of `to_lowercase`), ASCII case folding is
+/// exactly `eq_ignore_ascii_case`, and the fallback IS the
+/// original expression. SQL `LIKE`/`lower()` are NOT a
+/// substitute here — SQLite folds ASCII only, so pushing
+/// this test into SQL would silently drop non-ASCII case
+/// matches (e.g. query "ä" against a name carrying "Ä")
+/// and change the result set.
+pub fn search_text_contains(text: &str, needle: &str) -> bool {
+    if needle.is_empty() || text.contains(needle) {
+        return true;
+    }
+    if text.is_ascii() && needle.is_ascii() {
+        if needle.len() > text.len() {
+            return false;
+        }
+        return text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    text.to_lowercase().contains(needle)
+}
+
 /// The canonical search (line VL): modules and indexes
 /// match on name (and description / note) by
 /// case-insensitive substring, page entities match on the
@@ -628,65 +661,292 @@ pub struct ModuleSearchHit {
 /// surface. `requested_language` / `base_languages` only
 /// resolve module covers (the follow-latest rule); they
 /// never filter hits. Each kind is capped at 50 hits.
+///
+/// Perf line P5 (search response): the search runs
+/// synchronously on the client's UI thread (the local
+/// dispatch seat), so its cost is frame time. The match
+/// caliber, the hit order and the caps are unchanged;
+/// what changed is only how the same answer is computed:
+/// lean streamed scans instead of whole-list loads, the
+/// allocation-free `search_text_contains` instead of a
+/// lowercased copy per candidate, module covers resolved
+/// for all hits from two batch queries instead of the
+/// per-hit query fan-out (`latest_active_formal_version_
+/// for_language` prepares 2 + candidates×versions
+/// statements per module), and page anchors resolved one
+/// chunk of candidate pages per query instead of one
+/// prepared statement per candidate page. One log line
+/// per search (hit counts + elapsed, never the query
+/// text) so a real-device run can verify the cost.
 pub fn search_module_model(
     conn: &Connection,
     query: &str,
     requested_language: &str,
     base_languages: &[String],
 ) -> rusqlite::Result<Vec<ModuleSearchHit>> {
+    let started = std::time::Instant::now();
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let contains = |text: &str| text.to_lowercase().contains(&needle);
     let mut hits: Vec<ModuleSearchHit> = Vec::new();
 
-    for module in list_modules(conn)? {
-        if hits.len() >= 50 {
-            break;
+    // Modules: the `list_modules` caliber (recycle-bin
+    // modules are gone, creation order) read lean and
+    // streamed — only the columns the search consumes,
+    // and the scan stops once the 50-hit cap is full
+    // instead of materializing the whole wall list first.
+    struct MatchedModule {
+        id: String,
+        name: String,
+        description: String,
+        pinned_in_use_version_id: Option<String>,
+    }
+    let mut matched_modules: Vec<MatchedModule> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id,name,description,pinned_in_use_version_id FROM modules
+             WHERE NOT EXISTS (SELECT 1 FROM module_trash t WHERE t.module_id=modules.id)
+             ORDER BY created_ms,id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while matched_modules.len() < 50 {
+            let Some(row) = rows.next()? else { break };
+            let name: String = row.get(1)?;
+            let description: String = row.get(2)?;
+            if !search_text_contains(&name, &needle)
+                && !search_text_contains(&description, &needle)
+            {
+                continue;
+            }
+            matched_modules.push(MatchedModule {
+                id: row.get(0)?,
+                name,
+                description,
+                pinned_in_use_version_id: row.get(3)?,
+            });
         }
-        if !contains(&module.name) && !contains(&module.description) {
-            continue;
+    }
+    let module_hit_count = matched_modules.len();
+
+    // Module covers for every hit from two batch queries:
+    // every active version (formal and draft, unconsumed,
+    // untrashed — the `list_versions` / `active_formal_
+    // versions` set) of the matched modules, and every
+    // language group those versions carry (the
+    // `list_languages` / `version_carries_language` set,
+    // in `list_languages` order per version). The
+    // resolution below then replays
+    // `latest_active_formal_version_for_language` plus the
+    // draft-cover fallback in memory, rule for rule: the
+    // candidate walk (requested, then base order), the
+    // in-use pin standing in front of it (a pin carrying
+    // no candidate language reports its own first
+    // language; a pin carrying no language at all falls
+    // through to the walk), the greatest number inside
+    // each language, and — with no formal resolution —
+    // the newest draft resolved by `resolve_language`'s
+    // candidate order.
+    let mut covers: Vec<(String, String)> = Vec::with_capacity(matched_modules.len());
+    if !matched_modules.is_empty() {
+        let placeholders = matched_modules
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut versions_by_module: std::collections::HashMap<String, Vec<ModuleVersion>> =
+            std::collections::HashMap::new();
+        let mut version_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position
+                 FROM module_versions v
+                 WHERE v.module_id IN ({placeholders})
+                   AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c
+                                   WHERE c.version_id=v.id)
+                   AND NOT EXISTS (SELECT 1 FROM module_version_trash t
+                                   WHERE t.version_id=v.id)"
+            ))?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(matched_modules.iter().map(|m| m.id.as_str())),
+                |r| {
+                    let kind: String = r.get(2)?;
+                    Ok(ModuleVersion {
+                        id: r.get(0)?,
+                        module_id: r.get(1)?,
+                        kind: if kind == "draft" {
+                            VersionKind::Draft
+                        } else {
+                            VersionKind::Formal
+                        },
+                        number: r.get(3)?,
+                        name: String::new(),
+                        created_ms: r.get(4)?,
+                        position: r.get(5)?,
+                        trashed_ms: None,
+                    })
+                },
+            )?;
+            for row in rows {
+                let version = row?;
+                version_ids.push(version.id.clone());
+                versions_by_module
+                    .entry(version.module_id.clone())
+                    .or_default()
+                    .push(version);
+            }
         }
-        let (cover_version_id, language) = match latest_active_formal_version_for_language(
-            conn,
-            &module.id,
-            requested_language,
-            base_languages,
-        )? {
-            Some(res) => (res.version.id, res.language),
-            None => {
-                // Draft-cover rule (line UH): the newest
-                // draft lends the card its cover when it
-                // resolves in a language.
-                let versions = list_versions(conn, &module.id)?;
-                let newest_draft = versions
-                    .iter()
-                    .filter(|v| v.kind == VersionKind::Draft)
-                    .max_by(|a, b| {
-                        (a.created_ms, a.position, a.id.as_str()).cmp(&(
-                            b.created_ms,
-                            b.position,
-                            b.id.as_str(),
-                        ))
-                    });
-                match newest_draft {
-                    Some(draft) => {
-                        match resolve_language(conn, &draft.id, requested_language, base_languages)?
-                        {
-                            Some(lc) => (draft.id.clone(), lc.language),
-                            None => (String::new(), String::new()),
-                        }
-                    }
-                    None => (String::new(), String::new()),
+        let mut languages_by_version: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        if !version_ids.is_empty() {
+            // Chunked so a library with very many versions
+            // per module stays under SQLite's bound-variable
+            // limit; the per-version language order is the
+            // `list_languages` order (ORDER BY language)
+            // either way.
+            for chunk in version_ids.chunks(400) {
+                let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT l.version_id,l.language
+                     FROM module_language_contents l
+                     JOIN module_page_groups g ON g.language_content_id=l.id
+                     WHERE l.version_id IN ({placeholders})
+                     ORDER BY l.language"
+                ))?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().map(|id| id.as_str())), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (version_id, language) = row?;
+                    languages_by_version
+                        .entry(version_id)
+                        .or_default()
+                        .push(language);
                 }
             }
+        }
+        let carries = |version_id: &str, language: &str| {
+            languages_by_version
+                .get(version_id)
+                .is_some_and(|languages| languages.iter().any(|l| l == language))
         };
+        // The follow-latest candidate walk, exactly as
+        // `latest_active_formal_version_for_language`
+        // builds it.
+        let requested = requested_language.trim().to_ascii_lowercase();
+        let mut candidates: Vec<String> = Vec::new();
+        if !requested.is_empty() {
+            candidates.push(requested.clone());
+        }
+        for base in base_languages {
+            let code = base.trim().to_ascii_lowercase();
+            if !code.is_empty() && !candidates.contains(&code) {
+                candidates.push(code);
+            }
+        }
+        for module in &matched_modules {
+            let versions: &[ModuleVersion] = versions_by_module
+                .get(&module.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let formals: Vec<ModuleVersion> = versions
+                .iter()
+                .filter(|v| v.kind == VersionKind::Formal)
+                .cloned()
+                .collect();
+            let mut resolution: Option<(String, String)> = None;
+            if !candidates.is_empty() && !formals.is_empty() {
+                if let Some(pinned) = module
+                    .pinned_in_use_version_id
+                    .as_ref()
+                    .and_then(|pin| formals.iter().find(|v| &v.id == pin))
+                {
+                    for candidate in &candidates {
+                        if carries(&pinned.id, candidate) {
+                            resolution = Some((pinned.id.clone(), candidate.clone()));
+                            break;
+                        }
+                    }
+                    if resolution.is_none() {
+                        if let Some(first) = languages_by_version
+                            .get(&pinned.id)
+                            .and_then(|languages| languages.first())
+                        {
+                            resolution = Some((pinned.id.clone(), first.clone()));
+                        }
+                    }
+                }
+                if resolution.is_none() {
+                    for candidate in &candidates {
+                        let carriers: Vec<ModuleVersion> = formals
+                            .iter()
+                            .filter(|v| carries(&v.id, candidate))
+                            .cloned()
+                            .collect();
+                        if let Some(version) = greatest_numbered_version(&carriers) {
+                            resolution = Some((version.id, candidate.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+            let cover = match resolution {
+                Some(resolved) => resolved,
+                None => {
+                    // Draft-cover rule (line UH): the newest
+                    // draft lends the card its cover when it
+                    // resolves in a language
+                    // (`resolve_language`'s order: requested,
+                    // then the base order skipping empties
+                    // and the requested code itself).
+                    let newest_draft = versions
+                        .iter()
+                        .filter(|v| v.kind == VersionKind::Draft)
+                        .max_by(|a, b| {
+                            (a.created_ms, a.position, a.id.as_str()).cmp(&(
+                                b.created_ms,
+                                b.position,
+                                b.id.as_str(),
+                            ))
+                        });
+                    let mut draft_cover = (String::new(), String::new());
+                    if let Some(draft) = newest_draft {
+                        let languages: &[String] = languages_by_version
+                            .get(&draft.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let mut resolved_language: Option<&String> =
+                            languages.iter().find(|l| *l == &requested);
+                        if resolved_language.is_none() {
+                            for base in base_languages {
+                                let code = base.trim().to_ascii_lowercase();
+                                if code.is_empty() || code == requested {
+                                    continue;
+                                }
+                                if let Some(found) =
+                                    languages.iter().find(|l| *l == &code)
+                                {
+                                    resolved_language = Some(found);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(language) = resolved_language {
+                            draft_cover = (draft.id.clone(), language.clone());
+                        }
+                    }
+                    draft_cover
+                }
+            };
+            covers.push(cover);
+        }
+    }
+    for (module, (cover_version_id, language)) in matched_modules.into_iter().zip(covers) {
         hits.push(ModuleSearchHit {
             kind: "module".to_string(),
-            id: module.id.clone(),
-            title: module.name.clone(),
-            detail: module.description.clone(),
+            id: module.id,
+            title: module.name,
+            detail: module.description,
             module_id: String::new(),
             version_id: String::new(),
             reference_id: String::new(),
@@ -695,109 +955,174 @@ pub fn search_module_model(
         });
     }
 
+    // Indexes: the `list_indexes` order (newest first),
+    // read lean and streamed to the same 50-hit cap.
     let mut index_hits = 0;
-    for index in list_indexes(conn)? {
-        if index_hits >= 50 {
-            break;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id,name,note FROM module_indexes ORDER BY created_ms DESC,id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while index_hits < 50 {
+            let Some(row) = rows.next()? else { break };
+            let name: String = row.get(1)?;
+            let note: String = row.get(2)?;
+            if !search_text_contains(&name, &needle)
+                && !search_text_contains(&note, &needle)
+            {
+                continue;
+            }
+            index_hits += 1;
+            hits.push(ModuleSearchHit {
+                kind: "index".to_string(),
+                id: row.get(0)?,
+                title: name,
+                detail: note,
+                module_id: String::new(),
+                version_id: String::new(),
+                reference_id: String::new(),
+                language: String::new(),
+                cover_version_id: String::new(),
+            });
         }
-        if !contains(&index.name) && !contains(&index.note) {
-            continue;
-        }
-        index_hits += 1;
-        hits.push(ModuleSearchHit {
-            kind: "index".to_string(),
-            id: index.id.clone(),
-            title: index.name.clone(),
-            detail: index.note.clone(),
-            module_id: String::new(),
-            version_id: String::new(),
-            reference_id: String::new(),
-            language: String::new(),
-            cover_version_id: String::new(),
-        });
     }
 
     // Page entities: SQL LIKE over the persisted text
     // (the legacy search's escaping discipline), then one
-    // live reference per entity as the drill anchor.
+    // live reference per entity as the drill anchor. The
+    // candidate pages stream in the standing order and
+    // their anchors resolve a chunk at a time (one query
+    // per chunk, the per-page anchor rule — formal first,
+    // then newest version, then reference position —
+    // ranked inside the query), stopping as soon as the
+    // 50-hit cap fills: matching pages past the cap are
+    // never materialized, and orphan entities (no live
+    // reference) are skipped in the same order as before.
     let escaped = needle
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
     let like = format!("%{escaped}%");
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.title, p.description FROM module_pages p
-         LEFT JOIN module_page_contents c ON c.page_id = p.id
-         WHERE p.title LIKE ?1 ESCAPE '\\'
-            OR p.description LIKE ?1 ESCAPE '\\'
-            OR COALESCE(c.notes_text, '') LIKE ?1 ESCAPE '\\'
-         ORDER BY p.created_ms DESC, p.id",
-    )?;
-    let pages = stmt
-        .query_map(params![like], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
     let mut page_hits = 0;
-    for (page_id, title, _description) in pages {
-        if page_hits >= 50 {
-            break;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.title FROM module_pages p
+             LEFT JOIN module_page_contents c ON c.page_id = p.id
+             WHERE p.title LIKE ?1 ESCAPE '\\'
+                OR p.description LIKE ?1 ESCAPE '\\'
+                OR COALESCE(c.notes_text, '') LIKE ?1 ESCAPE '\\'
+             ORDER BY p.created_ms DESC, p.id",
+        )?;
+        let mut rows = stmt.query(params![like])?;
+        'pages: loop {
+            if page_hits >= 50 {
+                break;
+            }
+            // One chunk of candidate pages in standing
+            // order; a chunk may over-read past the cap by
+            // at most its own size, never the whole match
+            // set.
+            let mut chunk: Vec<(String, String)> = Vec::new();
+            while chunk.len() < 64 {
+                let Some(row) = rows.next()? else { break };
+                chunk.push((row.get(0)?, row.get(1)?));
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            // (module_id, module_name, version_id, kind,
+            // number, language, reference_id) per page id.
+            let mut anchors: std::collections::HashMap<
+                String,
+                (String, String, String, String, Option<String>, String, String),
+            > = std::collections::HashMap::new();
+            {
+                let mut anchor_stmt = conn.prepare(&format!(
+                    "SELECT page_id,module_id,module_name,version_id,kind,number,language,reference_id
+                     FROM (
+                         SELECT r.page_id AS page_id, m.id AS module_id,
+                                m.name AS module_name, v.id AS version_id,
+                                v.kind AS kind, v.number AS number,
+                                lc.language AS language, r.id AS reference_id,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY r.page_id
+                                    ORDER BY (v.kind = 'formal') DESC,
+                                             v.created_ms DESC, r.position ASC
+                                ) AS rn
+                         FROM module_page_references r
+                         JOIN module_page_groups g ON g.id = r.group_id
+                         JOIN module_language_contents lc ON lc.id = g.language_content_id
+                         JOIN module_versions v ON v.id = lc.version_id
+                         JOIN modules m ON m.id = v.module_id
+                         WHERE r.page_id IN ({placeholders})
+                           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c
+                                           WHERE c.version_id = v.id)
+                           AND NOT EXISTS (SELECT 1 FROM module_version_trash t
+                                           WHERE t.version_id = v.id)
+                     ) WHERE rn = 1"
+                ))?;
+                let anchor_rows = anchor_stmt.query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|(page_id, _)| page_id.as_str())),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                        ))
+                    },
+                )?;
+                for anchor_row in anchor_rows {
+                    let (page_id, module_id, module_name, version_id, kind, number, language, reference_id) =
+                        anchor_row?;
+                    anchors.insert(
+                        page_id,
+                        (module_id, module_name, version_id, kind, number, language, reference_id),
+                    );
+                }
+            }
+            for (page_id, title) in chunk {
+                if page_hits >= 50 {
+                    break 'pages;
+                }
+                let Some((module_id, module_name, version_id, kind, number, language, reference_id)) =
+                    anchors.remove(&page_id)
+                else {
+                    continue;
+                };
+                let version_label = match kind.as_str() {
+                    "formal" => format!("v{}", number.unwrap_or_default()),
+                    _ => "草稿".to_string(),
+                };
+                page_hits += 1;
+                hits.push(ModuleSearchHit {
+                    kind: "page".to_string(),
+                    id: page_id,
+                    title,
+                    detail: format!("{module_name} · {version_label}"),
+                    module_id,
+                    version_id: version_id.clone(),
+                    reference_id,
+                    language,
+                    cover_version_id: version_id,
+                });
+            }
         }
-        let anchor = conn.query_row(
-            "SELECT m.id, m.name, v.id, v.kind, v.number, lc.language, r.id
-             FROM module_page_references r
-             JOIN module_page_groups g ON g.id = r.group_id
-             JOIN module_language_contents lc ON lc.id = g.language_content_id
-             JOIN module_versions v ON v.id = lc.version_id
-             JOIN modules m ON m.id = v.module_id
-             WHERE r.page_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c
-                               WHERE c.version_id = v.id)
-               AND NOT EXISTS (SELECT 1 FROM module_version_trash t
-                               WHERE t.version_id = v.id)
-             ORDER BY (v.kind = 'formal') DESC, v.created_ms DESC, r.position ASC
-             LIMIT 1",
-            params![page_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            },
-        );
-        let (module_id, module_name, version_id, kind, number, language, reference_id) = match anchor {
-            Ok(row) => row,
-            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
-            Err(e) => return Err(e),
-        };
-        let version_label = match kind.as_str() {
-            "formal" => format!("v{}", number.unwrap_or_default()),
-            _ => "草稿".to_string(),
-        };
-        page_hits += 1;
-        hits.push(ModuleSearchHit {
-            kind: "page".to_string(),
-            id: page_id,
-            title,
-            detail: format!("{module_name} · {version_label}"),
-            module_id: module_id.clone(),
-            version_id: version_id.clone(),
-            reference_id,
-            language,
-            cover_version_id: version_id,
-        });
     }
 
+    eprintln!(
+        "[qimu] module-search hits={} module={} index={} page={} elapsed_ms={:.1}",
+        hits.len(),
+        module_hit_count,
+        index_hits,
+        page_hits,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     Ok(hits)
 }
 

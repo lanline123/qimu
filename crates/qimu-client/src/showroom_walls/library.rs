@@ -397,13 +397,23 @@ impl App {
                             // set while the toolbar
                             // search stands (line XW).
                             let mods = ui.input(|i| i.modifiers);
+                            let query = crate::workspace_controls::wall_search_query(
+                                &app.showroom.wall_search,
+                            );
                             let order: Vec<String> = app
                                 .library_refs
                                 .iter()
                                 .filter(|x| {
-                                    crate::workspace_controls::wall_search_hit(
-                                        &app.showroom.wall_search,
-                                        &[&s(x, "title"), &s(x, "name")],
+                                    crate::workspace_controls::wall_search_hit_lowered(
+                                        &query,
+                                        &[
+                                            x.get("title")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(""),
+                                            x.get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(""),
+                                        ],
                                     )
                                 })
                                 .map(|x| s(x, "item_id"))
@@ -847,12 +857,18 @@ impl App {
             let order = if self.showroom.zone == "all" {
                 self.sr_wall_order()
             } else {
+                let query = crate::workspace_controls::wall_search_query(
+                    &self.showroom.wall_search,
+                );
                 self.local_showroom
                     .iter()
                     .filter(|x| {
-                        crate::workspace_controls::wall_search_hit(
-                            &self.showroom.wall_search,
-                            &[&s(x, "title"), &s(x, "name")],
+                        crate::workspace_controls::wall_search_hit_lowered(
+                            &query,
+                            &[
+                                x.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                x.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                            ],
                         )
                     })
                     .map(|x| s(x, "id"))

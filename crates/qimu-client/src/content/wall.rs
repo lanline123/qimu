@@ -869,12 +869,21 @@ impl App {
             _ => {
                 let shown_owned: Vec<Value>;
                 let shown_modules: &[Value] = if searching {
+                    // Query lowered once for the whole pass,
+                    // fields borrowed (perf line P5).
+                    let query =
+                        crate::workspace_controls::wall_search_query(&self.content.module_search);
                     shown_owned = modules
                         .iter()
                         .filter(|m| {
-                            crate::workspace_controls::wall_search_hit(
-                                &self.content.module_search,
-                                &[&s(m, "name"), &s(m, "description")],
+                            crate::workspace_controls::wall_search_hit_lowered(
+                                &query,
+                                &[
+                                    m.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                    m.get("description")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(""),
+                                ],
                             )
                         })
                         .cloned()

@@ -93,6 +93,70 @@
     }
 
     #[test]
+    fn search_module_model_batch_covers_keep_the_resolution_rules() {
+        // Perf line P5: module covers resolve from batch
+        // queries instead of the per-hit fan-out; the
+        // resolution rules themselves must not move — the
+        // greatest number inside the requested language, the
+        // in-use pin in front of the walk, the newest-draft
+        // cover with no formal resolution, orphan pages
+        // never surfacing, and non-ASCII case folding.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let base = vec!["en".to_string()];
+
+        // Two formal versions in different languages: the
+        // requested language's carrier wins even though the
+        // other language's version is newer.
+        let module = create_module(&conn, "Coverprobe Alpha", "").unwrap();
+        let en_draft = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &en_draft.id, "en", "h-en", "Coverprobe page", "").unwrap();
+        let en_formal = formalize_version(&mut conn, &en_draft.id, Increment::Minor).unwrap();
+        let zh_draft = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &zh_draft.id, "zh", "h-zh", "Coverprobe zh page", "").unwrap();
+        let zh_formal = formalize_version(&mut conn, &zh_draft.id, Increment::Minor).unwrap();
+        let hits = search_module_model(&conn, "coverprobe alpha", "en", &base).unwrap();
+        let hit = hits.iter().find(|h| h.kind == "module").expect("module hit");
+        assert_eq!(hit.cover_version_id, en_formal.id);
+        assert_eq!(hit.language, "en");
+
+        // The in-use pin stands in front of the walk.
+        set_module_in_use_pin(&mut conn, &module.id, &zh_formal.id).unwrap();
+        let hits = search_module_model(&conn, "coverprobe alpha", "en", &base).unwrap();
+        let hit = hits.iter().find(|h| h.kind == "module").expect("module hit");
+        assert_eq!(hit.cover_version_id, zh_formal.id);
+        assert_eq!(hit.language, "zh");
+
+        // A draft-only module lends its newest draft as cover.
+        let draft_module = create_module(&conn, "Coverprobe Draft", "").unwrap();
+        let draft = create_version(&conn, &draft_module.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &draft.id, "en", "h-d", "Coverprobe draft page", "").unwrap();
+        let hits = search_module_model(&conn, "coverprobe draft", "en", &base).unwrap();
+        let hit = hits.iter().find(|h| h.kind == "module").expect("module hit");
+        assert_eq!(hit.cover_version_id, draft.id);
+        assert_eq!(hit.language, "en");
+
+        // An orphan page entity (no live reference) matching
+        // the query never surfaces as a page hit.
+        conn.execute(
+            "INSERT INTO module_pages(id,title,created_ms) VALUES('orphan-page','Coverprobe orphan',1)",
+            [],
+        )
+        .unwrap();
+        let hits = search_module_model(&conn, "coverprobe orphan", "en", &base).unwrap();
+        assert!(hits.iter().all(|h| h.kind != "page"));
+
+        // Non-ASCII case folding keeps the Rust caliber:
+        // "ä" finds "Ä" (SQLite LIKE/lower would miss it).
+        create_module(&conn, "Änderung Coverprobe", "").unwrap();
+        let hits = search_module_model(&conn, "änderung", "en", &base).unwrap();
+        assert!(hits.iter().any(|h| h.kind == "module" && h.title.starts_with('Ä')));
+        assert!(search_text_contains("Änderung", "änderung"));
+        assert!(search_text_contains("Alpha Deck", "alpha"));
+        assert!(!search_text_contains("Alpha Deck", "beta"));
+    }
+
+    #[test]
     fn batch_delete_is_atomic_and_preserves_a_formal_version() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();

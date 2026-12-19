@@ -809,7 +809,21 @@ impl App {
                     .as_ref()
                     .is_some_and(|set| set.contains(&s(p, "folder_id"))),
             })
-            .filter(|p| q.is_empty() || s(p, "name").contains(&q) || s(p, "intro").contains(&q))
+            // Borrowed fields (perf line P5): the sidebar
+            // search re-filters on every keystroke/frame;
+            // the match caliber (case-sensitive substring)
+            // is unchanged.
+            .filter(|p| {
+                q.is_empty()
+                    || p.get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .contains(&q)
+                    || p.get("intro")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .contains(&q)
+            })
             .cloned()
             .collect();
         // The personal seat overlay (tail line A): a

@@ -121,7 +121,13 @@ pub(super) fn merged_wall_items(
     entries
         .iter()
         .filter(|e| keep(e))
-        .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
+        .filter(|e| {
+            query.is_empty()
+                || crate::workspace_controls::search_text_contains(
+                    e.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    &query,
+                )
+        })
         .cloned()
         .collect()
 }

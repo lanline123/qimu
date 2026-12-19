@@ -145,7 +145,9 @@ impl App {
             let version = s(&r, "ver");
             if ![title.as_str(), kind, version.as_str()]
                 .iter()
-                .any(|value| value.to_lowercase().contains(&query))
+                .any(|value| {
+                    crate::workspace_controls::search_text_contains(value, &query)
+                })
             {
                 continue;
             }

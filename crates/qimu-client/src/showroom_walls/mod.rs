@@ -805,12 +805,20 @@ impl App {
         if self.showroom.wall_search.trim().is_empty() {
             return items;
         }
+        // Query lowered once for the whole pass, fields
+        // borrowed (perf line P5): this filter runs at
+        // every wall render while a search stands.
+        let query =
+            crate::workspace_controls::wall_search_query(&self.showroom.wall_search);
         items
             .into_iter()
             .filter(|item| {
-                crate::workspace_controls::wall_search_hit(
-                    &self.showroom.wall_search,
-                    &[&s(item, "title"), &s(item, "name")],
+                crate::workspace_controls::wall_search_hit_lowered(
+                    &query,
+                    &[
+                        item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                        item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    ],
                 )
             })
             .collect()

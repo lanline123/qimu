@@ -249,7 +249,13 @@ impl App {
                 matches!(s(e, "scope").as_str(), "dept" | "dept_sub")
                     && subtree.contains(&dept_of(&s(e, "submitted_by_id")))
             })
-            .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
+            .filter(|e| {
+                query.is_empty()
+                    || crate::workspace_controls::search_text_contains(
+                        e.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                        &query,
+                    )
+            })
             .cloned()
             .collect()
     }

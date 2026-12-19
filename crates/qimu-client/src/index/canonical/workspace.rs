@@ -160,12 +160,20 @@ impl App {
                 let shown_indexes: &[Value] = if self.index.canonical_selected_id.is_none()
                     && !self.index.canonical_search.trim().is_empty()
                 {
+                    // Query lowered once for the whole pass,
+                    // fields borrowed (perf line P5).
+                    let query = crate::workspace_controls::wall_search_query(
+                        &self.index.canonical_search,
+                    );
                     shown_owned = indexes
                         .iter()
                         .filter(|ix| {
-                            crate::workspace_controls::wall_search_hit(
-                                &self.index.canonical_search,
-                                &[&s(ix, "name"), &s(ix, "note")],
+                            crate::workspace_controls::wall_search_hit_lowered(
+                                &query,
+                                &[
+                                    ix.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                    ix.get("note").and_then(|v| v.as_str()).unwrap_or(""),
+                                ],
                             )
                         })
                         .cloned()
