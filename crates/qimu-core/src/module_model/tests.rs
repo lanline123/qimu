@@ -5831,6 +5831,54 @@
     }
 
     #[test]
+    fn transfer_of_a_referenced_formal_converts_fixed_entries_to_latest() {
+        // Fixed purity (ruling 2026-12-06 00:12): a live index
+        // reference never blocks a cross-module transfer; the
+        // fixed head entry pinned to the demoted version
+        // converts to follow-latest in the same transaction,
+        // entry identity kept, and resolution lands on the
+        // source module's remaining formal version.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let source = create_module(&conn, "Src", "").unwrap();
+        let target = create_module(&conn, "Dst", "").unwrap();
+        let d1 = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &d1.id, "zh", "hash-a", "P1", "").unwrap();
+        let f1 = formalize_version(&mut conn, &d1.id, Increment::Minor).unwrap();
+        let d2 = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &d2.id, "zh", "hash-b", "P2", "").unwrap();
+        let f2 = formalize_version(&mut conn, &d2.id, Increment::Minor).unwrap();
+        let index = create_index(&mut conn, "Fixed index").unwrap();
+        let first_commit = commit_index_entries(&mut conn, &index, "main", "tester", "pin f1", &[
+            ModuleIndexEntry { version_id: f1.id.clone(), language: "zh".into(), policy_json: "{\"mode\":\"locked\"}".into(), entry_json: "{}".into() },
+        ]).unwrap();
+        let entry_id_of = |conn: &Connection, commit: &str| -> String {
+            let stored = read_index_entries(conn, commit).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&stored[0].entry_json).unwrap();
+            payload["entry_id"].as_str().unwrap_or_default().to_string()
+        };
+        let entry_id = entry_id_of(&conn, &first_commit);
+        assert!(!entry_id.is_empty());
+
+        let moved = transfer_version(&mut conn, &f1.id, &target.id).unwrap();
+        assert_eq!(moved.kind, VersionKind::Draft);
+        assert_eq!(moved.module_id, target.id);
+
+        let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
+        assert_ne!(head, first_commit, "the conversion advances the branch head");
+        let stored = read_index_entries(&conn, &head).unwrap();
+        assert!(entry_policy_is_latest(&stored[0].policy_json),
+            "the fixed entry must convert to follow-latest, got {}", stored[0].policy_json);
+        assert_eq!(entry_id_of(&conn, &head), entry_id, "entry identity is kept");
+        let resolved = read_index_entries_resolved(&conn, &head).unwrap();
+        assert_eq!(resolved[0].version_id, f2.id,
+            "resolution lands on the source module's remaining formal version");
+        // History is not rewritten.
+        let historical = read_index_entries(&conn, &first_commit).unwrap();
+        assert!(!entry_policy_is_latest(&historical[0].policy_json));
+    }
+
+    #[test]
     fn duplicate_index_copies_branch_structure_by_reference() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();

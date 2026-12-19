@@ -19,6 +19,25 @@ pub(crate) fn convert_fixed_head_entries_to_latest_on_trash(
     tx: &Connection,
     trashed_version_ids: &[String],
 ) -> rusqlite::Result<usize> {
+    convert_fixed_head_entries_to_latest(
+        tx,
+        trashed_version_ids,
+        "版本移入回收站：固定条目转为保持最新（trigger=version_trashed）",
+    )
+}
+
+/// The conversion itself, shared by every path where a fixed
+/// entry's target stops being a live formal version of its
+/// module (trash above; a cross-module transfer demoting the
+/// version to a draft in `transfer_version`): fixed head
+/// entries naming one of `version_ids` convert to
+/// follow-latest in place, entry identity kept, one system
+/// commit per changed branch carrying `message` as the trace.
+pub(crate) fn convert_fixed_head_entries_to_latest(
+    tx: &Connection,
+    trashed_version_ids: &[String],
+    message: &str,
+) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
         "SELECT index_id,name,head_commit_id FROM module_index_branches
          WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
@@ -54,8 +73,8 @@ pub(crate) fn convert_fixed_head_entries_to_latest_on_trash(
         let commit_id = crate::auth::new_id("ic");
         tx.execute(
             "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
-             VALUES(?1,?2,?3,?4,'system','版本移入回收站：固定条目转为保持最新（trigger=version_trashed）',?5)",
-            params![commit_id, index_id, branch, head_id, crate::auth::now_ms()],
+             VALUES(?1,?2,?3,?4,'system',?5,?6)",
+            params![commit_id, index_id, branch, head_id, message, crate::auth::now_ms()],
         )?;
         for (position, module_id, version_id, language, policy_json, entry_json) in rows {
             let new_policy = if converts(&version_id, &policy_json) {

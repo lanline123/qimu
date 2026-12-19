@@ -626,10 +626,6 @@ pub fn delete_language(conn: &mut Connection, version_id: &str, language: &str) 
          WHERE l.version_id=?1 AND l.language=?2", params![version_id, normalized], |r| r.get(0)
     ).optional()?;
     let _group_id = group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if tx.query_row("SELECT count(*) FROM module_language_contents WHERE version_id=?1", [version_id], |r| r.get::<_,i64>(0))? <= 1 {
-        return Err(rusqlite::Error::InvalidParameterName("至少保留一个语言组".into()));
-    }
-    super::versions::guard_version_move(&tx, version_id)?;
     tx.execute("DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2", params![version_id, normalized])?;
     tx.commit()
 }
