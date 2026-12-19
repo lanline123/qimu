@@ -824,13 +824,15 @@ impl Store {
     /// T6): the same account on two machines must land
     /// the new package on both, so the delivery record
     /// keys on (token_hash, user_id, device_id) — the
-    /// device being the installation the session logged
-    /// in from. The account-level claim row stays as
+    /// device being the business deviceId the session
+    /// logged in from (user ruling 2026-12-20; the
+    /// statistics installId no longer keys business
+    /// state). The account-level claim row stays as
     /// the authorization registry (who may claim by
     /// identity at all) and keeps its `delivered_hash`
     /// as the last package delivered to any device,
     /// for downgrade compatibility; it no longer gates
-    /// delivery. A session carrying no install id
+    /// delivery. A session carrying no device id
     /// (older client, CLI) lands in the empty-device
     /// bucket, which keeps the legacy one-cursor
     /// behaviour among such sessions only.
@@ -897,6 +899,60 @@ impl Store {
             .optional()
             .map_err(db_err)?;
         Ok(Some(delivered.unwrap_or_default()))
+    }
+
+    /// Legacy adoption (user ruling 2026-12-20): a
+    /// delivery cursor recorded under the installId by
+    /// a pre-deviceId client is claimed ONCE into the
+    /// deviceId row — same delivered hash, legacy row
+    /// removed — so upgrading never re-offers a package
+    /// this machine already landed, and never strands
+    /// the cursor under the statistics identity. When
+    /// the device row already stands it wins and the
+    /// legacy row is left for the old client that wrote
+    /// it. Returns the device cursor exactly as
+    /// `link_claim_delivered` would after adoption.
+    pub fn adopt_legacy_link_delivery(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        device_id: &str,
+        legacy_install_id: &str,
+    ) -> SResult<Option<String>> {
+        let standing = self.link_claim_delivered(token_hash, user_id, device_id)?;
+        if standing.is_none()
+            || device_id.is_empty()
+            || legacy_install_id.is_empty()
+            || legacy_install_id == device_id
+            || standing.as_deref() != Some("")
+        {
+            return Ok(standing);
+        }
+        let legacy: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT delivered_hash, delivered_ms FROM link_share_deliveries WHERE token_hash=?1 AND user_id=?2 AND device_id=?3",
+                params![token_hash, user_id, legacy_install_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((hash, ms)) = legacy else {
+            return Ok(standing);
+        };
+        self.conn
+            .execute(
+                "INSERT INTO link_share_deliveries(token_hash, user_id, device_id, delivered_hash, delivered_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(token_hash, user_id, device_id) DO NOTHING",
+                params![token_hash, user_id, device_id, hash, ms],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM link_share_deliveries WHERE token_hash=?1 AND user_id=?2 AND device_id=?3",
+                params![token_hash, user_id, legacy_install_id],
+            )
+            .map_err(db_err)?;
+        Ok(Some(hash))
     }
 
     /// Every link share carrying a follow source, as

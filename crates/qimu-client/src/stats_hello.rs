@@ -33,6 +33,31 @@ pub(super) fn install_id() -> String {
     fresh
 }
 
+/// This machine's business device id (user ruling
+/// 2026-12-20): minted once, persisted under its own
+/// client-settings key, and carried on login bodies as
+/// `deviceId` so the server can tell one account's
+/// machines apart (per-device share-claim cursors).
+/// Deliberately NOT the installId: that value is
+/// statistics-only and must not double as a business
+/// identity. Clearing client settings (or reinstalling
+/// into a fresh home) mints a new device id — the
+/// machine then reads as a new device and may claim
+/// each share's standing package once more; nothing is
+/// lost, the account-level claim registry stands.
+pub(super) fn device_id() -> String {
+    let existing = client_settings()["device_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if !existing.is_empty() {
+        return existing;
+    }
+    let fresh = qimu_core::auth::new_id("dev");
+    save_client_settings(json!({ "device_id": fresh }));
+    fresh
+}
+
 pub(super) fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
