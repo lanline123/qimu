@@ -812,6 +812,67 @@ impl App {
         std::thread::spawn(move || lan_save_worker(code, token, password, tx, wake));
     }
 
+    /// Paste landing for a copied/cut LAN pending row
+    /// (old-tail T3): the same faces a share row pastes
+    /// to （「我的」/收藏）, executed through the one
+    /// LAN save gate — `lan_save_pending` re-resolves
+    /// the sharer as the server, so offline / expired /
+    /// password verdicts are exactly the 保存 button's;
+    /// nothing is fetched from a clipboard snapshot and
+    /// no credential rides the payload. Cut downgrades
+    /// to copy like an organization share: the pending
+    /// row is not deleted and the share is not withdrawn
+    /// by the cut (receiver delete / sender withdraw
+    /// keep their own entries); the row leaves 待保存
+    /// only through a successful save import, as with
+    /// the 保存 button. A row already gone from 待保存
+    /// (saved / record deleted) refuses the paste and
+    /// the clipboard stands.
+    pub(super) fn clip_paste_lan_shares_to_mine(
+        &mut self,
+        clip: &crate::page_ref_state::ClipboardState,
+    ) {
+        use crate::page_ref_state::{ClipOp, PasteOutcome};
+        let items = clip.lan_shares().to_vec();
+        let mut submitted = 0usize;
+        let mut gone = 0usize;
+        for item in &items {
+            let code = normalize_lan_code(&item.code);
+            if self
+                .lan_pending
+                .iter()
+                .any(|p| normalize_lan_code(&s(p, "lan_code")) == code)
+            {
+                self.lan_save_pending(&code);
+                submitted += 1;
+            } else {
+                gone += 1;
+            }
+        }
+        if submitted == 0 {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            self.msg =
+                "粘贴失败：待保存中已无此局域网分享（已保存或记录已删除）".into();
+            return;
+        }
+        if clip.op == ClipOp::Cut {
+            self.page_ref
+                .on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+            self.msg = format!(
+                "局域网分享不能剪走：已按复制提交保存 {submitted} 份到我的库，剪切状态保留"
+            );
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+            self.msg = if gone > 0 {
+                format!(
+                    "已提交保存 {submitted} 份局域网分享到我的库，{gone} 份待保存中已无"
+                )
+            } else {
+                format!("已提交保存 {submitted} 份局域网分享到我的库")
+            };
+        }
+    }
+
     /// The pending LAN shares at the top of the inbox
     /// wall (phase 1 placement; the record shape is the
     /// pending-save shape, so the dedicated 待保存 view
@@ -915,6 +976,53 @@ impl App {
             row_rects.push((code.clone(), row.response.rect));
             if matches!(&self.lan_drag_press, Some(p) if p.carries(&code)) {
                 paint_armed_wash(ui, row.response.rect);
+            }
+            // The six-ability segment (old-tail T3), the
+            // share card's own menu shape: copy/cut
+            // register the LAN payload (paste lands on
+            // 「我的」/收藏 through the save gate, cut
+            // downgrades — never a withdraw), paste has
+            // no landing on this row (greyed, as on the
+            // share card), delete is the receiver's
+            // 删除记录 (the 移除 button's own road; the
+            // sender's withdraw is not this row's to
+            // offer). The menu rect stops short of the
+            // 保存/移除 button cluster so the row's
+            // standing buttons keep their clicks.
+            let menu_rect = egui::Rect::from_min_max(
+                row.response.rect.min,
+                egui::pos2(
+                    (row.response.rect.max.x - 170.0)
+                        .max(row.response.rect.min.x + 80.0),
+                    row.response.rect.max.y,
+                ),
+            );
+            let menu_response = ui.interact(
+                menu_rect,
+                ui.scope_id().with(("lan-pending", code.clone())),
+                egui::Sense::click(),
+            );
+            let lan_nodes = six_ability_nodes(
+                100,
+                SixAbility::new(
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(!saving),
+                )
+                .delete_label(tr("删除记录")),
+            );
+            match card_context_menu(&menu_response, 160.0, &lan_nodes) {
+                Some(n) if n == 100 + SIX_COPY => {
+                    self.clip_register_lan_share(&code, &s(item, "title"), false);
+                }
+                Some(n) if n == 100 + SIX_CUT => {
+                    self.clip_register_lan_share(&code, &s(item, "title"), true);
+                }
+                Some(n) if n == 100 + SIX_DELETE => {
+                    self.lan_remove_pending(&code);
+                }
+                _ => {}
             }
             if self.lan_drag_press.is_none() {
                 if let Some((origin, now)) = press_hit(ui, row.response.rect) {

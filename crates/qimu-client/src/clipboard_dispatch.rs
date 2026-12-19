@@ -24,8 +24,9 @@
 
 use super::*;
 use crate::page_ref_state::{
-    paste_route, ActivationTarget, ClipCard, ClipCardDomain, ClipIndex, ClipModule, ClipOp,
-    ClipItem, ClipPayload, ClipPresentation, ListId, PasteFace, PasteOutcome, PasteRoute,
+    paste_route, ActivationTarget, ClipCard, ClipCardDomain, ClipIndex, ClipLanShare,
+    ClipModule, ClipOp, ClipItem, ClipPayload, ClipPresentation, ListId, PasteFace,
+    PasteOutcome, PasteRoute,
     WorkspaceKind,
 };
 
@@ -709,6 +710,39 @@ impl App {
         };
     }
 
+    /// 局域网待保存行的复制/剪切登记（旧尾 T3）：对象
+    /// 与落点与全站分享行一致——登记 LanShares 载荷，
+    /// 粘到「我的」/收藏走 LAN 保存闸入库（分发表
+    /// ShowroomMine/ShowroomFavoritesFromLanShares）。
+    /// 登记剪切不动待保存行、不撤回分享：剪切粘贴
+    /// 降级为复制（同组织分享），接收方删记录与
+    /// 分享者撤回仍只走各自原入口。
+    pub(crate) fn clip_register_lan_share(
+        &mut self,
+        code: &str,
+        title: &str,
+        cut: bool,
+    ) {
+        if code.is_empty() || self.clip_session_active() {
+            return;
+        }
+        self.page_ref.clipboard.set_payload(
+            if cut { ClipOp::Cut } else { ClipOp::Copy },
+            ClipPayload::LanShares(vec![ClipLanShare {
+                code: code.to_string(),
+                title: title.to_string(),
+            }]),
+            ListId::showroom_zone("inbox"),
+        );
+        self.msg = if cut {
+            format!(
+                "已剪切局域网分享「{title}」：粘贴到「我的」按复制保存，待保存行不删、不撤回"
+            )
+        } else {
+            format!("已复制局域网分享「{title}」：到「我的」粘贴即保存到我的库")
+        };
+    }
+
     /// Ctrl+C / Ctrl+X 在 S3 面上的登记（底栏座位走同一组
     /// 装）：有选择才登记并返回 true，弦才被消费。
     pub(crate) fn clip_register_selection(&mut self, cut: bool) -> bool {
@@ -798,6 +832,11 @@ impl App {
             PasteRoute::ShowroomMineFromPresentations
             | PasteRoute::ShowroomFavoritesFromPresentations => {
                 self.clip_paste_presentations_to_mine(&clip);
+                true
+            }
+            PasteRoute::ShowroomMineFromLanShares
+            | PasteRoute::ShowroomFavoritesFromLanShares => {
+                self.clip_paste_lan_shares_to_mine(&clip);
                 true
             }
             PasteRoute::ProductWallFromCards => {

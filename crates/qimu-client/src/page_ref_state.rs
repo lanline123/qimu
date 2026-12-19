@@ -418,6 +418,15 @@ impl ClipboardState {
         }
     }
 
+    /// 局域网分享载荷的只读视图（旧尾 T3）：载荷不是
+    /// LAN 分享时为空切片。
+    pub(crate) fn lan_shares(&self) -> &[ClipLanShare] {
+        match &self.payload {
+            ClipPayload::LanShares(items) => items,
+            _ => &[],
+        }
+    }
+
     /// 卡片载荷的只读视图（线 S3）：域与条目，载荷不是卡片
     /// 时为 None。
     pub(crate) fn cards(&self) -> Option<(ClipCardDomain, &[ClipCard])> {
@@ -511,6 +520,21 @@ pub(crate) struct ClipPresentation {
     pub local: bool,
 }
 
+/// 剪贴板中的一份局域网分享（旧尾 T3）：待保存行
+/// （lan_share.rs）的复制/剪切对象。载荷只带待保存
+/// 记录的键（分享码，或链接分享的 locator）与标题——
+/// 内容不在本机、凭据（完整 token / 分享密码）不进
+/// 剪贴板，粘贴时回待保存记录现读并走既有 LAN 保存
+/// 闸（分享者主机为服务器、下线/过期/密码判定不变）。
+/// 剪切与组织分享同口径降级为复制：登记剪切不删
+/// 待保存行、不撤回分享，粘贴不消费剪切状态；接收方
+/// 删记录与分享者撤回仍只走各自原入口。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipLanShare {
+    pub code: String,
+    pub title: String,
+}
+
 /// 卡片载荷的域（线 S3）：产品墙的产品卡与产品详情的材料
 /// 卡共用一类载荷、域来区分——两者的复制语义不同（产品＝
 /// 深复制，材料行复制、被引不复制；材料＝材料行全字段），
@@ -547,6 +571,8 @@ pub(crate) enum ClipPayload {
     Indexes(Vec<ClipIndex>),
     /// 演示（线 S3）：演示条目，选择顺序。
     Presentations(Vec<ClipPresentation>),
+    /// 局域网分享（旧尾 T3）：待保存行，选择顺序。
+    LanShares(Vec<ClipLanShare>),
     /// 卡片（线 S3）：域＋条目，选择顺序。
     Cards {
         domain: ClipCardDomain,
@@ -564,6 +590,7 @@ pub(crate) enum ClipPayloadKind {
     Modules,
     Indexes,
     Presentations,
+    LanShares,
     Cards(ClipCardDomain),
 }
 
@@ -576,6 +603,7 @@ impl ClipPayload {
             ClipPayload::Modules(_) => ClipPayloadKind::Modules,
             ClipPayload::Indexes(_) => ClipPayloadKind::Indexes,
             ClipPayload::Presentations(_) => ClipPayloadKind::Presentations,
+            ClipPayload::LanShares(_) => ClipPayloadKind::LanShares,
             ClipPayload::Cards { domain, .. } => ClipPayloadKind::Cards(*domain),
         }
     }
@@ -601,6 +629,9 @@ impl ClipPayload {
             }
             ClipPayload::Presentations(items) => {
                 items.iter().map(|i| i.item_id.clone()).collect()
+            }
+            ClipPayload::LanShares(items) => {
+                items.iter().map(|i| i.code.clone()).collect()
             }
             ClipPayload::Cards { items, .. } => {
                 items.iter().map(|c| c.id.clone()).collect()
@@ -693,6 +724,13 @@ pub(crate) enum PasteRoute {
     /// 演示 → 收藏分区：保存到我的库（收藏），不复制
     /// 本体；剪切降级（来源不删、不消费剪切状态）。
     ShowroomFavoritesFromPresentations,
+    /// 局域网分享 → 「我的」（旧尾 T3）：落点与组织
+    /// 分享行一致；执行走既有 LAN 保存闸（分享者
+    /// 在线才取回入库），剪切降级为复制。
+    ShowroomMineFromLanShares,
+    /// 局域网分享 → 收藏分区：同上，保存到我的库；
+    /// 剪切降级（来源不删、不消费剪切状态）。
+    ShowroomFavoritesFromLanShares,
     /// 产品卡 → 产品墙：深复制（材料行复制、被引不复制）；
     /// 剪切＝改夹移动，身份存续。
     ProductWallFromCards,
@@ -731,6 +769,10 @@ pub(crate) fn paste_route(kind: ClipPayloadKind, face: PasteFace) -> PasteRoute 
         (K::Presentations, F::ShowroomMine) => R::ShowroomMineFromPresentations,
         (K::Presentations, F::ShowroomFavorites) => {
             R::ShowroomFavoritesFromPresentations
+        }
+        (K::LanShares, F::ShowroomMine) => R::ShowroomMineFromLanShares,
+        (K::LanShares, F::ShowroomFavorites) => {
+            R::ShowroomFavoritesFromLanShares
         }
         (K::Cards(Product), F::ProductWall) => R::ProductWallFromCards,
         (K::Cards(Material), F::ProductDetail) => R::ProductDetailFromCards,
@@ -1357,6 +1399,17 @@ mod tests {
             paste_route(K::Presentations, F::ShowroomMine),
             R::ShowroomMineFromPresentations
         );
+        // 局域网分享（旧尾 T3）：落点与组织分享行一致
+        // （「我的」/收藏），其余面不兼容——含分享区
+        // 本身（ShowroomOther，行上粘贴置灰同分享卡）。
+        assert_eq!(
+            paste_route(K::LanShares, F::ShowroomMine),
+            R::ShowroomMineFromLanShares
+        );
+        assert_eq!(
+            paste_route(K::LanShares, F::ShowroomFavorites),
+            R::ShowroomFavoritesFromLanShares
+        );
         assert_eq!(paste_route(K::Cards(Product), F::ProductWall), R::ProductWallFromCards);
         assert_eq!(
             paste_route(K::Cards(Material), F::ProductDetail),
@@ -1372,6 +1425,9 @@ mod tests {
             (K::Modules, F::UnitDetail),
             (K::Indexes, F::IndexEntries),
             (K::Presentations, F::ShowroomOther),
+            (K::LanShares, F::ShowroomOther),
+            (K::LanShares, F::ModuleWall),
+            (K::LanShares, F::IndexWall),
             (K::PageRefs, F::ShowroomDetail),
             (K::PageRefs, F::Search),
             (K::Cards(Product), F::ProductDetail),
@@ -1426,5 +1482,46 @@ mod tests {
         assert!(c.current().is_some());
         c.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
         assert!(c.current().is_none());
+    }
+
+    #[test]
+    fn lan_share_payload_registers_and_cut_downgrades() {
+        // 旧尾 T3：LAN 待保存行复制/剪切登记 LanShares
+        // 载荷（只带记录键+标题，不带凭据）；剪切的
+        // 验证快照＝被剪记录键集，粘贴降级为复制时
+        // 不消费剪切状态（与组织分享同口径，剪切不
+        // 绕过撤回/删记录语义）。
+        let src = ListId::showroom_zone("inbox");
+        let mut c = ClipboardManager::new();
+        c.set_payload(
+            ClipOp::Cut,
+            ClipPayload::LanShares(vec![ClipLanShare {
+                code: "ABCD2345".into(),
+                title: "局域网稿".into(),
+            }]),
+            src.clone(),
+        );
+        let st = c.current().expect("lan shares set");
+        assert_eq!(st.payload.kind(), ClipPayloadKind::LanShares);
+        assert_eq!(st.lan_shares()[0].code, "ABCD2345");
+        assert_eq!(st.verify_refs, ids(&["ABCD2345"]));
+        assert!(st.presentations().is_empty() && st.modules().is_empty());
+        // 降级粘贴成功：剪贴板保留（可再粘/走原入口
+        // 删记录或等分享者撤回），不被消费。
+        c.on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+        assert!(c.current().is_some());
+        // 复制登记无验证快照，整体替换旧剪切。
+        c.set_payload(
+            ClipOp::Copy,
+            ClipPayload::LanShares(vec![ClipLanShare {
+                code: "WXYZ6789".into(),
+                title: "另一份".into(),
+            }]),
+            src,
+        );
+        let st = c.current().expect("lan copy set");
+        assert_eq!(st.op, ClipOp::Copy);
+        assert!(st.verify_refs.is_empty());
+        assert_eq!(st.payload.item_ids(), ids(&["WXYZ6789"]));
     }
 }

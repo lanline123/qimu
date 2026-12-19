@@ -1069,6 +1069,7 @@ impl App {
             ClipPayload::Modules(_) => "modules",
             ClipPayload::Indexes(_) => "indexes",
             ClipPayload::Presentations(_) => "presentations",
+            ClipPayload::LanShares(_) => "lan_shares",
             ClipPayload::Cards { .. } => "cards",
         })
     }
