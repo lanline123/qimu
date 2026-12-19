@@ -50,6 +50,13 @@ pub(crate) struct SubmissionReq {
     /// The submitter-side local index id (provenance for the
     /// submitter's own client; never resolved server-side).
     source_index_id: Option<String>,
+    /// The source server/library the package's modules came
+    /// from (line B3 source mapping; restored by T-group
+    /// audit fix-forward — the T5 stale-base overlay had
+    /// dropped the field and hardcoded it empty, so every
+    /// submission lost its source identity); absent/empty
+    /// = the submitter's own local library.
+    source_server: Option<String>,
     /// Showroom folder to file the landed item under.
     folder_id: Option<String>,
     /// The folder NAME the content lived under on the
@@ -335,7 +342,12 @@ pub(crate) async fn create_submission(
         folder_id,
         folder_name,
         scope,
-        source_server: String::new(),
+        source_server: req
+            .source_server
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
         publish_strategy: qimu_core::module_model::PublishStrategy::parse(
             req.publish_strategy.as_deref().unwrap_or_default(),
         )

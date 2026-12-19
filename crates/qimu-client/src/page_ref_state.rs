@@ -848,13 +848,21 @@ pub(crate) fn deck_slot_collision(
     candidates: &[(String, String, String)],
 ) -> Option<usize> {
     let mut seen_slots: Vec<(&str, &str)> = Vec::new();
+    let mut seen_versions: Vec<&str> = Vec::new();
     for (at, (module_id, slot, version_id)) in candidates.iter().enumerate() {
+        // Same resolved version twice also collides even
+        // across slots (latest resolving to the fixed
+        // version beside it): the working order keeps no
+        // slot distinction, so the segment would land
+        // twice (T-group audit fix-forward).
         if present_version_ids.iter().any(|v| v == version_id)
             || seen_slots.contains(&(module_id.as_str(), slot.as_str()))
+            || seen_versions.contains(&version_id.as_str())
         {
             return Some(at);
         }
         seen_slots.push((module_id.as_str(), slot.as_str()));
+        seen_versions.push(version_id.as_str());
     }
     None
 }

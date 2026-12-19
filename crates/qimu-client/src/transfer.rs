@@ -100,6 +100,7 @@ fn get_chunk(
     token: Option<&str>,
     transfer_id: &str,
     seq: u32,
+    expect_len: u64,
 ) -> Result<Vec<u8>, TransferError> {
     let full = format!(
         "{}/v1/transfers/{transfer_id}/chunks/{seq}",
@@ -118,6 +119,9 @@ fn get_chunk(
     let mut buf = Vec::new();
     use std::io::Read;
     resp.into_reader()
+        // One byte past the manifest length is enough to
+        // fail verification; never buffer an unbounded body.
+        .take(expect_len + 1)
         .read_to_end(&mut buf)
         .map_err(|e| TransferError::Chunk {
             seq,
@@ -130,7 +134,12 @@ fn parse_manifest(desc: &Value) -> Result<(String, TransferManifest, BTreeSet<u3
     let transfer_id = desc
         .get("transfer_id")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        // The id names local .part/state files: only the
+        // server's own 32-hex shape may stand, never a
+        // path (T-group audit fix-forward).
+        .filter(|s| {
+            s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+        })
         .ok_or("服务器未返回传输会话")?
         .to_string();
     let manifest: TransferManifest = serde_json::from_value(json!({
@@ -260,8 +269,13 @@ pub(super) fn download_payload(
     let mut state = ResumeState::load(&state_path)
         .filter(|s| s.manifest == manifest)
         .unwrap_or_else(|| ResumeState::new(manifest.clone(), label));
-    if !part_path.exists() {
-        // 状态在、临时文件不在：已确认进度作废，从头来。
+    let part_ok = std::fs::metadata(&part_path)
+        .map(|md| md.len() == manifest.total)
+        .unwrap_or(false);
+    if !part_ok {
+        // 状态在、临时文件不在或长度对不上清单（截断/
+        // 异清单残留）：已确认进度作废，从头来——否则
+        // 整包校验必败且续传永远补不回（T组审计修复）。
         state.confirmed.clear();
         let file = std::fs::File::create(&part_path)
             .map_err(|e| format!("建传输临时文件失败：{e}"))?;
@@ -285,7 +299,8 @@ pub(super) fn download_payload(
         &control,
         MAX_CONCURRENCY,
         |seq| {
-            let bytes = get_chunk(server, token, &transfer_id, seq)?;
+            let expect_len = manifest.chunk_len(seq).unwrap_or(0);
+            let bytes = get_chunk(server, token, &transfer_id, seq, expect_len)?;
             // 校验不过绝不落位：引擎只重取该片。
             manifest.verify_chunk(seq, &bytes)?;
             let (offset, _) = manifest.chunk_range(seq).unwrap();

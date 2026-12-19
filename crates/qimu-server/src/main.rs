@@ -1013,6 +1013,34 @@ async fn main() {
         .route("/v1/products/:id/delete", post(delete_product_h))
         .route("/v1/products/:id/duplicate", post(duplicate_product_h))
         .route("/v1/products/:id/materials", post(add_product_material_h))
+        // Server material tree + cover image (line T4,
+        // re-registered by T-group audit fix-forward: the
+        // T5 stale-base overlay dropped these routes while
+        // the handlers stood, so every tree/cover call 404d).
+        .route(
+            "/v1/products/:id/material-folders",
+            get(list_material_folders_h).post(create_material_folder_h),
+        )
+        .route(
+            "/v1/products/:id/material-folders/:fid",
+            patch(patch_material_folder_h),
+        )
+        .route(
+            "/v1/products/:id/material-folders/:fid/delete",
+            post(delete_material_folder_h),
+        )
+        .route(
+            "/v1/products/:id/materials/reorder",
+            post(reorder_product_materials_h),
+        )
+        .route(
+            "/v1/products/:id/materials/:mid",
+            patch(patch_product_material_h),
+        )
+        .route(
+            "/v1/products/:id/cover",
+            get(get_product_cover_h).post(set_product_cover_h),
+        )
         .route(
             "/v1/products/:id/materials/file",
             post(upload_product_material_file_h),
@@ -1074,6 +1102,34 @@ async fn main() {
         .route(
             "/v1/admin/product-folders/:id/delete",
             post(delete_admin_product_folder_h),
+        )
+        // Admin material tree + dispatched cover image
+        // (line T4, re-registered with the personal face
+        // above): super only, origin='admin' only.
+        .route(
+            "/v1/admin/products/:id/material-folders",
+            get(list_admin_material_folders_h)
+                .post(create_admin_material_folder_h),
+        )
+        .route(
+            "/v1/admin/products/:id/material-folders/:fid",
+            patch(patch_admin_material_folder_h),
+        )
+        .route(
+            "/v1/admin/products/:id/material-folders/:fid/delete",
+            post(delete_admin_material_folder_h),
+        )
+        .route(
+            "/v1/admin/products/:id/materials/reorder",
+            post(reorder_admin_product_materials_h),
+        )
+        .route(
+            "/v1/admin/products/:id/materials/:mid",
+            patch(patch_admin_product_material_h),
+        )
+        .route(
+            "/v1/admin/products/:id/cover",
+            post(set_admin_product_cover_h),
         )
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(axum::middleware::from_fn(peer_ip_layer))
