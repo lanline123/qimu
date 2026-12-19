@@ -1373,6 +1373,44 @@ pub(crate) async fn get_product_cover_h(
     })))
 }
 
+/// Run one audited admin-product mutation and its audit
+/// row in a single transaction (line A3c, closing the
+/// bare best-effort audit write the T4 material
+/// endpoints landed with). The material/cover helpers
+/// shared with the personal face answer `Api<Value>`,
+/// whose error carries its HTTP status — a folder or
+/// material of another product reads 404 — so flattening
+/// that error to the string `audited_org_mutation`'s
+/// closure returns would turn those 404s into 400s. The
+/// helper's own error is therefore carried around the
+/// transaction untouched: the closure only signals
+/// failure, rolling the mutation back with it, while an
+/// audit-row failure (the string path) answers `bad`,
+/// exactly as the audited routes in routes_auth.rs do.
+/// Action/target/detail and the success body are the
+/// caller's, unchanged.
+fn audited_admin_product_mutation(
+    store: &Store,
+    user: &UserRec,
+    action: &str,
+    target_id: &str,
+    detail: &str,
+    attempt: impl FnOnce() -> Api<Value>,
+) -> Api<Value> {
+    let mut api_err = None;
+    let out = store.audited_org_mutation(user, action, || match attempt() {
+        Ok(out) => Ok((out, target_id.to_string(), detail.to_string())),
+        Err(e) => {
+            api_err = Some(e);
+            Err(String::new())
+        }
+    });
+    match out {
+        Ok(out) => Ok(out),
+        Err(msg) => Err(api_err.unwrap_or_else(|| bad(msg))),
+    }
+}
+
 // ---- admin face (super, origin='admin' only; audited) ----
 
 pub(crate) async fn list_admin_material_folders_h(
@@ -1397,9 +1435,14 @@ pub(crate) async fn create_admin_material_folder_h(
     require_super(&user)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
-    let out = create_material_folder(&store, &id, &req)?;
-    let _ = store.record_org_audit(&user, "product.material_folder_create", &id, "");
-    Ok(out)
+    audited_admin_product_mutation(
+        &store,
+        &user,
+        "product.material_folder_create",
+        &id,
+        "",
+        || create_material_folder(&store, &id, &req),
+    )
 }
 
 pub(crate) async fn patch_admin_material_folder_h(
@@ -1412,9 +1455,14 @@ pub(crate) async fn patch_admin_material_folder_h(
     require_super(&user)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
-    let out = patch_material_folder(&store, &id, &fid, &req)?;
-    let _ = store.record_org_audit(&user, "product.material_folder_patch", &id, &fid);
-    Ok(out)
+    audited_admin_product_mutation(
+        &store,
+        &user,
+        "product.material_folder_patch",
+        &id,
+        &fid,
+        || patch_material_folder(&store, &id, &fid, &req),
+    )
 }
 
 pub(crate) async fn delete_admin_material_folder_h(
@@ -1426,9 +1474,14 @@ pub(crate) async fn delete_admin_material_folder_h(
     require_super(&user)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
-    let out = delete_material_folder(&store, &id, &fid)?;
-    let _ = store.record_org_audit(&user, "product.material_folder_delete", &id, &fid);
-    Ok(out)
+    audited_admin_product_mutation(
+        &store,
+        &user,
+        "product.material_folder_delete",
+        &id,
+        &fid,
+        || delete_material_folder(&store, &id, &fid),
+    )
 }
 
 pub(crate) async fn patch_admin_product_material_h(
@@ -1441,9 +1494,14 @@ pub(crate) async fn patch_admin_product_material_h(
     require_super(&user)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
-    let out = patch_material(&store, &id, &mid, &req)?;
-    let _ = store.record_org_audit(&user, "product.material_patch", &id, &mid);
-    Ok(out)
+    audited_admin_product_mutation(
+        &store,
+        &user,
+        "product.material_patch",
+        &id,
+        &mid,
+        || patch_material(&store, &id, &mid, &req),
+    )
 }
 
 pub(crate) async fn reorder_admin_product_materials_h(
@@ -1457,9 +1515,11 @@ pub(crate) async fn reorder_admin_product_materials_h(
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
     store
-        .reorder_product_materials(&id, &req.ids)
+        .audited_org_mutation(&user, "product.material_reorder", || {
+            store.reorder_product_materials(&id, &req.ids)?;
+            Ok(((), id.clone(), String::new()))
+        })
         .map_err(bad)?;
-    let _ = store.record_org_audit(&user, "product.material_reorder", &id, "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1478,9 +1538,9 @@ pub(crate) async fn set_admin_product_cover_h(
     require_super(&user)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
-    let out = set_product_cover_image(&store, &id, &req)?;
-    let _ = store.record_org_audit(&user, "product.cover_set", &id, "");
-    Ok(out)
+    audited_admin_product_mutation(&store, &user, "product.cover_set", &id, "", || {
+        set_product_cover_image(&store, &id, &req)
+    })
 }
 
 /// The confined form of a legacy path-form material
