@@ -1132,11 +1132,19 @@ pub struct SessionRec {
     pub last_seen_ms: i64,
     /// The installation this session logged in from, when
     /// the client carried its install fields (contract
-    /// §4.2). Read back as the device key for per-device
-    /// delivery cursors (old-tail T6): the value already
-    /// rides the login body, so no request gains a new
-    /// field and the handshake set stays closed.
+    /// §4.2). Statistics only (user ruling 2026-12-20):
+    /// never a business identity. Its one remaining
+    /// business-adjacent read is legacy adoption — a
+    /// delivery cursor recorded under this value by a
+    /// pre-deviceId client is claimed once into the
+    /// deviceId row and then forgotten.
     pub install_id: Option<String>,
+    /// The business device id this session logged in
+    /// from (user ruling 2026-12-20), minted separately
+    /// from the installId. The per-device delivery
+    /// cursor key (old-tail T6). None for sessions from
+    /// older clients / CLI / standalone owner.
+    pub device_id: Option<String>,
 }
 
 /// One row of client_installs (install statistics, contract §6.1):
@@ -1192,6 +1200,10 @@ pub struct InstallCarry<'a> {
     pub install_id: &'a str,
     pub app_version: &'a str,
     pub os: &'a str,
+    /// Business device id riding the same login body
+    /// (user ruling 2026-12-20); empty when the client
+    /// predates it. Not part of the statistics set.
+    pub device_id: &'a str,
 }
 
 const SCHEMA: &str = "
@@ -1199,7 +1211,7 @@ CREATE TABLE IF NOT EXISTS departments(id TEXT PRIMARY KEY, name TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, dept_id TEXT, role TEXT NOT NULL DEFAULT 'member', disabled INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS user_depts(user_id TEXT NOT NULL, dept_id TEXT NOT NULL, PRIMARY KEY(user_id, dept_id));
 CREATE TABLE IF NOT EXISTS org_audit(id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT, device_id TEXT);
 CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', dept_id TEXT, owner_id TEXT);
 CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
@@ -1274,6 +1286,7 @@ pub(crate) const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
     ("sessions", "client_ip", "TEXT"),
     ("sessions", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "install_id", "TEXT"),
+    ("sessions", "device_id", "TEXT"),
     ("showroom", "review_note", "TEXT NOT NULL DEFAULT ''"),
     ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
     ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),
@@ -1623,7 +1636,7 @@ impl Store {
                 .unwrap_or(0);
             if user_id_notnull == 1 {
                 tx.execute_batch(
-                    "DROP TABLE IF EXISTS sessions_new; CREATE TABLE sessions_new(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT);",
+                    "DROP TABLE IF EXISTS sessions_new; CREATE TABLE sessions_new(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT, device_id TEXT);",
                 )
                 .map_err(db_err)?;
                 tx.execute(
