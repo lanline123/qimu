@@ -301,8 +301,9 @@ fn facts_equal(a: &Fact, b: &Fact) -> bool {
 struct Scanner {
     /// Original chars (for raw/context) …
     orig: Vec<char>,
-    /// … and the scanning copy with fullwidth digits and
-    /// punctuation folded to ASCII. Same length, same indices.
+    /// … and the scanning copy with fullwidth forms folded
+    /// to ASCII (digits, letters — ２０００Ｗ scans as 2000W —
+    /// and punctuation). Same length, same indices.
     chars: Vec<char>,
     consumed: Vec<bool>,
     facts: Vec<(usize, Fact)>,
@@ -314,12 +315,14 @@ impl Scanner {
         let chars = orig
             .iter()
             .map(|&c| match c {
-                '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
-                '，' => ',',
-                '．' => '.',
-                '％' => '%',
-                '－' | '–' => '-',
-                '：' => ':',
+                // The whole fullwidth ASCII block （！–～):
+                // digits, letters and punctuation alike, so
+                // ２０００Ｗ / ＷＨ－２０００ scan as 2000W / WH-2000.
+                '！'..='～' => {
+                    char::from_u32(c as u32 - '！' as u32 + '!' as u32).unwrap_or(c)
+                }
+                '　' => ' ',
+                '–' => '-',
                 _ => c,
             })
             .collect();
@@ -382,11 +385,22 @@ impl Scanner {
     /// in an ASCII letter must not run into another letter
     /// (5min is minutes, not 5 m + in…).
     fn word_at(&self, i: usize, word: &str) -> Option<usize> {
+        self.word_at_inner(i, word, false)
+    }
+
+    /// Month names match case-insensitively at any length:
+    /// `Dec` / `dec` / `DEC` are the same month, unlike the
+    /// ≤3-letter units above where case carries meaning.
+    fn word_at_ci(&self, i: usize, word: &str) -> Option<usize> {
+        self.word_at_inner(i, word, true)
+    }
+
+    fn word_at_inner(&self, i: usize, word: &str, force_insensitive: bool) -> Option<usize> {
         let w: Vec<char> = word.chars().collect();
         if i + w.len() > self.chars.len() {
             return None;
         }
-        let insensitive = w.len() > 3 || w.iter().any(|c| !c.is_ascii());
+        let insensitive = force_insensitive || w.len() > 3 || w.iter().any(|c| !c.is_ascii());
         for (k, wc) in w.iter().enumerate() {
             let c = self.chars[i + k];
             let ok = if insensitive {
@@ -855,7 +869,7 @@ fn extract_dates(sc: &mut Scanner) {
                 let k = sc.skip_spaces(j);
                 if k > j && (1..=31).contains(&d) {
                     for (name, m) in MONTHS {
-                        if let Some(e1) = sc.word_at(k, name) {
+                        if let Some(e1) = sc.word_at_ci(k, name) {
                             let k2 = sc.skip_spaces(e1);
                             if let Some((y, e)) = digits_at(&sc.chars, k2, 4) {
                                 if e - k2 == 4 && valid_ymd(y, *m, d) && sc.free(i, e) {
@@ -889,7 +903,7 @@ fn extract_dates(sc: &mut Scanner) {
         {
             let mut done = false;
             for (name, m) in MONTHS {
-                let Some(e1) = sc.word_at(i, name) else {
+                let Some(e1) = sc.word_at_ci(i, name) else {
                     continue;
                 };
                 let k = sc.skip_spaces(e1);
@@ -1488,6 +1502,7 @@ mod tests {
     #[test]
     fn dates_in_every_written_form() {
         assert!(clean("发布于2026年12月19日", "Released Dec 19, 2026"));
+        assert!(clean("2026年12月19日", "19 Dec 2026"));
         assert!(clean("2026-12-19", "19 December 2026"));
         assert!(clean("2026/12/19", "2026.12.19"));
         assert!(clean("2026年12月", "December 2026"));
@@ -1547,6 +1562,7 @@ mod tests {
     #[test]
     fn fullwidth_and_thousands_separators() {
         assert!(clean("功率２０００Ｗ", "Power 2,000 W"));
+        assert!(clean("型号ＷＨ－２０００", "Model WH-2000"));
         assert!(clean("价格 1,200,000元", "CNY 1200000"));
     }
 
