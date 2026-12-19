@@ -159,8 +159,15 @@ fn opt_a6c_offline_new_formal_version_reconnect_updates_share_and_demo() {
     // Offline edit: the page change ships as the module's
     // next formal version. Until the reconnect refresh
     // runs, the standing snapshot, the recipient's library
-    // pointer and their inbox are all untouched, and the
-    // published demo still presents the pinned version.
+    // pointer and their inbox are all untouched — the
+    // share side only moves on refresh. The published
+    // demo, though, already presents the new version: the
+    // index carries no publish-strategy policy, so it sits
+    // in the default 始终最新 (Latest) tier, whose pin face
+    // resolves a follow-latest pin to the module's latest
+    // formal version at read time (the published face and
+    // the working face share one resolution chain; only
+    // 跟随审核版 / 完全冻结 stand on the frozen board).
     let deck2 = deck_bytes_with_notes(&[("离线改后页", None)]);
     let v2 = import_into(&mut store, &module_id, &deck2);
     assert_ne!(v2, v1);
@@ -172,9 +179,9 @@ fn opt_a6c_offline_new_formal_version_reconnect_updates_share_and_demo() {
     let demo = store
         .read_canon_presentation(&index_id, Some(&commit_id), Some("zh"))
         .unwrap();
-    assert_eq!(titles(&demo), vec!["离线前页".to_string()]);
-    assert_eq!(demo.entries[0].version_id, v1);
-    // The working face, by contrast, already follows latest.
+    assert_eq!(titles(&demo), vec!["离线改后页".to_string()]);
+    assert_eq!(demo.entries[0].version_id, v2);
+    // The working face follows latest the same way.
     let working = store.read_module_index_entries_resolved(&commit_id).unwrap();
     assert_eq!(working[0].version_id, v2);
 
@@ -200,9 +207,10 @@ fn opt_a6c_offline_new_formal_version_reconnect_updates_share_and_demo() {
     assert_eq!(notes[0].kind, "share_update");
     assert_eq!(notes[0].ref_id, share_id);
 
-    // The demo updates when the publish freeze is re-taken
-    // (re-publish after reconnect): the pin board now holds
-    // the new formal version and the presentation follows.
+    // Re-taking the publish freeze after reconnect
+    // (re-publish) moves the board itself onto the new
+    // formal version; the presentation — already following
+    // it under 始终最新 — stands unchanged on v2.
     store.set_module_index_pins(&index_id, &commit_id).unwrap();
     let demo = store
         .read_canon_presentation(&index_id, Some(&commit_id), Some("zh"))
