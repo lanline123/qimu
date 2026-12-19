@@ -505,15 +505,18 @@ mod tests {
         store
             .set_link_share_options("hash-live", "", "module_index", "idx1", "")
             .unwrap();
-        store.claim_link_share_record("hash-live", "bob", "fh").unwrap();
-        store.claim_link_share_record("hash-live", "erin", "fh").unwrap();
+        // T6 per-device claim: "" is the no-install-id
+        // empty-device bucket; "fh" is the delivered
+        // package hash, the link's file_hash above.
+        store.claim_link_share_record("hash-live", "bob", "", "fh").unwrap();
+        store.claim_link_share_record("hash-live", "erin", "", "fh").unwrap();
         store
             .create_link_share("hash-dead", "分享索引", "module_index", "", "alice", "fh", "a.pptx", 1, 1)
             .unwrap();
         store
             .set_link_share_options("hash-dead", "", "module_index", "idx1", "")
             .unwrap();
-        store.claim_link_share_record("hash-dead", "frank", "fh").unwrap();
+        store.claim_link_share_record("hash-dead", "frank", "", "fh").unwrap();
 
         // Item seat: identity {bob, carol, dave}, link
         // claimers {bob, erin}, union of four.
