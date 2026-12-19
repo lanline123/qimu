@@ -538,6 +538,25 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     let item4 = store.get_showroom_any(&item_id).unwrap().unwrap();
     assert_eq!(item4.scope, "dept");
     assert_eq!(item4.folder_id.as_deref(), Some(dest.id.as_str()));
+    // sub4 re-landed the very package sub2 landed
+    // (manifest2/files2 verbatim): every same-number version
+    // in it is the same content and reuses — no module or
+    // version growth, and 1.2 keeps its landed id. This is
+    // the landing-normalized notes判读: 1.2's 甲二 page
+    // carries an empty notes_text in the package, but the
+    // 甲二 entity was born in 1.0 with 讲稿二 and the notes
+    // belong to the entity, so the landed 1.2 presents
+    // 讲稿二 — judging the raw empty string against the
+    // standing script refused this refresh as a same-number
+    // in-place edit (the 2026-12-20 CI failure).
+    assert_eq!(store.list_module_records().unwrap().len(), 2);
+    assert_eq!(store.list_module_versions(&mod_a.id).unwrap().len(), 3);
+    let zh12_pages = store
+        .list_module_pages(&entries2[0].version_id, "zh")
+        .unwrap();
+    assert_eq!(zh12_pages.len(), 2);
+    assert_eq!(zh12_pages[1].title, "甲二");
+    assert_eq!(zh12_pages[1].notes_text, "讲稿二");
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -745,6 +764,46 @@ fn same_source_same_number_changed_version_is_refused_and_other_submitter_is_iso
     assert_eq!(zh_pages.len(), 2);
     assert_eq!(zh_pages[0].title, "甲一");
     // The en group the package did not carry survives.
+    assert_eq!(store.list_module_pages(&a10_id, "en").unwrap().len(), 2);
+
+    // A notes-only change under the same number refuses
+    // too: the slides (fingerprints) are unchanged, but the
+    // package's first occurrence of 甲一 now carries a
+    // different script, so the landing-normalized sequence
+    // differs from the standing version — the normalized
+    //判读 is not a notes blind spot. Zero side effects:
+    // pending, same single version, standing script intact.
+    let a10_notes_changed = VSpec {
+        id: "v-a10",
+        module: "m-a",
+        number: "1.0",
+        groups: vec![
+            (
+                "zh",
+                vec!["甲一", "甲二"],
+                vec!["讲稿一·改", "讲稿二"],
+            ),
+            ("en", vec!["Alpha 1", "Alpha 2"], vec![]),
+        ],
+        created_ms: 90,
+    };
+    let (manifest2b, files2b) = build_package(
+        vec![a10_notes_changed, b20()],
+        vec![("v-a10", false, "zh"), ("v-b20", false, "zh")],
+    );
+    let rec2b = submission("sub-b3-2b", "pending_dept", "dept", Some("src-b3"));
+    stage_and_insert(&store, &rec2b, &manifest2b, &files2b);
+    let err = store
+        .land_submission("sub-b3-2b", &manifest2b, "admin-1")
+        .unwrap_err();
+    assert!(err.contains("改号"), "unexpected error: {err}");
+    assert_eq!(
+        store.get_submission("sub-b3-2b").unwrap().unwrap().state,
+        "pending_dept"
+    );
+    assert_eq!(store.list_module_versions(&mod_a.id).unwrap().len(), 1);
+    let zh_pages = store.list_module_pages(&a10_id, "zh").unwrap();
+    assert_eq!(zh_pages[0].notes_text, "讲稿一");
     assert_eq!(store.list_module_pages(&a10_id, "en").unwrap().len(), 2);
 
     // A different submitter with the same local module ids

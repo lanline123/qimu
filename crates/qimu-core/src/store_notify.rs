@@ -944,6 +944,44 @@ impl Store {
             // package adopts (the mapping's adopted_revision).
             let mut adopted: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            // The package's effective speaker notes per page
+            // fingerprint, in landing order: page entities are
+            // reused by fingerprint (the import kernel's
+            // per-page step), and the notes belong to the
+            // ENTITY, not to a version's reference — the first
+            // occurrence of a fingerprint in this package is
+            // the one whose notes create (or already created)
+            // the entity, and every later occurrence's
+            // notes_text is ignored by the landing itself.
+            // The same-number identical check below must
+            // therefore compare the standing version against
+            // this landing-normalized form, not against each
+            // occurrence's raw notes_text: a bundle carrying
+            // 甲 1.0 (whose 甲二 entity was born with its
+            // script) beside 甲 1.2 referencing the same 甲二
+            // page with an empty notes_text lands 1.2 with the
+            // entity's standing script, so re-landing that
+            // very bundle is the same content and reuses —
+            // judging the raw empty string against the
+            // standing script misread it as a same-number
+            // in-place edit and refused the refresh. A real
+            // notes change still refuses: it moves the first
+            // occurrence's notes (and, from a current client,
+            // the fingerprint itself, which hashes the
+            // notesSlide target), so the normalized sequence
+            // differs from the standing one exactly as a
+            // changed slide does.
+            let mut effective_notes: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::new();
+            for v in &manifest.versions {
+                for g in &v.groups {
+                    for pg in &g.pages {
+                        effective_notes
+                            .entry(pg.fingerprint.as_str())
+                            .or_insert(pg.notes_text.as_str());
+                    }
+                }
+            }
             for v in &manifest.versions {
                 let module_id = module_map[v.module_id.as_str()].clone();
                 let normalized =
@@ -1059,13 +1097,24 @@ impl Store {
                                             )
                                         })
                                         .collect();
+                                // Landing-normalized (see
+                                // effective_notes above): a
+                                // repeated fingerprint carries
+                                // its first occurrence's notes,
+                                // the form the landing itself
+                                // produces.
                                 let package_seq: Vec<(&str, &str)> = g
                                     .pages
                                     .iter()
                                     .map(|pg| {
                                         (
                                             pg.fingerprint.as_str(),
-                                            pg.notes_text.as_str(),
+                                            effective_notes
+                                                .get(pg.fingerprint.as_str())
+                                                .copied()
+                                                .unwrap_or(
+                                                    pg.notes_text.as_str(),
+                                                ),
                                         )
                                     })
                                     .collect();
