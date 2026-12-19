@@ -990,6 +990,42 @@ impl LocalStore {
                 // (shared to the signed-in user, or dispatched)
                 // — those calls fall through to REST per the P4
                 // discipline, exactly like single-unit reads.
+                // 「准备客户拜访」离线检查 (line C-visit,
+                // 我方新增): the read-only readiness audit
+                // over the local library — versions,
+                // references, material files, language,
+                // review marks, expiry/withdrawal. Local
+                // only by construction: an offline verdict
+                // about server-held bytes would be a lie,
+                // so this arm never falls through to REST.
+                ("POST", ["v1", "visit-check"]) => {
+                    let store = self.store.lock().unwrap();
+                    let ids = |key: &str| -> Vec<String> {
+                        body.get(key)
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let report = store.visit_check(
+                        &qimu_core::visit_check::VisitCheckRequest {
+                            index_ids: ids("index_ids"),
+                            product_ids: ids("product_ids"),
+                            showroom_ids: ids("showroom_ids"),
+                            language: opt_str_field(&body, "language")
+                                .map(str::to_string),
+                            now_ms: 0,
+                        },
+                    )?;
+                    Ok(json!({
+                        "report": serde_json::to_value(&report)
+                            .unwrap_or(Value::Null),
+                        "local": true,
+                    }))
+                }
                 ("GET", ["v1", "products"]) => {
                     let store = self.store.lock().unwrap();
                     let mut out = Vec::new();

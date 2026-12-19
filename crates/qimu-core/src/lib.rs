@@ -47,5 +47,6 @@ mod test_fixtures;
 pub mod text;
 pub mod transfer;
 pub mod translate;
+pub mod visit_check;
 
 pub use semver::{Increment, SemVer};

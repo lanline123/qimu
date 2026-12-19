@@ -43,6 +43,10 @@ impl App {
                                 self.open_assemblies();
                                 ui.close();
                             }
+                            if ui.button(tr("准备客户拜访…")).clicked() {
+                                self.open_visit_check();
+                                ui.close();
+                            }
                             if ui.button(tr("导入 PPT")).clicked() {
                                 self.navigate_to(Page::Content);
                                 self.act_import_ppt();

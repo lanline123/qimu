@@ -76,11 +76,13 @@ mod transfer;
 mod translate_service;
 mod trash;
 mod update_check;
+mod visit_check_ui;
 mod view_slots;
 mod widgets;
 mod workspace_controls;
 
 use crate::assemblies::AssemblyPanelState;
+use crate::visit_check_ui::VisitCheckState;
 use cache_crypto::{cache_key, decrypt_bytes, encrypt_bytes};
 use content::*;
 use host_capture::{
@@ -363,6 +365,9 @@ enum Overlay {
     /// selections on #31 — viewed, reordered, exported
     /// and deleted here; created on the #31 page wall.
     Assemblies(AssemblyPanelState),
+    /// 「准备客户拜访」离线检查 (line C-visit, 我方新增):
+    /// the read-only pre-visit readiness panel.
+    VisitCheck(VisitCheckState),
 }
 
 struct ConfirmState {
@@ -3180,6 +3185,9 @@ impl App {
                 Some(Overlay::ModuleInfo(_)) => {
                     self.overlays.pop();
                 }
+                Some(Overlay::VisitCheck(_)) => {
+                    self.overlays.pop();
+                }
                 Some(Overlay::Assemblies(st)) if !st.delete_confirm_open() => {
                     self.overlays.pop();
                 }
@@ -3265,6 +3273,7 @@ impl App {
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
             Overlay::ModuleInfo(st) => self.module_info_ui(ui, st),
             Overlay::Assemblies(st) => self.assemblies_ui(ui, st),
+            Overlay::VisitCheck(st) => self.visit_check_ui(ui, st),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
             // The content/unit condition is the original
             // gate, verbatim. (A matching index/detail arm
