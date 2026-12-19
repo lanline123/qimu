@@ -6,9 +6,10 @@
 //! `reviewed`-tier face （未审不跟随）; frozen and fixed
 //! faces hold; every face's sync state is recorded and
 //! readable. Seeding is raw SQL over the standing tables
-//! (module/index/showroom/product), plus B2's policy table
-//! created in B2's shape to prove the seam判读s it when
-//! present, and B3's mapping table for the source form.
+//! (module/index/showroom/product), plus rows in B2's
+//! policy table (install-created since B2 landed) to prove
+//! the seam判读s it, and a row in B3's mapping table
+//! (likewise install-created) for the source form.
 
 mod common;
 
@@ -47,10 +48,10 @@ fn seed(tag: &str) -> (Store, std::path::PathBuf) {
                  ('c_reviewed',0,'mod1','ver1','zh','{\"mode\":\"latest\"}','{}'),
                  ('c_frozen',0,'mod1','ver1','zh','{\"mode\":\"latest\"}','{}'),
                  ('c_fixed',0,'mod1','ver1','zh','{\"mode\":\"fixed\"}','{}');
-         -- B2's policy table in B2's shape (the判读点)
-         CREATE TABLE module_index_publish_policy(
-           index_id TEXT PRIMARY KEY, strategy TEXT NOT NULL DEFAULT 'latest',
-           updated_ms INTEGER NOT NULL);
+         -- B2's policy rows (the判读点): the table is
+         -- install-created since B2 landed, with an FK to
+         -- module_indexes and a strategy CHECK, so the seed
+         -- only inserts into the standing table
          INSERT INTO module_index_publish_policy(index_id,strategy,updated_ms)
            VALUES('idx_reviewed','reviewed',1),('idx_frozen','frozen',1);
          -- pin board on the reviewed index (published face)
@@ -213,21 +214,18 @@ fn reviewed_landing_advances_subscribed_demos_and_products() {
 #[test]
 fn source_form_resolves_through_b3_mapping_when_present() {
     let (store, root) = seed("b3c-source");
-    // no mapping table yet: the landing seat is a no-op
+    // no mapping row yet (the table itself is
+    // install-created since B3 landed): the landing seat
+    // is a no-op
     let outcomes = store
         .org_follow_on_reviewed_landing_for_source("u1", "", "src-mod", "ver2", "2.0.0")
         .unwrap();
     assert!(outcomes.is_empty());
-    // B3's mapping table in B3's shape, one adopted row
+    // one adopted row in B3's mapping table (install-
+    // created since B3 landed; the seed only inserts)
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     conn.execute_batch(
-        "CREATE TABLE org_module_sources(id TEXT PRIMARY KEY, submitter_id TEXT NOT NULL,
-           source_server TEXT NOT NULL DEFAULT '', source_module_id TEXT NOT NULL,
-           landed_module_id TEXT NOT NULL, adopted_revision TEXT NOT NULL DEFAULT '',
-           sync_state TEXT NOT NULL DEFAULT 'synced', created_ms INTEGER NOT NULL DEFAULT 0,
-           updated_ms INTEGER NOT NULL DEFAULT 0,
-           UNIQUE(submitter_id, source_server, source_module_id));
-         INSERT INTO org_module_sources(id,submitter_id,source_server,source_module_id,landed_module_id,adopted_revision)
+        "INSERT INTO org_module_sources(id,submitter_id,source_server,source_module_id,landed_module_id,adopted_revision)
            VALUES('oms1','u1','','src-mod','mod1','2.0.0');",
     )
     .unwrap();
