@@ -3863,6 +3863,7 @@ mod share_route_tests {
                 headers(tok),
                 Json(LinkUpdateClaimReq {
                     ref_id: token_hash.clone(),
+                    transfer: None,
                 }),
             )
             .await
@@ -3936,6 +3937,7 @@ mod share_route_tests {
             State(st.clone()),
             headers(&bob_token),
             Path(share_id.clone()),
+            Query(HashMap::new()),
         )
         .await
         .is_err());

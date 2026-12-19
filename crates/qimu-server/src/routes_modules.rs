@@ -2049,7 +2049,7 @@ mod import_route_tests {
                 State(st.clone()),
                 headers(&super_token),
                 Path(pending_id.clone()),
-                Json(ModuleImportSplitReq { index: None }),
+                Json(ModuleImportSplitReq { index: None, batch_ms: None }),
             )
             .await
             .unwrap();
@@ -2123,7 +2123,7 @@ mod import_route_tests {
             State(st.clone()),
             headers(&member_token),
             Path(pending_id.clone()),
-            Json(ModuleImportSplitReq { index: None }),
+            Json(ModuleImportSplitReq { index: None, batch_ms: None }),
         )
         .await;
         assert!(refused.is_err());

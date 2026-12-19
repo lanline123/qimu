@@ -228,6 +228,34 @@ pub(crate) async fn commit_module_index_branch_v2(
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }
 
+/// Move entries between two indexes (or two branches of
+/// one index) in ONE transaction: the server leg of the
+/// cut-paste across lists, whose local dispatch twin calls
+/// the same core door. Both heads are rewritten or
+/// neither — the request carries both sides' expected
+/// entry sets, and core refuses when either head moved
+/// since the cut. Publish on BOTH indexes gates the
+/// write (both heads change), and every entry either
+/// side carries must name a version the caller can read,
+/// like the branch commit above.
+pub(crate) async fn move_index_entries_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<qimu_core::module_model::IndexMoveRequest>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &req.source, "publish")?;
+    module_index_for_access(&st, &user, &req.target, "publish")?;
+    for entry in req.source_before.iter().chain(req.target_before.iter()) {
+        let version = st.store.lock().unwrap()
+            .get_module_version(&entry.version_id).map_err(bad)?.ok_or_else(not_found)?;
+        module_for_access(&st, &user, &version.module_id, "read")?;
+    }
+    let mut store = st.store.lock().unwrap();
+    store.move_index_entries_atomic(&req, &user.display_name).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexMergeReq {
     target_branch: String,
