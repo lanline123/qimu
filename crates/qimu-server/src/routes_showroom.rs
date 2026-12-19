@@ -101,8 +101,9 @@ pub(crate) async fn list_attachments(
         // Q1: rows are keyed by parent id alone — serve
         // only the checked parent type's rows, never a
         // same-id parent of another type riding along.
+        let parent_type = first.parent_type.clone();
         rows.into_iter()
-            .filter(|r| r.parent_type == first.parent_type)
+            .filter(|r| r.parent_type == parent_type)
             .collect::<Vec<_>>()
     } else {
         rows

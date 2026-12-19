@@ -335,6 +335,7 @@ pub(crate) async fn create_submission(
         folder_id,
         folder_name,
         scope,
+        source_server: String::new(),
         publish_strategy: qimu_core::module_model::PublishStrategy::parse(
             req.publish_strategy.as_deref().unwrap_or_default(),
         )
