@@ -1843,15 +1843,14 @@ impl Store {
                 let mut contents: Vec<FolderTrashContent> = Vec::new();
                 // Canonical contents (retire batch 5),
                 // gathered as delete_folder gathers them:
-                // modules (had_trash_row = already binned
-                // before the delete), module indexes
-                // (recorded so a snapshot naming one can
-                // refuse restore by name — delete_folder
-                // itself refuses Trash while one is inside,
-                // so such a snapshot never legitimately
-                // pairs with a completed delete), and the
-                // showroom items anchored on those indexes.
-                let mut canon_index_ids: Vec<String> = Vec::new();
+                // modules only (had_trash_row = already
+                // binned before the delete). Indexes are
+                // NOT recorded: delete_folder refuses Trash
+                // whole while one sits in the subtree (user
+                // ruling 2026-12-20, guard kept whole), so a
+                // completed Trash delete never took an index
+                // — or a showroom item anchored on one — and
+                // the undo pre-image must not claim it did.
                 for fid in &subtree_ids {
                     let mut stmt = self
                         .conn
@@ -1880,52 +1879,6 @@ impl Store {
                             title: name,
                             had_trash_row: binned > 0,
                             home_folder_id: fid.clone(),
-                        });
-                    }
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, name FROM module_indexes WHERE folder_id=?1")
-                        .map_err(db_err)?;
-                    let indexes = stmt
-                        .query_map(params![fid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (xid, name) in indexes {
-                        contents.push(FolderTrashContent {
-                            kind: "module_index".into(),
-                            object_id: xid.clone(),
-                            title: name,
-                            had_trash_row: false,
-                            home_folder_id: fid.clone(),
-                        });
-                        canon_index_ids.push(xid);
-                    }
-                }
-                for xid in &canon_index_ids {
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, title FROM showroom WHERE canon_index_id=?1")
-                        .map_err(db_err)?;
-                    let items = stmt
-                        .query_map(params![xid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (sid, title) in items {
-                        let had = self.trash_find("showroom", &sid)?.is_some();
-                        contents.push(FolderTrashContent {
-                            kind: "showroom".into(),
-                            object_id: sid,
-                            title,
-                            had_trash_row: had,
-                            home_folder_id: String::new(),
                         });
                     }
                 }
@@ -1974,11 +1927,10 @@ impl Store {
     /// canonical modules the delete binned (`restore_module`
     /// semantics; modules binned before the delete stay
     /// binned and are only re-filed), and files the unfiled
-    /// products back into the restored subtree. A snapshot
-    /// naming a canonical index refuses whole, defensively:
-    /// indexes have no bin and delete_folder refuses Trash
-    /// while one sits in the subtree, so no completed delete
-    /// should ever present such a snapshot (retire batch 5).
+    /// products back into the restored subtree. Indexes
+    /// never ride a Trash snapshot (delete_folder refuses
+    /// Trash whole while one sits in the subtree), so the
+    /// restore has no index arm at all.
     pub fn restore_folder_delete(&self, snap: &FolderDeleteSnapshot) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
@@ -1995,16 +1947,6 @@ impl Store {
         }
         if snap.trash_mode {
             for c in &snap.contents {
-                if c.kind == "module_index" {
-                    return Err(format!(
-                        "「{}」为索引（索引无回收站），无法撤回删除文件夹",
-                        if c.title.is_empty() {
-                            c.object_id.clone()
-                        } else {
-                            c.title.clone()
-                        }
-                    ));
-                }
                 if !Self::object_exists_on(&tx, &c.kind, &c.object_id)? {
                     return Err(format!(
                         "「{}」已被彻底删除，无法撤回删除文件夹",

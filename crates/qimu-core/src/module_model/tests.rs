@@ -1370,6 +1370,52 @@
     }
 
     #[test]
+    fn delete_index_refuses_while_referenced_on_every_surface() {
+        // User ruling 2026-12-20: the reference guard is
+        // kept whole — showroom, product material, folder
+        // main-index seat, share and link-share records
+        // each refuse the delete, and a showroom row in
+        // the recycle bin still anchors (named as such).
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE showroom(id TEXT PRIMARY KEY, canon_index_id TEXT, source_index_id TEXT);
+             CREATE TABLE trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL);
+             CREATE TABLE product_materials(id TEXT PRIMARY KEY, ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '');
+             CREATE TABLE shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL);
+             CREATE TABLE link_shares(token_hash TEXT PRIMARY KEY, source_kind TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT '');
+             CREATE TABLE folders(id TEXT PRIMARY KEY, main_index_id TEXT);",
+        )
+        .unwrap();
+        let index = create_index_in_group(&mut conn, "Anchored", "group-a", "").unwrap();
+        let refuse = |conn: &mut Connection| {
+            let err = delete_index(conn, &index.id).unwrap_err().to_string();
+            assert!(get_index(conn, &index.id).unwrap().is_some(), "refusal keeps the index: {err}");
+            err
+        };
+        conn.execute("INSERT INTO showroom VALUES('s1',?1,NULL)", params![index.id]).unwrap();
+        assert!(refuse(&mut conn).contains("演示"));
+        conn.execute("INSERT INTO trash_items VALUES('t1','showroom','s1')", []).unwrap();
+        assert!(refuse(&mut conn).contains("回收站"), "trashed anchor is named");
+        conn.execute_batch("DELETE FROM trash_items; DELETE FROM showroom;").unwrap();
+        conn.execute("INSERT INTO product_materials VALUES('p1','module_index',?1)", params![index.id]).unwrap();
+        assert!(refuse(&mut conn).contains("产品材料"));
+        conn.execute("DELETE FROM product_materials", []).unwrap();
+        conn.execute("INSERT INTO folders VALUES('f1',?1)", params![index.id]).unwrap();
+        assert!(refuse(&mut conn).contains("主索引"));
+        conn.execute("DELETE FROM folders", []).unwrap();
+        conn.execute("INSERT INTO shares VALUES('sh1','module_index',?1)", params![index.id]).unwrap();
+        assert!(refuse(&mut conn).contains("分享"));
+        conn.execute("DELETE FROM shares", []).unwrap();
+        conn.execute("INSERT INTO link_shares VALUES('lh1','module_index',?1)", params![index.id]).unwrap();
+        assert!(refuse(&mut conn).contains("分享链接"));
+        conn.execute("DELETE FROM link_shares", []).unwrap();
+        // Every anchor gone: the delete goes through.
+        delete_index(&mut conn, &index.id).unwrap();
+        assert!(get_index(&conn, &index.id).unwrap().is_none());
+    }
+
+    #[test]
     fn modules_keep_group_and_folder_ownership() {
         let conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();

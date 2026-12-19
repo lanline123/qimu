@@ -171,10 +171,14 @@ fn folder_delete_canonical_contents_lift_trash_and_undo() {
         .contents
         .iter()
         .any(|c| c.kind == "module" && c.object_id == module.id && !c.had_trash_row));
+    // The snapshot records only what a completed Trash
+    // delete can take: the module. The index (and any
+    // showroom item anchored on it) is never recorded —
+    // the delete refuses whole while it sits inside.
     assert!(snap
         .contents
         .iter()
-        .any(|c| c.kind == "module_index" && c.object_id == index.id));
+        .all(|c| c.kind != "module_index" && c.kind != "showroom"));
     let err = store
         .delete_folder(&mid.id, FolderDeleteMode::Trash, "tester")
         .unwrap_err();

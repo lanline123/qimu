@@ -23,14 +23,87 @@ pub(crate) fn delete_index_rows_in_tx(
     tx: &Connection,
     index_id: &str,
 ) -> rusqlite::Result<()> {
+    // Reference guard (user ruling 2026-12-20: both
+    // guards kept whole): an index still referenced by a
+    // showroom item, a product material, a folder's main
+    // index seat, or a share / link-share record refuses
+    // deletion whole, so no live record is left pointing
+    // at a vanished index. Tables (and the folders
+    // column) are probed first: a module-model-only
+    // database may not carry the store tables at all.
+    let has_table = |table: &str| -> rusqlite::Result<bool> {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    if has_table("showroom")? {
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM showroom WHERE canon_index_id=?1 OR source_index_id=?1",
+            [index_id],
+            |r| r.get(0),
+        )?;
+        if count > 0 {
+            // A showroom row sitting in the recycle bin
+            // still anchors the index; name that plainly
+            // so the user knows the bin must be cleared
+            // (or the item restored and re-pointed) first.
+            let trashed: i64 = if has_table("trash_items")? {
+                tx.query_row(
+                    "SELECT count(*) FROM showroom s JOIN trash_items t \
+                     ON t.kind='showroom' AND t.object_id=s.id \
+                     WHERE s.canon_index_id=?1 OR s.source_index_id=?1",
+                    [index_id],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+            let hint = if trashed > 0 {
+                format!("，其中 {trashed} 个在回收站，请先在回收站彻底删除或恢复后替换引用")
+            } else {
+                "，请先替换引用".to_string()
+            };
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "仍有 {count} 个演示引用本索引{hint}"
+            )));
+        }
+    }
     for (table, predicate, label) in [
-        ("showroom", "canon_index_id=?1 OR source_index_id=?1", "演示"),
         ("product_materials", "ref_kind='module_index' AND ref_id=?1", "产品材料"),
+        ("shares", "item_kind='module_index' AND item_id=?1", "分享"),
+        ("link_shares", "source_kind='module_index' AND source_id=?1", "分享链接"),
     ] {
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get::<_,bool>(0))? {
-            let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE {predicate}"), [index_id], |r| r.get(0))?;
+        if has_table(table)? {
+            let count: i64 = tx.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {predicate}"),
+                [index_id],
+                |r| r.get(0),
+            )?;
             if count > 0 {
-                return Err(rusqlite::Error::InvalidParameterName(format!("仍有 {count} 个{label}引用本索引，请先替换引用（含回收站）")));
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "仍有 {count} 个{label}引用本索引，请先撤销或替换引用"
+                )));
+            }
+        }
+    }
+    if has_table("folders")? {
+        let has_column: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('folders') WHERE name='main_index_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_column {
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM folders WHERE main_index_id=?1",
+                [index_id],
+                |r| r.get(0),
+            )?;
+            if count > 0 {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "仍有 {count} 个文件夹把本索引设为主索引，请先取消主索引设置"
+                )));
             }
         }
     }
