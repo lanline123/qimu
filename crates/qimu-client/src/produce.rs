@@ -767,14 +767,20 @@ pub(super) async fn exec_produce(
                     // (product snapshot line): the
                     // manifest becomes this library's own
                     // product with every material kind —
-                    // file blobs, links, intros — and the
-                    // canonical PPT deck still rides the
-                    // import pipeline beside it, exactly
-                    // as before. A product with no PPT
-                    // material has no deck leg at all.
-                    let landed: Result<String, String> =
+                    // file blobs, links, intros — and PPT
+                    // references rebuilt onto local objects
+                    // (cross-library snapshot line). The
+                    // merged deck still rides beside it,
+                    // but the finish seat imports it only
+                    // as salvage when materials remain
+                    // unopenable here; a whole landing no
+                    // longer duplicates the deck into the
+                    // content wall under unreferenced ids.
+                    // A product with no PPT material has
+                    // no deck leg at all.
+                    let landed: Result<(String, usize), String> =
                         match response.get("product_snapshot") {
-                            None => Ok(String::new()),
+                            None => Ok((String::new(), 0)),
                             Some(manifest) => {
                                 let mut blobs: Vec<(String, Vec<u8>)> =
                                     Vec::new();
@@ -810,7 +816,7 @@ pub(super) async fn exec_produce(
                                 }
                             }
                         };
-                    let product_id =
+                    let (product_id, material_issues) =
                         landed.clone().unwrap_or_default();
                     if let Err(e) = landed {
                         json!({ "error": e })
@@ -830,6 +836,7 @@ pub(super) async fn exec_produce(
                                     "title": title,
                                     "path": "",
                                     "product_id": product_id,
+                                    "material_issues": material_issues,
                                 }),
                                 Ok(bytes) => {
                                     let name = s(&response, "file_name");
@@ -857,6 +864,7 @@ pub(super) async fn exec_produce(
                                                 .display()
                                                 .to_string(),
                                             "product_id": product_id,
+                                            "material_issues": material_issues,
                                         }),
                                         Err(e) => json!({
                                             "error": format!("写入失败：{e}")

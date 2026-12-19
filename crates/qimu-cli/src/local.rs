@@ -2453,36 +2453,82 @@ fn render_cmd(ctx: &LibCtx, out: &Out, cmd: RenderCmd) -> Result<i32, String> {
 
 /// `lib products cache <id>` 的本地落点（main.rs 的 REST 拉取后
 /// 调用）：把服务器下发的产品快照（detail["product"] +
-/// detail["materials"]）按客户端 pd_cache_product 同一口径落库——
-/// id 必须与请求一致且 origin 必须为 admin，否则拒绝。
+/// detail["materials"] + 材料树 + 文件 blob + 每材料演示包）
+/// 按客户端 pd_cache_product 同一口径落库——id 必须与请求
+/// 一致且 origin 必须为 admin，否则拒绝。PPT 引用指向服务器
+/// 库的 id，靠每材料演示包在本机重建（跨库引用线）；落库后
+/// 跑完整性检查，打不开的材料明示而不是报全好。
 pub fn land_product_snapshot(
     library: &Option<String>,
     json_out: bool,
     id: &str,
-    product: &Value,
-    materials: &Value,
+    detail: &Value,
 ) -> Result<i32, String> {
     let out = Out { json: json_out };
-    let ctx = LibCtx::open(library)?;
+    let mut ctx = LibCtx::open(library)?;
     let p: qimu_core::store::ProductRec =
-        serde_json::from_value(product.clone()).map_err(|e| format!("产品快照解析失败：{e}"))?;
+        serde_json::from_value(detail["product"].clone())
+            .map_err(|e| format!("产品快照解析失败：{e}"))?;
     let ms: Vec<qimu_core::store::ProductMaterialRec> =
-        serde_json::from_value(materials.clone()).map_err(|e| format!("产品材料解析失败：{e}"))?;
+        serde_json::from_value(detail["materials"].clone())
+            .map_err(|e| format!("产品材料解析失败：{e}"))?;
+    let folders: Vec<qimu_core::store::ProductMaterialFolderRec> =
+        serde_json::from_value(detail["material_folders"].clone())
+            .unwrap_or_default();
     if p.id != id {
         return Err("服务器返回的产品 id 与请求不一致".into());
     }
     if p.origin != "admin" {
         return Err("只有服务器下发的产品可以缓存到本地".into());
     }
-    let landed = ctx.store.import_product_snapshot(&p, &ms)?;
+    let decode_map = |key: &str| -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut rows = Vec::new();
+        if let Some(map) = detail.get(key).and_then(Value::as_object) {
+            for (k, data) in map {
+                let bytes = data
+                    .as_str()
+                    .and_then(|d| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(d)
+                            .ok()
+                    })
+                    .ok_or_else(|| "缓存数据损坏".to_string())?;
+                rows.push((k.clone(), bytes));
+            }
+        }
+        Ok(rows)
+    };
+    let blobs = decode_map("blobs")?;
+    let material_decks = decode_map("material_decks")?;
+    let landed = ctx.store.import_product_snapshot_full(
+        &p,
+        &ms,
+        &folders,
+        &blobs,
+        &material_decks,
+    )?;
+    let issues = ctx.store.product_material_issues(&landed.id)?;
+    let mut data = val(&landed);
+    data["material_issues"] =
+        serde_json::to_value(&issues).unwrap_or(Value::Null);
     out.data(
-        &val(&landed),
-        format!(
-            "已缓存产品 {} · {}（{} 个材料）",
-            landed.id,
-            landed.name,
-            ms.len()
-        ),
+        &data,
+        if issues.is_empty() {
+            format!(
+                "已缓存产品 {} · {}（{} 个材料）",
+                landed.id,
+                landed.name,
+                ms.len()
+            )
+        } else {
+            format!(
+                "已缓存产品 {} · {}（{} 个材料，其中 {} 个在本机打不开）",
+                landed.id,
+                landed.name,
+                ms.len(),
+                issues.len()
+            )
+        },
     );
     Ok(0)
 }

@@ -2119,12 +2119,24 @@ Err(error) => {
         }
         // A product snapshot already landed as this
         // library's own product with every material
-        // kind (product snapshot line); its canonical
-        // PPT deck, when it has one, still imports
-        // beside it exactly as before. A product with
-        // no PPT material has no deck leg.
+        // kind (product snapshot line), its PPT
+        // references rebuilt onto local objects
+        // (cross-library snapshot line): the merged deck
+        // beside it imports only as salvage when some
+        // materials still do not open here (an old
+        // multi-PPT manifest, a missing blob) — a whole
+        // landing must not duplicate the deck into the
+        // content wall under ids nothing references. A
+        // product with no PPT material has no deck leg.
         let path = s(report, "path");
-        if !path.is_empty() {
+        let product_id = s(report, "product_id");
+        let material_issues = report
+            .get("material_issues")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if !path.is_empty()
+            && (product_id.is_empty() || material_issues > 0)
+        {
             let folder_id = self.content.folder_filter.clone();
             self.import_ppt_path(
                 std::path::PathBuf::from(path),
@@ -2132,12 +2144,17 @@ Err(error) => {
                 None,
             );
         }
-        if s(report, "product_id").is_empty() {
+        if product_id.is_empty() {
             self.msg = format!("「{title}」快照已保存到我的库");
         } else {
             self.products.stale = true;
-            self.msg =
-                format!("「{title}」产品快照已保存到我的库（全部材料）");
+            self.msg = if material_issues > 0 {
+                format!(
+                    "「{title}」产品快照已保存到我的库，但有 {material_issues} 个材料在本机打不开（合并演示已另行导入，可在产品详情查看）"
+                )
+            } else {
+                format!("「{title}」产品快照已保存到我的库（全部材料）")
+            };
         }
     }
 

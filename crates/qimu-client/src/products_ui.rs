@@ -2622,6 +2622,69 @@ impl App {
                 }
             });
         });
+        // Integrity banner (cross-library snapshot
+        // line): materials that stand in the list but do
+        // not open in this library are named here, with
+        // the repair door when their deck blobs stand
+        // locally — never a complete-looking list whose
+        // PPT rows are silently dead.
+        let material_issues = st.detail["material_issues"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !material_issues.is_empty() {
+            let names: Vec<String> = material_issues
+                .iter()
+                .map(|issue| {
+                    let title = s(issue, "title");
+                    let shown = if title.is_empty() {
+                        s(issue, "kind")
+                    } else {
+                        title
+                    };
+                    format!("「{shown}」{}", s(issue, "reason"))
+                })
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} 个材料在本机打不开：{}",
+                        material_issues.len(),
+                        names.join("；")
+                    ))
+                    .size(12.0)
+                    .color(palette_color(TEXT_WEAK)),
+                );
+                let repairable = material_issues
+                    .iter()
+                    .any(|issue| issue["repairable"] == true);
+                if repairable
+                    && st.detail["local"] == true
+                    && btn_default(ui, tr("修复材料引用")).clicked()
+                {
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/products/{pid}/materials/repair"),
+                        Some(json!({})),
+                    ) {
+                        Ok(v) => {
+                            let repaired = v
+                                .get("repaired")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            self.msg = format!(
+                                "已修复 {repaired} 个材料引用"
+                            );
+                            self.pd_reload_detail(st);
+                        }
+                        Err(e) => {
+                            self.msg = format!("修复失败：{e}")
+                        }
+                    }
+                }
+            });
+            ui.add_space(10.0);
+        }
         ui.add_space(15.0);
 
         ui.horizontal_top(|ui| {
@@ -4917,12 +4980,46 @@ impl App {
                     // click's own pulls, before the
                     // landing leg is submitted.
                     let mut blobs = serde_json::Map::new();
+                    let mut material_decks = serde_json::Map::new();
                     let mut pull_err = String::new();
                     if let Some(mats) =
                         detail["materials"].as_array()
                     {
                         for m in mats {
                             let kind = s(m, "kind");
+                            // Each PPT material's own deck
+                            // (cross-library snapshot line):
+                            // its reference names the server
+                            // library's ids, so the cache
+                            // landing rebuilds it locally
+                            // from this deck. A material the
+                            // server cannot export (legacy /
+                            // empty) caches without a deck and
+                            // stands in the integrity check
+                            // instead of blocking the cache.
+                            if kind == "ppt" {
+                                if let Ok(v) = self.call(
+                                    "POST",
+                                    &format!(
+                                        "/v1/products/{}/materials/{}/export",
+                                        ctx.id,
+                                        s(m, "id")
+                                    ),
+                                    Some(json!({})),
+                                ) {
+                                    if let Some(data) = v
+                                        .get("data_base64")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|d| !d.is_empty())
+                                    {
+                                        material_decks.insert(
+                                            s(m, "id"),
+                                            json!(data),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if !qimu_core::store_misc::product_material_is_file_kind(&kind) {
                                 continue;
                             }
@@ -4976,6 +5073,7 @@ impl App {
                         "materials": detail["materials"].clone(),
                         "material_folders": detail["material_folders"].clone(),
                         "blobs": Value::Object(blobs),
+                        "material_decks": Value::Object(material_decks),
                     });
                     match self.remote_submit_work(
                         RemoteKind::ProductCache,
@@ -5005,9 +5103,20 @@ impl App {
                 }
             },
             PdCacheStage::Cache => match ev.outcome {
-                Ok(_) => {
+                Ok(v) => {
                     self.products.stale = true;
-                    self.msg = format!("已缓存到本地：{}", ctx.name);
+                    let issues = v["material_issues"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    self.msg = if issues > 0 {
+                        format!(
+                            "已缓存到本地：{}，但有 {issues} 个材料在本机打不开（可在产品详情查看）",
+                            ctx.name
+                        )
+                    } else {
+                        format!("已缓存到本地：{}", ctx.name)
+                    };
                 }
                 Err(f) => {
                     self.msg = format!("缓存失败：{}", f.into_string());

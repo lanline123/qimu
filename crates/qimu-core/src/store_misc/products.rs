@@ -105,6 +105,30 @@ pub struct ProductMaterialPage {
 /// its display, user ruling 2026-12-04 22:38), and the
 /// languages the material can present at all (the set
 /// the product face's language probe unions in).
+/// One broken material reference found by
+/// `Store::product_material_issues` (cross-library
+/// snapshot line, 2026-12-19): the material row stands
+/// in the list but what it points at does not open in
+/// THIS library — the classic cross-computer landing,
+/// where a PPT row kept the source library's index /
+/// version id and the deck imported beside it under
+/// fresh local ids nothing pointed at. `repairable`
+/// says the row still carries its deck blob (the
+/// `path` blob form), so `repair_product_materials`
+/// can rebuild a local reference from it; without the
+/// blob the issue is report-only until the product is
+/// re-claimed / re-cached from its source.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProductMaterialIssue {
+    pub material_id: String,
+    pub title: String,
+    pub kind: String,
+    pub ref_kind: String,
+    pub ref_id: String,
+    pub reason: String,
+    pub repairable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductMaterialPresentation {
     pub cover_version_id: String,
@@ -321,18 +345,31 @@ impl Store {
     /// import_product_snapshot with the material file
     /// tree and the file blobs beside it (product
     /// snapshot line): the dispatched-product cache
-    /// landing carries every material kind — canonical
-    /// PPT rows by reference, file materials by blob
-    /// (bytes verified against their content hash
-    /// before they land), link and intro rows verbatim —
-    /// so the cached copy opens offline whole, not just
-    /// its PPT spine.
+    /// landing carries every material kind — file
+    /// materials by blob (bytes verified against their
+    /// content hash before they land), link and intro
+    /// rows verbatim — so the cached copy opens offline
+    /// whole, not just its PPT spine. PPT rows arrive
+    /// pointing at the SERVER library's index / version
+    /// ids, which name nothing in this library
+    /// (cross-library snapshot line, 2026-12-19):
+    /// `material_decks` carries each PPT material's own
+    /// deck package keyed by material id, and a row
+    /// whose reference does not resolve here is rebuilt
+    /// onto a fresh local module version imported from
+    /// that deck (the deck blob also lands in the row's
+    /// `path`, the repair source). A row that already
+    /// resolves here keeps its reference; a row with no
+    /// deck keeps its foreign reference and stands in
+    /// `product_material_issues` instead of silently
+    /// presenting an empty material.
     pub fn import_product_snapshot_full(
-        &self,
+        &mut self,
         product: &ProductRec,
         materials: &[ProductMaterialRec],
         folders: &[ProductMaterialFolderRec],
         blobs: &[(String, Vec<u8>)],
+        material_decks: &[(String, Vec<u8>)],
     ) -> SResult<ProductRec> {
         for (hash, bytes) in blobs {
             if &self.file_put(bytes)? != hash {
@@ -354,6 +391,18 @@ impl Store {
                 )
                 .map_err(db_err)?;
         }
+        let mut decks: std::collections::HashMap<
+            String,
+            (String, Vec<u8>, Option<String>),
+        > = std::collections::HashMap::new();
+        for (material_id, bytes) in material_decks {
+            if bytes.is_empty() {
+                continue;
+            }
+            let hash = self.file_put(bytes)?;
+            decks.insert(material_id.clone(), (hash, bytes.clone(), None));
+        }
+        self.rebuild_unresolved_ppt_materials(&product.id, &decks)?;
         Ok(landed)
     }
 
@@ -1042,6 +1091,41 @@ impl Store {
         let mut material_rows = Vec::new();
         for m in &materials {
             let mut path = m.path.clone();
+            // Each PPT material's OWN deck package rides
+            // beside its reference (cross-library snapshot
+            // line, 2026-12-19): the reference names an
+            // index / version in THIS library, so a
+            // receiver on another computer cannot resolve
+            // it — the per-material deck is what the
+            // landing rebuilds a local reference from,
+            // material by material. The concatenated
+            // top-level deck above stays for receivers
+            // that still import the whole product deck
+            // beside the product. A material whose target
+            // no longer resolves contributes no deck; its
+            // row still travels and the receiver's
+            // integrity check names it.
+            let mut mat_deck_hash = String::new();
+            let mut mat_deck_language = String::new();
+            let mut mat_deck_pages = 0usize;
+            if m.kind == "ppt" {
+                if let Ok(Some(bytes)) =
+                    self.product_material_deck_bytes(m)
+                {
+                    mat_deck_hash = self.file_put(&bytes)?;
+                    push_blob(&mut blobs, &mat_deck_hash);
+                    path = product_material_blob_path(
+                        &mat_deck_hash,
+                        &format!("{}.pptx", m.title),
+                    );
+                }
+                if let Ok(Some(pres)) =
+                    self.product_material_presentation(m, None)
+                {
+                    mat_deck_language = pres.landed_language;
+                    mat_deck_pages = pres.page_count;
+                }
+            }
             if product_material_is_file_kind(&m.kind) {
                 match product_material_blob_ref(&m.path) {
                     Some((hash, _)) => {
@@ -1073,6 +1157,9 @@ impl Store {
                 "body": m.body,
                 "folder_id": m.folder_id,
                 "sort": m.sort,
+                "deck_hash": mat_deck_hash,
+                "deck_language": mat_deck_language,
+                "deck_pages": mat_deck_pages,
             }));
         }
         if let Some(hash) = product.cover_ref.strip_prefix("img:") {
@@ -1139,20 +1226,307 @@ impl Store {
         Ok(Some(assembled.to_bytes()?))
     }
 
+    /// One PPT material's own deck package: its
+    /// canonical export pages assembled with scripts
+    /// written back — the per-material form of
+    /// `product_snapshot_deck_bytes`. None when the
+    /// material presents no pages (foreign / deleted /
+    /// legacy target).
+    pub fn product_material_deck_bytes(
+        &self,
+        material: &ProductMaterialRec,
+    ) -> SResult<Option<Vec<u8>>> {
+        let Some((pkgs, _bindings, scripts_all)) =
+            self.product_material_export(material, None)?
+        else {
+            return Ok(None);
+        };
+        if pkgs.is_empty() {
+            return Ok(None);
+        }
+        let mut assembled = crate::assemble::assemble(&pkgs)?;
+        let mut cursor = 0usize;
+        for scripts in &scripts_all {
+            for script in scripts {
+                if !script.is_empty() {
+                    crate::pptx::set_notes_text(
+                        &mut assembled,
+                        cursor,
+                        script,
+                    );
+                }
+                cursor += 1;
+            }
+        }
+        Ok(Some(assembled.to_bytes()?))
+    }
+
+    /// Does this PPT material open in THIS library: a
+    /// canonical reference whose resolved sequence has
+    /// pages. Legacy deck / index rows never open (line
+    /// R7b retired their read arms), so they count as
+    /// unresolved — a snapshot deck can still rebuild
+    /// them onto a canonical local version.
+    fn ppt_material_resolves_here(
+        &self,
+        material: &ProductMaterialRec,
+    ) -> bool {
+        matches!(
+            self.product_material_pages(material, None),
+            Ok(Some(pages)) if !pages.is_empty()
+        )
+    }
+
+    /// Rebuild every PPT material of one product whose
+    /// reference does not resolve in this library onto
+    /// a fresh local module version imported from its
+    /// deck package (cross-library snapshot line,
+    /// 2026-12-19). `decks` is keyed by material id and
+    /// carries (content hash, deck bytes, language).
+    /// Materials sharing one deck hash share the rebuilt
+    /// version. A material that already resolves keeps
+    /// its reference — only its `path` gains the deck
+    /// blob form, the standing repair source if the
+    /// referenced object later goes. A deck that fails
+    /// to import leaves the row untouched for the
+    /// integrity check to name. Returns how many
+    /// references were rebuilt.
+    fn rebuild_unresolved_ppt_materials(
+        &mut self,
+        product_id: &str,
+        decks: &std::collections::HashMap<
+            String,
+            (String, Vec<u8>, Option<String>),
+        >,
+    ) -> SResult<usize> {
+        let mut rebuilt = 0usize;
+        let mut by_hash: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for m in self.list_product_materials(product_id)? {
+            if m.kind != "ppt" {
+                continue;
+            }
+            let Some((hash, bytes, language)) = decks.get(&m.id)
+            else {
+                continue;
+            };
+            let blob_path = product_material_blob_path(
+                hash,
+                &format!("{}.pptx", m.title),
+            );
+            if self.ppt_material_resolves_here(&m) {
+                if m.path != blob_path {
+                    let _ = self.conn.execute(
+                        "UPDATE product_materials SET path=?2 WHERE id=?1",
+                        params![m.id, blob_path],
+                    );
+                }
+                continue;
+            }
+            let version_id = match by_hash.get(hash) {
+                Some(v) => v.clone(),
+                None => {
+                    let name = if m.title.trim().is_empty() {
+                        "演示"
+                    } else {
+                        m.title.trim()
+                    };
+                    match self.land_paste_fragment(
+                        "",
+                        name,
+                        bytes,
+                        language.as_deref(),
+                    ) {
+                        Ok(landing) => {
+                            by_hash.insert(
+                                hash.clone(),
+                                landing.version_id.clone(),
+                            );
+                            landing.version_id
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
+            self.conn
+                .execute(
+                    "UPDATE product_materials SET ref_kind=?2, ref_id=?3, path=?4 WHERE id=?1",
+                    params![
+                        m.id,
+                        PRODUCT_REF_MODULE_VERSION,
+                        version_id,
+                        blob_path
+                    ],
+                )
+                .map_err(db_err)?;
+            rebuilt += 1;
+        }
+        Ok(rebuilt)
+    }
+
+    /// The integrity check (cross-library snapshot
+    /// line, 2026-12-19): every material of this
+    /// product that stands in the list but does not
+    /// open in THIS library, plus a cover image whose
+    /// blob is missing. An empty answer means the whole
+    /// product opens here. This is the detector for the
+    /// cross-computer landing defect — list complete,
+    /// PPT rows pointing at another library's ids —
+    /// and for its file / link / intro counterparts.
+    pub fn product_material_issues(
+        &self,
+        product_id: &str,
+    ) -> SResult<Vec<ProductMaterialIssue>> {
+        let product = self.get_product(product_id)?;
+        let mut issues = Vec::new();
+        if let Some(hash) = product.cover_ref.strip_prefix("img:") {
+            if self.file_get(hash).is_err() {
+                issues.push(ProductMaterialIssue {
+                    material_id: String::new(),
+                    title: product.name.clone(),
+                    kind: "cover".to_string(),
+                    ref_kind: String::new(),
+                    ref_id: product.cover_ref.clone(),
+                    reason: "产品图片文件不在本机库中".to_string(),
+                    repairable: false,
+                });
+            }
+        }
+        for m in self.list_product_materials(product_id)? {
+            let deck_blob_here = product_material_blob_ref(&m.path)
+                .map(|(hash, _)| self.file_get(&hash).is_ok())
+                .unwrap_or(false);
+            let issue = |reason: &str, repairable: bool| {
+                ProductMaterialIssue {
+                    material_id: m.id.clone(),
+                    title: m.title.clone(),
+                    kind: m.kind.clone(),
+                    ref_kind: m.ref_kind.clone(),
+                    ref_id: m.ref_id.clone(),
+                    reason: reason.to_string(),
+                    repairable,
+                }
+            };
+            match m.kind.as_str() {
+                "ppt" => {
+                    if !self.ppt_material_resolves_here(&m) {
+                        let reason = match m.ref_kind.as_str() {
+                            PRODUCT_REF_MODULE_INDEX
+                            | PRODUCT_REF_MODULE_VERSION => {
+                                "演示引用在本机库中不存在或没有页面（可能来自其他电脑的库）"
+                            }
+                            _ => "演示引用形式已退役，无法打开",
+                        };
+                        issues.push(issue(reason, deck_blob_here));
+                    }
+                }
+                kind if product_material_is_file_kind(kind) => {
+                    match product_material_blob_ref(&m.path) {
+                        Some((hash, _)) => {
+                            if self.file_get(&hash).is_err() {
+                                issues.push(issue(
+                                    "材料文件不在本机库中",
+                                    false,
+                                ));
+                            }
+                        }
+                        None => {
+                            if m.path.is_empty()
+                                || !std::path::Path::new(&m.path)
+                                    .exists()
+                            {
+                                issues.push(issue(
+                                    "材料文件路径在本机不存在",
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+                "link" => {
+                    if m.url.trim().is_empty() {
+                        issues.push(issue("链接材料没有网址", false));
+                    }
+                }
+                "intro" => {
+                    if m.title.trim().is_empty()
+                        && m.body.trim().is_empty()
+                    {
+                        issues.push(issue(
+                            "介绍材料没有标题和正文",
+                            false,
+                        ));
+                    }
+                }
+                _ => {
+                    issues.push(issue("未知材料类型，无法打开", false));
+                }
+            }
+        }
+        Ok(issues)
+    }
+
+    /// Repair what `product_material_issues` can
+    /// repair: PPT rows whose reference is foreign /
+    /// dead but whose deck blob stands in this library
+    /// (the `path` blob form the snapshot landing
+    /// persists) are rebuilt onto fresh local module
+    /// versions. Returns (rebuilt count, remaining
+    /// issues) — a row with no deck blob stays named in
+    /// the remainder until the product is re-claimed /
+    /// re-cached from its source.
+    pub fn repair_product_materials(
+        &mut self,
+        product_id: &str,
+    ) -> SResult<(usize, Vec<ProductMaterialIssue>)> {
+        let mut decks: std::collections::HashMap<
+            String,
+            (String, Vec<u8>, Option<String>),
+        > = std::collections::HashMap::new();
+        for m in self.list_product_materials(product_id)? {
+            if m.kind != "ppt" {
+                continue;
+            }
+            if let Some((hash, _)) =
+                product_material_blob_ref(&m.path)
+            {
+                if let Ok(bytes) = self.file_get(&hash) {
+                    decks.insert(m.id.clone(), (hash, bytes, None));
+                }
+            }
+        }
+        let rebuilt =
+            self.rebuild_unresolved_ppt_materials(product_id, &decks)?;
+        let remaining = self.product_material_issues(product_id)?;
+        Ok((rebuilt, remaining))
+    }
+
     /// Land a product snapshot manifest as the
     /// receiver's own personal product (the 保存快照
     /// landing): a fresh product identity under
     /// `owner_id`, the material tree re-minted, every
     /// material row carried — file materials by blob
     /// (bytes hash-verified into this store before any
-    /// row lands), links and intros verbatim, canonical
-    /// PPT references verbatim (their deck package
-    /// rides the claim beside this landing, as it
-    /// always has). A file blob that did not arrive
-    /// keeps its manifest path, so the material still
-    /// shows and fails honestly on open.
+    /// row lands), links and intros verbatim. PPT
+    /// references name objects in the SOURCE library
+    /// (cross-library snapshot line, 2026-12-19): a
+    /// reference that resolves here (same library, or
+    /// the canonical object already cached) stands
+    /// verbatim; one that does not is rebuilt onto a
+    /// fresh local module version imported from the
+    /// material's own deck blob — never left pointing
+    /// at a foreign id while a merged deck imports
+    /// beside the product under ids nothing references.
+    /// Manifests from before the per-material deck
+    /// carry only the concatenated deck: it rebuilds a
+    /// lone PPT material, and a multi-PPT product from
+    /// such a manifest keeps its rows for the integrity
+    /// check to name (the merged deck's material
+    /// boundaries are unknowable). A file blob that did
+    /// not arrive keeps its manifest path, so the
+    /// material still shows and fails honestly on open.
     pub fn land_product_snapshot_manifest(
-        &self,
+        &mut self,
         manifest: &serde_json::Value,
         blobs: &[(String, Vec<u8>)],
         owner_id: &str,
@@ -1218,6 +1592,14 @@ impl Store {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let ppt_count = materials
+            .iter()
+            .filter(|m| m["kind"].as_str() == Some("ppt"))
+            .count();
+        let mut decks: std::collections::HashMap<
+            String,
+            (String, Vec<u8>, Option<String>),
+        > = std::collections::HashMap::new();
         for m in &materials {
             let folder_old = m["folder_id"].as_str().unwrap_or("");
             let folder = if folder_old.is_empty() {
@@ -1225,11 +1607,12 @@ impl Store {
             } else {
                 folder_map.get(folder_old).cloned().unwrap_or_default()
             };
+            let material_id = new_id("prm");
             self.conn
                 .execute(
                     "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, body, folder_id, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                     params![
-                        new_id("prm"),
+                        material_id,
                         product.id,
                         m["kind"].as_str().unwrap_or(""),
                         m["title"].as_str().unwrap_or(""),
@@ -1244,7 +1627,49 @@ impl Store {
                     ],
                 )
                 .map_err(db_err)?;
+            if m["kind"].as_str() == Some("ppt") {
+                // The material's own deck first; the
+                // manifest path's blob form next (a
+                // re-snapshot of an already-landed
+                // product); the concatenated deck last,
+                // and only for a lone PPT material.
+                let mut deck_hash = m["deck_hash"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if deck_hash.is_empty() {
+                    if let Some((hash, _)) =
+                        product_material_blob_ref(
+                            m["path"].as_str().unwrap_or(""),
+                        )
+                    {
+                        deck_hash = hash;
+                    }
+                }
+                if deck_hash.is_empty() && ppt_count == 1 {
+                    deck_hash = manifest["deck_hash"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if !deck_hash.is_empty()
+                    && landed_blobs.iter().any(|h| h == &deck_hash)
+                {
+                    if let Ok(bytes) = self.file_get(&deck_hash) {
+                        let language = m["deck_language"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string);
+                        decks.insert(
+                            material_id,
+                            (deck_hash, bytes, language),
+                        );
+                    }
+                }
+            }
         }
+        self.rebuild_unresolved_ppt_materials(&product.id, &decks)?;
         self.get_product(&product.id)
     }
 

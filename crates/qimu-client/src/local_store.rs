@@ -1806,19 +1806,29 @@ impl LocalStore {
     /// library's own personal product (product snapshot
     /// line): every material kind travels — file blobs
     /// hash-verified into the store, links and intros
-    /// verbatim, canonical PPT references verbatim.
+    /// verbatim, PPT references rebuilt onto local
+    /// objects when they name the source library's ids
+    /// (cross-library snapshot line). Returns the new
+    /// product id and how many materials still do not
+    /// open here (the integrity check's count), so the
+    /// claim seat can tell a whole landing from one
+    /// that needs the merged deck kept as salvage.
     pub fn land_product_snapshot(
         &self,
         manifest: &serde_json::Value,
         blobs: &[(String, Vec<u8>)],
-    ) -> Result<String, String> {
-        let store = self.store.lock().unwrap();
+    ) -> Result<(String, usize), String> {
+        let mut store = self.store.lock().unwrap();
         let p = store.land_product_snapshot_manifest(
             manifest,
             blobs,
             &self.owner.id,
         )?;
-        Ok(p.id)
+        let issues = store
+            .product_material_issues(&p.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        Ok((p.id, issues))
     }
 
     /// (modules, folders, module indexes) counts for the

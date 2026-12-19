@@ -1072,6 +1072,16 @@ impl LocalStore {
                             store.list_product_material_folders(id)?,
                         )
                         .unwrap_or(Value::Null),
+                        // Materials that stand in the list
+                        // but do not open in this library
+                        // (cross-library snapshot line): the
+                        // detail face names them instead of
+                        // presenting a complete-looking list
+                        // whose PPT rows are dead.
+                        "material_issues": serde_json::to_value(
+                            store.product_material_issues(id)?,
+                        )
+                        .unwrap_or(Value::Null),
                         "local": true,
                     }))
                 }
@@ -1261,7 +1271,7 @@ impl LocalStore {
                 // serve it offline. Only admin-origin snapshots
                 // may land through this route.
                 ("POST", ["v1", "products", id, "cache"]) => {
-                    let store = self.store.lock().unwrap();
+                    let mut store = self.store.lock().unwrap();
                     let product: qimu_core::store::ProductRec =
                         serde_json::from_value(body.get("product").cloned().unwrap_or(Value::Null))
                             .map_err(|e| format!("缓存数据损坏：{e}"))?;
@@ -1296,11 +1306,34 @@ impl LocalStore {
                             blobs.push((hash.clone(), bytes));
                         }
                     }
+                    // Each PPT material's own deck beside
+                    // its row (cross-library snapshot
+                    // line): the row's reference names the
+                    // server library's ids, so core rebuilds
+                    // it onto a local version from the deck.
+                    let mut material_decks: Vec<(String, Vec<u8>)> =
+                        Vec::new();
+                    if let Some(map) = body
+                        .get("material_decks")
+                        .and_then(|b| b.as_object())
+                    {
+                        for (material_id, data) in map {
+                            let bytes = data
+                                .as_str()
+                                .and_then(|d| crate::b64d(d).ok())
+                                .ok_or_else(|| {
+                                    "缓存数据损坏：演示材料".to_string()
+                                })?;
+                            material_decks
+                                .push((material_id.clone(), bytes));
+                        }
+                    }
                     let p = store.import_product_snapshot_full(
                         &product,
                         &materials,
                         &folders,
                         &blobs,
+                        &material_decks,
                     )?;
                     Ok(json!({
                         "product": serde_json::to_value(&p).unwrap_or(Value::Null),
@@ -1310,6 +1343,10 @@ impl LocalStore {
                         .unwrap_or(Value::Null),
                         "material_folders": serde_json::to_value(
                             store.list_product_material_folders(id)?,
+                        )
+                        .unwrap_or(Value::Null),
+                        "material_issues": serde_json::to_value(
+                            store.product_material_issues(id)?,
                         )
                         .unwrap_or(Value::Null),
                         "local": true,
@@ -1446,6 +1483,28 @@ impl LocalStore {
                         .unwrap_or_default();
                     store.reorder_product_materials(id, &ids)?;
                     Ok(json!({ "ok": true }))
+                }
+                // Repair this library's copy of a product
+                // (cross-library snapshot line): PPT rows
+                // pointing at another library's ids are
+                // rebuilt from their persisted deck blobs;
+                // what cannot be repaired stays named in
+                // the remaining issues.
+                ("POST", ["v1", "products", id, "materials", "repair"]) => {
+                    let mut store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let (repaired, remaining) =
+                        store.repair_product_materials(id)?;
+                    Ok(json!({
+                        "ok": true,
+                        "repaired": repaired,
+                        "material_issues": serde_json::to_value(
+                            &remaining,
+                        )
+                        .unwrap_or(Value::Null),
+                    }))
                 }
                 ("GET", ["v1", "product-folders"]) => {
                     let store = self.store.lock().unwrap();

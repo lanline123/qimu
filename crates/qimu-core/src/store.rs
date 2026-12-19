@@ -2100,7 +2100,7 @@ mod product_tests {
 
         // Landing into a fresh store: the whole product
         // stands as the receiver's own, blobs verified.
-        let (store2, root2) = self::store();
+        let (mut store2, root2) = self::store();
         let blob_bytes: Vec<(String, Vec<u8>)> = blobs
             .iter()
             .map(|h| (h.clone(), store.file_get(h).unwrap()))
@@ -2113,6 +2113,13 @@ mod product_tests {
         assert_eq!(landed.owner_id, "bob");
         let landed_mats = store2.list_product_materials(&landed.id).unwrap();
         assert_eq!(landed_mats.len(), 5);
+        // The PPT row pointed at a foreign index with no
+        // deck to rebuild from: the integrity check names
+        // it instead of the list looking complete.
+        let issues = store2.product_material_issues(&landed.id).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "ppt");
+        assert!(!issues[0].repairable);
         let landed_video =
             landed_mats.iter().find(|m| m.kind == "video").unwrap();
         assert_eq!(

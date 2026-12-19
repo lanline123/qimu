@@ -2029,20 +2029,65 @@ fn run() -> Result<i32, String> {
 // ---------------- 二期：产品缓存桥接 ----------------
 
 /// 产品缓存（R+L）：GET /v1/products/{id} 拉快照 → 本地落库。
-/// 与客户端 pd_cache_product 同一批端点、同一落库口径。
+/// 与客户端 pd_cache_product 同一批端点、同一落库口径：
+/// 文件材料拉 blob、PPT 材料拉各自的演示包（引用指向服务器
+/// 库 id，靠演示包在本机重建，跨库引用线）。
 fn cache_product(
     ctx: &Ctx,
     library: &Option<String>,
     json_out: bool,
     id: &str,
 ) -> Result<i32, String> {
-    let detail = ctx.call("GET", &format!("/v1/products/{id}"), None)?;
-    let product = detail.get("product").cloned().unwrap_or(Value::Null);
-    let materials = detail
-        .get("materials")
+    let mut detail = ctx.call("GET", &format!("/v1/products/{id}"), None)?;
+    let mut blobs = serde_json::Map::new();
+    let mut material_decks = serde_json::Map::new();
+    let materials = detail["materials"]
+        .as_array()
         .cloned()
-        .unwrap_or_else(|| json!([]));
-    local::land_product_snapshot(library, json_out, id, &product, &materials)
+        .unwrap_or_default();
+    for m in &materials {
+        let kind = m["kind"].as_str().unwrap_or("");
+        let mid = m["id"].as_str().unwrap_or("");
+        if kind == "ppt" {
+            if let Ok(v) = ctx.call(
+                "POST",
+                &format!("/v1/products/{id}/materials/{mid}/export"),
+                Some(json!({})),
+            ) {
+                if let Some(data) = v["data_base64"]
+                    .as_str()
+                    .filter(|d| !d.is_empty())
+                {
+                    material_decks
+                        .insert(mid.to_string(), json!(data));
+                }
+            }
+        } else if qimu_core::store_misc::product_material_is_file_kind(
+            kind,
+        ) {
+            if let Some((hash, _)) =
+                qimu_core::store_misc::product_material_blob_ref(
+                    m["path"].as_str().unwrap_or(""),
+                )
+            {
+                if !blobs.contains_key(&hash) {
+                    let v = ctx.call(
+                        "GET",
+                        &format!(
+                            "/v1/products/{id}/materials/{mid}/file"
+                        ),
+                        None,
+                    )?;
+                    if let Some(data) = v["data_base64"].as_str() {
+                        blobs.insert(hash, json!(data));
+                    }
+                }
+            }
+        }
+    }
+    detail["blobs"] = Value::Object(blobs);
+    detail["material_decks"] = Value::Object(material_decks);
+    local::land_product_snapshot(library, json_out, id, &detail)
 }
 
 // ---------------- 二期：本地迁移 ----------------
