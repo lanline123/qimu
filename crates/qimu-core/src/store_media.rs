@@ -1427,7 +1427,7 @@ mod export_image_quality_tests {
     }
 }
 
-// ---------------- the original line (explicit, irreversible) ----------------
+// ---------------- the original line (explicit, revision-backed) ----------------
 
 /// What `compress_media_original` would do to one image,
 /// computed before anything is written — the confirmation

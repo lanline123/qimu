@@ -268,7 +268,7 @@ pub(crate) async fn export_product_material_h(
         .map(str::to_string);
     let image_quality: qimu_core::store_media::ExportImageQuality = body.as_ref()
         .and_then(|Json(v)| v.get("image_quality"))
-        .map(|v| serde_json::from_value(v.clone()).map_err(bad))
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(e.to_string())))
         .transpose()?
         .unwrap_or_default();
     let store = st.store.lock().unwrap();
