@@ -19,8 +19,7 @@ pub(crate) const MIGRATION_BASE_VERSION: i64 = 13;
 /// test pins the chain's top to SCHEMA_VERSION, so a bump
 /// without its migration step fails CI instead of wiping the
 /// libraries of everyone who installs the new package.
-pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22), (22, 23)];
-
+pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22), (22, 23), (23, 24)];
 /// Schema 22 (line B2b): the complete-freeze manifest —
 /// one index's actual displayed list captured at
 /// publish/freeze time (entry order and landed language;
@@ -595,6 +594,28 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_page_translation_links(source_page_id);
          CREATE INDEX IF NOT EXISTS module_page_translation_links_target
             ON module_page_translation_links(target_page_id);
+         -- Schema 24 (line C): the update-effect event
+         -- ledger. One row per showroom / product a new
+         -- effective-latest formal version auto-updated
+         -- through a follow-latest index entry, appended by
+         -- the formalize paths in the landing transaction.
+         -- No foreign keys: an event is history and keeps
+         -- its stored IDs after the object, module or
+         -- version is deleted. The deterministic id
+         -- (kind:object:version) makes a retried landing
+         -- idempotent. The ledger starts empty on every
+         -- library that predates it — counts before its
+         -- first row are honestly zero, never backfilled.
+         CREATE TABLE IF NOT EXISTS update_effect_events (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK(kind IN ('showroom','product')),
+            object_id TEXT NOT NULL,
+            module_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS update_effect_events_by_kind_time
+            ON update_effect_events(kind, created_ms);
          "
     )?;
     conn.execute_batch(FROZEN_MANIFEST_DDL)?;
@@ -668,8 +689,8 @@ fn run_migration_chain(conn: &Connection, from: i64) -> rusqlite::Result<()> {
 /// lightweight assembly ledgers (line ZC), 19→20 the version
 /// card name, 20→21 the optional page translation links
 /// (line C), 21→22 the complete-freeze manifest ledgers
-/// (line B2b), 22→23 the page revision ledger (line B1).
-/// Every
+/// (line B2b), 22→23 the page revision ledger (line B1),
+/// 23→24 the update-effect event ledger (line C). Every
 /// statement is idempotent, so a library that somehow already
 /// carries part of a step still migrates cleanly.
 fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
@@ -814,6 +835,24 @@ fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
                     ON module_page_revisions(page_id) WHERE status='pending_publish';
                  CREATE INDEX IF NOT EXISTS module_page_revisions_by_page
                     ON module_page_revisions(page_id, revision_no);",
+            )
+        }
+        23 => {
+            // The update-effect event ledger (line C):
+            // pure addition — an empty ledger on every
+            // existing library, recording only from the
+            // first formalize after this build lands.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS update_effect_events (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK(kind IN ('showroom','product')),
+                    object_id TEXT NOT NULL,
+                    module_id TEXT NOT NULL,
+                    version_id TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS update_effect_events_by_kind_time
+                    ON update_effect_events(kind, created_ms);",
             )
         }
         _ => Err(rusqlite::Error::InvalidParameterName(format!(
@@ -1011,7 +1050,7 @@ fn migration_timestamp(epoch_ms: i64) -> (String, String) {
 
 /// Days since the Unix epoch → (year, month, day), after
 /// Howard Hinnant's civil_from_days algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;

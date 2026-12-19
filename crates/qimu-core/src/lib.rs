@@ -41,6 +41,7 @@ pub mod store_org_follow;
 pub mod store_params;
 pub mod store_show;
 pub mod store_stats;
+pub mod store_update_stats;
 pub mod store_units;
 #[cfg(test)]
 mod test_fixtures;

@@ -728,6 +728,13 @@ struct App {
     nav_home: NavStack<HomeFrame>,
     home_recent_query: String,
     smart: smart_ui::SmartAssembleState,
+    /// Home update-effect counts (line C): the last
+    /// `/v1/update-effect-stats` payload and when it was
+    /// read, refreshed at most every 30s while the home
+    /// face is up — the counts are a glance, not a live
+    /// feed, and the read walks index entries.
+    home_update_stats: Option<Value>,
+    home_update_stats_at_ms: i64,
     overlays: Vec<Overlay>,
     msg: String,
     folders: Vec<Value>,
@@ -1523,6 +1530,8 @@ impl App {
             nav_home: NavStack::new(HomeFrame::Root),
             home_recent_query: String::new(),
             smart: smart_ui::SmartAssembleState::default(),
+            home_update_stats: None,
+            home_update_stats_at_ms: 0,
             overlays: vec![],
             msg: String::new(),
             folders: vec![],

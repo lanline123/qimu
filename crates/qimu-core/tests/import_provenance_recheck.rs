@@ -84,11 +84,12 @@ fn schema_v11_carries_the_provenance_column() {
     // v21 (line C) only the optional page translation
     // links table, v22 (line B2b) only the
     // complete-freeze manifest ledgers, and v23 (line
-    // B1) only the page revision ledger table, so the
-    // version pin
+    // B1) only the page revision ledger table, and
+    // v24 (line C) only the update-effect event
+    // ledger, so the version pin
     // follows the bumps and the provenance assertions below
     // stand as written.
-    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 23);
+    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 24);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let version: String = conn
         .query_row(

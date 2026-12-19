@@ -68,7 +68,19 @@ pub fn formalize_version(conn: &mut Connection, version_id: &str, increment: Inc
     // formalizes, in the same transaction — before the
     // formal number exists, no reference presented them.
     publish_pending_page_revisions_for_version_tx(&tx, version_id)?;
+    let latest_before = latest_active_formal_version(&tx, &current.module_id)?
+        .map(|v| v.id);
     tx.execute("UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1", params![version_id, number])?;
+    // Update-effect ledger (line C): if this landing moved
+    // the effective latest, the showrooms / products
+    // following the module at latest were auto-updated by
+    // it — recorded in this same transaction.
+    record_auto_update_if_latest_moved(
+        &tx,
+        &current.module_id,
+        version_id,
+        latest_before.as_deref(),
+    )?;
     tx.commit()?;
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
@@ -148,9 +160,20 @@ pub fn formalize_version_with_number(
             "module already has an active formal version with this number".into(),
         ));
     }
+    let latest_before = latest_active_formal_version(conn, &current.module_id)?
+        .map(|v| v.id);
     conn.execute(
         "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
         params![version_id, number],
+    )?;
+    // Update-effect ledger (line C): a landing under an
+    // exact number only auto-updates followers when that
+    // number actually becomes the effective latest.
+    record_auto_update_if_latest_moved(
+        conn,
+        &current.module_id,
+        version_id,
+        latest_before.as_deref(),
     )?;
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
@@ -188,9 +211,19 @@ pub fn formalize_version_in_tx(
         ));
     }
     let number = next_module_number(conn, &current.module_id, increment)?;
+    let latest_before = latest_active_formal_version(conn, &current.module_id)?
+        .map(|v| v.id);
     conn.execute(
         "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
         params![version_id, number],
+    )?;
+    // Update-effect ledger (line C), in the caller's
+    // transaction like the landing itself.
+    record_auto_update_if_latest_moved(
+        conn,
+        &current.module_id,
+        version_id,
+        latest_before.as_deref(),
     )?;
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
@@ -237,7 +270,19 @@ pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id
         (VersionKind::Formal, true, None) => {},
         (VersionKind::Formal, true, Some(inc)) => {
             let number = next_module_number(&tx, module_id, inc)?;
+            let latest_before = latest_active_formal_version(&tx, module_id)?
+                .map(|v| v.id);
             tx.execute("UPDATE module_versions SET number=?2 WHERE id=?1", params![moved_version_id, number])?;
+            // Update-effect ledger (line C): a renumber that
+            // moves the effective latest onto the moved
+            // version auto-updates its followers the same
+            // way a fresh formalize does.
+            record_auto_update_if_latest_moved(
+                &tx,
+                module_id,
+                moved_version_id,
+                latest_before.as_deref(),
+            )?;
         }
     }
     if did_move {

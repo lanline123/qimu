@@ -33,6 +33,7 @@ pub(super) fn dispatch(
                 Ok(json!({"ok":true}))
             }
             ("GET", ["v1", "module-search"]) => get_module_search(local, query),
+            ("GET", ["v1", "update-effect-stats"]) => get_update_effect_stats(local),
             ("GET", ["v1", "modules"]) => get_modules(local, query),
             ("GET", ["v1", "modules", "trashed"]) => get_modules_trashed(local),
             ("POST", ["v1", "modules"]) => post_modules(local, body),
@@ -1591,6 +1592,25 @@ fn get_module_search(local: &LocalStore, query: &str) -> Result<Value, String> {
     let store = local.store.lock().unwrap();
     let hits = store.search_module_model(&query_text, &language)?;
     Ok(json!({ "hits": hits }))
+}
+
+fn get_update_effect_stats(local: &LocalStore) -> Result<Value, String> {
+    // The home face's update-effect counts (line C): five
+    // real counts over the local library only — pages
+    // updated this month, showrooms / products the
+    // follow-latest machinery auto-updated this month
+    // (event ledger, recording since schema 24), stale
+    // fixed-pin pages, and content-package de-duplication
+    // with its saved bytes. Local-only by construction:
+    // the counts describe this library, and an unlogged-in
+    // client still reads them without any server contact.
+    let store = local.store.lock().unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let stats = store.update_effect_stats(now_ms)?;
+    Ok(json!({ "stats": stats }))
 }
 
 fn get_modules(local: &LocalStore, query: &str) -> Result<Value, String> {

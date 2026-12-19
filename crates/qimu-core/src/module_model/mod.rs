@@ -36,6 +36,7 @@ mod backrefs;
 mod translation_links;
 mod revisions;
 mod strategy_resolution;
+mod update_stats;
 mod store_impl;
 
 pub use types::*;
@@ -61,6 +62,7 @@ pub(crate) use revisions::{
     publish_pending_page_revisions_for_versions_tx, seed_page_revision_baseline,
 };
 pub use strategy_resolution::*;
+pub use update_stats::*;
 
 #[cfg(test)]
 mod tests;

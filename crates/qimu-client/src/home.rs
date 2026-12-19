@@ -11,6 +11,22 @@ pub(super) enum HomeFrame {
     Root,
 }
 
+/// Byte count for the de-duplication card: exact bytes
+/// under 1 KB, one decimal above — the saved figure is a
+/// real sum, shown rounded only in its unit.
+fn fmt_bytes(bytes: i64) -> String {
+    let b = bytes.max(0) as f64;
+    if b < 1024.0 {
+        format!("{bytes} B")
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else if b < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 
 
 
@@ -95,6 +111,8 @@ impl App {
                     ui.add_space(28.0);
                     self.home_smart_ui(ui);
                     ui.add_space(40.0);
+                    self.home_update_stats_ui(ui, columns, card_width);
+                    ui.add_space(40.0);
                     self.home_recent_ui(ui);
                 });
             });
@@ -109,6 +127,120 @@ impl App {
                 self.act_import_ppt();
             }
             _ => {}
+        }
+    }
+
+    /// 更新效果 (line C, 我方新增): five real counts over
+    /// the local library — pages updated this month,
+    /// showrooms / products auto-updated this month by a
+    /// new effective-latest formal version, stale
+    /// fixed-pin pages, and content-package de-duplication
+    /// with the space it saved. Built only from the shared
+    /// card family (`card_frame` + `mini_title_text` +
+    /// `dashed_rule`), in the action cards' grid. A
+    /// library with no data shows 0, never a placeholder
+    /// figure; the auto-update counts name the day their
+    /// event ledger started recording, since landings
+    /// before it left no trace to count.
+    pub(super) fn home_update_stats_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        columns: usize,
+        card_width: f32,
+    ) {
+        let now = client_now_ms();
+        if self.home_update_stats.is_none()
+            || now - self.home_update_stats_at_ms >= 30_000
+        {
+            self.home_update_stats_at_ms = now;
+            if let Ok(v) = self.call_work("GET", "/v1/update-effect-stats", None) {
+                self.home_update_stats = v.get("stats").cloned();
+            }
+        }
+        let stats = self.home_update_stats.clone().unwrap_or_default();
+        let count = |key: &str| i(&stats, key).max(0);
+        ui.label(mini_title_text(tr("更新效果")));
+        ui.add_space(4.0);
+        let since = stats
+            .get("events_since_ms")
+            .and_then(Value::as_i64)
+            .map(|ms| {
+                format!(
+                    "{} {} {}",
+                    tr("本地库真实计数；自动更新自"),
+                    fmt_time(ms).split(' ').next().unwrap_or_default(),
+                    tr("起记录，此前无数据按 0 计")
+                )
+            })
+            .unwrap_or_else(|| {
+                tr("本地库真实计数；自动更新尚无记录，按 0 计").to_string()
+            });
+        ui.label(
+            egui::RichText::new(since)
+                .size(12.0)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(12.0);
+        let saved = count("dedup_saved_bytes");
+        let cards: [(String, String, String); 5] = [
+            (
+                tr("本月更新页").to_string(),
+                count("pages_updated_this_month").to_string(),
+                tr("正式版引用的页").to_string(),
+            ),
+            (
+                tr("本月自动更新演示").to_string(),
+                count("auto_updated_showrooms_this_month").to_string(),
+                tr("跟随最新被新版带动").to_string(),
+            ),
+            (
+                tr("本月自动更新产品").to_string(),
+                count("auto_updated_products_this_month").to_string(),
+                tr("跟随最新被新版带动").to_string(),
+            ),
+            (
+                tr("过期页").to_string(),
+                count("stale_pages").to_string(),
+                tr("索引钉住旧正式版的页").to_string(),
+            ),
+            (
+                tr("去重文件").to_string(),
+                count("dedup_files").to_string(),
+                format!("{} {}", tr("节约"), fmt_bytes(saved)),
+            ),
+        ];
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+        for row in cards.chunks(columns.max(1)) {
+            ui.horizontal(|ui| {
+                for (label, value, note) in row {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(card_width, 92.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            card_frame().show(ui, |ui| {
+                                ui.set_min_width(card_width - 24.0);
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .size(12.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(value)
+                                        .size(24.0)
+                                        .strong()
+                                        .color(palette_color(TEXT_MAIN)),
+                                );
+                                dashed_rule(ui);
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            });
+                        },
+                    );
+                }
+            });
         }
     }
 
