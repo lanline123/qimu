@@ -191,9 +191,7 @@ impl<'a> Checker<'a> {
         if !is_sha256_hex(hash) {
             return false;
         }
-        std::fs::metadata(self.store.file_path(hash))
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
+        self.store.file_available_locally(hash)
     }
 
     /// One resolved version, judged once per check run:

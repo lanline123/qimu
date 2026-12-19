@@ -1501,7 +1501,7 @@ pub(crate) async fn create_share(
     // pages simply leaves the share reference-only.
     let mut has_snapshot = false;
     if let Ok(Some(bytes)) = store.share_snapshot_bytes_confined(&req.item_kind, &req.item_id) {
-        if let Ok(file_hash) = store.file_put(&bytes) {
+        if let Ok(file_hash) = store.put_pptx(&bytes) {
             let fingerprint = store.share_source_fingerprint(&req.item_kind, &req.item_id);
             let _ = store.set_share_snapshot(
                 &id,
@@ -1618,7 +1618,7 @@ pub(crate) fn refresh_share_snapshot_changed(
     let Ok(Some(bytes)) = store.share_snapshot_bytes_confined(item_kind, item_id) else {
         return (share.clone(), false);
     };
-    let Ok(file_hash) = store.file_put(&bytes) else {
+    let Ok(file_hash) = store.put_pptx(&bytes) else {
         return (share.clone(), false);
     };
     let title = share["title"].as_str().unwrap_or("");
@@ -2459,7 +2459,7 @@ pub(crate) async fn create_link_share(
         }
     }
     let store = st.store.lock().unwrap();
-    let file_hash = store.file_put(&bytes).map_err(bad)?;
+    let file_hash = store.put_pptx(&bytes).map_err(bad)?;
     let token = qimu_core::auth::new_link_token();
     let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
     let expires_ms = match req.valid_days {
@@ -2627,7 +2627,7 @@ pub(crate) fn refresh_link_share(
     let Ok(Some(bytes)) = store.share_deck_bytes(source_kind, source_id) else {
         return (Some(share), false);
     };
-    let Ok(file_hash) = store.file_put(&bytes) else {
+    let Ok(file_hash) = store.put_pptx(&bytes) else {
         return (Some(share), false);
     };
     let changed = store
@@ -3932,7 +3932,7 @@ mod share_route_tests {
         {
             let store = st.store.lock().unwrap();
             let bytes = page_package("链接新版页");
-            let hash = store.file_put(&bytes).unwrap();
+            let hash = store.put_pptx(&bytes).unwrap();
             assert!(store
                 .update_link_share_package(&token_hash, &hash, bytes.len() as i64, "fp-new")
                 .unwrap());
@@ -4093,7 +4093,7 @@ mod share_route_tests {
         {
             let store = st.store.lock().unwrap();
             let bytes = page_package("双机链接新版页");
-            let hash = store.file_put(&bytes).unwrap();
+            let hash = store.put_pptx(&bytes).unwrap();
             assert!(store
                 .update_link_share_package(&token_hash, &hash, bytes.len() as i64, "fp-t6")
                 .unwrap());
@@ -4593,7 +4593,7 @@ mod share_route_tests {
         {
             let store = st.store.lock().unwrap();
             let bytes = page_package("T5链接新版页");
-            let hash = store.file_put(&bytes).unwrap();
+            let hash = store.put_pptx(&bytes).unwrap();
             assert!(store
                 .update_link_share_package(&token_hash, &hash, bytes.len() as i64, "fp-t5")
                 .unwrap());

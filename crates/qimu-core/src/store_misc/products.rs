@@ -451,7 +451,7 @@ impl Store {
         material_decks: &[(String, Vec<u8>)],
     ) -> SResult<ProductRec> {
         for (hash, bytes) in blobs {
-            if &self.file_put(bytes)? != hash {
+            if &self.put_pptx(bytes)? != hash {
                 return Err("产品快照文件校验失败".into());
             }
         }
@@ -478,7 +478,7 @@ impl Store {
             if bytes.is_empty() {
                 continue;
             }
-            let hash = self.file_put(bytes)?;
+            let hash = self.put_pptx(bytes)?;
             decks.insert(material_id.clone(), (hash, bytes.clone(), None));
         }
         self.rebuild_unresolved_ppt_materials(&product.id, &decks)?;
@@ -1427,7 +1427,7 @@ impl Store {
             .flatten()
         {
             Some(bytes) => {
-                let hash = self.file_put(&bytes)?;
+                let hash = self.put_pptx(&bytes)?;
                 push_blob(&mut blobs, &hash);
                 hash
             }
@@ -1457,7 +1457,7 @@ impl Store {
                 if let Ok(Some(bytes)) =
                     self.product_material_deck_bytes(m)
                 {
-                    mat_deck_hash = self.file_put(&bytes)?;
+                    mat_deck_hash = self.put_pptx(&bytes)?;
                     push_blob(&mut blobs, &mat_deck_hash);
                     path = product_material_blob_path(
                         &mat_deck_hash,
@@ -1963,7 +1963,7 @@ impl Store {
         }
         let mut landed_blobs: Vec<String> = Vec::new();
         for (hash, bytes) in blobs {
-            if &self.file_put(bytes)? != hash {
+            if &self.put_pptx(bytes)? != hash {
                 return Err("产品快照文件校验失败".into());
             }
             landed_blobs.push(hash.clone());

@@ -1,13 +1,11 @@
-//! Content-addressed file store (neutral home, phase-6 line
-//! R0): `Store::file_put` / `file_get` / `file_path`, the one
-//! byte warehouse every face shares — the canonical model
-//! included (module_model.rs reads and writes page content
-//! through these). Split out of `store_pages.rs`, whose
-//! remaining body is the OLD page-entity model; the methods
-//! themselves are byte-identical and no call site changes
-//! (they are `Store` methods). The blob backend seam behind
-//! them lives in `blob.rs`.
+//! Physical objects retain byte-for-byte CAS semantics. A logical PPTX
+//! can instead name a lossless assembly of physical objects.
 
+use crate::blob::BlobStore;
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::Arc;
 use crate::store::*;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -32,7 +30,7 @@ impl Store {
     }
 
     pub fn file_get(&self, hash: &str) -> SResult<Vec<u8>> {
-        self.blob().get(hash)
+        self.file_reader(hash)?.read()
     }
 
     pub fn file_path(&self, hash: &str) -> PathBuf {
@@ -41,5 +39,341 @@ impl Store {
             .join("files")
             .join(sub)
             .join(format!("{hash}.bin"))
+    }
+}
+
+// Offsets refer to the original ZIP. The skeleton contains every byte
+// outside the selected payloads, including headers, names, relationships,
+// CRCs and the central directory. Reassembly never rewrites XML or ZIP.
+#[derive(Serialize, Deserialize)]
+struct Resource {
+    offset: usize,
+    size: usize,
+    hash: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Recipe {
+    skeleton: String,
+    size: usize,
+    resources: Vec<Resource>,
+}
+
+impl Recipe {
+    fn objects(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.skeleton.as_str())
+            .chain(self.resources.iter().map(|part| part.hash.as_str()))
+    }
+
+    fn decode(json: &str) -> SResult<Self> {
+        let recipe: Self = serde_json::from_str(json)
+            .map_err(|e| format!("PPTX 资源清单损坏：{e}"))?;
+        if recipe.objects().any(|key| key.len() != 64 || !key.bytes().all(|b|
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+            return Err("PPTX 资源标识无效".into());
+        }
+        let mut end = 0;
+        for part in &recipe.resources {
+            if part.offset < end || part.offset > recipe.size || part.size == 0
+                || part.size > recipe.size - part.offset {
+                return Err("PPTX 资源位置无效".into());
+            }
+            end = part.offset + part.size;
+        }
+        Ok(recipe)
+    }
+
+    fn assemble(&self, backend: &dyn BlobStore, hash: &str) -> SResult<Vec<u8>> {
+        let skeleton = backend.get(&self.skeleton)?;
+        let mut remainder = skeleton.as_slice();
+        let mut output = Vec::new();
+        output.try_reserve_exact(self.size).map_err(|e| format!("无法分配 PPTX 读取空间：{e}"))?;
+        for part in &self.resources {
+            let gap = part.offset - output.len();
+            if gap > remainder.len() {
+                return Err("PPTX 结构数据不完整".into());
+            }
+            output.extend_from_slice(&remainder[..gap]);
+            remainder = &remainder[gap..];
+            let bytes = backend.get(&part.hash)
+                .map_err(|e| format!("无法读取 PPTX 资源 {}：{e}", part.hash))?;
+            if bytes.len() != part.size {
+                return Err(format!("PPTX 资源长度不符：{}", part.hash));
+            }
+            output.extend_from_slice(&bytes);
+        }
+        if remainder.len() != self.size - output.len() {
+            return Err("PPTX 结构长度不符".into());
+        }
+        output.extend_from_slice(remainder);
+        if sha256_hex(&output) != hash {
+            return Err(format!("PPTX 重建校验失败：{hash}"));
+        }
+        Ok(output)
+    }
+}
+
+/// Capture metadata while the Store is locked, then do all I/O lock-free.
+pub struct FileReader {
+    backend: Arc<dyn BlobStore>,
+    hash: String,
+    recipe: Option<Recipe>,
+}
+
+impl FileReader {
+    pub fn read(&self) -> SResult<Vec<u8>> {
+        match &self.recipe {
+            Some(recipe) => recipe.assemble(self.backend.as_ref(), &self.hash),
+            None => self.backend.get(&self.hash),
+        }
+    }
+}
+
+// Only inspect the directory and raw payload offsets. Even deflated parts
+// can share identical encoded streams. The canonical split writer uses
+// Store, so its media and template bytes share across source encodings.
+fn resource_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+    if !bytes.starts_with(b"PK\x03\x04") { return None; }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut ranges = Vec::new();
+    let mut pptx = false;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i).ok()?;
+        let name = entry.name();
+        if name == "ppt/presentation.xml" { pptx = true; }
+        if entry.compressed_size() == 0 || ![
+            "ppt/media/", "ppt/embeddings/", "ppt/slideMasters/", "ppt/slideLayouts/",
+            "ppt/theme/", "ppt/notesMasters/", "ppt/handoutMasters/", "ppt/fonts/",
+        ].iter().any(|prefix| name.starts_with(*prefix)) { continue; }
+        let start = usize::try_from(entry.data_start()).ok()?;
+        let end = start.checked_add(usize::try_from(entry.compressed_size()).ok()?)?;
+        if end > bytes.len() { return None; }
+        ranges.push(start..end);
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    if !pptx || ranges.is_empty() || ranges.windows(2).any(|w| w[0].end > w[1].start) {
+        return None;
+    }
+    Some(ranges)
+}
+
+impl Store {
+    /// Publish a recipe only after every object is available. Identical
+    /// payloads reuse the existing object even when a slide renamed them.
+    pub fn put_pptx(&self, bytes: &[u8]) -> SResult<String> {
+        let Some(ranges) = resource_ranges(bytes) else { return self.file_put(bytes) };
+        let hash = sha256_hex(bytes);
+        let mut skeleton = Vec::new();
+        let mut resources = Vec::with_capacity(ranges.len());
+        let mut cursor = 0;
+        for range in ranges {
+            skeleton.extend_from_slice(&bytes[cursor..range.start]);
+            cursor = range.end;
+            resources.push(Resource {
+                offset: range.start, size: range.len(), hash: self.file_put(&bytes[range])?,
+            });
+        }
+        skeleton.extend_from_slice(&bytes[cursor..]);
+        let recipe = Recipe {
+            size: bytes.len(), resources, skeleton: self.file_put(&skeleton)?,
+        };
+        let json = serde_json::to_string(&recipe).map_err(|e| e.to_string())?;
+        self.conn.execute(
+            "INSERT INTO pptx_file_recipes(file_hash,recipe) VALUES(?1,?2)
+             ON CONFLICT(file_hash) DO UPDATE SET recipe=excluded.recipe,unused_since=NULL
+             WHERE recipe<>excluded.recipe OR unused_since IS NOT NULL",
+            rusqlite::params![hash, json],
+        ).map_err(db_err)?;
+        Ok(hash)
+    }
+
+    fn has_recipes(&self) -> SResult<bool> {
+        // Read-only opens of pre-upgrade libraries do not install schema.
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='pptx_file_recipes')", [], |r| r.get(0)).map_err(db_err)
+    }
+
+    pub fn file_reader(&self, hash: &str) -> SResult<FileReader> {
+        let recipe = if self.has_recipes()? {
+            self.conn.prepare_cached("SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1")
+                .map_err(db_err)?.query_row([hash], |r| r.get::<_, String>(0))
+                .optional().map_err(db_err)?.as_deref().map(Recipe::decode).transpose()?
+        } else { None };
+        Ok(FileReader { backend: self.blob(), hash: hash.into(), recipe })
+    }
+
+    pub(crate) fn file_available_locally(&self, hash: &str) -> bool {
+        let present = |key: &str| std::fs::metadata(self.file_path(key))
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+        match self.file_reader(hash) {
+            Ok(FileReader { recipe: Some(recipe), .. }) => recipe.objects().all(present),
+            Ok(_) => present(hash),
+            Err(_) => false,
+        }
+    }
+
+    /// Replace logical roots with physical keys for GC, backup and migration.
+    /// Parts are raw CAS objects even if their bytes themselves form a PPTX.
+    pub(crate) fn physical_file_hashes(
+        &self,
+        mut roots: HashSet<String>,
+        sweep_time: Option<i64>,
+    ) -> SResult<HashSet<String>> {
+        if !self.has_recipes()? { return Ok(roots); }
+        let mut parts = HashSet::new();
+        let mut ages = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT file_hash,recipe,unused_since FROM pptx_file_recipes").map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let hash: String = row.get(0).map_err(db_err)?;
+            let live = roots.remove(&hash);
+            if let Some(now) = sweep_time {
+                let since: Option<i64> = row.get(2).map_err(db_err)?;
+                match (live, since) {
+                    (true, Some(_)) => ages.push((hash, None)),
+                    (false, None) => ages.push((hash, Some(now))),
+                    _ => {}
+                }
+            }
+            if live {
+                let recipe = Recipe::decode(&row.get::<_, String>(1).map_err(db_err)?)?;
+                parts.extend(recipe.objects().map(str::to_owned));
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        if let Some(now) = sweep_time {
+            for (hash, since) in ages {
+                self.conn.execute("UPDATE pptx_file_recipes SET unused_since=?2 WHERE file_hash=?1",
+                    rusqlite::params![hash, since]).map_err(db_err)?;
+            }
+            self.conn.execute("DELETE FROM pptx_file_recipes WHERE unused_since<=?1",
+                [now.saturating_sub(crate::store_gc::FILE_GC_GRACE_MS)]).map_err(db_err)?;
+        }
+        roots.extend(parts);
+        Ok(roots)
+    }
+}
+
+impl Store {
+    /// Optional upgrade for an existing library. Commit one verified mapping
+    /// at a time. Never unlink the original: normal GC handles it after grace.
+    pub fn dedup_existing_pages(&self) -> SResult<(usize, usize)> {
+        let hashes = self.conn.prepare(
+            "SELECT content_hash FROM module_pages
+             UNION SELECT content_hash FROM module_page_contents
+             UNION SELECT content_hash FROM module_page_revisions
+             UNION SELECT content_hash FROM module_index_frozen_pages
+             EXCEPT SELECT file_hash FROM pptx_file_recipes"
+        ).map_err(db_err)?.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        let mut converted = 0;
+        let mut skipped = 0;
+        for hash in hashes {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                skipped += 1;
+                continue;
+            }
+            let bytes = self.file_get(&hash)?;
+            if sha256_hex(&bytes) != hash {
+                return Err(format!("原单页文件校验失败，停止转换：{hash}"));
+            }
+            let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+            self.put_pptx(&bytes)?;
+            let reader = self.file_reader(&hash)?;
+            if reader.recipe.is_none() {
+                skipped += 1;
+                continue;
+            }
+            if reader.read()? != bytes {
+                return Err(format!("资源重建与原文件不一致，已取消此页转换：{hash}"));
+            }
+            tx.commit().map_err(db_err)?;
+            converted += 1;
+        }
+        Ok((converted, skipped))
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use crate::module_model::VersionKind;
+    use crate::store_gc::FILE_GC_GRACE_MS;
+
+    fn slide(n: usize) -> Vec<u8> {
+        let mut parts = std::collections::BTreeMap::new();
+        parts.insert("ppt/presentation.xml".into(), b"<presentation/>".to_vec());
+        parts.insert(format!("ppt/slides/slide{n}.xml"), format!("<slide id='{n}'/>").into_bytes());
+        parts.insert(format!("ppt/media/image{n}.png"), b"shared picture".to_vec());
+        parts.insert("ppt/media/movie.mp4".into(), vec![7; 128 * 1024]);
+        parts.insert("ppt/slideMasters/slideMaster1.xml".into(), b"<master/>".to_vec());
+        parts.insert("ppt/slideLayouts/slideLayout1.xml".into(), b"<layout/>".to_vec());
+        parts.insert("ppt/theme/theme1.xml".into(), b"<theme/>".to_vec());
+        crate::pptx::Package { parts }.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn shared_objects_survive_until_the_last_reference_expires() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-parts"));
+        let store = Store::open(&root).unwrap();
+        let a = slide(1);
+        let b = slide(2);
+        let first = store.put_pptx(&a).unwrap();
+        let second = store.put_pptx(&b).unwrap();
+        assert_eq!(first, sha256_hex(&a));
+        assert_eq!(second, sha256_hex(&b));
+        assert_eq!(store.file_get(&first).unwrap(), a);
+        assert_eq!(store.file_get(&second).unwrap(), b);
+        let keys = |hash: &str| {
+            let recipe = store.file_reader(hash).unwrap().recipe.unwrap();
+            recipe.resources.into_iter().map(|p| p.hash).collect::<HashSet<_>>()
+        };
+        let shared = keys(&first);
+        assert_eq!(shared.len(), 5);
+        assert_eq!(shared, keys(&second));
+        assert!(!store.file_path(&first).exists());
+        store.conn.execute(
+            "INSERT INTO module_pending_imports(id,deck_hash,created_ms,updated_ms)
+             VALUES('pending',?1,1,1)", [&second],
+        ).unwrap();
+        let now = crate::auth::now_ms();
+        store.sweep_orphan_files_at(now).unwrap();
+        store.sweep_orphan_files_at(now + FILE_GC_GRACE_MS).unwrap();
+        assert!(store.file_get(&first).is_err());
+        assert_eq!(store.file_get(&second).unwrap(), b);
+        assert!(shared.iter().all(|h| store.file_path(h).exists()));
+        store.conn.execute("DELETE FROM module_pending_imports WHERE id='pending'", []).unwrap();
+        store.sweep_orphan_files_at(now + 2 * FILE_GC_GRACE_MS).unwrap();
+        store.sweep_orphan_files_at(now + 3 * FILE_GC_GRACE_MS).unwrap();
+        assert!(shared.iter().all(|h| !store.file_path(h).exists()));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_page_upgrade_restarts_and_preserves_hash_after_backup() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-upgrade"));
+        let backup = std::env::temp_dir().join(crate::auth::new_id("pptx-backup"));
+        let mut store = Store::open(&root).unwrap();
+        let bytes = slide(1);
+        let hash = store.file_put(&bytes).unwrap();
+        let module = store.create_module_record("source", "").unwrap();
+        let draft = store.create_module_version(&module.id, VersionKind::Draft, None).unwrap();
+        store.append_module_page(&draft.id, "zh", &hash, "slide", "").unwrap();
+        assert_eq!(store.file_get(&hash).unwrap(), bytes);
+        assert_eq!(store.dedup_existing_pages().unwrap().0, 1);
+        assert_eq!(store.dedup_existing_pages().unwrap().0, 0);
+        let now = crate::auth::now_ms();
+        store.sweep_orphan_files_at(now).unwrap();
+        store.sweep_orphan_files_at(now + FILE_GC_GRACE_MS).unwrap();
+        assert!(!store.file_path(&hash).exists());
+        store.backup_to(&backup).unwrap();
+        let restored = Store::open_readonly(&backup).unwrap();
+        assert_eq!(restored.file_get(&hash).unwrap(), bytes);
+        drop(restored);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(backup).unwrap();
     }
 }

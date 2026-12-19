@@ -272,6 +272,8 @@ impl LibCtx {
 pub enum LibCommand {
     /// 库信息与盘点：解析路径/来源、各域计数、库体积。
     Info,
+    /// 对现有单页及历史版本做资源去重，保留原页面哈希；可中断后重跑。
+    DedupPptx,
     /// 全库备份到目标目录（core backup_to）。
     Backup {
         #[arg(long)]
@@ -1170,6 +1172,14 @@ fn dispatch(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String>
         LibCommand::Restore { .. } => {
             unreachable!("restore runs before LibCtx::open")
         }
+        LibCommand::DedupPptx => {
+            let (converted, skipped) = store.dedup_existing_pages()?;
+            out.emit(
+                &json!({ "ok": true, "converted": converted, "skipped": skipped }),
+                format!("已转换 {converted} 个单页文件，跳过 {skipped} 个无可拆分资源的文件。旧文件将在回收宽限期后清理。"),
+            );
+            Ok(0)
+        }
         LibCommand::Backup { to } => {
             let n = store.backup_to(Path::new(&to))?;
             out.emit(
@@ -1938,7 +1948,7 @@ fn finish_export(
     // nothing lands.
     qimu_core::pptx::check_exportable(&deck)?;
     let store = &ctx.store;
-    let deck_hash = store.file_put(&deck)?;
+    let deck_hash = store.put_pptx(&deck)?;
     let rec = qimu_core::store::ExportRec {
         id: qimu_core::auth::new_id("exp"),
         index_id: index_id.to_string(),

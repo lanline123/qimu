@@ -1574,7 +1574,7 @@ impl Store {
                 p.new_fingerprint = slide_refs[0].fingerprint.clone();
                 p.new_text_fp = page_text_fp(&new_bytes);
                 p.new_loose_fp = page_loose_fp(&new_bytes);
-                p.new_hash = self.file_put(&new_bytes)?;
+                p.new_hash = self.put_pptx(&new_bytes)?;
             }
         }
         Ok(CanonOriginalPlan {

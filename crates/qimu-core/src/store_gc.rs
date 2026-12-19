@@ -147,8 +147,14 @@ impl Store {
     /// columns counted in, `fragment_media` and the
     /// canonical fingerprint left out).
     pub fn referenced_file_hashes(&self) -> SResult<HashSet<String>> {
+        self.physical_file_hashes(self.logical_file_hashes()?, None)
+    }
+
+    fn logical_file_hashes(&self) -> SResult<HashSet<String>> {
         const SOURCES: &[(&str, &str)] = &[
             ("exports", "deck_hash"),
+            // Lazy splitting can resume after a long pause.
+            ("module_pending_imports", "deck_hash"),
             ("attachments", "hash"),
             ("link_shares", "file_hash"),
             ("media_derivatives", "derived_hash"),
@@ -313,7 +319,12 @@ impl Store {
     /// continuously unreferenced for the grace window;
     /// see the module docs.
     pub fn sweep_orphan_files_at(&self, now: i64) -> SResult<FileGcReport> {
-        let refs = self.referenced_file_hashes()?;
+        // Read roots and age orphan recipes in one database snapshot.
+        // A concurrent writer makes this transaction fail rather than
+        // allowing a stale mark set to remove its newly published recipe.
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let refs = self.physical_file_hashes(self.logical_file_hashes()?, Some(now))?;
+        tx.commit().map_err(db_err)?;
         let mut report = FileGcReport {
             referenced: refs.len(),
             ..Default::default()

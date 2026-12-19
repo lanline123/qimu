@@ -69,6 +69,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # as dev-dependencies, so production builds of core/server/cli stay
 # DeckCraft-free until P1. P1 will promote render/engine/ui-egui
 # path deps into qimu-client (reserved block there).
+# Raw offsets only. OPC parsing and all package writing stay in craft-opc.
+zip = { version = "2", default-features = false }
+
 [dev-dependencies]
 # The merge rollback tests inject faults through a second
 # connection to the same database file (schema triggers).
@@ -80,7 +83,5 @@ hmac = "0.12"
 sha2 = "0.10"
 deckcraft-model = { path = "../../vendor/deckcraft/crates/model" }
 deckcraft-pptx = { path = "../../vendor/deckcraft/crates/pptx" }
-# Tests only since Phase 3: the section probe reads parts with it, and
-# the file-layer regression tests build archives with it. Production
-# code reads/writes packages through craft-opc/craft-zip.
+# Test fixtures also need compression codecs.
 zip = "2"

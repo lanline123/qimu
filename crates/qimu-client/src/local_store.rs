@@ -1296,12 +1296,12 @@ impl LocalStore {
         // Perf line P7: resolve the hash under the lock, read
         // the (content-addressed, immutable) bytes after
         // releasing it.
-        let (hash, blob) = {
+        let reader = {
             let store = self.store.lock().unwrap();
             let rec = store.get_attachment(att_id).ok()?;
-            (rec.hash, store.blob_backend())
+            store.file_reader(&rec.hash).ok()?
         };
-        qimu_core::blob::BlobStore::get(blob.as_ref(), &hash).ok()
+        reader.read().ok()
     }
 
     /// Assemble one showroom item's deck from this library:
@@ -1668,9 +1668,12 @@ impl LocalStore {
             // here: the standing order raises it only after
             // the page reads have had their say.
             let values = personal_values(&store, &self.owner);
-            Ok((presentation, values, store.blob_backend()))
+            let readers = presentation.page_sequence().into_iter()
+                .map(|(_, page)| store.file_reader(&page.content_hash))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((presentation, values, readers))
         })();
-        let (presentation, values, blob) = match snapshot {
+        let (presentation, values, readers) = match snapshot {
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
@@ -1679,14 +1682,11 @@ impl LocalStore {
             let mut pages: Vec<crate::direct_show::SpecPage> = Vec::new();
             let mut scripts: Vec<String> = Vec::new();
             let mut pkgs: Vec<Package> = Vec::new();
-            for (_pos, page) in presentation.page_sequence() {
+            for ((_pos, page), reader) in presentation.page_sequence().into_iter().zip(readers) {
                 if page.page_id.is_empty() || page.content_hash.is_empty() {
                     return Ok(None);
                 }
-                let Ok(bytes) = qimu_core::blob::BlobStore::get(
-                    blob.as_ref(),
-                    &page.content_hash,
-                ) else {
+                let Ok(bytes) = reader.read() else {
                     return Ok(None);
                 };
                 let Ok(pkg) = Package::load(&bytes) else {
@@ -2130,11 +2130,8 @@ impl LocalStore {
     pub fn file_get(&self, hash: &str) -> Result<Vec<u8>, String> {
         // Perf line P7: the lock only clones the backend
         // handle; the byte read runs lock-free.
-        let blob = {
-            let store = self.store.lock().unwrap();
-            store.blob_backend()
-        };
-        qimu_core::blob::BlobStore::get(blob.as_ref(), hash)
+        let reader = self.store.lock().unwrap().file_reader(hash)?;
+        reader.read()
     }
 
     /// Land a claimed product snapshot manifest as this

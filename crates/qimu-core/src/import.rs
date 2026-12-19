@@ -925,7 +925,7 @@ impl Store {
         stem: &str,
     ) -> Result<ModuleImportOpened, String> {
         let mut timer = ImportTimer::new("open");
-        let deck_hash = self.file_put(bytes)?;
+        let deck_hash = self.put_pptx(bytes)?;
         timer.lap("file_put");
         let package = Package::load(bytes)?;
         timer.lap("package_load");
@@ -1074,7 +1074,7 @@ impl Store {
         for index in 0..ctx.slide_count() {
             let single = ctx.split_one(&package, index)?;
             let fragment = single.to_bytes()?;
-            let hash = self.file_put(&fragment)?;
+            let hash = self.put_pptx(&fragment)?;
             let text_fp = fragment_text_fp(&single);
             let loose_fp = fragment_loose_fp(&single);
             fragments.push((hash, text_fp, loose_fp));
@@ -1136,7 +1136,7 @@ impl Store {
             ));
         }
         let single = singles[0].to_bytes()?;
-        let hash = self.file_put(&single)?;
+        let hash = self.put_pptx(&single)?;
         let text_fp = fragment_text_fp(&singles[0]);
         let loose_fp = fragment_loose_fp(&singles[0]);
         let xml = package.get_text(&slide.part)?;
@@ -1272,7 +1272,7 @@ impl Store {
         // like an abandoned import open).
         for single in &singles {
             let fragment = single.to_bytes()?;
-            let hash = self.file_put(&fragment)?;
+            let hash = self.put_pptx(&fragment)?;
             let text_fp = fragment_text_fp(single);
             let loose_fp = fragment_loose_fp(single);
             fragments.push((hash, text_fp, loose_fp));
@@ -2329,7 +2329,7 @@ impl Store {
             return Ok(LazyFragment::GateFailed);
         }
         let fragment_bytes = single.to_bytes()?;
-        let hash = self.file_put(&fragment_bytes)?;
+        let hash = self.put_pptx(&fragment_bytes)?;
         let text_fp = fragment_text_fp(&single);
         let loose_fp = fragment_loose_fp(&single);
         Ok(LazyFragment::Ready((hash, text_fp, loose_fp)))

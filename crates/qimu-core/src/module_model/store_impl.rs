@@ -83,7 +83,7 @@ impl crate::store::Store {
     /// `get_module_page_content` without touching the legacy store.
     pub fn append_module_page_content(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str) -> Result<Page, String> {
         self.ensure_version_not_org_cache(version_id, Some(language))?;
-        let hash = self.file_put(bytes)?;
+        let hash = self.put_pptx(bytes)?;
         let text_fp = crate::store::page_text_fp(bytes);
         let loose_fp = crate::store::page_loose_fp(bytes);
         append_page_with_content_full(&mut self.conn, version_id, language, &hash, fingerprint, &text_fp, &loose_fp, title, description, "").map_err(|e| e.to_string())
@@ -95,7 +95,7 @@ impl crate::store::Store {
     /// entity's canonical content record in the same transaction.
     pub fn append_module_page_content_with_notes(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str, notes_text: &str) -> Result<Page, String> {
         self.ensure_version_not_org_cache(version_id, Some(language))?;
-        let hash = self.file_put(bytes)?;
+        let hash = self.put_pptx(bytes)?;
         let text_fp = crate::store::page_text_fp(bytes);
         let loose_fp = crate::store::page_loose_fp(bytes);
         append_page_with_content_full(&mut self.conn, version_id, language, &hash, fingerprint, &text_fp, &loose_fp, title, description, notes_text).map_err(|e| e.to_string())
@@ -176,7 +176,7 @@ impl crate::store::Store {
             Rebuilt::Package(new_bytes, fingerprint) => {
                 let text_fp = crate::store::page_text_fp(&new_bytes);
                 let loose_fp = crate::store::page_loose_fp(&new_bytes);
-                let new_hash = self.file_put(&new_bytes)?;
+                let new_hash = self.put_pptx(&new_bytes)?;
                 replace_page_notes(
                     &mut self.conn, page_id, &new_hash, &fingerprint, &text_fp, &loose_fp, notes_text,
                 ).map_err(|e| e.to_string())?;
@@ -273,7 +273,7 @@ impl crate::store::Store {
             ));
         }
         let snapshot = PageContentSnapshot {
-            content_hash: self.file_put(bytes)?,
+            content_hash: self.put_pptx(bytes)?,
             fingerprint: slides[0].fingerprint.clone(),
             text_fp: crate::store::page_text_fp(bytes),
             loose_fp: crate::store::page_loose_fp(bytes),
@@ -618,7 +618,7 @@ impl crate::store::Store {
             if kept_slide[i] {
                 hashes.push(String::new());
             } else {
-                hashes.push(self.file_put(&w.bytes)?);
+                hashes.push(self.put_pptx(&w.bytes)?);
             }
         }
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
