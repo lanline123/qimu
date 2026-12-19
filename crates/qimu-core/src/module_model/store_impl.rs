@@ -1523,6 +1523,21 @@ impl crate::store::Store {
         session.undo(&mut self.conn, group_id).map_err(|e| e.to_string())
     }
 
+    /// The smart-organize report (line C): four read-only
+    /// groupings over live page entities — exact twins,
+    /// numbers-only variants, loose-signal similars and
+    /// same-module candidates. `scope_module_ids` empty
+    /// reads the whole library; non-empty keeps only groups
+    /// touching the scope (the after-import seat). Hint
+    /// only: confirming a group is a separate human flow,
+    /// nothing here writes. See `organize_report`.
+    pub fn organize_report(
+        &self,
+        scope_module_ids: &[String],
+    ) -> Result<OrganizeReport, String> {
+        organize_report(&self.conn, scope_module_ids).map_err(|e| e.to_string())
+    }
+
     pub fn create_module_index_branch(
         &self,
         index_id: &str,

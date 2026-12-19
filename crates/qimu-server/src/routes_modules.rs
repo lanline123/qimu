@@ -1171,6 +1171,40 @@ pub(crate) async fn suspected_module_page_pairs_v2(
     ))
 }
 
+/// GET /v1/module-pages/organize-report — the
+/// smart-organize report (line C): four read-only
+/// groupings over canonical page entities (exact twins,
+/// numbers-only variants, loose-signal similars,
+/// same-module candidates), optionally scoped with
+/// `?modules=id,id`. Hint only; nothing here merges or
+/// builds anything.
+pub(crate) async fn organize_report_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let scope: Vec<String> = query
+        .get("modules")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let report = st
+        .store
+        .lock()
+        .unwrap()
+        .organize_report(&scope)
+        .map_err(bad)?;
+    Ok(Json(
+        json!({ "report": serde_json::to_value(report).unwrap_or(Value::Null) }),
+    ))
+}
+
 pub(crate) async fn unmerge_module_pages_v2(
     State(st): State<St>,
     headers: HeaderMap,

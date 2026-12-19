@@ -471,8 +471,8 @@ impl App {
             id.dialog("434", "删除文件夹");
         } else if self.page_merge.is_some() {
             id.dialog("435", "合并页面");
-        } else if self.suspected_prompt.is_some() {
-            id.dialog("436", "疑似重复提示");
+        } else if self.organize_prompt.is_some() {
+            id.dialog("436", "智能整理报告");
         }
         id
     }

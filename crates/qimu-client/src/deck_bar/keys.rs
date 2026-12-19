@@ -952,7 +952,7 @@ impl App {
             paste_log("paste_key", "pressed; guard popup open -> swallowed");
             return;
         }
-        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
+        if self.page_merge.is_some() || self.organize_prompt.is_some() {
             paste_log("paste_key", "pressed; guard follow-up prompt open -> swallowed");
             return;
         }
@@ -1102,7 +1102,7 @@ impl App {
         if popup_open(ctx) {
             return;
         }
-        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
+        if self.page_merge.is_some() || self.organize_prompt.is_some() {
             return;
         }
         // The #105 rail selection copies/cuts while the

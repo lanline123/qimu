@@ -102,6 +102,7 @@ pub(super) fn dispatch(
             ("GET", ["v1", "module-pages", "translation-links", link_id, "number-check"]) => get_module_pages_translation_links_by_link_id_number_check(local, link_id),
             ("GET", ["v1", "module-pages", page_id, "translation-links"]) => get_module_pages_by_page_id_translation_links(local, page_id),
             ("POST", ["v1", "module-pages", page_id, "translation-review"]) => post_module_pages_by_page_id_translation_review(local, page_id),
+            ("GET", ["v1", "module-pages", "organize-report"]) => get_module_pages_organize_report(local, query),
             ("GET", ["v1", "modules", module_id, "trashed-versions"]) => get_modules_by_module_id_trashed_versions(local, module_id),
             ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => post_modules_by_module_id_versions_reorder(local, body, module_id),
             ("POST", ["v1", "modules", module_id, "versions", "copy"]) => post_modules_by_module_id_versions_copy(local, body, module_id),
@@ -832,6 +833,26 @@ fn get_module_pages_by_page_id_backrefs(local: &LocalStore, page_id: &str) -> Re
     let store = local.store.lock().unwrap();
     let backrefs = store.page_backrefs(page_id)?;
     Ok(json!({ "backrefs": serde_json::to_value(backrefs).map_err(|e| e.to_string())? }))
+}
+
+// Smart-organize report (line C): the four read-only
+// groupings, optionally scoped to the modules an import
+// just landed into (`?modules=id,id`). The report itself
+// confirms nothing — merge / build-from-references stay
+// their own human-driven flows.
+fn get_module_pages_organize_report(local: &LocalStore, query: &str) -> Result<Value, String> {
+    let scope: Vec<String> = query_param(query, "modules")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let store = local.store.lock().unwrap();
+    let report = store.organize_report(&scope)?;
+    Ok(json!({ "report": serde_json::to_value(report).map_err(|e| e.to_string())? }))
 }
 
 fn post_modules_by_module_id_versions_reorder(local: &LocalStore, body: &Value, module_id: &str) -> Result<Value, String> {

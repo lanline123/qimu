@@ -594,10 +594,12 @@ struct App {
     /// pair's merge button; the dialog fetches nothing — the
     /// preview payload rides in the state.
     page_merge: Option<PageMergeDialog>,
-    /// Suspected near-duplicate pairs (phase 3): set at an
-    /// import's completion beat when a pair involves a page
-    /// the import brought in.
-    suspected_prompt: Option<Vec<(PairPageView, PairPageView)>>,
+    /// Smart-organize report (line C): set at an import's
+    /// completion beat when the four-category grouping
+    /// report scoped to the landed modules is non-empty.
+    /// The tuple carries the groups and the scanned-page
+    /// count the window states as its denominator.
+    organize_prompt: Option<(Vec<OrganizeGroupView>, usize)>,
     /// Folder delete in flight on its worker thread: (folder id,
     /// mode). The delete never runs on the UI thread (see
     /// folder_delete_window); this doubles as the single-flight
@@ -1491,7 +1493,7 @@ impl App {
             module_dup_prompt: None,
             import_index_failures: None,
             page_merge: None,
-            suspected_prompt: None,
+            organize_prompt: None,
             folder_deleting: None,
             folder_del_tx,
             folder_del_rx,
@@ -2830,7 +2832,7 @@ impl eframe::App for App {
                         // the modules it landed into, and the
                         // check keeps the pairs anchored in
                         // them (line VI).
-                        self.check_suspected_after_import(&landed_modules);
+                        self.check_organize_after_import(&landed_modules);
                         // Seam import-insert (line ZA): an
                         // import started from an insertion
                         // seam hands its landed modules to
@@ -3128,7 +3130,7 @@ impl eframe::App for App {
         self.module_import_plan_window(ui);
         self.module_import_dup_window(ui);
         self.page_merge_window(ui);
-        self.suspected_window(ui);
+        self.organize_window(ui);
         self.overlay_stack_ui(ui, screen);
         self.force_change_pw_ui(ui);
     }

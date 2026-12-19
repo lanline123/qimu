@@ -277,6 +277,11 @@ pub(super) struct PairPageView {
     pub(super) thumb_version_id: String,
     pub(super) thumb_pos: usize,
     pub(super) module_id: Option<String>,
+    /// The anchor module's name and the anchor reference
+    /// (smart-organize report, line C): where the page
+    /// currently lives, shown under its thumbnail.
+    pub(super) module_name: String,
+    pub(super) reference_id: String,
 }
 
 impl PairPageView {
@@ -292,7 +297,51 @@ impl PairPageView {
                 .and_then(|u| u.as_str())
                 .filter(|u| !u.is_empty())
                 .map(str::to_string),
+            module_name: s(&v, "module_name"),
+            reference_id: s(&v, "reference_id"),
         }
+    }
+}
+
+/// One group of the smart-organize report (line C), parsed
+/// from the canonical organize-report payload: the category
+/// wire name, the grouping reason, an optional suggested
+/// module name (same-module candidates), and the pages.
+#[derive(Clone)]
+pub(super) struct OrganizeGroupView {
+    pub(super) category: String,
+    pub(super) reason: String,
+    pub(super) suggested_name: String,
+    pub(super) pages: Vec<PairPageView>,
+}
+
+impl OrganizeGroupView {
+    pub(super) fn from_json(v: &Value) -> OrganizeGroupView {
+        OrganizeGroupView {
+            category: s(v, "category"),
+            reason: s(v, "reason"),
+            suggested_name: s(v, "suggested_name"),
+            pages: v
+                .get("pages")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|page| PairPageView::from_json(Some(page)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The report window's heading for one category wire name.
+pub(super) fn organize_category_label(category: &str) -> &'static str {
+    match category {
+        "exact" => "完全相同页",
+        "numbers_only" => "仅数字不同页",
+        "similar" => "高度相似页",
+        "same_module_candidate" => "疑似同模块页面集合",
+        _ => "其他",
     }
 }
 
@@ -1907,111 +1956,142 @@ impl App {
         }
     }
 
-    /// Phase-3 suspected-duplicate check at an import's
-    /// completion beat (design §6): fetch the canonical
-    /// suspected pairs and keep only those involving a page
-    /// this import brought in (matched through the pair
-    /// side's module anchor against the modules the import
-    /// landed into, carried by the Done event — line VI).
-    /// A non-empty result opens the pair list; the check
+    /// Smart-organize check at an import's completion beat
+    /// (line C): fetch the four-category grouping report
+    /// scoped to the modules this import landed into. A
+    /// non-empty report opens the report window; the check
     /// stays silent otherwise and on any failure — it is a
-    /// hint channel, never a blocker.
-    pub(super) fn check_suspected_after_import(&mut self, module_ids: &[String]) {
-        if module_ids.is_empty() || self.suspected_prompt.is_some() {
+    /// hint channel, never a blocker, and the report itself
+    /// writes nothing (confirming a group is a separate
+    /// human flow).
+    pub(super) fn check_organize_after_import(&mut self, module_ids: &[String]) {
+        if module_ids.is_empty() || self.organize_prompt.is_some() {
             return;
         }
-        let Ok(v) = self.call_work("GET", "/v1/module-pages/suspected-pairs", None) else {
+        let path = format!(
+            "/v1/module-pages/organize-report?modules={}",
+            module_ids.join(",")
+        );
+        let Ok(v) = self.call_work("GET", &path, None) else {
             return;
         };
-        let mut hits: Vec<(PairPageView, PairPageView)> = Vec::new();
-        if let Some(arr) = v.get("pairs").and_then(|p| p.as_array()) {
-            for pair in arr {
-                let a = PairPageView::from_json(pair.get("a"));
-                let b = PairPageView::from_json(pair.get("b"));
-                let involved = [&a, &b].iter().any(|side| {
-                    side.module_id
-                        .as_ref()
-                        .is_some_and(|u| module_ids.iter().any(|x| x == u))
-                });
-                if involved {
-                    hits.push((a, b));
-                }
+        let report = v.get("report").cloned().unwrap_or(Value::Null);
+        let scanned = i(&report, "scanned_pages").max(0) as usize;
+        let mut groups: Vec<OrganizeGroupView> = Vec::new();
+        if let Some(arr) = report.get("groups").and_then(|g| g.as_array()) {
+            for group in arr {
+                groups.push(OrganizeGroupView::from_json(group));
             }
         }
-        if !hits.is_empty() {
-            self.suspected_prompt = Some(hits);
+        if !groups.is_empty() {
+            self.organize_prompt = Some((groups, scanned));
         }
     }
 
-    /// Suspected near-duplicate pairs (fingerprint dedup
-    /// phase 3, design §6): shown after an import completes
-    /// when a pair involves a just-imported page. A hint
-    /// only — the two pages stand side by side for a visual
-    /// check, and a pair's 合并 button opens the phase-2
-    /// merge confirmation; nothing here touches data.
-    pub(super) fn suspected_window(&mut self, ui: &mut egui::Ui) {
-        let Some(pairs) = self.suspected_prompt.clone() else {
+    /// The smart-organize report window (line C): the four
+    /// groupings — exact twins, numbers-only variants,
+    /// loose-signal similars, same-module candidates — as a
+    /// read-only work list with thumbnails. This slice only
+    /// reports: no button here merges or builds anything,
+    /// and closing the window changes no data.
+    pub(super) fn organize_window(&mut self, ui: &mut egui::Ui) {
+        let Some((groups, scanned)) = self.organize_prompt.clone() else {
             return;
         };
         let mut close = false;
-        let mut merge: Option<(String, String)> = None;
-        // Converge batch 3: standard modal in place of
-        // the dlg_frame three-piece seat; backdrop and
-        // Esc land on the same close as the close mark
-        // and the close button.
         let dialog = crate::modal_kit::show(
             ui.ctx(),
             crate::modal_kit::ModalSpec::new(
-                egui::Id::new("suspected-pages"),
-                "发现疑似重复的页面",
+                egui::Id::new("organize-report"),
+                "智能整理报告",
                 ChromeIcon::Bell,
             )
             .no_icon()
-            .width(640.0),
+            .width(760.0),
             |ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "发现 {} 组疑似同一页的不同版本：内容高度相似（文字、版式或画面相近），但并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",
-                        pairs.len()
+                        "本次导入后共扫描 {scanned} 页，发现 {} 组可整理项。仅作清单提示，不会自动合并或改动任何数据。",
+                        groups.len()
                     ))
                     .size(13.5)
                     .color(palette_color(TEXT_MAIN)),
                 );
                 ui.add_space(8.0);
-                for (a, b) in &pairs {
-                    ui.horizontal_top(|ui| {
-                        for side in [a, b] {
-                            ui.vertical(|ui| {
-                                ui.set_width(240.0);
-                                self.thumb_ui(
-                                    ui,
-                                    &side.thumb_version_id,
-                                    side.thumb_pos,
-                                    240.0,
+                egui::ScrollArea::vertical()
+                    .max_height(520.0)
+                    .show(ui, |ui| {
+                        let mut last_category = "";
+                        for group in &groups {
+                            if group.category != last_category {
+                                last_category = group.category.as_str();
+                                let count = groups
+                                    .iter()
+                                    .filter(|g| g.category == group.category)
+                                    .count();
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}（{count} 组）",
+                                        organize_category_label(&group.category)
+                                    ))
+                                    .strong()
+                                    .size(15.0)
+                                    .color(palette_color(TEXT_MAIN)),
                                 );
                                 ui.add_space(4.0);
-                                let title = if side.title.is_empty() {
-                                    "（无标题）"
-                                } else {
-                                    side.title.as_str()
-                                };
-                                ui.label(
-                                    egui::RichText::new(title)
-                                        .size(13.0)
-                                        .color(palette_color(TEXT_MAIN)),
-                                );
-                            });
-                            ui.add_space(8.0);
-                        }
-                        ui.vertical(|ui| {
-                            ui.add_space(30.0);
-                            if q_primary_button(ui, "合并").clicked() {
-                                merge = Some((a.page_id.clone(), b.page_id.clone()));
                             }
-                        });
+                            ui.label(
+                                egui::RichText::new(if group.suggested_name.is_empty() {
+                                    group.reason.clone()
+                                } else {
+                                    format!(
+                                        "{}；建议模块名「{}」",
+                                        group.reason, group.suggested_name
+                                    )
+                                })
+                                .size(13.0)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for side in &group.pages {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(168.0);
+                                        self.thumb_ui(
+                                            ui,
+                                            &side.thumb_version_id,
+                                            side.thumb_pos,
+                                            168.0,
+                                        );
+                                        ui.add_space(4.0);
+                                        let title = if side.title.is_empty() {
+                                            "（无标题）"
+                                        } else {
+                                            side.title.as_str()
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(title)
+                                                .size(13.0)
+                                                .color(palette_color(TEXT_MAIN)),
+                                        );
+                                        if !side.module_name.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "所在模块：{}",
+                                                    side.module_name
+                                                ))
+                                                .size(12.0)
+                                                .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
                     });
-                    ui.add_space(10.0);
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if btn_weak(ui, "关闭").clicked() {
                         close = true;
@@ -2019,18 +2099,13 @@ impl App {
                 });
             },
         );
-        if dialog.should_close() && merge.is_none() {
+        if dialog.should_close() {
             close = true;
         }
         if close {
-            self.suspected_prompt = None;
-        }
-        if let Some((a, b)) = merge {
-            self.suspected_prompt = None;
-            self.open_page_merge(&a, &b);
+            self.organize_prompt = None;
         }
     }
-
 }
 
 #[cfg(test)]

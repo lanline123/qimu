@@ -3630,6 +3630,19 @@ fn local_page_merge_preview_and_suspected_pairs_routes() {
         json!({}),
     );
     assert_eq!(suspected["pairs"], json!([]));
+    // The organize-report arm (line C) answers in the
+    // report shape, scoped by the modules query: the two
+    // route-created pages share no signal, so the group
+    // list is empty while the scan count names both pages.
+    let organize = call(
+        &local,
+        "GET",
+        &["v1", "module-pages", "organize-report"],
+        &format!("modules={module_id}"),
+        json!({}),
+    );
+    assert_eq!(organize["report"]["groups"], json!([]));
+    assert_eq!(organize["report"]["scanned_pages"], 2);
     drop(local);
     let _ = std::fs::remove_dir_all(root);
 }
