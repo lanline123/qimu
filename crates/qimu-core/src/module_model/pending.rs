@@ -22,6 +22,17 @@ pub(crate) fn delete_index_rows_in_tx(
     tx: &Connection,
     index_id: &str,
 ) -> rusqlite::Result<()> {
+    for (table, predicate, label) in [
+        ("showroom", "canon_index_id=?1 OR source_index_id=?1", "演示"),
+        ("product_materials", "ref_kind='module_index' AND ref_id=?1", "产品材料"),
+    ] {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get::<_,bool>(0))? {
+            let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE {predicate}"), [index_id], |r| r.get(0))?;
+            if count > 0 {
+                return Err(rusqlite::Error::InvalidParameterName(format!("仍有 {count} 个{label}引用本索引，请先替换引用（含回收站）")));
+            }
+        }
+    }
     tx.execute(
         "DELETE FROM module_index_entries WHERE commit_id IN
          (SELECT id FROM module_index_commits WHERE index_id=?1)",

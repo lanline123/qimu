@@ -1497,33 +1497,8 @@ impl Store {
                     drop(stmt);
                     canon_index_ids.extend(indexes);
                 }
-                // Showroom items anchored on the canonical
-                // indexes go too, as trash_items showroom rows
-                // (origin: the index's home folder, the legacy
-                // arm's caliber).
-                for xid in &canon_index_ids {
-                    let origin = self
-                        .get_module_index(xid)
-                        .ok()
-                        .flatten()
-                        .map(|x| folder_name(&x.folder_id))
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| "演示厅".to_string());
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT id, title FROM showroom WHERE canon_index_id=?1")
-                        .map_err(db_err)?;
-                    let items = stmt
-                        .query_map(params![xid], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(db_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(db_err)?;
-                    drop(stmt);
-                    for (sid, title) in items {
-                        contents.push(("showroom", sid, title, origin.clone()));
-                    }
+                if !canon_index_ids.is_empty() {
+                    return Err(format!("目录内有 {} 个索引，无法随文件夹回收。请使用「只删除文件夹」或先移出索引。", canon_index_ids.len()));
                 }
                 let tx = self.conn.unchecked_transaction().map_err(db_err)?;
                 // Canonical modules into the bin, canonical
@@ -1546,10 +1521,6 @@ impl Store {
                         crate::module_model::delete_module_in_tx(&tx, mid)
                             .map_err(db_err)?;
                     }
-                }
-                for xid in &canon_index_ids {
-                    crate::module_model::delete_index_rows_in_tx(&tx, xid)
-                        .map_err(db_err)?;
                 }
                 let now = now_ms();
                 for (kind, oid, title, origin) in &contents {

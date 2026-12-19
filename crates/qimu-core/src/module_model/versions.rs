@@ -560,31 +560,20 @@ pub fn entry_policy_is_latest(policy_json: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Transfer a version to another module (line S3, user
-/// ruling 2026-12-15: 版本剪切跨模块真过户，正式脱号变草
-/// 稿）: the version identity survives — same id, language
-/// groups, page references and card name — only its home
-/// module changes, and a formal version arrives as a DRAFT
-/// with its number stripped (the number was the source
-/// module's business label; the target formalizes it afresh
-/// when the user says so). Guards, all refusing whole before
-/// anything moves:
-/// - a consumed tombstone or a version in the recycle bin
-///   never transfers;
-/// - the source module keeps at least one active formal
-///   version: transferring its LAST formal away is refused
-///   (任一模块至少保留一个正式版） — a draft may always leave;
-/// - the target module must exist and not sit in the bin.
-/// Transferring into the version's own module is the same
-/// demotion in place (cut, paste back into the version
-/// zone), under the same last-formal guard. Both modules'
-/// in-use pins are refreshed in the same transaction (the
-/// source pin may have named the departing version; a
-/// demoted version can no longer stand pinned anywhere).
-/// Index entries fixed on the transferred version need no
-/// rewrite: their target is no longer formal, so the
-/// standing resolution converts them to follow-latest
-/// (ruling 2026-12-05 23:47), entry identity kept.
+/// Refuse moves that would orphan a published or active reference.
+pub(super) fn guard_version_move(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    let used: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_index_pins WHERE version_id=?1
+         UNION ALL SELECT 1 FROM module_index_entries e JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1)",
+        [id], |r| r.get(0))?;
+    let has_products: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='product_materials')", [], |r| r.get(0))?;
+    if used || (has_products && conn.query_row("SELECT EXISTS(SELECT 1 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?1)", [id], |r| r.get::<_,bool>(0))?) {
+        return Err(rusqlite::Error::InvalidParameterName("版本仍被索引、发布记录或产品引用，请先替换引用或复制为新草稿".into()));
+    }
+    Ok(())
+}
+
+/// Moving within the same module only changes placement.
 pub fn transfer_version(
     conn: &mut Connection,
     version_id: &str,
@@ -608,6 +597,10 @@ pub fn transfer_version(
             "cannot transfer a version into a module in the recycle bin".into(),
         ));
     }
+    if version.module_id == target_module_id {
+        return Ok(version);
+    }
+    guard_version_move(&tx, version_id)?;
     if version.kind == VersionKind::Formal {
         let remaining = active_formal_versions(&tx, &version.module_id)?
             .iter()

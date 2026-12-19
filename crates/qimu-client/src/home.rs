@@ -297,7 +297,7 @@ impl App {
             .iter()
             .find(|x| s(x, "title").contains("示例"))
             .cloned()
-            .or_else(|| self.showroom_live.first().cloned());
+            ;
         match item {
             Some(it) => {
                 self.deep_source = Some(Page::Home);
@@ -305,7 +305,7 @@ impl App {
                 self.open_showroom_deck(&it);
             }
             None => {
-                self.msg = "示例项目尚未准备：当前服务器没有示例内容".into();
+                self.msg = "尚无示例项目，请从导入 PPT 开始。".into();
             }
         }
     }

@@ -229,7 +229,7 @@ pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id
             tx.rollback()?;
             return get_version(conn, moved_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows);
         }
-        (VersionKind::Formal, true, None) => return Err(rusqlite::Error::InvalidParameterName("moving a formal version requires an increment".into())),
+        (VersionKind::Formal, true, None) => {},
         (VersionKind::Formal, true, Some(inc)) => {
             let number = next_module_number(&tx, module_id, inc)?;
             tx.execute("UPDATE module_versions SET number=?2 WHERE id=?1", params![moved_version_id, number])?;
@@ -576,6 +576,10 @@ pub fn delete_language(conn: &mut Connection, version_id: &str, language: &str) 
          WHERE l.version_id=?1 AND l.language=?2", params![version_id, normalized], |r| r.get(0)
     ).optional()?;
     let _group_id = group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if tx.query_row("SELECT count(*) FROM module_language_contents WHERE version_id=?1", [version_id], |r| r.get::<_,i64>(0))? <= 1 {
+        return Err(rusqlite::Error::InvalidParameterName("至少保留一个语言组".into()));
+    }
+    super::versions::guard_version_move(&tx, version_id)?;
     tx.execute("DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2", params![version_id, normalized])?;
     tx.commit()
 }

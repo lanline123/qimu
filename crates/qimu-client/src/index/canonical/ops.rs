@@ -123,7 +123,7 @@ impl App {
                     })
                     .unwrap_or_default();
             }
-            let Some(row) = canonical_landing_entry(&versions, &chosen, &language) else {
+            let Some(row) = canonical_pick_entry(&versions, pick.version_id.as_deref(), &language) else {
                 self.msg = "重选失败：所选版本不可用或没有可用语言".to_string();
                 return false;
             };

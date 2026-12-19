@@ -315,6 +315,9 @@ fn dissolve_module_into_tx(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
+    for id in &transferred_version_ids {
+        super::versions::guard_version_move(tx, id)?;
+    }
     // Demote before moving: once every source version is a draft, the
     // active-formal-number uniqueness triggers have nothing to conflict
     // with in the target module.

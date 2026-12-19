@@ -1421,7 +1421,7 @@ impl App {
                     .collect();
                 let merge_nodes: Vec<CardMenuNode> = merge_rows
                     .iter()
-                    .map(|(n, label)| CardMenuNode::item(400 + n, label))
+                    .map(|(n, label)| CardMenuNode::item(usize::MAX - n, label))
                     .collect();
                 version_nodes.push(CardMenuNode::submenu_enabled(
                     tr("合并到"),
@@ -1575,12 +1575,12 @@ impl App {
                             increment: None,
                         });
                     }
-                    Some(n) if n >= 400 && n < 500 => {
+                    Some(n) if usize::MAX - n < versions_snapshot.len() => {
                         // The 合并到 pick fires the merge
                         // directly, like the drop (line YK):
                         // subject = the picked version,
                         // consumed = this card.
-                        let other = &versions_snapshot[n - 400];
+                        let other = &versions_snapshot[usize::MAX - n];
                         acts.push(CanonicalAct::Merge {
                             subject_id: other.id.clone(),
                             consumed_id: vid.clone(),
