@@ -9,14 +9,22 @@
 //! 本切片范围：参数实体（名称/值/单位/所属产品或全局/
 //! 维护人/更新时间）与绑定记录（页面文本位置：页 + 原文
 //! 片段锚点；Word/Excel 等材料引用：材料 + 定位说明）。
-//! 变更影响报告与页面文本自动发现是后续切片，本页不做。
 //! Word/Excel 材料只登记引用，本软件不自动改写 Office
 //! 文件——页内明示，参数变更后由人按绑定清单改原件。
+//!
+//! 第二切片（C 参数影响线）接上：改值保存后自动出变更
+//! 影响报告（core param_impact：含旧值的页/Word/Excel
+//! 材料定位清单 + 已登记绑定，只检测不改 Office，报告
+//! 明示人工改原件）；详情面「自动发现」按值+单位给建议
+//! 绑定候选，人工点确认后才走既有登记面落表。
 //!
 //! 数据面直调 qimu-core Store（同 media_ui 的本地直调
 //! 姿态）：参数是本机库数据，不走组织服务器。
 
 use super::*;
+use qimu_core::param_impact::{
+    ParamBindingSuggestions, ParamChange, ParamImpactReport,
+};
 use qimu_core::store_params::{ParamBindingRec, ParamRec};
 
 pub(super) struct ParamsState {
@@ -47,6 +55,10 @@ pub(super) struct ParamsState {
     materials: Vec<(String, String, String)>, // id, 标题, kind
     bind_material_id: String,
     bind_locator: String,
+    /// 改值保存后生成的影响报告（只检测不改 Office）。
+    impact: Option<ParamImpactReport>,
+    /// 自动发现的建议绑定候选（人工确认后才登记）。
+    suggestions: Option<ParamBindingSuggestions>,
     error: Option<String>,
 }
 
@@ -74,6 +86,8 @@ impl ParamsState {
             materials: Vec::new(),
             bind_material_id: String::new(),
             bind_locator: String::new(),
+            impact: None,
+            suggestions: None,
             error: None,
         }
     }
@@ -119,6 +133,10 @@ impl App {
     }
 
     fn params_select(&mut self, id: &str) {
+        if self.params.selected.as_deref() != Some(id) {
+            self.params.impact = None;
+            self.params.suggestions = None;
+        }
         self.params.selected = Some(id.to_string());
         if let Some(local) = self.local.clone() {
             let store = local.store.lock().unwrap();
@@ -338,6 +356,10 @@ impl App {
             Some(self.params.f_product.clone())
         };
         let maintainer = local.owner.display_name.clone();
+        // 改值前先留旧记录：保存后据此出变更影响报告。
+        let old_rec = self.params.editing.as_ref().and_then(|id| {
+            self.params.params.iter().find(|p| &p.id == id).cloned()
+        });
         let result = {
             let store = local.store.lock().unwrap();
             match &self.params.editing {
@@ -364,7 +386,42 @@ impl App {
                 self.params.editing = None;
                 self.params_reload();
                 self.params_select(&rec.id);
-                self.say(tr("参数已保存").to_string());
+                // 值/单位真变了才出影响报告：含旧值的页与
+                // Word/Excel 材料定位清单（只检测不改
+                // Office，报告内明示人工改原件）。
+                if let Some(old) = old_rec {
+                    if old.value != rec.value || old.unit != rec.unit {
+                        let change = ParamChange {
+                            param_id: rec.id.clone(),
+                            name: rec.name.clone(),
+                            old_value: old.value.clone(),
+                            old_unit: old.unit.clone(),
+                            new_value: rec.value.clone(),
+                            new_unit: rec.unit.clone(),
+                            product_id: rec.product_id.clone(),
+                        };
+                        let store = local.store.lock().unwrap();
+                        match store.param_change_impact(&change) {
+                            Ok(report) => {
+                                let n = report.pages.len()
+                                    + report.materials.len()
+                                    + report.registered_bindings.len();
+                                self.params.impact = Some(report);
+                                self.say(format!(
+                                    "{}（{} {}）",
+                                    tr("参数已保存，变更影响报告已生成"),
+                                    n,
+                                    tr("处待处理")
+                                ));
+                            }
+                            Err(e) => self.params.error = Some(e),
+                        }
+                    } else {
+                        self.say(tr("参数已保存").to_string());
+                    }
+                } else {
+                    self.say(tr("参数已保存").to_string());
+                }
             }
             Err(e) => self.params.error = Some(e),
         }
@@ -579,6 +636,10 @@ impl App {
         }
 
         ui.add_space(10.0);
+        self.params_impact_section(ui, &param);
+        ui.add_space(10.0);
+        self.params_suggestions_section(ui, &param);
+        ui.add_space(10.0);
         self.params_bind_page_form(ui, &param);
         ui.add_space(10.0);
         self.params_bind_material_form(ui, &param);
@@ -784,6 +845,338 @@ impl App {
                             self.params.bind_locator.clear();
                             self.params_reload();
                             self.say(tr("材料引用已登记").to_string());
+                        }
+                        Err(e) => self.params.error = Some(e),
+                    }
+                }
+            }
+        });
+    }
+
+    /// 变更影响报告区：改值保存后生成。只检测定位、
+    /// 不改页面不改 Office；明示人工改原件，分母与
+    /// 未检清单（旧格式/读不出）一并呈现，不报假干净。
+    fn params_impact_section(&mut self, ui: &mut egui::Ui, param: &ParamRec) {
+        let Some(report) = self.params.impact.clone() else {
+            return;
+        };
+        if report.param_id != param.id {
+            return;
+        }
+        std_list_card(ui, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}：{} {} → {} {}",
+                        tr("变更影响报告"),
+                        report.old_value,
+                        report.old_unit,
+                        report.new_value,
+                        report.new_unit
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if btn_default(ui, tr("关闭报告")).clicked() {
+                        self.params.impact = None;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(tr(&report.office_notice))
+                    .size(11.5)
+                    .line_height(Some(11.5 * 1.45))
+                    .color(palette_color(ROSE)),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {} {} · {} {} {} · {} {}",
+                    tr("已扫描"),
+                    report.scanned_pages,
+                    tr("页"),
+                    report.scanned_materials,
+                    tr("份材料"),
+                    tr("正文读不出"),
+                    report.body_unreadable,
+                    tr("页")
+                ))
+                .size(11.5)
+                .color(palette_color(TEXT_WEAK)),
+            );
+            if !report.registered_bindings.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}（{}）",
+                        tr("已登记绑定位置（请逐处更新）"),
+                        report.registered_bindings.len()
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                for b in &report.registered_bindings {
+                    let line = if b.kind == "page" {
+                        format!("{} · {}：{}", b.page_title, tr("原文片段"), b.anchor_text)
+                    } else {
+                        format!(
+                            "{} · {}：{}",
+                            b.material_title,
+                            tr("定位"),
+                            if b.locator.is_empty() {
+                                tr("未填定位说明").to_string()
+                            } else {
+                                b.locator.clone()
+                            }
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(line)
+                            .size(12.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                }
+            }
+            if !report.pages.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}（{}）",
+                        tr("仍含旧值的页面"),
+                        report.pages.len()
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                for p in &report.pages {
+                    let owner = if p.module_name.is_empty() {
+                        tr("无活引用").to_string()
+                    } else {
+                        format!("{} · {} · {}", p.module_name, p.version_label, p.language)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{}（{}）", p.page_title, owner))
+                            .size(12.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    for h in &p.hits {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "  [{}] {}",
+                                if h.tier == "value_unit" {
+                                    tr("值+单位")
+                                } else {
+                                    tr("只有值")
+                                },
+                                h.snippet
+                            ))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                }
+            }
+            if !report.materials.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}（{}）",
+                        tr("仍含旧值的材料（人工改原件）"),
+                        report.materials.len()
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                for m in &report.materials {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}",
+                            m.material_title, m.locator
+                        ))
+                        .size(12.5)
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    for h in &m.hits {
+                        ui.label(
+                            egui::RichText::new(format!("  {}", h.snippet))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                }
+            }
+            if !report.office_unreadable.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}：{}",
+                        tr("以下材料未检（旧格式或文件读不出，不等于无影响）"),
+                        report.office_unreadable.join("、")
+                    ))
+                    .size(11.5)
+                    .color(palette_color(ROSE)),
+                );
+            }
+            if report.pages.is_empty()
+                && report.materials.is_empty()
+                && report.registered_bindings.is_empty()
+                && report.office_unreadable.is_empty()
+            {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(tr("扫描范围内未发现含旧值的位置。"))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+        });
+    }
+
+    /// 自动发现区：按值+单位匹配建议绑定候选；每条须
+    /// 人工点「确认登记」才走既有登记面落表，绝不自动
+    /// 登记。
+    fn params_suggestions_section(&mut self, ui: &mut egui::Ui, param: &ParamRec) {
+        std_list_card(ui, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr("自动发现绑定候选（按值+单位）"))
+                        .size(13.0)
+                        .strong()
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if btn_default(ui, tr("扫描候选")).clicked() {
+                        if let Some(local) = self.local.clone() {
+                            let store = local.store.lock().unwrap();
+                            match store.suggest_param_bindings(
+                                &param.value,
+                                &param.unit,
+                                param.product_id.as_deref(),
+                            ) {
+                                Ok(found) => self.params.suggestions = Some(found),
+                                Err(e) => self.params.error = Some(e),
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(tr(
+                    "按当前值+单位在页面与 Word/Excel 材料中匹配；候选只是建议，人工确认后才登记绑定。Office 文件只检测、不会被自动改写。",
+                ))
+                .size(11.5)
+                .line_height(Some(11.5 * 1.45))
+                .color(palette_color(TEXT_WEAK)),
+            );
+            let Some(found) = self.params.suggestions.clone() else {
+                return;
+            };
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {} {} · {} {} {} · {} {}",
+                    tr("已扫描"),
+                    found.scanned_pages,
+                    tr("页"),
+                    found.scanned_materials,
+                    tr("份材料"),
+                    tr("候选"),
+                    found.suggestions.len(),
+                    tr("条")
+                ))
+                .size(11.5)
+                .color(palette_color(TEXT_WEAK)),
+            );
+            if !found.office_unreadable.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}：{}",
+                        tr("以下材料未检（旧格式或文件读不出）"),
+                        found.office_unreadable.join("、")
+                    ))
+                    .size(11.5)
+                    .color(palette_color(ROSE)),
+                );
+            }
+            let mut confirm: Option<usize> = None;
+            for (idx, s) in found.suggestions.iter().enumerate() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (tag, main) = if s.kind == "page" {
+                        (tr("页面").to_string(), s.page_title.clone())
+                    } else {
+                        let kind_label = match s.material_kind.as_str() {
+                            "word" => "Word",
+                            "excel" => "Excel",
+                            _ => tr("材料"),
+                        };
+                        (
+                            kind_label.to_string(),
+                            format!("{} · {}", s.material_title, s.locator),
+                        )
+                    };
+                    chip(ui, &tag, palette_color(TEXT_MAIN), palette_color(PANEL_BG));
+                    ui.label(
+                        egui::RichText::new(main)
+                            .size(12.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_default(ui, tr("确认登记")).clicked() {
+                            confirm = Some(idx);
+                        }
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(s.anchor_text.as_str())
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+            if let Some(idx) = confirm {
+                if let (Some(s), Some(local)) =
+                    (found.suggestions.get(idx).cloned(), self.local.clone())
+                {
+                    let by = local.owner.display_name.clone();
+                    let store = local.store.lock().unwrap();
+                    let result = if s.kind == "page" {
+                        store
+                            .create_param_page_binding(
+                                &param.id,
+                                &s.page_id,
+                                &s.anchor_text,
+                                "",
+                                &by,
+                            )
+                            .map(|_| ())
+                    } else {
+                        store
+                            .create_param_material_binding(
+                                &param.id,
+                                &s.material_id,
+                                &s.locator,
+                                "",
+                                &by,
+                            )
+                            .map(|_| ())
+                    };
+                    match result {
+                        Ok(()) => {
+                            drop(store);
+                            // 已确认的候选从清单摘掉，避免重复点。
+                            if let Some(cur) = &mut self.params.suggestions {
+                                if idx < cur.suggestions.len() {
+                                    cur.suggestions.remove(idx);
+                                }
+                            }
+                            self.params_reload();
+                            self.say(tr("绑定已登记").to_string());
                         }
                         Err(e) => self.params.error = Some(e),
                     }
