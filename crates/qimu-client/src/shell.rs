@@ -94,9 +94,14 @@ impl PageIdentity {
 
 impl App {
     pub(super) fn workspace_ui(&mut self, ui: &mut egui::Ui) {
-        self.shell_chrome(ui);
-        self.shell_sidebar(ui);
-        self.page_footer(ui);
+        // 客户展示模式: no toolbar, sidebar or management
+        // bottom bar — the customer face carries its own
+        // bottom bar with exit at the far right.
+        if !self.pd_customer_active() {
+            self.shell_chrome(ui);
+            self.shell_sidebar(ui);
+            self.page_footer(ui);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette_color(APP_BG)))
             .show(ui, |ui| {

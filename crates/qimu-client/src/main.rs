@@ -52,6 +52,7 @@ mod page_edit_scope;
 mod palette;
 mod present;
 mod produce;
+mod products_customer;
 mod products_ui;
 mod share_bytes;
 mod share_dialogs;

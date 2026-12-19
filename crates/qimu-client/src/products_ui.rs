@@ -391,6 +391,9 @@ impl App {
                 lang_pending: 0,
                 lang_apply_seq: 0,
                 lang_probe_started: false,
+                customer_mode: false,
+                customer_idx: 0,
+                customer_lang_pending: None,
             }));
         match self.remote_submit_work_get(
             RemoteKind::ProductsDetail,
@@ -525,7 +528,16 @@ impl App {
                     if self.pd_detail(ui, &mut st) {
                         self.products.stack.pop();
                     } else {
+                        let pending = st.customer_lang_pending.clone();
                         self.products.stack.replace_top(ProductsFrame::Detail(st));
+                        if let Some(target) = pending {
+                            if let ProductsFrame::Detail(d) =
+                                self.products.stack.top_mut()
+                            {
+                                d.customer_lang_pending = None;
+                            }
+                            self.pd_lang_switch(target);
+                        }
                     }
                 }
             });
@@ -1485,7 +1497,7 @@ impl App {
     /// standard cover slot's thumbnail, empty as the
     /// product glyph on the cover ground. Returns the
     /// rect's click response when `sense_click`.
-    fn pd_paint_cover(
+    pub(super) fn pd_paint_cover(
         &mut self,
         ui: &mut egui::Ui,
         cover_ref: &str,
@@ -2128,7 +2140,7 @@ impl App {
         Ok(out)
     }
 
-    fn pd_open_material(&mut self, st: &mut ProductDetailState, m: &Value) {
+    pub(super) fn pd_open_material(&mut self, st: &mut ProductDetailState, m: &Value) {
         match s(m, "kind").as_str() {
             "ppt" if !st.detail_edit => {
                 let mid = s(m,"id");
@@ -2201,7 +2213,7 @@ impl App {
                 }
                 Err(e) => self.msg = e,
             },
-            "video" | "word" | "excel" | "model3d" => {
+            "video" | "word" | "excel" | "model3d" | "image" => {
                 match self.pd_material_file(st, m) {
                     Ok(path) => {
                         if let Err(e) = spawn_open(&path) {
@@ -2233,7 +2245,21 @@ impl App {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
             }
-            _ => self.msg = "该材料类型暂不支持打开".into(),
+            // Unknown kinds (new material types from
+            // parallel lines) open externally from their
+            // local file; a row with no file opens nowhere.
+            _ => {
+                if !s(m, "path").is_empty() {
+                    match self.pd_material_file(st, m) {
+                        Ok(path) => {
+                            if let Err(e) = spawn_open(&path) {
+                                self.msg = format!("打开文件失败：{e}");
+                            }
+                        }
+                        Err(e) => self.msg = e,
+                    }
+                }
+            }
         }
     }
 
@@ -2753,6 +2779,9 @@ impl App {
     /// folder assignment and the bottom-bar back all keep
     /// their standing seats.
     fn pd_detail(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) -> bool {
+        if st.customer_mode {
+            return self.pd_customer_body(ui, st);
+        }
         let product = st.detail["product"].clone();
         let materials = st.detail["materials"]
             .as_array()
@@ -2789,6 +2818,9 @@ impl App {
                 pd_cloud_tag(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if btn_default(ui, tr("客户展示")).clicked() {
+                    self.pd_enter_customer(st);
+                }
                 let updated = i(&product, "updated_ms");
                 if updated > 0 {
                     ui.label(
@@ -5470,6 +5502,13 @@ pub(super) struct ProductDetailState {
     /// re-arms it (a switch never survives a reload,
     /// the index face's discipline).
     pub(super) lang_probe_started: bool,
+    /// 客户展示模式 (products_customer.rs): presentation
+    /// face over this frame, standing material index,
+    /// and a language switch parked until the frame is
+    /// back on the stack top (the switch reads it).
+    pub(super) customer_mode: bool,
+    pub(super) customer_idx: usize,
+    pub(super) customer_lang_pending: Option<Option<String>>,
 }
 
 /// One product material's language-switch inputs: the
