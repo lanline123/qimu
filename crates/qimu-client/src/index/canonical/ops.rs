@@ -173,12 +173,15 @@ impl App {
     /// library; with the library closed the seat refuses
     /// it in local words. It never lands on a server.
     ///
-    /// Returns true when the index stands created (the
-    /// caller then retires its own draft state); a first
-    /// commit that fails after the create still returns
-    /// true — the empty index stands locally and can be
-    /// filled from its own face, and the message says
-    /// exactly that.
+    /// Returns true when the index stands created with
+    /// its first commit (the caller then retires its own
+    /// draft state). A first commit that fails after the
+    /// create returns false and the session keeps the
+    /// created shell (`pending_shell`): finishing again
+    /// reuses that shell — applying any name/folder edits
+    /// made since — instead of minting a second empty
+    /// index, and recognises a first commit that landed
+    /// while the client read a failure.
     pub(in crate::index) fn canonical_perform_create_index(
         &mut self,
         name: &str,
@@ -227,15 +230,75 @@ impl App {
             }
         };
         if let Some(id) = self.build_index.as_ref().and_then(|x| x.pending_shell.clone()) {
+            // Name/folder edits made after the shell was
+            // created ride the retry through the standing
+            // update door, preserving the shell's note —
+            // never silently dropped for the first values.
+            match self.call_work("GET", &format!("/v1/module-indexes/{id}"), None) {
+                Ok(v) => {
+                    let record = &v["index"];
+                    if s(record, "name") != name || s(record, "folder_id") != folder {
+                        let body =
+                            canonical_index_update_body(name, folder, &s(record, "note"));
+                        if let Err(e) = self.call_work(
+                            "PUT",
+                            &format!("/v1/module-indexes/{id}"),
+                            Some(body),
+                        ) {
+                            self.msg =
+                                format!("索引名称/文件夹更新失败，已保留选择：{e}");
+                            return false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.msg = format!("已建索引暂时不可读，已保留选择：{e}");
+                    return false;
+                }
+            }
             let url = format!("/v1/module-indexes/{id}/branches/main");
             match self.call_work("GET", &url, None) {
                 Ok(v) if v["head"].is_null() => {
+                    self.index.canonical_wall_selected_id = Some(id.clone());
                     self.index.canonical_selected_id = Some(id.clone());
                     self.index.canonical_branch = "main".into();
-                    return self.canonical_commit_entries(&id, rows, "重试创建索引");
+                    let ok = self.canonical_commit_entries(&id, rows, "重试创建索引");
+                    if ok {
+                        self.msg = "索引已创建".to_string();
+                    }
+                    return ok;
                 }
-                _ => {
-                    self.msg = "索引已变更或暂时不可读，已保留选择，请核对后继续".into();
+                Ok(v) => {
+                    // The first commit may have landed while
+                    // the client read a failure: the same
+                    // entry set (version, language, policy,
+                    // in order) already on the head is that
+                    // commit, and the finish succeeds
+                    // instead of refusing forever.
+                    let stored = v["stored_entries"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let landed = stored.len() == rows.len()
+                        && stored.iter().zip(rows.iter()).all(|(a, b)| {
+                            s(a, "version_id") == s(b, "version_id")
+                                && s(a, "language") == s(b, "language")
+                                && s(a, "policy_json") == s(b, "policy_json")
+                        });
+                    if landed {
+                        self.index.canonical_wall_selected_id = Some(id.clone());
+                        self.index.canonical_selected_id = Some(id.clone());
+                        self.index.canonical_branch = "main".into();
+                        self.msg = "索引已创建".to_string();
+                        return true;
+                    }
+                    self.msg =
+                        "索引已变更，已保留选择；请核对该索引，或取消本次新建后在其内继续"
+                            .into();
+                    return false;
+                }
+                Err(e) => {
+                    self.msg = format!("索引暂时不可读，已保留选择：{e}");
                     return false;
                 }
             }

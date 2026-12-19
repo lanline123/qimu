@@ -36,7 +36,7 @@ impl App {
             section_title(
                 ui,
                 "我的离线缓存",
-                "管理本机自动缓存开关及已用容量；个人开关不得突破管理员策略上限。",
+                "旧版离线缓存的清理与已用容量；收藏跟随组织来源，离线使用请保存独立本地副本。",
             );
             let policy_mode = cache_policy_mode(&self.cache_policy);
             let allow_auto = can_enable_auto_cache(&self.cache_policy);

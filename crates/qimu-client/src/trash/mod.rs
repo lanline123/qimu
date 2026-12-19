@@ -1372,16 +1372,30 @@ impl App {
                     for row in &confirm.rows {
                         if !self.trash_canon_purge(row) { failed.push(self.msg.clone()); }
                     }
-                    if failed.is_empty() { self.trash.clear_version_selection(); }
-                    self.msg = format!("已彻底删除 {} 项，失败 {} 项 {}", confirm.rows.len()-failed.len(), failed.len(), failed.join("；"));
+                    if failed.is_empty() {
+                        self.trash.clear_version_selection();
+                        self.msg = format!("已彻底删除 {} 项", confirm.rows.len());
+                    } else {
+                        self.msg = format!("已彻底删除 {} 项，失败 {} 项：{}", confirm.rows.len()-failed.len(), failed.len(), failed.join("；"));
+                    }
                 } else {
                     // One row (a card's own button) or the
                     // menu's effective set, row by row.
                     let n = confirm.rows.len();
+                    let mut failed = Vec::new();
                     for row in &confirm.rows {
-                        self.trash_canon_restore(row);
+                        if !self.trash_canon_restore(row) {
+                            failed.push(self.msg.clone());
+                        }
                     }
-                    if n > 1 {
+                    if !failed.is_empty() {
+                        self.msg = format!(
+                            "已恢复 {} 项，失败 {} 项：{}",
+                            n - failed.len(),
+                            failed.len(),
+                            failed.join("；")
+                        );
+                    } else if n > 1 {
                         self.msg =
                             format!("{} {} {}", tr("已恢复"), n, tr("项"));
                         self.trash.clear_version_selection();
@@ -1462,12 +1476,18 @@ impl App {
                 for row in &confirm.rows {
                     if confirm.purge {
                         if !self.trash_canon_module_purge(row) { failed.push(self.msg.clone()); }
-                    } else {
-                        self.trash_canon_module_restore(row);
+                    } else if !self.trash_canon_module_restore(row) {
+                        failed.push(self.msg.clone());
                     }
                 }
                 if !failed.is_empty() {
-                    self.msg = format!("已删除 {} 个模块，失败 {} 个 {}", n-failed.len(), failed.len(), failed.join("；"));
+                    self.msg = format!(
+                        "{} {} 个模块，失败 {} 个：{}",
+                        if confirm.purge { "已删除" } else { "已恢复" },
+                        n - failed.len(),
+                        failed.len(),
+                        failed.join("；")
+                    );
                 } else if n > 1 {
                     self.msg = format!(
                         "{} {} {}",
@@ -1645,8 +1665,12 @@ impl App {
                     }
                 }
                 self.trash.loaded = false;
-                if failures.is_empty() { self.trash.clear_selection(); }
-                self.msg = format!("已彻底删除 {} 项，失败 {} 项 {}", total-failures.len(), failures.len(), failures.join("；"));
+                if failures.is_empty() {
+                    self.trash.clear_selection();
+                    self.msg = format!("已彻底删除 {} 项", total);
+                } else {
+                    self.msg = format!("已彻底删除 {} 项，失败 {} 项：{}", total-failures.len(), failures.len(), failures.join("；"));
+                }
             }
             _ => {
                 self.trash.empty_confirm = false;

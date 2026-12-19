@@ -157,8 +157,14 @@ impl App {
                     "source_index_name": template.name,
                     "kind": "template",
                 });
-                let is_the_new_index =
-                    !new_id.is_empty() && before_id.as_deref() != Some(new_id.as_str());
+                // A pending-shell retry lands on the shell
+                // the first attempt already opened, so the
+                // id did not change hands this finish — it
+                // is still the index this session created,
+                // and its template provenance still records.
+                let is_the_new_index = !new_id.is_empty()
+                    && (before_id.as_deref() != Some(new_id.as_str())
+                        || session.pending_shell.as_deref() == Some(new_id.as_str()));
                 if !is_the_new_index
                     || self
                         .call_work(

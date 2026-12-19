@@ -212,7 +212,7 @@ impl App {
     /// still free, else the standing generation rule
     /// produces a new one) and the user is told when a
     /// renumber happened — the wording mirrors that arm's.
-    pub(crate) fn trash_canon_restore(&mut self, row: &CanonTrashRow) {
+    pub(crate) fn trash_canon_restore(&mut self, row: &CanonTrashRow) -> bool {
         match self.call_work(
             "POST",
             &format!("/v1/module-versions/{}/restore", row.version_id),
@@ -247,8 +247,12 @@ impl App {
                 // itself (its page reloads on the marks when
                 // it is up, and on entry otherwise).
                 self.changed(Change::Trash);
+                true
             }
-            Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),
+            Err(e) => {
+                self.msg = format!("{}：{e}", tr("恢复失败"));
+                false
+            }
         }
     }
 
@@ -285,7 +289,7 @@ impl App {
     pub(crate) fn trash_canon_module_restore(
         &mut self,
         row: &CanonTrashModuleRow,
-    ) {
+    ) -> bool {
         match self.call_work(
             "POST",
             &format!("/v1/modules/{}/restore", row.module_id),
@@ -319,8 +323,12 @@ impl App {
                 // The module is live stock again: the walls
                 // re-read, and the bin marks itself.
                 self.changed(Change::Trash);
+                true
             }
-            Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),
+            Err(e) => {
+                self.msg = format!("{}：{e}", tr("恢复失败"));
+                false
+            }
         }
     }
 

@@ -1311,6 +1311,13 @@ impl App {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
+                // One version can stand in two entries
+                // (latest + fixed slots): its language
+                // groups render once, under the first
+                // entry — every language still reviewed,
+                // none rendered twice.
+                let mut rendered_versions: std::collections::HashSet<String> =
+                    Default::default();
                 for (n, e) in entries.iter().enumerate() {
                     let ver = find_in(&manifest["versions"], &s(e, "version_id"));
                     let module = find_in(&manifest["modules"], &s(&ver, "module_id"));
@@ -1332,6 +1339,15 @@ impl App {
                         .color(palette_color(TEXT_MAIN)),
                     );
                     let selected = s(e, "language");
+                    if !rendered_versions.insert(s(e, "version_id")) {
+                        ui.label(
+                            egui::RichText::new(tr("同一版本，全部语言组已在上条列出"))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                        ui.add_space(12.0);
+                        continue;
+                    }
                     for group in ver["groups"].as_array().into_iter().flatten() {
                     let language = s(group, "language");
                     let pages = group["pages"].as_array().cloned().unwrap_or_default();

@@ -1032,9 +1032,19 @@ impl App {
                             if selected.is_none() && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str()) {
                                 let branch = self.index.canonical_branch.clone();
                                 let path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
-                                selected = self.call_work("GET", &path, None).ok().map(|h| s(&h["head"], "id")).filter(|id| !id.is_empty());
-                                if selected.is_none() {
-                                    self.msg = "当前分支没有可投稿的提交，请先保存".into();
+                                match self.call_work("GET", &path, None) {
+                                    Ok(h) => {
+                                        selected = Some(s(&h["head"], "id"))
+                                            .filter(|id| !id.is_empty());
+                                        if selected.is_none() {
+                                            self.msg =
+                                                "当前分支没有可投稿的提交，请先保存".into();
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.msg =
+                                            format!("当前分支读取失败，暂不能投稿：{e}");
+                                    }
                                 }
                             }
                             if selected.is_some() || self.index.canonical_selected_id.as_deref() != Some(index_id.as_str()) {
