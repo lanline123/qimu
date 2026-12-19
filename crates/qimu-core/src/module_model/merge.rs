@@ -71,6 +71,11 @@ pub fn merge_versions(
 ) -> rusqlite::Result<VersionMergeOutcome> {
     let tx = conn.transaction()?;
     let plan = plan_merge(&tx, request)?;
+    if plan.result_kind == VersionKind::Draft {
+        for id in &plan.consumed_version_ids {
+            super::paste_module::guard_exact_departure(&tx, id)?;
+        }
+    }
     let mut languages = 0usize;
     let mut pages = 0usize;
     for source_id in &plan.consumed_version_ids {
@@ -120,24 +125,6 @@ pub fn merge_versions(
             }
         }
     }
-    // Fixed-entry purity (ruling 2026-12-06 00:13, no exceptions): a
-    // fixed entry may only point at a formal version. When a draft
-    // subject consumes a formal version, fixed entries pinned to that
-    // formal version are NOT migrated onto the draft subject; the
-    // re-anchor converts them to the follow-latest policy instead, in
-    // the exact conversion form the deletion path uses
-    // (convert_fixed_head_entries_to_latest_on_trash, line K2). A
-    // formal subject migrates every entry as before, so the
-    // conversion set stays empty in that case.
-    let mut convert_fixed_from: Vec<String> = Vec::new();
-    if plan.result_kind == VersionKind::Draft {
-        for source_id in &plan.consumed_version_ids {
-            if get_version(&tx, source_id)?.map(|version| version.kind) == Some(VersionKind::Formal) {
-                convert_fixed_from.push(source_id.clone());
-            }
-        }
-    }
-    reanchor_index_branch_heads(&tx, &plan.survivor_version_id, &plan.module_id, &plan.consumed_version_ids, &convert_fixed_from)?;
     for source_id in &plan.consumed_version_ids {
         tx.execute(
             "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms)
@@ -145,11 +132,8 @@ pub fn merge_versions(
             params![source_id, plan.survivor_version_id, crate::auth::now_ms()]
         )?;
     }
-    // The in-use pin follows the consumption chain like a
-    // fixed entry does (line YC): onto a formal survivor it
-    // moves; under a draft subject it clears with the fixed
-    // entries' conversion above.
     refresh_in_use_pin_tx(&tx, &plan.module_id)?;
+    reanchor_index_branch_heads(&tx, &plan.survivor_version_id, &plan.module_id, &plan.consumed_version_ids)?;
     tx.commit()?;
     Ok(VersionMergeOutcome {
         survivor_version_id: plan.survivor_version_id,
@@ -159,183 +143,7 @@ pub fn merge_versions(
     })
 }
 
-fn module_merge_reanchors_entry(
-    source_module_id: &str,
-    entry_module_id: &str,
-    policy_json: &str,
-    conversion_allowed: bool,
-) -> bool {
-    entry_module_id == source_module_id
-        && (conversion_allowed || entry_policy_is_latest(policy_json))
-}
-
-/// This legacy merge path does not rewrite the pin board or direct products.
-fn guard_legacy_merge_published_reference(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-    let pinned: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM module_index_pins WHERE version_id=?1)",
-        [id], |r| r.get(0),
-    )?;
-    let has_products: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='product_materials')",
-        [], |r| r.get(0),
-    )?;
-    let in_product = has_products && conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?1)",
-        [id], |r| r.get::<_, bool>(0),
-    )?;
-    if pinned || in_product {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "版本仍被发布记录或产品引用，请先替换引用或复制为新草稿".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Unlike a single-version move, a module merge rewrites live index heads.
-/// Only admit references that the rewrite below will actually re-anchor.
-fn guard_module_merge_references(
-    tx: &rusqlite::Transaction<'_>,
-    source_module_id: &str,
-    transferred_version_ids: &[String],
-) -> rusqlite::Result<()> {
-    for version_id in transferred_version_ids {
-        guard_legacy_merge_published_reference(tx, version_id)?;
-    }
-    let mut stmt = tx.prepare(
-        "SELECT DISTINCT b.index_id,e.module_id,e.policy_json
-         FROM module_index_branches b
-         JOIN module_index_entries e ON e.commit_id=b.head_commit_id
-         JOIN module_versions v ON v.id=e.version_id
-         WHERE v.module_id=?1",
-    )?;
-    let rows = stmt.query_map([source_module_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-    })?;
-    for row in rows {
-        let (index_id, module_id, policy_json) = row?;
-        let can_convert = fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
-        if !module_merge_reanchors_entry(source_module_id, &module_id, &policy_json, can_convert) {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "来源版本仍被无法重挂的索引条目引用（例如冻结的固定条目），请先处理引用".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Module-merge counterpart of `reanchor_index_branch_heads`: every
-/// active branch head carrying an entry for the dissolved source module
-/// receives a replacement commit in which those entries belong to the
-/// target module. Follow-latest entries re-anchor to the target module:
-/// their stored version ID becomes the target's current latest active
-/// formal version when one exists, so the stored head matches what
-/// read-time resolution yields; when the target has no active formal
-/// version the transferred version ID is kept and resolution falls back
-/// to it. Fixed entries convert to follow-latest in place (ruling
-/// 2026-12-06 00:12): a fixed entry may only pin a formal version, and
-/// the transferred version arrives as a draft, so the entry keeps its
-/// identity and position but switches policy and anchors exactly like a
-/// follow-latest entry — the same conversion deletion applies when a
-/// pinned version stops being formal. Historical commits are never
-/// rewritten.
-fn reanchor_index_branch_heads_for_module(
-    tx: &rusqlite::Transaction<'_>,
-    source_module_id: &str,
-    target_module_id: &str,
-) -> rusqlite::Result<usize> {
-    let target_latest_id = latest_active_formal_version(tx, target_module_id)?.map(|version| version.id);
-    let mut stmt = tx.prepare(
-        "SELECT index_id,name,head_commit_id FROM module_index_branches
-         WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
-    )?;
-    let branches = stmt.query_map([], |r| Ok((
-        r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?
-    )))?.collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut changed_branches = 0usize;
-    for (index_id, branch, head_id) in branches {
-        let mut entry_stmt = tx.prepare(
-            "SELECT position,module_id,version_id,language,policy_json,entry_json
-             FROM module_index_entries WHERE commit_id=?1 ORDER BY position"
-        )?;
-        let rows = entry_stmt.query_map(params![head_id], |r| Ok((
-            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?
-        )))?.collect::<Result<Vec<_>, _>>()?;
-        drop(entry_stmt);
-
-        if !rows.iter().any(|row| row.1 == source_module_id) { continue; }
-        // Line B2c: a frozen index's fixed entries stand
-        // verbatim through a module merge — no re-anchor, no
-        // convert-to-latest (non-frozen rule only).
-        let conversion_allowed =
-            fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
-        let commit_id = crate::auth::new_id("ic");
-        tx.execute(
-            "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
-             VALUES(?1,?2,?3,?4,'system','模块合并：引用重锚定',?5)",
-            params![commit_id, index_id, branch, head_id, crate::auth::now_ms()],
-        )?;
-        for (position, module_id, version_id, language, policy_json, entry_json) in rows {
-            let (new_module, new_version, new_policy, new_payload) = if !module_merge_reanchors_entry(source_module_id, &module_id, &policy_json, conversion_allowed) {
-                (module_id, version_id, policy_json, entry_json)
-            } else {
-                let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
-                    .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
-                let object = payload.as_object_mut()
-                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
-                object.insert("module_id".into(), serde_json::Value::String(target_module_id.to_string()));
-                let anchored = target_latest_id.clone().unwrap_or_else(|| version_id.clone());
-                object.insert("version_id".into(), serde_json::Value::String(anchored.clone()));
-                // A fixed entry may only pin a formal version. The
-                // transferred version arrives as a draft, so a fixed
-                // entry anchored at the source module converts to
-                // follow-latest in place — same entry, same position —
-                // and anchors exactly like a native follow-latest entry
-                // (ruling 2026-12-06 00:12). Follow-latest entries keep
-                // their stored policy untouched.
-                let new_policy = if entry_policy_is_latest(&policy_json) {
-                    policy_json
-                } else {
-                    "{\"mode\":\"latest\"}".to_string()
-                };
-                (target_module_id.to_string(), anchored, new_policy, payload.to_string())
-            };
-            tx.execute(
-                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![commit_id, position, new_module, new_version, language, new_policy, new_payload],
-            )?;
-        }
-        tx.execute(
-            "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
-            params![index_id, branch, commit_id],
-        )?;
-        changed_branches += 1;
-    }
-    Ok(changed_branches)
-}
-
-/// Atomically merge a whole module into another module (rulings
-/// 2026-12-05 23:30 and 23:52). Every version of the source module —
-/// drafts, active formal versions and consumed tombstones alike —
-/// changes ownership to the target module with its identity unchanged,
-/// and every transferred version becomes a draft: formal versions
-/// surrender their numbers (the numbers are released, never carried
-/// over and never renumbered), so the target module's own versions,
-/// numbers, active formal set and follow-latest target are completely
-/// untouched and no number collision can arise. Consumption mappings
-/// reference version IDs only, so they transfer implicitly with the
-/// version set — both endpoints move together and no chain breaks.
-/// Language contents, page groups and page references are keyed by
-/// version ID and move with their versions. Index branch heads that
-/// reference the source module are re-anchored in the same transaction
-/// (see `reanchor_index_branch_heads_for_module`); historical commits
-/// keep resolving by version ID. The source module row is dissolved
-/// last. The "at least one active formal version" invariant governs
-/// versions inside a living module; a module that ceases to exist is
-/// not subject to it, and the target's formal set never shrinks here.
+/// Absorb a module, retaining formal status and exact reference policies.
 pub fn merge_modules(
     conn: &mut Connection,
     request: &ModuleMergeRequest,
@@ -360,63 +168,28 @@ pub fn merge_modules(
     })
 }
 
-/// The dissolve half of a module merge, on the caller's
-/// transaction (shared by `merge_modules` and the simple
-/// bind): every version of the source module changes ownership
-/// to the target as a draft, index branch heads re-anchor, and
-/// the source module row is deleted. Both modules must already
-/// be known to exist. Returns the transferred version IDs in
-/// the source's version order, the demoted formal count and
-/// the re-anchored branch count.
+/// Shared legacy landing for both whole-module moves and explicit language
+/// binding. The clipboard path calls the same move and reference helpers.
 fn dissolve_module_into_tx(
     tx: &rusqlite::Transaction<'_>,
     source_module_id: &str,
     target_module_id: &str,
 ) -> rusqlite::Result<(Vec<String>, usize, usize)> {
-    // Snapshot the source version set in its established order. The set
-    // includes consumed tombstones: they are versions of the source
-    // module and transfer with everything else.
-    let transferred_version_ids: Vec<String> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id",
-        )?;
-        let rows = stmt.query_map(params![source_module_id], |r| r.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    guard_module_merge_references(tx, source_module_id, &transferred_version_ids)?;
-    // Demote before moving: once every source version is a draft, the
-    // active-formal-number uniqueness triggers have nothing to conflict
-    // with in the target module.
-    let demoted_formal_count = tx.execute(
-        "UPDATE module_versions SET kind='draft', number=NULL
-         WHERE module_id=?1 AND kind='formal'",
-        params![source_module_id],
-    )?;
-
-    // Append the transferred set after the target's existing versions,
-    // preserving the source's relative order.
-    let position_base: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
-        params![target_module_id],
-        |r| r.get(0),
-    )?;
-    for (offset, version_id) in transferred_version_ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE module_versions SET module_id=?2, position=?3 WHERE id=?1",
-            params![version_id, target_module_id, position_base + offset as i64],
-        )?;
+    for id in [source_module_id, target_module_id] {
+        if is_module_trashed(tx, id)? {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "不能合并回收站中的模块".into(),
+            ));
+        }
     }
-
-    let reanchored_branch_count =
-        reanchor_index_branch_heads_for_module(tx, source_module_id, target_module_id)?;
-
-    tx.execute("DELETE FROM modules WHERE id=?1", params![source_module_id])?;
-    Ok((
-        transferred_version_ids,
-        demoted_formal_count,
-        reanchored_branch_count,
-    ))
+    let mapping = super::paste_module::module_reference_map(tx, source_module_id)?;
+    let reanchored = super::paste_module::rebind_references(
+        tx, source_module_id, target_module_id, &mapping,
+    )?;
+    let transferred = super::paste_module::move_module_versions(tx, source_module_id, target_module_id)?;
+    tx.execute("DELETE FROM modules WHERE id=?1", [source_module_id])?;
+    // Keep the legacy response shape: a module merge no longer demotes any formal.
+    Ok((transferred, 0, reanchored))
 }
 
 /// The simple-bind probe, shared by the read-only check and
@@ -513,9 +286,8 @@ pub fn simple_bind_probe(
 /// now carries its pages. Everything else the source module
 /// owns dissolves exactly as an ordinary module merge
 /// dissolves it (`dissolve_module_into_tx`): versions transfer
-/// as drafts, index branch heads re-anchor under the standing
-/// fixed-purity and slot rules, the source module row is
-/// deleted last.
+/// without changing kind, references keep their policies, and the source
+/// module row is deleted last.
 pub fn merge_modules_simple_bind(
     conn: &mut Connection,
     request: &ModuleMergeRequest,

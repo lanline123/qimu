@@ -1479,7 +1479,7 @@
 
 
     #[test]
-    fn module_merge_transfers_every_version_as_draft_and_dissolves_source() {
+    fn module_merge_preserves_each_version_kind_and_dissolves_source() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0,'')", []).unwrap();
@@ -1512,17 +1512,16 @@
         assert_eq!(outcome.dissolved_module_id,"mod-b");
         assert_eq!(outcome.target_module_id,"mod-a");
         assert_eq!(outcome.transferred_version_ids, vec!["b-100","b-150","b-draft","b-110"]);
-        assert_eq!(outcome.demoted_formal_count, 3);
+        assert_eq!(outcome.demoted_formal_count, 0);
         assert!(get_module(&conn,"mod-b").unwrap().is_none());
         assert!(get_module(&conn,"mod-a").unwrap().is_some());
 
-        // Every transferred version — tombstone included — now belongs
-        // to A as a draft with no number.
-        for id in ["b-100","b-150","b-draft","b-110"] {
+        for (id, number) in [("b-100",Some("1.0.0")),("b-150",Some("1.5.0")),
+                             ("b-draft",None),("b-110",Some("1.1.0"))] {
             let version = get_version(&conn, id).unwrap().unwrap();
             assert_eq!(version.module_id,"mod-a", "{id} must belong to the target module");
-            assert_eq!(version.kind, VersionKind::Draft, "{id} must become a draft");
-            assert_eq!(version.number, None, "{id} must surrender its number");
+            assert_eq!(version.kind, if number.is_some() { VersionKind::Formal } else { VersionKind::Draft });
+            assert_eq!(version.number.as_deref(), number);
         }
         // The consumption chain moved with the set and still resolves.
         assert_eq!(resolve_version_id(&conn,"b-110").unwrap(),"b-150");
@@ -1538,9 +1537,10 @@
         assert_eq!(latest_active_formal_version(&conn,"mod-a").unwrap().unwrap().id,"a-formal");
         let listed = list_versions(&conn,"mod-a").unwrap();
         assert!(listed.iter().any(|v| v.id=="a-formal"&&v.kind == VersionKind::Formal));
-        for id in ["b-100","b-150","b-draft"] {
-            assert!(listed.iter().any(|v| v.id == id&&v.kind == VersionKind::Draft), "{id} must be listed as a draft of A");
+        for id in ["b-100","b-150"] {
+            assert!(listed.iter().any(|v| v.id == id && v.kind == VersionKind::Formal));
         }
+        assert!(listed.iter().any(|v| v.id == "b-draft" && v.kind == VersionKind::Draft));
         assert!(!listed.iter().any(|v| v.id=="b-110"), "consumed tombstones stay unlisted");
     }
 
@@ -1905,7 +1905,7 @@
         assert_eq!(resolve_version_id(&conn, "b-formal").unwrap(), "b-formal");
     }
     #[test]
-    fn module_merge_converts_fixed_entries_to_latest_and_reanchors_them() {
+    fn module_merge_preserves_fixed_entries_and_reanchors_them() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0,''),('b-100','mod-b','formal','1.0.0',2,0,'')", []).unwrap();
@@ -1925,26 +1925,15 @@
         let head = get_index_branch_head(&conn, &index,"main").unwrap().unwrap();
         assert_ne!(head, first_commit,"the branch head must advance to a re-anchor commit");
 
-        // Ruling 2026-12-06 00:12: a fixed entry may only pin a formal
-        // version, and b-100 arrives in A as a draft — so the entry
-        // converts to follow-latest in place and re-anchors to A. The
-        // entry itself is preserved (same position, same language);
-        // only its policy, module and stored version change.
         let stored = read_index_entries(&conn, &head).unwrap();
         assert_eq!(stored.len(), 1);
-        assert!(entry_policy_is_latest(&stored[0].policy_json),
-            "the fixed entry must convert to a follow-latest policy, got {}", stored[0].policy_json);
-        assert_eq!(stored[0].version_id,"a-formal");
+        assert!(!entry_policy_is_latest(&stored[0].policy_json));
+        assert_eq!(stored[0].version_id,"b-100");
         assert_eq!(stored[0].language,"zh");
         let payload: serde_json::Value = serde_json::from_str(&stored[0].entry_json).unwrap();
         assert_eq!(payload["module_id"],"mod-a");
-        assert_eq!(payload["version_id"],"a-formal");
-        // Read-time resolution agrees: the converted entry now follows
-        // A's latest active formal version.
-        let resolved = read_index_entries_resolved(&conn, &head).unwrap();
-        assert_eq!(resolved[0].version_id,"a-formal");
-        // The transferred version itself kept its identity and content;
-        // it is the index entry's policy that changed, not the version.
+        assert_eq!(payload["version_id"],"b-100");
+        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id,"b-100");
         assert_eq!(list_pages(&conn,"b-100","zh").unwrap()[0].title,"B100");
 
         // History is not rewritten: the original commit still stores
@@ -1979,14 +1968,14 @@
         let stored = read_index_entries(&conn, &head).unwrap();
         let payload: serde_json::Value = serde_json::from_str(&stored[0].entry_json).unwrap();
         assert_eq!(payload["module_id"],"mod-a");
-        assert_eq!(payload["version_id"],"a-formal");
+        assert_eq!(payload["version_id"],"b-150");
         let resolved = read_index_entries_resolved(&conn, &head).unwrap();
         assert_eq!(resolved[0].version_id,"a-formal");
     }
 
     #[test]
-    fn module_merge_preserves_references_it_cannot_reanchor() {
-        for blocked_by in ["frozen index entry", "published pin", "product material"] {
+    fn module_merge_preserves_legacy_frozen_references_without_snapshot() {
+        {
             let mut conn = Connection::open_in_memory().unwrap();
             install(&conn).unwrap();
             simple_bind_fixture(&conn);
@@ -2001,29 +1990,16 @@
                 }],
             ).unwrap();
 
-            match blocked_by {
-                "frozen index entry" => {
-                    set_index_publish_strategy(&conn, &index_id, PublishStrategy::Frozen).unwrap();
-                }
-                "published pin" => {
-                    set_index_pins(&mut conn, &index_id, &head, &[]).unwrap();
-                }
-                "product material" => {
-                    conn.execute_batch(
-                        "CREATE TABLE product_materials(ref_kind TEXT, ref_id TEXT);
-                         INSERT INTO product_materials VALUES('module_version','b-formal');",
-                    ).unwrap();
-                }
-                _ => unreachable!(),
-            }
+            set_index_pins(&mut conn, &index_id, &head, &[]).unwrap();
+            set_index_publish_strategy(&conn, &index_id, PublishStrategy::Frozen).unwrap();
 
             let request = ModuleMergeRequest {
                 source_module_id: "mod-b".into(),
                 target_module_id: "mod-a".into(),
             };
-            assert!(merge_modules(&mut conn, &request).is_err(), "{blocked_by}");
-            assert!(merge_modules_simple_bind(&mut conn, &request).is_err(), "{blocked_by}");
-            assert!(get_module(&conn, "mod-b").unwrap().is_some(), "{blocked_by}");
+            assert!(merge_modules(&mut conn, &request).is_err());
+            assert!(merge_modules_simple_bind(&mut conn, &request).is_err());
+            assert!(get_module(&conn, "mod-b").unwrap().is_some());
             assert_eq!(get_index_branch_head(&conn, &index_id, "main").unwrap(), Some(head));
             let source = get_version(&conn, "b-formal").unwrap().unwrap();
             assert_eq!(source.module_id, "mod-b");
@@ -2085,25 +2061,20 @@
     }
 
     #[test]
-    fn module_merge_releases_source_numbers_for_reuse_in_target() {
+    fn module_merge_reserves_free_formal_numbers_before_resolving_collisions() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0,''),('b-100','mod-b','formal','1.0.0',2,0,'')", []).unwrap();
+        insert_formal_version(&conn,"mod-a","a-100","1.0.0",1,0);
+        insert_formal_version(&conn,"mod-b","b-100","1.0.0",2,0);
+        insert_formal_version(&conn,"mod-b","b-101","1.0.1",3,1);
         merge_modules(&mut conn, &ModuleMergeRequest {
             source_module_id:"mod-b".into(), target_module_id:"mod-a".into()
         }).unwrap();
-        // B's surrendered number is free again inside A: a brand-new
-        // formal version of A may take it (the uniqueness triggers only
-        // guard active formal numbers).
-        conn.execute("INSERT INTO module_versions VALUES('a-reused','mod-a','formal','1.0.0',9,9,'')", []).unwrap();
-        let reused = get_version(&conn,"a-reused").unwrap().unwrap();
-        assert_eq!(reused.kind, VersionKind::Formal);
-        assert_eq!(reused.number.as_deref(), Some("1.0.0"));
-        // Number generation in A still continues from A's own highest
-        // active formal number, unaffected by the transfer.
-        let draft = create_version(&conn,"mod-a", VersionKind::Draft, None).unwrap();
-        let formal = formalize_version(&mut conn, &draft.id, Increment::Patch).unwrap();
-        assert_eq!(formal.number.as_deref(), Some("2.0.1"));
+        for (id, number) in [("a-100","1.0.0"),("b-101","1.0.1"),("b-100","1.0.2")] {
+            let version = get_version(&conn,id).unwrap().unwrap();
+            assert_eq!(version.kind, VersionKind::Formal);
+            assert_eq!(version.number.as_deref(), Some(number));
+        }
     }
 
     #[test]
@@ -2902,11 +2873,7 @@
     }
 
     #[test]
-    fn draft_subject_merge_converts_fixed_entries_on_consumed_formal_to_latest() {
-        // Ruling 2026-12-06 00:13: a draft subject consuming a formal
-        // version must not inherit its fixed entries — they convert to
-        // the follow-latest policy in place (same conversion form as
-        // the deletion path), keeping the entry's identity.
+    fn draft_subject_merge_requires_a_replacement_for_locked_formal() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
@@ -2915,66 +2882,16 @@
         insert_formal_version(&conn,"m","f2","2.0.0", 2, 1);
         add_language_group(&conn,"f2","zh");
         let subject = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
-        add_language_group(&conn, &subject.id,"zh");
-        // The three entries under test live in three indexes over
-        // the same module (a fixture shape from line O's
-        // one-entry-per-module era, kept as-is); the merge
-        // conversion scans every branch head, so the behavior under
-        // test is unchanged.
-        let pinned_index = create_index(&mut conn,"Pinned").unwrap();
-        let pinned_initial = commit_index_entries(&mut conn, &pinned_index,"main","tester","initial", &[
-            ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked","lock":"keep"}"#.into(), entry_json:r#"{"caption":"pinned"}"#.into()},
+        let index = create_index(&mut conn,"Pinned").unwrap();
+        let head = commit_index_entries(&mut conn, &index,"main","tester","lock", &[
+            ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked"}"#.into(), entry_json:"{}".into()},
         ]).unwrap();
-        let floating_index = create_index(&mut conn,"Floating").unwrap();
-        commit_index_entries(&mut conn, &floating_index,"main","tester","initial", &[
-            ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"latest"}"#.into(), entry_json:r#"{"caption":"floating"}"#.into()},
-        ]).unwrap();
-        let untouched_index = create_index(&mut conn,"Untouched").unwrap();
-        commit_index_entries(&mut conn, &untouched_index,"main","tester","initial", &[
-            ModuleIndexEntry {version_id:"f2".into(), language:"zh".into(), policy_json:r#"{"mode":"locked"}"#.into(), entry_json:r#"{"caption":"untouched"}"#.into()},
-        ]).unwrap();
-
-        merge_versions(&mut conn, &VersionMergeRequest {
-            subject_version_id: subject.id.clone(),
-            consumed_version_ids: vec!["f1".to_string()],
-        }).unwrap();
-
-        let head = get_index_branch_head(&conn, &pinned_index,"main").unwrap().unwrap();
-        assert_ne!(head, pinned_initial);
-        let entries = read_index_entries(&conn, &head).unwrap();
-        // Converted in place: same module, stored version_id and
-        // payload; only the policy changed to follow-latest.
-        assert_eq!(entries[0].version_id,"f1");
-        assert_eq!(entries[0].policy_json,r#"{"mode":"latest"}"#);
-        let payload: serde_json::Value=serde_json::from_str(&entries[0].entry_json).unwrap();
-        assert_eq!(payload["version_id"],"f1");
-        assert_eq!(payload["caption"],"pinned");
-        // Resolved reads follow the module's latest remaining formal
-        // version (f2) for the converted entry — never the draft
-        // subject.
-        let resolved = read_index_entries_resolved(&conn, &head).unwrap();
-        assert_eq!(resolved[0].version_id,"f2");
-        // The pre-existing latest entry keeps its policy and also
-        // resolves to f2.
-        let floating_head = get_index_branch_head(&conn, &floating_index,"main").unwrap().unwrap();
-        let floating = read_index_entries(&conn, &floating_head).unwrap();
-        assert_eq!(floating[0].policy_json,r#"{"mode":"latest"}"#);
-        let floating_resolved = read_index_entries_resolved(&conn, &floating_head).unwrap();
-        assert_eq!(floating_resolved[0].version_id,"f2");
-        // The unrelated pin on the surviving formal version is
-        // untouched and resolves to f2 by ID.
-        let untouched_head = get_index_branch_head(&conn, &untouched_index,"main").unwrap().unwrap();
-        let untouched = read_index_entries(&conn, &untouched_head).unwrap();
-        assert_eq!(untouched[0].version_id,"f2");
-        assert_eq!(untouched[0].policy_json,r#"{"mode":"locked"}"#);
-        let untouched_resolved = read_index_entries_resolved(&conn, &untouched_head).unwrap();
-        assert_eq!(untouched_resolved[0].version_id,"f2");
-        // History is never rewritten: the original commit still stores
-        // the locked pin on f1.
-        let history = read_index_entries(&conn, &pinned_initial).unwrap();
-        assert_eq!(history[0].version_id,"f1");
-        assert_eq!(history[0].policy_json,r#"{"mode":"locked","lock":"keep"}"#);
-        assert_eq!(resolve_version_id(&conn,"f1").unwrap(), subject.id);
+        let outcome = merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: subject.id, consumed_version_ids: vec!["f1".into()],
+        });
+        assert!(outcome.is_err());
+        assert_eq!(get_index_branch_head(&conn, &index,"main").unwrap(), Some(head));
+        assert_eq!(resolve_version_id(&conn,"f1").unwrap(),"f1");
     }
 
     #[test]
@@ -3006,7 +2923,7 @@
     }
 
     #[test]
-    fn draft_subject_merge_of_a_draft_still_migrates_fixed_entries() {
+    fn draft_subject_merge_preserves_an_existing_draft_lock() {
         // The conversion fires only when a FORMAL version is consumed.
         // A consumed draft never carried the fixed-to-formal guarantee,
         // so its entries migrate to the subject exactly as before.
@@ -3028,19 +2945,19 @@
         conn.execute("INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json) VALUES('stock-commit',0,'m',?1,'zh','{\"mode\":\"locked\"}',?2)", rusqlite::params![source.id, stock_payload]).unwrap();
         conn.execute("UPDATE module_index_branches SET head_commit_id='stock-commit' WHERE index_id=?1 AND name='main'", rusqlite::params![index_id]).unwrap();
 
-        merge_versions(&mut conn, &VersionMergeRequest {
+        assert!(merge_versions(&mut conn, &VersionMergeRequest {
             subject_version_id: subject.id.clone(),
             consumed_version_ids: vec![source.id.clone()],
-        }).unwrap();
+        }).is_err());
 
         let head = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
         let entries = read_index_entries(&conn, &head).unwrap();
-        assert_eq!(entries[0].version_id, subject.id);
+        assert_eq!(entries[0].version_id, source.id);
         assert_eq!(entries[0].policy_json,r#"{"mode":"locked"}"#);
     }
 
     #[test]
-    fn failed_merge_rolls_back_fixed_entry_conversion() {
+    fn failed_formal_merge_rolls_back_a_fixed_reanchor() {
         // The conversion lives inside the merge transaction: an
         // injected failure after the re-anchor must roll the new head
         // commit, the policy change and the consumption back together.
@@ -3051,8 +2968,6 @@
         add_language_group(&conn,"f1","zh");
         insert_formal_version(&conn,"m","f2","2.0.0", 2, 1);
         add_language_group(&conn,"f2","zh");
-        let subject = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
-        add_language_group(&conn, &subject.id,"zh");
         let index_id = create_index(&mut conn,"Idx").unwrap();
         let initial = commit_index_entries(&mut conn, &index_id,"main","tester","initial", &[
             ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked"}"#.into(), entry_json:"{}".into()},
@@ -3063,7 +2978,7 @@
         ).unwrap();
 
         let result = merge_versions(&mut conn, &VersionMergeRequest {
-            subject_version_id: subject.id.clone(),
+            subject_version_id: "f2".into(),
             consumed_version_ids: vec!["f1".to_string()],
         });
         assert!(result.is_err());
@@ -5880,7 +5795,7 @@
     }
 
     #[test]
-    fn transfer_of_a_referenced_formal_converts_fixed_entries_to_latest() {
+    fn transfer_keeps_latest_on_original_module_and_protects_locks() {
         // Fixed purity (ruling 2026-12-06 00:12): a live index
         // reference never blocks a cross-module transfer; the
         // fixed head entry pinned to the demoted version
@@ -5909,15 +5824,20 @@
         let entry_id = entry_id_of(&conn, &first_commit);
         assert!(!entry_id.is_empty());
 
+        assert!(transfer_version(&mut conn, &f1.id, &target.id).is_err());
+        assert_eq!(get_index_branch_head(&conn, &index, "main").unwrap(), Some(first_commit.clone()));
+        let mut entries = read_index_entries(&conn, &first_commit).unwrap();
+        entries[0].policy_json = r#"{"mode":"latest"}"#.into();
+        let follow_head = commit_index_entries(&mut conn, &index, "main", "tester", "follow", &entries).unwrap();
         let moved = transfer_version(&mut conn, &f1.id, &target.id).unwrap();
         assert_eq!(moved.kind, VersionKind::Draft);
         assert_eq!(moved.module_id, target.id);
 
         let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
-        assert_ne!(head, first_commit, "the conversion advances the branch head");
+        assert_ne!(head, follow_head, "moving the anchor advances the branch head");
         let stored = read_index_entries(&conn, &head).unwrap();
         assert!(entry_policy_is_latest(&stored[0].policy_json),
-            "the fixed entry must convert to follow-latest, got {}", stored[0].policy_json);
+            "the explicitly chosen follow-latest policy survives");
         assert_eq!(entry_id_of(&conn, &head), entry_id, "entry identity is kept");
         let resolved = read_index_entries_resolved(&conn, &head).unwrap();
         assert_eq!(resolved[0].version_id, f2.id,

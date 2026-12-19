@@ -1152,20 +1152,13 @@ pub fn find_duplicate_index_for_deck(
 /// For every active branch head containing a consumed version, create a
 /// replacement commit. Old commits and unrelated entry payloads stay intact.
 ///
-/// Entries listed in `convert_fixed_from` (formal versions consumed by a
-/// draft subject) split off from the plain migration: a fixed entry pinned
-/// to such a version keeps its identity — position, module, stored
-/// version_id and payload — and only its policy is rewritten to the
-/// follow-latest form, so it follows the module's latest formal version
-/// instead of landing on the draft subject (ruling 2026-12-06 00:13). The
-/// conversion predicate and stored policy form are identical to the
-/// deletion path's `convert_fixed_head_entries_to_latest_on_trash`.
+/// Re-anchor mutable index branches only; published snapshot tables and
+/// historical commits are not rewritten by this operation.
 pub(crate) fn reanchor_index_branch_heads(
     tx: &rusqlite::Transaction<'_>,
     survivor_version_id: &str,
     survivor_module_id: &str,
     consumed_version_ids: &[String],
-    convert_fixed_from: &[String],
 ) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
         "SELECT index_id,name,head_commit_id FROM module_index_branches
@@ -1189,11 +1182,6 @@ pub(crate) fn reanchor_index_branch_heads(
         drop(entry_stmt);
 
         if !rows.iter().any(|row| consumed_version_ids.contains(&row.2)) { continue; }
-        // Line B2c: a frozen index's fixed entries never
-        // convert to follow-latest on merge either — they
-        // keep their fixed identity (and policy) verbatim.
-        let conversion_allowed =
-            fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
         let commit_id = crate::auth::new_id("ic");
         tx.execute(
             "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
@@ -1201,37 +1189,39 @@ pub(crate) fn reanchor_index_branch_heads(
             params![commit_id, index_id, branch, head_id, crate::auth::now_ms()],
         )?;
         for (position, module_id, version_id, language, policy_json, entry_json) in rows {
-            let converts = |version_id: &str, policy_json: &str| {
-                conversion_allowed
-                    && convert_fixed_from.iter().any(|id| id == version_id)
-                    && !entry_policy_is_latest(policy_json)
-            };
-            let (new_module, new_version, new_policy, new_payload) = if converts(&version_id, &policy_json) {
-                // Fixed entry pinned to a formal version that a draft
-                // subject is consuming: convert it to the follow-latest
-                // policy in place instead of migrating it onto the draft.
-                (module_id, version_id,"{\"mode\":\"latest\"}".to_string(), entry_json)
-            } else if !conversion_allowed
-                && !entry_policy_is_latest(&policy_json)
-                && consumed_version_ids.contains(&version_id)
-            {
-                // Frozen index (line B2c): the fixed entry
-                // stands verbatim — no conversion, no
-                // migration onto the survivor.
-                (module_id, version_id, policy_json, entry_json)
-            } else if consumed_version_ids.contains(&version_id) {
-                let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
-                    .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
-                let object = payload.as_object_mut()
-                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
-                object.insert("module_id".into(), serde_json::Value::String(survivor_module_id.to_string()));
-                object.insert("version_id".into(), serde_json::Value::String(survivor_version_id.to_string()));
-                (survivor_module_id.to_string(), survivor_version_id.to_string(), policy_json, payload.to_string())
-            } else { (module_id, version_id, policy_json, entry_json) };
+            let (new_module, new_version, new_language, new_payload) =
+                if consumed_version_ids.contains(&version_id) {
+                    let mut anchor = survivor_version_id.to_owned();
+                    let mut chosen_language = resolve_language(tx, &anchor, &language, &[])?
+                        .map(|group| group.language).unwrap_or_else(|| language.clone());
+                    if entry_policy_is_latest(&policy_json) {
+                        if let Some(formal) =
+                            latest_active_formal_version_for_language(tx, survivor_module_id, &language, &[])?
+                        {
+                            anchor = formal.version.id;
+                            chosen_language = formal.language;
+                        }
+                    }
+                    if resolve_language(tx, &anchor, &chosen_language, &[])?.is_none() {
+                        if let Some(group) = list_languages(tx, &anchor)?.into_iter().next() {
+                            chosen_language = group.language;
+                        }
+                    }
+                    let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
+                        .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
+                    let object = payload.as_object_mut()
+                        .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
+                    object.insert("module_id".into(), serde_json::Value::String(survivor_module_id.into()));
+                    object.insert("version_id".into(), serde_json::Value::String(anchor.clone()));
+                    object.insert("language".into(), serde_json::Value::String(chosen_language.clone()));
+                    (survivor_module_id.to_owned(), anchor, chosen_language, payload.to_string())
+                } else {
+                    (module_id, version_id, language, entry_json)
+                };
             tx.execute(
                 "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![commit_id, position, new_module, new_version, language, new_policy, new_payload],
+                params![commit_id, position, new_module, new_version, new_language, policy_json, new_payload],
             )?;
         }
         tx.execute(

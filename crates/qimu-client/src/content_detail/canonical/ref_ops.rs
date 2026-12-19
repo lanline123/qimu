@@ -684,7 +684,7 @@ impl App {
             Ok(format!("已绑定{languages}页面集；引用已改绑，来源模块已移除"))
         } else {
             let count = outcome["inserted_version_ids"].as_array().map_or(0, Vec::len);
-            Ok(format!("已迁入 {count} 个独立草稿；来源模块已移除"))
+            Ok(format!("已迁入 {count} 个独立版本，保留正式版和草稿身份；来源模块已移除"))
         }
     }
 

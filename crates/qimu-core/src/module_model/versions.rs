@@ -649,13 +649,8 @@ pub fn entry_policy_is_latest(policy_json: &str) -> bool {
 /// in-use pins are refreshed in the same transaction (the
 /// source pin may have named the departing version; a
 /// demoted version can no longer stand pinned anywhere).
-/// A live reference never blocks the transfer: fixed head
-/// entries pinned to a version that arrives demoted convert
-/// to follow-latest in the same transaction, entry identity
-/// kept (fixed purity, ruling 2026-12-06 00:12 — the same
-/// conversion the trash, module-merge and draft-subject
-/// merge paths apply when a fixed target stops being
-/// formal).
+/// Follow-latest continues on the source module. Exact references
+/// need an explicit replacement before the version can be moved.
 pub fn transfer_version(
     conn: &mut Connection,
     version_id: &str,
@@ -693,6 +688,7 @@ pub fn transfer_version(
             ));
         }
     }
+    super::paste_module::guard_exact_departure(&tx, version_id)?;
     let position: i64 = tx.query_row(
         "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
         params![target_module_id],
@@ -702,16 +698,25 @@ pub fn transfer_version(
         "UPDATE module_versions SET module_id=?2,kind='draft',number=NULL,position=?3 WHERE id=?1",
         params![version_id, target_module_id, position],
     )?;
-    if version.kind == VersionKind::Formal {
-        super::trash::convert_fixed_head_entries_to_latest(
-            &tx,
-            std::slice::from_ref(&version.id),
-            "版本过户降为草稿：固定条目转为保持最新（trigger=version_transferred）",
-        )?;
-    }
     refresh_in_use_pin_tx(&tx, &version.module_id)?;
-    if target_module_id != version.module_id {
-        refresh_in_use_pin_tx(&tx, target_module_id)?;
+    refresh_in_use_pin_tx(&tx, target_module_id)?;
+    let remaining = match latest_active_formal_version(&tx, &version.module_id)? {
+        Some(version) => Some(version),
+        None => list_versions(&tx, &version.module_id)?.into_iter().last(),
+    };
+    if let Some(anchor) = remaining {
+        reanchor_index_branch_heads(&tx, &anchor.id, &version.module_id, &[version.id.clone()])?;
+    } else {
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_index_entries e
+             JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1)",
+            [version_id], |r| r.get(0),
+        )?;
+        if used {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "原模块仍有索引引用，且没有剩余版本可跟随".into(),
+            ));
+        }
     }
     let moved = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     tx.commit()?;

@@ -45,12 +45,12 @@ pub(super) fn pasted_formal_identity(conn: &Connection, version_id: &str) -> rus
 
 type ReferenceMap = std::collections::HashMap<String, String>;
 
-fn rebind_references(
+pub(super) fn rebind_references(
     tx: &Connection,
     source: &str,
     target: &str,
     mapping: &ReferenceMap,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
         "SELECT DISTINCT b.index_id,b.name,b.head_commit_id
          FROM module_index_branches b JOIN module_index_entries e ON e.commit_id=b.head_commit_id
@@ -62,6 +62,7 @@ fn rebind_references(
     })?.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
+    let changed = heads.len();
     for (index, branch, head) in heads {
         let mut stmt = tx.prepare(
             "SELECT position,module_id,version_id,language,policy_json,entry_json
@@ -130,7 +131,110 @@ fn rebind_references(
             )?;
         }
     }
+    Ok(changed)
+}
+
+/// A single-version operation cannot guess a replacement for an exact
+/// reference. Following-latest entries alone never block the move.
+pub(super) fn guard_exact_departure(tx: &Connection, id: &str) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT e.policy_json FROM module_index_entries e
+         JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1",
+    )?;
+    for policy in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+        if !entry_policy_is_latest(&policy?) {
+            return Err(invalid("该版本已被锁定。请先指定替代版本，或复制并保留原版"));
+        }
+    }
+    let mut stmt = tx.prepare(
+        "SELECT p.index_id,p.policy_json,EXISTS(SELECT 1 FROM module_index_frozen_manifests f
+            WHERE f.index_id=p.index_id) FROM module_index_pins p WHERE p.version_id=?1",
+    )?;
+    for row in stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, bool>(2)?)))? {
+        let (index, policy, has_snapshot) = row?;
+        let protected = match index_publish_strategy_tier(tx, &index)? {
+            PublishStrategyTier::Frozen => !has_snapshot,
+            PublishStrategyTier::Reviewed => true,
+            PublishStrategyTier::Latest => !entry_policy_is_latest(&policy),
+        };
+        if protected {
+            return Err(invalid("该版本仍有已发布引用。请保留原版并复制，或先处理发布引用"));
+        }
+    }
+    if table_exists(tx, "product_materials")?
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?1)",
+            [id], |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(invalid("该版本仍被产品直接引用。请替换引用，或复制并保留原版"));
+    }
     Ok(())
+}
+
+pub(super) fn module_reference_map(
+    tx: &Connection,
+    source: &str,
+) -> rusqlite::Result<ReferenceMap> {
+    let mut stmt = tx.prepare("SELECT id FROM module_versions WHERE module_id=?1")?;
+    let ids = stmt.query_map([source], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.into_iter().map(|id| Ok((id.clone(), resolve_version_id(tx, &id)?))).collect()
+}
+
+/// Move formal and draft identities intact. Keep the target's existing
+/// labels and reserve every free source label before assigning collision
+/// suffixes, so one collision cannot renumber an unrelated incoming card.
+pub(super) fn move_module_versions(
+    tx: &Connection,
+    source: &str,
+    target: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT id,number FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id",
+    )?;
+    let versions = stmt.query_map([source], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?.collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let key = |value: &str| SemVer::parse_lenient(value)
+        .map(|number| number.to_string()).unwrap_or_else(|| value.to_owned());
+    let mut used: std::collections::HashSet<String> =
+        list_versions(tx, target)?.iter().filter_map(|v| v.number.as_deref())
+            .map(key).collect();
+    let mut numbers = Vec::with_capacity(versions.len());
+    let mut collisions = Vec::new();
+    for (i, (_, number)) in versions.iter().enumerate() {
+        if let Some(value) = number.as_deref() {
+            if !used.insert(key(value)) {
+                collisions.push((i, value));
+            }
+        }
+        numbers.push(number.clone());
+    }
+    for (i, number) in collisions {
+        let mut next = SemVer::parse_lenient(number).unwrap_or(SemVer::new(1, 0, 0));
+        loop {
+            next.patch = next.patch.checked_add(1)
+                .ok_or_else(|| invalid("正式版版本号已达上限，请先调整冲突版本号"))?;
+            let label = next.to_string();
+            if used.insert(label.clone()) {
+                numbers[i] = Some(label);
+                break;
+            }
+        }
+    }
+
+    let position_base: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
+        [target], |r| r.get(0),
+    )?;
+    for (offset, ((id, _), number)) in versions.iter().zip(&numbers).enumerate() {
+        tx.execute("UPDATE module_versions SET module_id=?2,number=?3,position=?4 WHERE id=?1",
+            params![id, target, number, position_base + offset as i64])?;
+    }
+    Ok(versions.into_iter().map(|(id, _)| id).collect())
 }
 
 fn date_order(existing: &[ModuleVersion], incoming: &[ModuleVersion]) -> Vec<String> {
@@ -152,7 +256,7 @@ fn date_order(existing: &[ModuleVersion], incoming: &[ModuleVersion]) -> Vec<Str
 }
 
 /// A single source can supply missing language groups to one explicitly chosen
-/// version. All other cases take independent drafts using a gap or original dates.
+/// version. All other cases keep independent versions using the gap or original dates.
 pub fn paste_cut_module(
     conn: &mut Connection,
     request: &ModulePasteRequest,
@@ -186,8 +290,11 @@ pub fn paste_cut_module(
     {
         let incoming_groups = list_languages(&tx, &incoming.id)?;
         let destination_groups = list_languages(&tx, &destination.id)?;
-        if !incoming_groups.is_empty() &&
-            incoming_groups.iter().all(|g| destination_groups.iter().all(|d| d.language != g.language))
+        // Binding must not downgrade a formal source or implicitly
+        // publish a target draft. Keep it as a separate formal instead.
+        if (incoming.kind != VersionKind::Formal || destination.kind == VersionKind::Formal)
+            && !incoming_groups.is_empty()
+            && incoming_groups.iter().all(|g| destination_groups.iter().all(|d| d.language != g.language))
         {
             for group in incoming_groups {
                 tx.execute("UPDATE module_language_contents SET version_id=?2 WHERE id=?1",
@@ -198,34 +305,16 @@ pub fn paste_cut_module(
                 "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms) VALUES(?1,?2,?3)",
                 params![incoming.id, destination.id, crate::auth::now_ms()],
             )?;
-            if destination.kind == VersionKind::Draft &&
-                (incoming.kind == VersionKind::Formal || pasted_formal_identity(&tx, &incoming.id)?)
-            {
+            if destination.kind == VersionKind::Draft && pasted_formal_identity(&tx, &incoming.id)? {
                 tx.execute("INSERT OR IGNORE INTO module_pasted_formals(version_id) VALUES(?1)", [&destination.id])?;
             }
             bound_version_id = Some(destination.id.clone());
         }
     }
 
-    let all = {
-        let mut stmt = tx.prepare("SELECT id,kind FROM module_versions WHERE module_id=?1")?;
-        let rows = stmt.query_map([source], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    let mut mapping = ReferenceMap::new();
-    for (id, kind) in &all {
-        let landed = resolve_version_id(&tx, id)?;
-        if landed == *id && kind == "formal" && !is_version_trashed(&tx, id)? {
-            tx.execute("INSERT OR IGNORE INTO module_pasted_formals(version_id) VALUES(?1)", [id])?;
-        }
-        mapping.insert(id.clone(), landed);
-    }
+    let mapping = module_reference_map(&tx, source)?;
     rebind_references(&tx, source, target, &mapping)?;
-
-    // The transfer keeps IDs, creation dates, page references and recycle-bin
-    // state; new drafts never collide with the target's formal numbering.
-    tx.execute("UPDATE module_versions SET module_id=?2,kind='draft',number=NULL WHERE module_id=?1",
-        params![source, target])?;
+    move_module_versions(&tx, source, target)?;
     tx.execute("DELETE FROM modules WHERE id=?1", [source])?;
 
     let inserted: Vec<_> = if bound_version_id.is_some() { Vec::new() } else { source_versions };
@@ -341,7 +430,7 @@ mod tests {
         let versions = list_versions(&conn, "t").unwrap();
         assert_eq!(versions.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["t1", "s1", "t2", "s2"]);
         assert_eq!(versions[1].created_ms, 15);
-        assert_eq!(versions[1].kind, VersionKind::Draft);
+        assert_eq!(versions[1].kind, VersionKind::Formal);
         assert_lock(&conn, &index, &original, "s1");
         let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
         let entries = read_index_entries(&conn, &head).unwrap();
@@ -349,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn paste_module_overlap_and_explicit_gap_never_merge_pages() {
+    fn paste_module_overlap_and_explicit_gap_keep_independent_formals() {
         for gap in [false, true] {
             let mut conn = setup();
             version(&conn, "s", "s1", "1.0.0", 40, 0, if gap { "en" } else { "zh" });
@@ -367,6 +456,18 @@ mod tests {
             let order = list_versions(&conn, "t").unwrap().into_iter().map(|v| v.id).collect::<Vec<_>>();
             assert_eq!(order, if gap { ["t1", "s1", "t2"] } else { ["t1", "t2", "s1"] });
         }
+    }
+
+    #[test]
+    fn paste_module_never_downgrades_a_formal_into_a_selected_draft() {
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 15, 0, "en");
+        let target = create_version(&conn, "t", VersionKind::Draft, None).unwrap();
+        ensure_language_group(&conn, &target.id, "zh").unwrap();
+        let outcome = paste_cut_module(&mut conn, &request(Some(&target.id))).unwrap();
+        assert_eq!(outcome.bound_version_id, None);
+        assert_eq!(get_version(&conn, "s1").unwrap().unwrap().kind, VersionKind::Formal);
+        assert_eq!(get_version(&conn, &target.id).unwrap().unwrap().kind, VersionKind::Draft);
     }
 
     #[test]
