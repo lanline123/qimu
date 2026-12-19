@@ -159,6 +159,44 @@ impl App {
                             {
                                 self.create_unit_from_paste();
                             }
+                            ui.add_space(2.0);
+                            // 新建模块 (tail line T8,
+                            // 2026-12-19): the create entry
+                            // no longer lives only on an
+                            // empty folder's placeholder —
+                            // a wall whose folders all hold
+                            // modules had no way in. The
+                            // toolbar seat opens the wall's
+                            // standing create dialog, filed
+                            // into the tree selection's
+                            // folder (folder_filter, the
+                            // create landing) or the root
+                            // bucket. It lights only on the
+                            // wall face itself — the dialog
+                            // renders there — and stands
+                            // down in a picking session,
+                            // the placeholder's own gate.
+                            let create_enabled = matches!(
+                                self.content.stack.top(),
+                                ContentFrame::Wall(_)
+                            ) && !self.content.cache_open
+                                && self.build_index.is_none()
+                                && self.insert_pick.is_none();
+                            if self.tool_slot(
+                                ui,
+                                create_enabled,
+                                false,
+                                tr("新建模块"),
+                                ChromeIcon::Plus,
+                            ) {
+                                let folder = self
+                                    .content
+                                    .folder_filter
+                                    .clone()
+                                    .filter(|f| !f.is_empty())
+                                    .unwrap_or_else(|| "__root__".to_string());
+                                self.content.module_pending_create = Some(folder);
+                            }
                         }
                         Page::Index => {
                             if self.tool_slot(ui, true, false, tr("新建索引"), ChromeIcon::NewIndex) {

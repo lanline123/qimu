@@ -2087,6 +2087,39 @@ impl App {
                         // sentence goes the way of the filtered
                         // one (user rulings 2026-12-06 19:12
                         // and 2026-12-07 08:53).
+                        // The wall's own empty state (tail
+                        // line T8, 2026-12-19): when no
+                        // section stands at all — a name
+                        // search with no match suppresses
+                        // every empty section — the wall
+                        // was bare with no create entry.
+                        // The shared placeholder card stands
+                        // here instead, its pair filed into
+                        // the root bucket; a picking session
+                        // keeps it inert, the empty-folder
+                        // placeholder's own gate. Still no
+                        // sentence.
+                        if ctx.sections.is_empty() {
+                            let (rect, want_new, want_import) =
+                                empty_placeholder_card(
+                                    ui,
+                                    wall_w,
+                                    tr("新建模块"),
+                                    Some(tr("导入 PPT")),
+                                );
+                            content_rects.push(rect);
+                            ctx.empty_rects.push((None, rect));
+                            if want_new && !in_session {
+                                ctx.acts.push(ModuleWallAct::EmptyNew(
+                                    "__root__".to_string(),
+                                ));
+                            }
+                            if want_import && !in_session {
+                                ctx.acts.push(ModuleWallAct::EmptyImport(
+                                    "__root__".to_string(),
+                                ));
+                            }
+                        }
                         // The drag resolve's wall clip (line
                         // WK): the section blocks span it.
                         let wall_clip = ui.clip_rect();

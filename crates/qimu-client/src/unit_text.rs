@@ -163,3 +163,23 @@ pub(crate) fn page_note(version: &Value, slot: usize) -> String {
         .to_string()
 }
 
+#[cfg(test)]
+mod lang_display_name_tests {
+    use super::lang_display_name;
+
+    #[test]
+    fn bilingual_pseudo_language_wears_its_name_not_bi() {
+        // Tail line T8: the `bi` pseudo-language paints
+        // as 双语 / Bilingual (by UI language) on the
+        // standard card's tag row, never as the bare
+        // code; the name-stored form paints the same.
+        for stored in ["bi", "双语", "Bilingual"] {
+            let shown = lang_display_name(stored);
+            assert!(
+                shown == "双语" || shown == "Bilingual",
+                "{stored} painted as {shown}"
+            );
+        }
+    }
+}
+

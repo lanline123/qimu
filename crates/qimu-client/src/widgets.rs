@@ -1347,6 +1347,15 @@ mod showroom_columns_tests {
     use super::showroom_columns_for_width;
 
     #[test]
+    fn dialog_title_default_is_18px() {
+        // Tail line T8: the 18-vs-19 call settles on 18 —
+        // the dialog title default is the title kit's
+        // page-title caliber, one shared constant.
+        assert_eq!(super::TITLE_PAGE_SIZE, 18.0);
+        assert_eq!(super::super::DIALOG_TITLE_SIZE_DEFAULT, 18.0);
+    }
+
+    #[test]
     fn columns_wrap_to_the_measured_width() {
         // A 1200px viewport at the 280 minimum: four
         // columns of 291, never a fifth running off-screen.

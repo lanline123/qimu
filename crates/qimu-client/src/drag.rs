@@ -1268,6 +1268,15 @@ pub(super) fn paint_flat_seam(
 
 /// THE insertion-seam line width, site-wide (S5 convergence:
 /// the page walls' hand-painted 2.5pt lines retire onto this).
+/// Default settled at 2pt (tail line T8, 2026-12-19: the
+/// long-pending 2.5pt-vs-2pt call lands on the value every
+/// wall already paints through this seat; the folder tree's
+/// and the #105 rail's hand-written 2.0 copies retire onto
+/// `seam_stroke` with it, so this constant is the one place
+/// a future change touches). The #20.1.1 seam strip's
+/// insert affordance (paint_insert_affordance, the circled
+/// + with its 1pt rule) is that face's standing strip
+/// design, not a drag-seam line, and does not ride this.
 pub(super) const SEAM_LINE_W: f32 = 2.0;
 
 pub(super) fn seam_stroke() -> egui::Stroke {
@@ -1868,6 +1877,15 @@ mod seat_tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn seam_line_width_default_is_2pt_site_wide() {
+        // Tail line T8: the 2.5pt-vs-2pt call settles on
+        // 2pt, carried by this one constant; every seam
+        // painter reads it through seam_stroke.
+        assert_eq!(SEAM_LINE_W, 2.0);
+        assert_eq!(seam_stroke().width, SEAM_LINE_W);
     }
 
     #[test]

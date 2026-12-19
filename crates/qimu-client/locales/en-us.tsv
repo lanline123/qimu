@@ -1618,3 +1618,5 @@
 	行业	Industry
 	重点	Focus
 	默认（沿现行为）	Default (current behavior)
+	撤销	Undo
+	重做	Redo

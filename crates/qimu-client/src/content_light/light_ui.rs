@@ -1858,7 +1858,11 @@ impl App {
                                             if slots.is_empty() {
                                                 // Empty group: the
                                                 // landing line under
-                                                // its status row.
+                                                // its status row —
+                                                // the shared 2pt seam
+                                                // stroke (tail line
+                                                // T8), as the column
+                                                // seam beside it.
                                                 let y = rect.bottom() + 6.0;
                                                 ui.painter().line_segment(
                                                     [
@@ -1871,10 +1875,7 @@ impl App {
                                                             y,
                                                         ),
                                                     ],
-                                                    egui::Stroke::new(
-                                                        2.0,
-                                                        palette_color(ACCENT),
-                                                    ),
+                                                    seam_stroke(),
                                                 );
                                             } else {
                                                 paint_column_seam(

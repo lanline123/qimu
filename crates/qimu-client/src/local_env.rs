@@ -929,11 +929,17 @@ pub(super) fn save_sidebar_width(width: f32) {
 /// the fixed 18 (widgets::title_text).
 pub(super) const DIALOG_TITLE_SIZE_MIN: f32 = 12.0;
 pub(super) const DIALOG_TITLE_SIZE_MAX: f32 = 28.0;
+/// The dialog title size default (tail line T8,
+/// 2026-12-19: the long-pending 18-vs-19 call settles on
+/// 18 — the title kit's page-title caliber, so a dialog
+/// title and a content-page title stand at one size until
+/// the user adjusts the setting away from it).
+pub(super) const DIALOG_TITLE_SIZE_DEFAULT: f32 = TITLE_PAGE_SIZE;
 
 pub(super) fn load_dialog_title_size() -> f32 {
     match client_settings()["dialog_title_size"].as_f64() {
         Some(v) => (v as f32).clamp(DIALOG_TITLE_SIZE_MIN, DIALOG_TITLE_SIZE_MAX),
-        None => TITLE_PAGE_SIZE,
+        None => DIALOG_TITLE_SIZE_DEFAULT,
     }
 }
 

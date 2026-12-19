@@ -366,7 +366,32 @@ pub fn lang_code_of(raw: &str) -> String {
         "俄语" => "ru".to_string(),
         "阿拉伯语" => "ar".to_string(),
         "越南语" => "vi".to_string(),
+        // The bilingual pseudo-language (tail line T8,
+        // 2026-12-19): its display name is 双语 / Bilingual
+        // (the client's lang_display_name), never the bare
+        // code `bi` on a card tag; the name must derive
+        // back to the code here or a name-stored value
+        // resolves as a different language than a
+        // code-stored one and the English UI paints the
+        // Chinese name.
+        "双语" | "Bilingual" | "bilingual" => "bi".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod lang_code_of_tests {
+    use super::lang_code_of;
+
+    #[test]
+    fn bilingual_pseudo_language_name_derives_to_bi() {
+        // Tail line T8: 双语 / Bilingual is the display
+        // name of the `bi` pseudo-language; name-stored
+        // and code-stored values are one language.
+        assert_eq!(lang_code_of("双语"), "bi");
+        assert_eq!(lang_code_of("Bilingual"), "bi");
+        assert_eq!(lang_code_of("bi"), "bi");
+        assert_eq!(lang_code_of("中文"), "zh");
     }
 }
 

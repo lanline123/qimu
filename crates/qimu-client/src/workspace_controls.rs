@@ -229,6 +229,44 @@ fn menu_item(ui: &mut egui::Ui, label: &str) -> bool {
 impl App {
     pub(super) fn workspace_edit_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(egui::RichText::new(tr("编辑")).size(12.0), |ui| {
+            // The visible undo / redo entries (tail line
+            // T8, 2026-12-19): direct deletes keep no
+            // confirm dialog, so the way back must be
+            // findable without knowing Ctrl+Z — the edit
+            // menu carries the application history's two
+            // directions, greyed while their stack is
+            // empty, spending the keyboard seats' own
+            // apply path (page_ref_history_key). A modal
+            // standing over the menu greys both, the
+            // chords' own gate.
+            let (can_undo, can_redo) = {
+                let history = crate::page_history::PAGE_REF_HISTORY
+                    .lock()
+                    .unwrap();
+                (history.can_undo(), history.can_redo())
+            };
+            let modal = self.modal_dialog_open();
+            if ui
+                .add_enabled(
+                    can_undo && !modal,
+                    egui::Button::new(tr("撤销")),
+                )
+                .clicked()
+            {
+                self.page_ref_history_key(true);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    can_redo && !modal,
+                    egui::Button::new(tr("重做")),
+                )
+                .clicked()
+            {
+                self.page_ref_history_key(false);
+                ui.close();
+            }
+            ui.separator();
             if menu_item(ui, "全局搜索") {
                 self.workspace_controls.focus_search = true;
             }
@@ -1603,5 +1641,25 @@ fn msg_age(created_ms: i64) -> String {
             let y = if m <= 2 { y + 1 } else { y };
             format!("{y:04}-{m:02}-{d:02}")
         }
+    }
+}
+
+#[cfg(test)]
+mod wall_search_hit_tests {
+    use super::wall_search_hit;
+
+    #[test]
+    fn module_wall_name_search_matches_name_and_description() {
+        // Tail line T8: the #30 by-name search stays —
+        // the toolbar box scopes to the module wall and
+        // this match narrows it by name / description,
+        // case-insensitively; an empty term is the exit
+        // and matches the whole wall again.
+        assert!(wall_search_hit("电池", &["电池包介绍", ""]));
+        assert!(wall_search_hit("pack", &["模块甲", "Battery PACK"]));
+        assert!(wall_search_hit("  电池  ", &["电池包介绍", ""]));
+        assert!(!wall_search_hit("光伏", &["电池包介绍", "储能"]));
+        assert!(wall_search_hit("", &["电池包介绍", ""]));
+        assert!(wall_search_hit("   ", &["", ""]));
     }
 }

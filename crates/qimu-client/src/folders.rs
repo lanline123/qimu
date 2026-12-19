@@ -1064,12 +1064,16 @@ impl App {
                                     (row_rects[idx - 1].2.bottom() + row_rects[idx].2.top())
                                         / 2.0
                                 };
+                                // The shared seam stroke (tail
+                                // line T8): the folder tree's
+                                // drag seam is the site-wide
+                                // 2pt seam line, not a hand copy.
                                 ui.painter().line_segment(
                                     [
                                         egui::pos2(first.left() + 4.0, y),
                                         egui::pos2(first.right() - 4.0, y),
                                     ],
-                                    egui::Stroke::new(2.0, palette_color(ACCENT)),
+                                    seam_stroke(),
                                 );
                                 go = Some((parent_opt, before));
                             }
