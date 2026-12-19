@@ -150,16 +150,20 @@ fn canon_language_channel_reads_the_unified_chain() {
 
     // Sameness with the published face: freeze the
     // pin board, and the channel's read IS the pin
-    // board's resolved read, value for value — the
-    // same function SR1-a pinned the two faces to.
-    // The freeze changes the presentation itself, and
-    // the test pins that too: the board froze the
-    // Chinese version (the latest entry's freeze-time
-    // identity), and a version is a multi-language
-    // bundle whose only group here is Chinese, so the
-    // English request now lands on the frozen bundle
-    // and reports Chinese — the unpinned read's
-    // per-language latest resolution no longer runs.
+    // board's strategy-surface read, value for value —
+    // the same function SR1-a pinned the two faces to.
+    // The freeze does NOT change the presentation
+    // under the default 始终最新 tier (no strategy was
+    // named at publish): a follow-latest pin still
+    // re-resolves per language at read time — the
+    // board row keeps recording the Chinese version it
+    // froze, but the English request lands on the
+    // English version and reports English, exactly as
+    // the unpinned read above did. Only 跟随审核版 /
+    // 完全冻结 stand on the frozen identity. The
+    // entry's reported language is the language it
+    // actually lands in, never the stored or requested
+    // one rewritten.
     // The face read is computed inside the lock block
     // and the block CLOSES before the channel call:
     // `showroom_canon_entries_at` takes the same store
@@ -174,24 +178,32 @@ fn canon_language_channel_reads_the_unified_chain() {
             .set_module_index_pins(&index_id, &commit)
             .expect("freeze the board");
         store
-            .read_module_index_pins_resolved_for_language(&index_id, Some("en"))
+            .read_module_index_pins_resolved_for_surface(
+                &index_id,
+                qimu_core::module_model::StrategySurface::Showroom,
+                Some("en"),
+            )
             .expect("published face read")
     };
     let pinned_at_en = local
         .showroom_canon_entries_at(&index_id, Some(&commit), "en")
         .expect("held index answers");
     assert_eq!(pinned_at_en, values_of(face));
-    assert!(
-        pinned_at_en
-            .iter()
-            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh")
-    );
-    // On the board, the menu follows the frozen
-    // identities: only the frozen bundle's own
-    // language remains on offer.
+    // The pinned presentation is the unpinned one:
+    // the latest entry lands on the English version
+    // in English, the fixed entry stays on its pinned
+    // Chinese version and reports Chinese.
+    assert_eq!(pinned_at_en.len(), 2);
+    assert_eq!(pinned_at_en[0]["version_id"], v_en.as_str());
+    assert_eq!(pinned_at_en[0]["language"], "en");
+    assert_eq!(pinned_at_en[1]["version_id"], v_zh.as_str());
+    assert_eq!(pinned_at_en[1]["language"], "zh");
+    // On the board under 始终最新， the menu follows
+    // what the presentation can land in: the
+    // follow-latest pin still reaches both languages.
     assert_eq!(
         local.showroom_canon_languages(&index_id, Some(&commit)),
-        Some(vec!["zh".to_string()])
+        Some(vec!["zh".to_string(), "en".to_string()])
     );
 
     // An index this library does not hold: both

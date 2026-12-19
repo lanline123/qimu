@@ -453,18 +453,22 @@ impl LocalStore {
     /// else the anchored commit's stored entries,
     /// mirroring the presentation read's own preference —
     /// in discovery order. What one entry contributes
-    /// follows the read that will present it: on the
-    /// unpinned commit read a follow-latest entry
-    /// re-resolves per language across its module's
-    /// active formal versions, so it offers every language
-    /// they carry; a fixed entry, and EVERY entry on the
-    /// pin board (the board's read resolves within the
-    /// frozen version's own groups — a version is a
-    /// multi-language bundle, and the freeze froze the
-    /// identity), offers only its resolved version's own
-    /// group languages. `None` when this library does not
-    /// hold the index (the probe stays unanswered, as the
-    /// legacy probe's did for organization decks).
+    /// follows the read that will present it: a
+    /// follow-latest entry re-resolves per language
+    /// across its module's active formal versions, so it
+    /// offers every language they carry — on the
+    /// unpinned commit read, and on the pin board too
+    /// while the publish strategy is the default
+    /// 始终最新 tier, whose surface read follows the
+    /// latest formal version per language (the board row
+    /// itself is never rewritten). A fixed entry, and
+    /// every pin under 跟随审核版 / 完全冻结 (those tiers
+    /// stand on the board's frozen identities — a version
+    /// is a multi-language bundle), offers only its
+    /// resolved version's own group languages. `None`
+    /// when this library does not hold the index (the
+    /// probe stays unanswered, as the legacy probe's did
+    /// for organization decks).
     pub fn showroom_canon_languages(
         &self,
         index_id: &str,
@@ -475,15 +479,23 @@ impl LocalStore {
             return None;
         }
         // (stored version id, follow-latest?) per anchored
-        // entry position. A pin-board entry never scans
-        // its module: the board froze the version identity
-        // and its read presents that version's own groups,
-        // so a frozen follow-latest entry contributes like
-        // a fixed one.
+        // entry position. A follow-latest pin scans its
+        // module only under the default 始终最新 tier —
+        // the same condition under which the surface read
+        // re-resolves it per language; under 跟随审核版 /
+        // 完全冻结 the board's frozen identity stands and
+        // the pin contributes like a fixed one.
         let mut slots: Vec<(String, bool)> = Vec::new();
         if let Ok(Some(board)) = store.list_module_index_pins(index_id) {
+            let follow_latest = store
+                .get_module_index_publish_strategy(index_id)
+                .unwrap_or_default()
+                == qimu_core::module_model::PublishStrategy::Latest;
             for pin in &board.pins {
-                slots.push((pin.version_id.clone(), false));
+                slots.push((
+                    pin.version_id.clone(),
+                    follow_latest && entry_policy_is_latest(&pin.policy_json),
+                ));
             }
         } else if let Some(cid) = commit_id {
             if let Ok(entries) = store.read_module_index_entries(cid) {
