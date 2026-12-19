@@ -103,6 +103,11 @@ pub(crate) fn canonical_pages_from(
                 if v.is_empty() { "auto".to_string() } else { v }
             },
             reference_count: i(p, "reference_count"),
+            translation_link_count: i(p, "translation_link_count"),
+            translation_stale: p
+                .get("translation_stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
         .collect();
     (

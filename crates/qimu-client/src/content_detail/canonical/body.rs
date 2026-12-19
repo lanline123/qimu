@@ -316,6 +316,31 @@ impl App {
                                         ),
                                     };
                                 chip(ui, prov_label, prov_fg, prov_bg);
+                                // The stale-translation
+                                // reminder (line C): a
+                                // source page this page
+                                // translates from moved
+                                // since the link was
+                                // declared / last
+                                // reviewed. It rides the
+                                // same tag row as the
+                                // language facts and
+                                // coexists with the
+                                // version's 机翻 / 需复核
+                                // chip — each mark says
+                                // its own thing. Orange,
+                                // the state-tag pair
+                                // 草稿 wears: an action
+                                // reminder, not the
+                                // 缺译 red.
+                                if page.translation_stale {
+                                    chip(
+                                        ui,
+                                        tr("待更新"),
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
                             });
                         },
                     );
@@ -492,6 +517,19 @@ impl App {
                             tr("存为拼装…"),
                             !distinct_sel.is_empty(),
                         ),
+                        CardMenuNode::Separator,
+                        // Optional translation association
+                        // (line C): the panel lists this
+                        // page's links and the version's
+                        // other-group candidates; the
+                        // review seat arms only while the
+                        // card wears 待更新.
+                        CardMenuNode::item(108, tr("翻译关联…")),
+                        CardMenuNode::item_enabled(
+                            109,
+                            tr("标记已复核"),
+                            page.translation_stale,
+                        ),
                     ];
                     // The six-ability segment (line S6,
                     // base 200): copy/cut/delete act on
@@ -575,6 +613,17 @@ impl App {
                         Some(106) => {
                             cu.group_input =
                                 Some(CanonicalGroupInput::ReferencePage);
+                        }
+                        Some(108) => {
+                            acts.push(CanonicalAct::OpenTranslationLinks {
+                                page_id: page.id.clone(),
+                                page_title: title.clone(),
+                            });
+                        }
+                        Some(109) => {
+                            acts.push(CanonicalAct::ReviewPageTranslations {
+                                page_id: page.id.clone(),
+                            });
                         }
                         Some(n) if n == 200 + SIX_COPY || n == 200 + SIX_CUT => {
                             if let Some(source) = cu.page_list_id() {
@@ -1960,6 +2009,165 @@ impl App {
                     }
                 }
                 cu.group_input = None;
+            }
+        }
+
+        // The translation-link panel (line C): the page's
+        // declared associations in both directions, each
+        // with its stale state and its review / unlink
+        // seats, then the version's other-group pages as
+        // candidates with the two direction seats. The
+        // association is optional and many-to-many — an
+        // empty list is a language-unique page, a standing
+        // state the panel says out loud rather than an
+        // error. Writes fire acts; the runner refreshes
+        // the rows and the reload carries the panel.
+        if let Some(panel) = cu.translation_panel.clone() {
+            let mut panel_acts: Vec<CanonicalAct> = Vec::new();
+            let subtitle = format!(
+                "{}「{}」{}",
+                tr("页面"),
+                panel.page_title,
+                tr("的跨语言翻译关联（可选，可一对多 / 多对一）")
+            );
+            let resp = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("canonical-translation-links"),
+                    tr("翻译关联"),
+                    ChromeIcon::Bell,
+                )
+                .no_icon()
+                .subtitle(&subtitle)
+                .width(560.0),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            if panel.links.is_empty() {
+                                ui.label(tr(
+                                    "尚未建立关联：此页目前是语言独有页，不与任何其他语言页对应。",
+                                ));
+                            }
+                            for link in &panel.links {
+                                ui.horizontal(|ui| {
+                                    let (direction, other_title) =
+                                        if link.target_page_id == panel.page_id {
+                                            (tr("译自"), &link.source_title)
+                                        } else {
+                                            (tr("译为"), &link.target_title)
+                                        };
+                                    let other = if other_title.is_empty() {
+                                        tr("（无标题）").to_string()
+                                    } else {
+                                        other_title.clone()
+                                    };
+                                    ui.label(format!("{direction}「{other}」"));
+                                    if link.stale
+                                        && link.target_page_id == panel.page_id
+                                    {
+                                        chip(
+                                            ui,
+                                            tr("待更新"),
+                                            palette_color(CHIP_ORANGE_FG),
+                                            CHIP_ORANGE_BG,
+                                        );
+                                        if ui.button(tr("标记已复核")).clicked() {
+                                            panel_acts.push(
+                                                CanonicalAct::ReviewTranslationLink {
+                                                    link_id: link.id.clone(),
+                                                },
+                                            );
+                                        }
+                                    } else if link.stale {
+                                        ui.label(tr("对方待更新"));
+                                    }
+                                    if ui.button(tr("解除关联")).clicked() {
+                                        panel_acts.push(
+                                            CanonicalAct::UnlinkTranslation {
+                                                link_id: link.id.clone(),
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(panel_title_text(tr(
+                                "与本版本其他语言组的页面建立关联",
+                            )));
+                            if panel.candidates.is_empty() {
+                                ui.label(tr(
+                                    "本版本没有其他语言组的页面可关联。",
+                                ));
+                            }
+                            for cand in &panel.candidates {
+                                let already_out = panel.links.iter().any(|l| {
+                                    l.source_page_id == panel.page_id
+                                        && l.target_page_id == cand.page_id
+                                });
+                                let already_in = panel.links.iter().any(|l| {
+                                    l.source_page_id == cand.page_id
+                                        && l.target_page_id == panel.page_id
+                                });
+                                ui.horizontal(|ui| {
+                                    chip(
+                                        ui,
+                                        &lang_display_name(&cand.language),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                    let cand_title = if cand.title.is_empty() {
+                                        tr("（无标题）").to_string()
+                                    } else {
+                                        cand.title.clone()
+                                    };
+                                    ui.label(cand_title);
+                                    if ui
+                                        .add_enabled(
+                                            !already_in,
+                                            egui::Button::new(tr("本页译自它")),
+                                        )
+                                        .clicked()
+                                    {
+                                        panel_acts.push(
+                                            CanonicalAct::LinkTranslation {
+                                                source_page_id: cand
+                                                    .page_id
+                                                    .clone(),
+                                                target_page_id: panel
+                                                    .page_id
+                                                    .clone(),
+                                            },
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !already_out,
+                                            egui::Button::new(tr("它译自本页")),
+                                        )
+                                        .clicked()
+                                    {
+                                        panel_acts.push(
+                                            CanonicalAct::LinkTranslation {
+                                                source_page_id: panel
+                                                    .page_id
+                                                    .clone(),
+                                                target_page_id: cand
+                                                    .page_id
+                                                    .clone(),
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                },
+            );
+            acts.extend(panel_acts);
+            if resp.should_close() {
+                cu.translation_panel = None;
             }
         }
 

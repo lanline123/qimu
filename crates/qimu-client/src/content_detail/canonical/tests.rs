@@ -270,6 +270,8 @@
             loose_fp: String::new(),
             provenance: "auto".to_string(),
             reference_count: 1,
+            translation_link_count: 0,
+            translation_stale: false,
         }
     }
 

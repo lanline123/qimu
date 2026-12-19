@@ -98,6 +98,7 @@ impl App {
             edit_content_size: None,
             edit_panel_scroll_pending: false,
             version_card_rects: HashMap::new(),
+            translation_panel: None,
         };
         // The previous snapshot's selected version carries
         // FIRST, on its own: the pages fill below reads the

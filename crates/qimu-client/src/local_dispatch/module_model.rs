@@ -81,6 +81,11 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-pages", "unmerge"]) => post_module_pages_unmerge(local, body),
             ("POST", ["v1", "module-pages", "merge-preview"]) => post_module_pages_merge_preview(local, body),
             ("GET", ["v1", "module-pages", "suspected-pairs"]) => get_module_pages_suspected_pairs(local),
+            ("POST", ["v1", "module-pages", "translation-links"]) => post_module_pages_translation_links(local, body),
+            ("DELETE", ["v1", "module-pages", "translation-links", link_id]) => delete_module_pages_translation_links_by_link_id(local, link_id),
+            ("POST", ["v1", "module-pages", "translation-links", link_id, "review"]) => post_module_pages_translation_links_by_link_id_review(local, link_id),
+            ("GET", ["v1", "module-pages", page_id, "translation-links"]) => get_module_pages_by_page_id_translation_links(local, page_id),
+            ("POST", ["v1", "module-pages", page_id, "translation-review"]) => post_module_pages_by_page_id_translation_review(local, page_id),
             ("GET", ["v1", "modules", module_id, "trashed-versions"]) => get_modules_by_module_id_trashed_versions(local, module_id),
             ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => post_modules_by_module_id_versions_reorder(local, body, module_id),
             ("POST", ["v1", "modules", module_id, "versions", "copy"]) => post_modules_by_module_id_versions_copy(local, body, module_id),
@@ -288,6 +293,30 @@ fn get_module_versions_by_version_id_pages(local: &LocalStore, query: &str, vers
         )?
         .ok_or_else(|| "当前版本没有请求语言或任何可用基准语言".to_string())?;
     let pages = store.list_module_pages(version_id, &resolved.language)?;
+    // Translation-link facts (line C) ride each page row:
+    // how many optional cross-language associations touch
+    // the page, and whether it currently wears the
+    // derived stale-translation mark. A facts read failure
+    // omits the marks (display only), never the pages.
+    let page_ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
+    let facts = store
+        .module_page_translation_facts(&page_ids)
+        .unwrap_or_default();
+    let pages: Vec<Value> = pages
+        .into_iter()
+        .map(|page| {
+            let (link_count, stale) = facts
+                .get(&page.id)
+                .copied()
+                .unwrap_or((0, false));
+            let mut row = serde_json::to_value(&page).unwrap_or(Value::Null);
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("translation_link_count".into(), json!(link_count));
+                obj.insert("translation_stale".into(), json!(stale));
+            }
+            row
+        })
+        .collect();
     Ok(json!({
         "version_id": version_id,
         "requested_language": requested_language,
@@ -638,6 +667,66 @@ fn post_module_versions_by_version_id_replace_deck(local: &LocalStore, body: &Va
         &base,
     )?;
     Ok(serde_json::to_value(&outcome).map_err(|e| e.to_string())?)
+}
+
+/// POST /v1/module-pages/translation-links — declare the
+/// target page a translation of the source page (line C).
+/// Optional and many-to-many; the declaration stamps the
+/// source's current content, so the target starts fresh
+/// and reads stale only after the source moves.
+fn post_module_pages_translation_links(local: &LocalStore, body: &Value) -> Result<Value, String> {
+    let source = body
+        .get("source_page_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target = body
+        .get("target_page_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if source.is_empty() || target.is_empty() {
+        return Err("source_page_id / target_page_id 不能为空".into());
+    }
+    let store = local.store.lock().unwrap();
+    let link = store.link_module_page_translation(source, target)?;
+    Ok(json!({ "link": link }))
+}
+
+/// DELETE /v1/module-pages/translation-links/{id} — remove
+/// one declared association; neither page is touched.
+fn delete_module_pages_translation_links_by_link_id(local: &LocalStore, link_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let removed = store.unlink_module_page_translation(link_id)?;
+    Ok(json!({ "ok": removed }))
+}
+
+/// POST /v1/module-pages/translation-links/{id}/review —
+/// the human checked this translation against the source's
+/// current content: re-stamp the link, clearing the
+/// target's stale mark until the source moves again.
+fn post_module_pages_translation_links_by_link_id_review(local: &LocalStore, link_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let link = store
+        .review_module_page_translation_link(link_id)?
+        .ok_or_else(|| "翻译关联不存在".to_string())?;
+    Ok(json!({ "link": link }))
+}
+
+/// GET /v1/module-pages/{id}/translation-links — every
+/// association touching the page, both directions, with
+/// the derived stale state per link.
+fn get_module_pages_by_page_id_translation_links(local: &LocalStore, page_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let links = store.list_module_page_translation_links(page_id)?;
+    Ok(json!({ "page_id": page_id, "links": links }))
+}
+
+/// POST /v1/module-pages/{id}/translation-review — review
+/// every incoming link of the page at once (the page
+/// card's mark-reviewed seat).
+fn post_module_pages_by_page_id_translation_review(local: &LocalStore, page_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    let reviewed = store.review_module_page_translation_links(page_id)?;
+    Ok(json!({ "ok": true, "reviewed": reviewed }))
 }
 
 fn get_module_pages_suspected_pairs(local: &LocalStore) -> Result<Value, String> {

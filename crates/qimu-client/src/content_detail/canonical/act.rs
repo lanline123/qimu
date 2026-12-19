@@ -528,6 +528,71 @@ impl App {
                     .map_err(|e| e.to_string())?;
                     Ok(Some(tr("已替换页面内容").to_string()))
                 }
+                CanonicalAct::OpenTranslationLinks {
+                    page_id,
+                    page_title,
+                } => {
+                    // Read the page's associations and the
+                    // shown version's other-group candidates,
+                    // then arm the panel in the session
+                    // state; the trailing reload carries it
+                    // (preserve_session_from) while its page
+                    // stands in the shown group.
+                    let panel =
+                        self.fetch_translation_panel(st, &page_id, &page_title)?;
+                    if let Some(cu) = &mut st.canonical {
+                        cu.translation_panel = Some(panel);
+                    }
+                    Ok(None)
+                }
+                CanonicalAct::LinkTranslation {
+                    source_page_id,
+                    target_page_id,
+                } => {
+                    self.call_work(
+                        "POST",
+                        "/v1/module-pages/translation-links",
+                        Some(json!({
+                            "source_page_id": source_page_id,
+                            "target_page_id": target_page_id,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.refresh_translation_panel(st);
+                    Ok(Some(tr("已建立翻译关联").to_string()))
+                }
+                CanonicalAct::UnlinkTranslation { link_id } => {
+                    self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-pages/translation-links/{link_id}"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.refresh_translation_panel(st);
+                    Ok(Some(tr("已解除翻译关联").to_string()))
+                }
+                CanonicalAct::ReviewTranslationLink { link_id } => {
+                    self.call_work(
+                        "POST",
+                        &format!(
+                            "/v1/module-pages/translation-links/{link_id}/review"
+                        ),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.refresh_translation_panel(st);
+                    Ok(Some(tr("已标记复核").to_string()))
+                }
+                CanonicalAct::ReviewPageTranslations { page_id } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-pages/{page_id}/translation-review"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.refresh_translation_panel(st);
+                    Ok(Some(tr("已标记复核，待更新已清除").to_string()))
+                }
             }
         })();
         match result {
@@ -545,6 +610,100 @@ impl App {
             }
             Err(e) => {
                 self.say(format!("{}：{e}", tr("操作失败")));
+            }
+        }
+    }
+
+    /// Read one page's translation associations plus the
+    /// shown version's other-language-group pages as link
+    /// candidates (line C). Candidates exclude the page
+    /// itself; a same-entity reference in another group is
+    /// the same page, never its own translation.
+    fn fetch_translation_panel(
+        &mut self,
+        st: &UnitState,
+        page_id: &str,
+        page_title: &str,
+    ) -> Result<TranslationLinkPanel, String> {
+        let resp = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-pages/{page_id}/translation-links"),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let links = resp
+            .get("links")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|l| TranslationLinkRow {
+                id: s(l, "id"),
+                source_page_id: s(l, "source_page_id"),
+                target_page_id: s(l, "target_page_id"),
+                source_title: s(l, "source_title"),
+                target_title: s(l, "target_title"),
+                stale: l
+                    .get("stale")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        if let Some(cu) = &st.canonical {
+            if let Some(version) = cu.selected().cloned() {
+                for group in &version.languages {
+                    if group.language == cu.pages_language {
+                        continue;
+                    }
+                    let path = format!(
+                        "/v1/module-versions/{}/pages?language={}",
+                        version.id, group.language
+                    );
+                    if let Ok(resp) = self.call_work("GET", &path, None) {
+                        let (resolved, _fallback, pages) =
+                            canonical_pages_from(&resp);
+                        if resolved != group.language {
+                            continue;
+                        }
+                        for page in pages {
+                            if page.id != page_id {
+                                candidates.push(TranslationCandidate {
+                                    page_id: page.id,
+                                    language: group.language.clone(),
+                                    title: page.title,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(TranslationLinkPanel {
+            page_id: page_id.to_string(),
+            page_title: page_title.to_string(),
+            links,
+            candidates,
+        })
+    }
+
+    /// Re-read the standing panel's rows after one of its
+    /// own writes, so the modal the reload carries over
+    /// shows the association set as it now stands. A
+    /// failed re-read keeps the standing rows rather than
+    /// closing the panel under the user.
+    fn refresh_translation_panel(&mut self, st: &mut UnitState) {
+        let standing = st
+            .canonical
+            .as_ref()
+            .and_then(|cu| cu.translation_panel.clone());
+        if let Some(panel) = standing {
+            if let Ok(fresh) =
+                self.fetch_translation_panel(st, &panel.page_id, &panel.page_title)
+            {
+                if let Some(cu) = &mut st.canonical {
+                    cu.translation_panel = Some(fresh);
+                }
             }
         }
     }

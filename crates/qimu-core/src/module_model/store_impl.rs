@@ -945,6 +945,60 @@ impl crate::store::Store {
         list_languages(&self.conn, version_id).map_err(|e| e.to_string())
     }
 
+    /// Declare `target_page_id` a translation of
+    /// `source_page_id` (line C, optional cross-language
+    /// association; see `translation_links`). Idempotent
+    /// per pair; language resolution never reads links.
+    pub fn link_module_page_translation(
+        &self,
+        source_page_id: &str,
+        target_page_id: &str,
+    ) -> Result<PageTranslationLink, String> {
+        link_page_translation(&self.conn, source_page_id, target_page_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Remove one declared translation association by id.
+    pub fn unlink_module_page_translation(&self, link_id: &str) -> Result<bool, String> {
+        unlink_page_translation(&self.conn, link_id).map_err(|e| e.to_string())
+    }
+
+    /// Every translation link touching one page, both
+    /// directions, stale state derived at read time.
+    pub fn list_module_page_translation_links(
+        &self,
+        page_id: &str,
+    ) -> Result<Vec<PageTranslationLink>, String> {
+        list_page_translation_links(&self.conn, page_id).map_err(|e| e.to_string())
+    }
+
+    /// Review one link: re-stamp it to the source's
+    /// current content, clearing the target's stale mark.
+    pub fn review_module_page_translation_link(
+        &self,
+        link_id: &str,
+    ) -> Result<Option<PageTranslationLink>, String> {
+        review_translation_link(&self.conn, link_id).map_err(|e| e.to_string())
+    }
+
+    /// Review every incoming link of one page at once
+    /// (the page card's mark-reviewed seat).
+    pub fn review_module_page_translation_links(
+        &self,
+        target_page_id: &str,
+    ) -> Result<usize, String> {
+        review_page_translation_links(&self.conn, target_page_id).map_err(|e| e.to_string())
+    }
+
+    /// Per-page (link count, stale) facts for a page-wall
+    /// read; unlinked pages are absent from the map.
+    pub fn module_page_translation_facts(
+        &self,
+        page_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (i64, bool)>, String> {
+        page_translation_facts(&self.conn, page_ids).map_err(|e| e.to_string())
+    }
+
     /// Every language present as canonical content (see
     /// `list_content_languages`): the settings base card's
     /// not-yet-ranked source. A read failure reads as no

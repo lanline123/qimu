@@ -31,6 +31,7 @@ mod index_read;
 mod formalize;
 mod trash;
 mod backrefs;
+mod translation_links;
 mod store_impl;
 
 pub use types::*;
@@ -47,6 +48,7 @@ pub use index_read::*;
 pub use formalize::*;
 pub use trash::*;
 pub use backrefs::*;
+pub use translation_links::*;
 
 #[cfg(test)]
 mod tests;

@@ -109,6 +109,58 @@ pub(crate) struct CanonicalPage {
     /// Live references across all modules and versions —
     /// the §6.3 shared-edit notice reads this.
     pub reference_count: i64,
+    /// Optional cross-language translation associations
+    /// touching this page entity, either direction (line
+    /// C), as the pages read carried them. Zero is the
+    /// language-unique default, not a missing translation.
+    pub translation_link_count: i64,
+    /// True while some source page this page translates
+    /// from has moved since the link was declared / last
+    /// reviewed — the card's 「待更新」 tag (line C).
+    /// Derived in core at read time; editing this page
+    /// never clears it, only a review does.
+    pub translation_stale: bool,
+}
+
+/// One declared translation association as the link panel
+/// lists it (line C): the route's row, direction read
+/// against the panel's page.
+#[derive(Clone)]
+pub(crate) struct TranslationLinkRow {
+    pub id: String,
+    pub source_page_id: String,
+    pub target_page_id: String,
+    pub source_title: String,
+    pub target_title: String,
+    pub stale: bool,
+}
+
+/// One candidate page for a new association: a page of
+/// another language group of the shown version (line C).
+/// Candidates are a convenience seat, not a constraint —
+/// the core link names any two page entities; this face
+/// offers the same version's other groups, where a
+/// translation pair ordinarily stands.
+#[derive(Clone)]
+pub(crate) struct TranslationCandidate {
+    pub page_id: String,
+    pub language: String,
+    pub title: String,
+}
+
+/// The translation-link panel's standing state (line C):
+/// the page it was opened on, its associations as last
+/// read, and the candidate pages of the version's other
+/// language groups. Session state — it survives the act
+/// reloads its own writes trigger (the runner refetches
+/// the rows), and dies with a language rebuild like every
+/// other session prompt.
+#[derive(Clone)]
+pub(crate) struct TranslationLinkPanel {
+    pub page_id: String,
+    pub page_title: String,
+    pub links: Vec<TranslationLinkRow>,
+    pub candidates: Vec<TranslationCandidate>,
 }
 
 /// The canonical face's one remaining inline panel (line
@@ -293,6 +345,36 @@ pub(crate) enum CanonicalAct {
         description: String,
         notes_text: String,
     },
+    /// Open the translation-link panel on one page (line
+    /// C): the runner reads the page's associations and
+    /// the version's other-group candidates, then arms
+    /// the panel in the session state.
+    OpenTranslationLinks {
+        page_id: String,
+        page_title: String,
+    },
+    /// Declare one association from the panel (line C):
+    /// source = original, target = its translation. The
+    /// panel stays open on refreshed rows.
+    LinkTranslation {
+        source_page_id: String,
+        target_page_id: String,
+    },
+    /// Remove one association from the panel (line C).
+    UnlinkTranslation {
+        link_id: String,
+    },
+    /// Review one association from the panel (line C):
+    /// clears that link's stale state.
+    ReviewTranslationLink {
+        link_id: String,
+    },
+    /// Review every incoming association of one page
+    /// (line C): the page card menu's mark-reviewed seat,
+    /// clearing the card's 「待更新」 tag.
+    ReviewPageTranslations {
+        page_id: String,
+    },
 }
 
 /// One armed card drag's press record on the canonical
@@ -443,6 +525,9 @@ pub(crate) struct CanonicalUnit {
     /// rect in the hit test, and the signals never read
     /// the button's clicks as card clicks.
     pub version_card_rects: HashMap<String, egui::Rect>,
+    /// The translation-link panel (line C), while it
+    /// stands open on one page of the shown group.
+    pub translation_panel: Option<TranslationLinkPanel>,
 }
 
 impl CanonicalUnit {
@@ -479,6 +564,7 @@ impl CanonicalUnit {
             edit_content_size: None,
             edit_panel_scroll_pending: false,
             version_card_rects: HashMap::new(),
+            translation_panel: None,
         }
     }
 
@@ -555,6 +641,16 @@ impl CanonicalUnit {
         // blank them for a frame — the draw prunes the
         // ids the new wall no longer holds.
         self.version_card_rects = old.version_card_rects.clone();
+        // The translation-link panel (line C) carries over
+        // while its page stands in the shown group: its
+        // own writes reload the snapshot, and the runner
+        // refetches the rows into the carried panel.
+        self.translation_panel = match &old.translation_panel {
+            Some(panel) if self.pages.iter().any(|p| p.id == panel.page_id) => {
+                Some(panel.clone())
+            }
+            _ => None,
+        };
     }
 
     /// Drop the whole session half for a content-language
@@ -589,6 +685,7 @@ impl CanonicalUnit {
         self.edit_notes.clear();
         self.edit_content_size = None;
         self.edit_panel_scroll_pending = false;
+        self.translation_panel = None;
     }
 
     /// The shown language group's id: the (version,

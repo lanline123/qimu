@@ -19,7 +19,7 @@ pub(crate) const MIGRATION_BASE_VERSION: i64 = 13;
 /// test pins the chain's top to SCHEMA_VERSION, so a bump
 /// without its migration step fails CI instead of wiping the
 /// libraries of everyone who installs the new package.
-pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20)];
+pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21)];
 
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 ///
@@ -423,6 +423,33 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             reference_id TEXT NOT NULL DEFAULT '',
             PRIMARY KEY(pending_id, slide_index)
          );
+         -- Schema 21 (line C): the optional cross-language
+         -- page translation links. A link is a user-declared
+         -- association between two page ENTITIES (source =
+         -- original, target = its translation), many-to-many
+         -- in both directions; a page with no links is the
+         -- standing language-unique default. Nothing in
+         -- language resolution reads this table (zero-binding
+         -- stands): its one consumer is the derived
+         -- stale-translation reminder, which compares the
+         -- source page's current content stamp against
+         -- source_stamp, the stamp at declaration / last
+         -- review. Entity deletion cascades the link away;
+         -- reference removal never touches it.
+         CREATE TABLE IF NOT EXISTS module_page_translation_links (
+            id TEXT PRIMARY KEY,
+            source_page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
+            target_page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
+            source_stamp TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            reviewed_ms INTEGER NOT NULL DEFAULT 0,
+            CHECK(source_page_id<>target_page_id),
+            UNIQUE(source_page_id, target_page_id)
+         );
+         CREATE INDEX IF NOT EXISTS module_page_translation_links_source
+            ON module_page_translation_links(source_page_id);
+         CREATE INDEX IF NOT EXISTS module_page_translation_links_target
+            ON module_page_translation_links(target_page_id);
          "
     )?;
     conn.execute(
@@ -493,7 +520,8 @@ fn run_migration_chain(conn: &Connection, from: i64) -> rusqlite::Result<()> {
 /// XT-1), 16→17 the pinned in-use version (line YC), 17→18 the
 /// index export + lineage ledgers (line YQ), 18→19 the
 /// lightweight assembly ledgers (line ZC), 19→20 the version
-/// card name. Every
+/// card name, 20→21 the optional page translation links
+/// (line C). Every
 /// statement is idempotent, so a library that somehow already
 /// carries part of a step still migrates cleanly.
 fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
@@ -575,6 +603,29 @@ fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
             "name",
             "TEXT NOT NULL DEFAULT ''",
         ),
+        20 => {
+            // The optional cross-language page translation
+            // links (line C): pure addition — one new table,
+            // every existing row untouched, and a library
+            // that already carries it (a retried migration)
+            // passes through unchanged.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS module_page_translation_links (
+                    id TEXT PRIMARY KEY,
+                    source_page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
+                    target_page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
+                    source_stamp TEXT NOT NULL DEFAULT '',
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    reviewed_ms INTEGER NOT NULL DEFAULT 0,
+                    CHECK(source_page_id<>target_page_id),
+                    UNIQUE(source_page_id, target_page_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS module_page_translation_links_source
+                    ON module_page_translation_links(source_page_id);
+                 CREATE INDEX IF NOT EXISTS module_page_translation_links_target
+                    ON module_page_translation_links(target_page_id);",
+            )
+        }
         _ => Err(rusqlite::Error::InvalidParameterName(format!(
             "no canonical migration step from schema {from}"
         ))),
