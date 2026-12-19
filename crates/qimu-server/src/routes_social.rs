@@ -2950,48 +2950,29 @@ pub(crate) fn showroom_export_entries(
 }
 
 /// Export a showroom item's deck at item level: live item + (source
-/// group visible OR item shared to me / in my library / mine). A
-/// guest session exports a live org_public item through the same
-/// funnel, always as the company edition (org-model G2).
+/// group visible OR item shared to me / in my library / mine).
+/// Named sessions only (user ruling 2026-12-20): guests browse
+/// organization-public content read-only and never download
+/// source files, so the export door refuses guest sessions.
 pub(crate) async fn export_showroom(
     State(st): State<St>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ExportReq>,
 ) -> Api<Value> {
-    let auth_res = auth(&st, &headers);
-    let guest = has_guest_session(&st, &headers);
-    if auth_res.is_err() && !guest {
-        return Err(auth_res.unwrap_err());
-    }
+    let user = auth(&st, &headers)?;
     let (entries, source, exporter, kind) = {
         let store = st.store.lock().unwrap();
         let item = store
             .get_showroom(&id)
             .map_err(bad)?
             .ok_or_else(|| not_found())?;
-        let exporter: Option<UserRec> = match auth_res {
-            Ok(user) => {
-                if !store.showroom_item_access(&user, &item).map_err(bad)? {
-                    return Err(not_found());
-                }
-                Some(user)
-            }
-            Err(e) => {
-                if !guest || !store.guest_item_visible(&item) {
-                    return Err(e);
-                }
-                None
-            }
-        };
+        if !store.showroom_item_access(&user, &item).map_err(bad)? {
+            return Err(not_found());
+        }
+        let exporter: Option<UserRec> = Some(user);
         let (entries, source) = showroom_export_entries(&store, &item)?;
-        // Guests always receive the company edition; named
-        // exporters keep their choice of kind.
-        let kind = if exporter.is_some() {
-            req.kind.as_deref().unwrap_or("personal")
-        } else {
-            "company"
-        };
+        let kind = req.kind.as_deref().unwrap_or("personal");
         (entries, source, exporter, kind)
     };
     let st_blk = st.clone();
@@ -3056,8 +3037,8 @@ pub(crate) struct PdfExportReq {
 }
 
 /// Export a showroom item's deck as PDF (Q21): the same access funnel
-/// as export_showroom (named users by item access; a guest session
-/// only for a live org_public item, always the company edition), then
+/// as export_showroom (named users by item access; guests refused,
+/// ruling 2026-12-20), then
 /// the assembled deck goes through DeckCraft file.export. `form`:
 /// "slides" (default) | "handout" | "notes"; `page`: one 0-based
 /// deck-global page instead of the whole deck. Coexists with the
@@ -3073,39 +3054,19 @@ pub(crate) async fn export_showroom_pdf(
         f @ ("slides" | "handout" | "notes") => f.to_string(),
         other => return Err(bad(format!("未知 PDF 版式：{other}"))),
     };
-    let auth_res = auth(&st, &headers);
-    let guest = has_guest_session(&st, &headers);
-    if auth_res.is_err() && !guest {
-        return Err(auth_res.unwrap_err());
-    }
+    let user = auth(&st, &headers)?;
     let (entries, source, exporter, kind) = {
         let store = st.store.lock().unwrap();
         let item = store
             .get_showroom(&id)
             .map_err(bad)?
             .ok_or_else(|| not_found())?;
-        let exporter: Option<UserRec> = match auth_res {
-            Ok(user) => {
-                if !store.showroom_item_access(&user, &item).map_err(bad)? {
-                    return Err(not_found());
-                }
-                Some(user)
-            }
-            Err(e) => {
-                if !guest || !store.guest_item_visible(&item) {
-                    return Err(e);
-                }
-                None
-            }
-        };
+        if !store.showroom_item_access(&user, &item).map_err(bad)? {
+            return Err(not_found());
+        }
+        let exporter: Option<UserRec> = Some(user);
         let (entries, source) = showroom_export_entries(&store, &item)?;
-        // Guests always receive the company edition; named
-        // exporters keep their choice of kind.
-        let kind = if exporter.is_some() {
-            req.kind.as_deref().unwrap_or("personal")
-        } else {
-            "company"
-        };
+        let kind = req.kind.as_deref().unwrap_or("personal");
         (entries, source, exporter, kind)
     };
     // The notes form is pointless without the speaker scripts written

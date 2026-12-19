@@ -585,7 +585,10 @@ fn source_still_valid(
                 return Ok(false);
             }
             match user {
-                None => Ok(store.guest_item_visible(&item)),
+                // Guests never receive transfer bundles
+                // (ruling 2026-12-20: read-only browsing, no
+                // source download).
+                None => Ok(false),
                 Some(u) => {
                     if u.disabled {
                         return Ok(false);
@@ -598,8 +601,9 @@ fn source_still_valid(
     }
 }
 
-/// 下载侧的读闸：实名读自己的会话；宾客只读
-/// owner=guest 的会话。再过过期闸与源复检。
+/// 下载侧的读闸：实名读自己的会话；游客一律拒绝
+/// （2026-12-20 裁定：只读浏览，不下载源文件）。
+/// 再过过期闸与源复检。
 fn transfer_for_read(
     st: &St,
     headers: &HeaderMap,
@@ -610,7 +614,7 @@ fn transfer_for_read(
     let meta = load_meta(&dir).ok_or_else(not_found)?;
     let allowed = match &user {
         Some(u) => meta.owner == u.id,
-        None => meta.owner == "guest" && has_guest_session(st, headers),
+        None => false,
     };
     if !allowed {
         return Err(not_found());

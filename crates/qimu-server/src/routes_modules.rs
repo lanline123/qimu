@@ -927,7 +927,12 @@ pub(crate) async fn get_module_page_content_v2(
             .guest_canon_published_page(&page_id)
             .map_err(bad)?,
     };
-    if !visible { return Err(forbidden()); }
+    if !visible {
+        // Guests get the absent answer: an unpublished page
+        // must be indistinguishable from no page (ruling
+        // 2026-12-20, anti-enumeration).
+        return Err(if user.is_none() { not_found() } else { forbidden() });
+    }
     let bytes = st.store.lock().unwrap()
         .get_module_page_content(&page_id)
         .map_err(bad)?

@@ -167,9 +167,11 @@ pub(crate) async fn list_showroom(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    // Anonymous-readable (user ruling 2026-11-23): guests only
-    // ever see published (live) items; the own-submissions widening
-    // for non-super users applies to authenticated users only.
+    // Guest-readable (user ruling 2026-12-20): a guest session
+    // only ever sees live org_public items, read-only; the
+    // own-submissions widening for non-super users applies to
+    // authenticated users only. Tokenless requests are refused
+    // by auth_opt — guests enter explicitly.
     let user = auth_opt(&st, &headers)?;
     let store = st.store.lock().unwrap();
     // Two-gate chain (relay-model DESIGN §2.3): `pending` on
@@ -249,6 +251,7 @@ pub(crate) async fn list_showroom(
                     .unwrap_or(lang),
             )
         });
+    let guest = user.is_none();
     let items = items
         .into_iter()
         .map(|item| {
@@ -263,14 +266,31 @@ pub(crate) async fn list_showroom(
                 let store = st.store.lock().unwrap();
                 value = payload_with_names(&store, "showroom", &item.id, value);
             }
-            value["submitted_by_id"] = json!(item.submitted_by.clone());
+            if guest {
+                // Public face only (ruling 2026-12-20): no
+                // review stamps, internal anchors or user ids.
+                if let Some(obj) = value.as_object_mut() {
+                    for key in [
+                        "review_note",
+                        "reviewed_by",
+                        "reviewed_ms",
+                        "source_index_id",
+                        "commit_id",
+                        "folder_id",
+                    ] {
+                        obj.remove(key);
+                    }
+                }
+            } else {
+                value["submitted_by_id"] = json!(item.submitted_by.clone());
+                // Same id→name presentation for the reviewer
+                // stamp (chain rows store the reviewer's id).
+                if let Some(name) = submitter_names.get(&item.reviewed_by) {
+                    value["reviewed_by"] = json!(name);
+                }
+            }
             if let Some(name) = submitter_names.get(&item.submitted_by) {
                 value["submitted_by"] = json!(name);
-            }
-            // Same id→name presentation for the reviewer
-            // stamp (chain rows store the reviewer's id).
-            if let Some(name) = submitter_names.get(&item.reviewed_by) {
-                value["reviewed_by"] = json!(name);
             }
             value["resolved_entries"] = json!(entries);
             // Canonical anchor (line SR1-a): a canon-anchored

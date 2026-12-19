@@ -77,13 +77,33 @@ fn presentation_item_value(
     st: &St,
     item: &qimu_core::store::ShowroomRec,
     submitter_names: &std::collections::HashMap<String, String>,
+    guest: bool,
 ) -> Value {
     let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
     {
         let store = st.store.lock().unwrap();
         value = payload_with_names(&store, "showroom", &item.id, value);
     }
-    value["submitted_by_id"] = json!(item.submitted_by.clone());
+    if guest {
+        // The guest wire carries the public face only: no
+        // review stamps, no internal anchors, no user ids
+        // (the submitter's display name below stays — it is
+        // the published attribution).
+        if let Some(obj) = value.as_object_mut() {
+            for key in [
+                "review_note",
+                "reviewed_by",
+                "reviewed_ms",
+                "source_index_id",
+                "commit_id",
+                "folder_id",
+            ] {
+                obj.remove(key);
+            }
+        }
+    } else {
+        value["submitted_by_id"] = json!(item.submitted_by.clone());
+    }
     if let Some(name) = submitter_names.get(&item.submitted_by) {
         value["submitted_by"] = json!(name);
     }
@@ -175,7 +195,7 @@ pub(crate) async fn list_presentations(
     for (item, (entry_count, page_count, languages, cover_page_id)) in
         kept.iter().zip(summaries)
     {
-        let mut value = presentation_item_value(&st, item, &submitter_names);
+        let mut value = presentation_item_value(&st, item, &submitter_names, user.is_none());
         value["entry_count"] = json!(entry_count);
         value["page_count"] = json!(page_count);
         value["languages"] = json!(languages);
@@ -242,7 +262,7 @@ pub(crate) async fn get_presentation(
         serde_json::to_value(&presentation).unwrap_or(Value::Null);
     presentation_value["page_count"] = json!(presentation.page_count());
     Ok(Json(json!({
-        "item": presentation_item_value(&st, &item, &submitter_names),
+        "item": presentation_item_value(&st, &item, &submitter_names, user.is_none()),
         "presentation": presentation_value,
     })))
 }
@@ -254,14 +274,18 @@ pub(crate) async fn get_presentation(
 /// resolved) plus every page's single-page package bytes,
 /// keyed by the content hash the manifest declares. The
 /// landing verifies each file against its declared hash
-/// before anything is written.
+/// before anything is written. Named sessions only (user
+/// ruling 2026-12-20): the bundle is the source material a
+/// landing writes into a library, and guests browse
+/// read-only — they never download source files or land
+/// content into a library.
 pub(crate) async fn fetch_presentation(
     State(st): State<St>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    let user = auth_opt(&st, &headers)?;
+    let user = Some(auth(&st, &headers)?);
     let item = presentation_item_for_read(&st, &user, &id)?;
     let lang = q
         .get("lang")
@@ -293,10 +317,7 @@ pub(crate) async fn fetch_presentation(
     if q.get("transfer").map(|v| v == "1").unwrap_or(false) {
         let payload = serde_json::to_vec(&bundle).unwrap_or_default();
         if payload.len() as u64 > qimu_core::transfer::TRANSFER_THRESHOLD {
-            let owner = user
-                .as_ref()
-                .map(|u| u.id.clone())
-                .unwrap_or_else(|| "guest".to_string());
+            let owner = user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
             match materialize_transfer(
                 &st,
                 &owner,
@@ -731,7 +752,11 @@ mod presentation_channel_tests {
         // Outside the scope and for guests, the item is not
         // there: not listed, detail and fetch both 404.
         assert!(!list_ids(&cast, Some(&cast.outsider_tok)).await.contains(&id));
-        assert!(!list_ids(&cast, None).await.contains(&id));
+        // Tokenless is not a guest (ruling 2026-12-20): the
+        // guest surface needs the explicit guest session.
+        assert!(list_presentations(State(cast.st.clone()), HeaderMap::new(), query(&[]))
+            .await
+            .is_err());
         assert!(get_presentation(
             State(cast.st.clone()),
             headers(&cast.outsider_tok),
@@ -750,6 +775,72 @@ mod presentation_channel_tests {
         .is_err());
         // A super admin reaches it regardless of scope.
         assert!(list_ids(&cast, Some(&cast.super_tok)).await.contains(&id));
+    }
+
+    /// Guest boundary (user ruling 2026-12-20): a guest
+    /// session reads live org_public presentations
+    /// read-only — list and detail open, the landing bundle
+    /// (source files) refuses, dept/unpublished items stay
+    /// indistinguishable from absent, and the guest wire
+    /// carries no review stamps or user ids.
+    #[tokio::test]
+    async fn guest_reads_only_live_org_public_and_never_fetches() {
+        let cast = fixture("guest");
+        let dept_id = cast.item_id.clone();
+        let (guest_tok, public_id) = {
+            let store = cast.st.store.lock().unwrap();
+            store.set_showroom_state(&dept_id, "live").unwrap();
+            let item = store.get_showroom_any(&dept_id).unwrap().unwrap();
+            let member = store.user_by_username("membera").unwrap();
+            let public = store
+                .insert_showroom_canonical(
+                    "公开演示",
+                    "",
+                    item.canon_index_id.as_deref().unwrap(),
+                    item.canon_commit_id.as_deref().unwrap(),
+                    &member.id,
+                    "live",
+                    None,
+                    "org_public",
+                )
+                .unwrap();
+            (store.create_guest_session(None).unwrap(), public.id)
+        };
+        // List: the public item only; the live dept item is absent.
+        let ids = list_ids(&cast, Some(&guest_tok)).await;
+        assert!(ids.contains(&public_id));
+        assert!(!ids.contains(&dept_id));
+        // Detail opens for the public item, stripped of internals.
+        let Json(detail) = get_presentation(
+            State(cast.st.clone()),
+            headers(&guest_tok),
+            Path(public_id.clone()),
+            query(&[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail["presentation"]["page_count"], 2);
+        for key in ["review_note", "reviewed_by", "submitted_by_id", "folder_id"] {
+            assert!(detail["item"].get(key).is_none(), "guest wire leaks {key}");
+        }
+        // Dept detail is a 404-shaped refusal; fetch (source
+        // bundle) refuses guests even for the public item.
+        assert!(get_presentation(
+            State(cast.st.clone()),
+            headers(&guest_tok),
+            Path(dept_id),
+            query(&[]),
+        )
+        .await
+        .is_err());
+        assert!(fetch_presentation(
+            State(cast.st.clone()),
+            headers(&guest_tok),
+            Path(public_id),
+            query(&[]),
+        )
+        .await
+        .is_err());
     }
 
     /// A cast whose presentation carries real renderable

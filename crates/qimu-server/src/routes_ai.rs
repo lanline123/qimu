@@ -113,11 +113,13 @@ pub(crate) async fn get_ai_status(State(st): State<St>, headers: HeaderMap) -> A
     })))
 }
 
-pub(crate) async fn get_cache_policy(State(st): State<St>) -> Api<Value> {
-    // Anonymous-readable (user ruling 2026-11-23): the value is a
+pub(crate) async fn get_cache_policy(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    // Session-readable (named, guest, or standalone owner —
+    // ruling 2026-12-20 closes tokenless reads): the value is a
     // device policy (allowed / mode / max_mb) the client applies to its
     // local offline cache; it carries no user data. Writing it
     // stays super-only (put_cache_policy below).
+    let _ = auth_opt(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let raw = store.get_setting("cache_policy").map_err(bad)?;
     let mut policy: Value = raw

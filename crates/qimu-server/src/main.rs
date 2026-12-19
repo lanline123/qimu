@@ -369,17 +369,29 @@ fn auth_allow_pending(st: &St, headers: &HeaderMap) -> Result<UserRec, (StatusCo
     Err(err(StatusCode::UNAUTHORIZED, "该操作需要实名登录"))
 }
 
-/// Optional auth for the anonymous guest read surface (user ruling
-/// 2026-11-23: the client opens without login). Returns the user
-/// when a valid named session is present, None for guests (no
-/// header, or a valid guest session) — and rejects a *present but
-/// invalid* token, so a stale session still surfaces as 401
-/// instead of silently downgrading. In standalone mode a tokenless
-/// loopback request resolves to the owner, as in auth().
+/// Optional auth for the guest read surface (user ruling
+/// 2026-12-20: guests may browse organization-public content,
+/// read-only; every other logged-out access stays closed).
+/// Returns the user when a valid named session is present, None
+/// only for a valid *guest session* — the explicit anonymous
+/// entry the client takes (POST /v1/auth/guest), revocable and
+/// auditable server-side. A tokenless request is refused: the
+/// guest surface is entered deliberately, never by bare
+/// reachability, and a present-but-invalid token keeps the
+/// standing 401 instead of silently downgrading. In standalone
+/// mode a tokenless loopback request resolves to the owner, as
+/// in auth() — that is the user's own data plane, not a guest.
 fn auth_opt(st: &St, headers: &HeaderMap) -> Result<Option<UserRec>, (StatusCode, Json<Value>)> {
     match session_user(st, headers)? {
         Some(user) => Ok(Some(user)),
-        None => Ok(standalone_owner(st, headers)),
+        None => match standalone_owner(st, headers) {
+            Some(owner) => Ok(Some(owner)),
+            None if has_guest_session(st, headers) => Ok(None),
+            None => Err(err(
+                StatusCode::UNAUTHORIZED,
+                "游客浏览需要先匿名进入（游客会话），或实名登录",
+            )),
+        },
     }
 }
 

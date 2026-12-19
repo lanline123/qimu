@@ -579,7 +579,7 @@ impl App {
             self.refresh_all();
         } else if self.conns[i].status == ConnStatus::Anonymous {
             self.msg = format!(
-                "已匿名连接 {}：可浏览公开内容，发布与审批需实名登录",
+                "已以游客身份连接 {}：可只读浏览组织公开内容，发布与审批需实名登录",
                 self.conns[i].name
             );
             self.refresh_guest();
@@ -917,7 +917,7 @@ impl App {
         self.clear_account_state();
         self.refresh_guest();
         self.msg = format!(
-            "已匿名连接 {}：可浏览公开内容，发布与审批需实名登录",
+            "已以游客身份连接 {}：可只读浏览组织公开内容，发布与审批需实名登录",
             self.conns[idx].name
         );
         true
@@ -1184,7 +1184,7 @@ impl App {
         if !self.anon_active() {
             return true;
         }
-        self.msg = format!("「{action}」需要实名登录：匿名连接只能浏览公开内容，请先登录");
+        self.msg = format!("「{action}」需要实名登录：游客只能只读浏览组织公开内容，请先登录");
         self.login_open = true;
         false
     }
@@ -1202,24 +1202,22 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// What a client without a named session may load: the
-    /// showroom's public items (the server serves live items
-    /// anonymously — this is both the standalone local server's
-    /// own plaza and an organization server's public surface)
-    /// plus the local offline cache index. Named-session data
-    /// loads through refresh_all instead.
+    /// What a guest session may load (user ruling
+    /// 2026-12-20): the showroom's live organization-public
+    /// items, read-only, plus the local offline cache index.
+    /// The live fetch fires ONLY on an explicitly entered
+    /// anonymous connection — logged out (or named-session
+    /// patrol territory) the wall floors on the local cache
+    /// and the client makes no server access at all, as the
+    /// rest of the logged-out zero-access rule stands.
+    /// Named-session data loads through refresh_all instead.
     pub(super) fn refresh_guest(&mut self) {
-        // With no server configured there is no guest surface
-        // to read (local-first gate, 2026-11-30): skip the probe
-        // at the seed address and floor the wall with the local
-        // cache index directly. The same floor applies while
-        // the transport backoff runs (dead-server freeze fix,
-        // 2026-12-02): the live fetch would only pay a dead
-        // server's refusal latency inside this frame.
         // Async P3: the live fetch rides a TM flight; its Ok
         // arm and the floor run in `on_guest_showroom_landed`
-        // / `guest_floor` with the sync body verbatim.
-        if self.conns.is_empty() || self.org_patrol_blocked() {
+        // / `guest_floor` with the sync body verbatim. The
+        // transport backoff floors too (dead-server freeze
+        // fix, 2026-12-02).
+        if !self.anon_active() || self.org_cooldown_active() {
             self.guest_floor();
             return;
         }
