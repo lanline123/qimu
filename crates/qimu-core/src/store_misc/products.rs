@@ -667,8 +667,13 @@ impl Store {
                 else {
                     return Ok(Some(Vec::new()));
                 };
-                let entries =
-                    self.read_module_index_entries_resolved_for_language(&head, language)?;
+                // Line B2c: 产品引用 honours the publish strategy.
+                let entries = self.read_module_index_entries_resolved_for_surface(
+                    &material.ref_id,
+                    &head,
+                    crate::module_model::StrategySurface::ProductRef,
+                    language,
+                )?;
                 let mut pages = Vec::new();
                 for entry in &entries {
                     let group_pages =
@@ -739,8 +744,13 @@ impl Store {
                 else {
                     return Ok(Some(Vec::new()));
                 };
-                let entries =
-                    self.read_module_index_entries_resolved_for_language(&head, language)?;
+                // Line B2c: 产品引用 honours the publish strategy.
+                let entries = self.read_module_index_entries_resolved_for_surface(
+                    &material.ref_id,
+                    &head,
+                    crate::module_model::StrategySurface::ProductRef,
+                    language,
+                )?;
                 Ok(Some(entries))
             }
             PRODUCT_REF_MODULE_VERSION => {
@@ -866,8 +876,12 @@ impl Store {
                 if let Some(head) =
                     self.get_module_index_branch_head(&material.ref_id, "main")?
                 {
-                    let entries =
-                        self.read_module_index_entries_resolved_for_language(&head, None)?;
+                    let entries = self.read_module_index_entries_resolved_for_surface(
+                        &material.ref_id,
+                        &head,
+                        crate::module_model::StrategySurface::ProductRef,
+                        None,
+                    )?;
                     for entry in &entries {
                         let Some(version) = self.get_module_version(&entry.version_id)? else {
                             continue;

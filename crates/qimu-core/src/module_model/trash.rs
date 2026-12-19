@@ -40,8 +40,14 @@ pub(crate) fn convert_fixed_head_entries_to_latest_on_trash(
         )))?.collect::<Result<Vec<_>, _>>()?;
         drop(entry_stmt);
 
+        // Line B2c: a frozen index's fixed entries never
+        // convert to follow-latest on deletion — conversion
+        // is a non-frozen rule only.
+        let conversion_allowed =
+            fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
         let converts = |version_id: &str, policy_json: &str| {
-            trashed_version_ids.iter().any(|id| id == version_id)
+            conversion_allowed
+                && trashed_version_ids.iter().any(|id| id == version_id)
                 && !entry_policy_is_latest(policy_json)
         };
         if !rows.iter().any(|row| converts(&row.2, &row.4)) { continue; }

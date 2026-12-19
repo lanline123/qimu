@@ -635,6 +635,253 @@ pub fn read_index_pins_resolved_for_language(
     Ok(resolved_entries)
 }
 
+/// The reviewed/frozen presented list for one index, by entry
+/// position (line B2c seam): today the pin board — the list
+/// the last publish freeze captured. Sibling line B2b's
+/// freeze list replaces this source when it lands; the faces
+/// read only through the surface reads below.
+fn strategy_listed_versions(
+    conn: &Connection,
+    index_id: &str,
+) -> rusqlite::Result<std::collections::HashMap<i64, String>> {
+    let mut listed = std::collections::HashMap::new();
+    if let Some(set) = list_index_pins(conn, index_id)? {
+        for pin in set.pins {
+            listed.insert(pin.position, pin.version_id);
+        }
+    }
+    Ok(listed)
+}
+
+/// Resolve one listed/stored identity under a directive:
+/// `FrozenVersion` verbatim (no chain, no recycle-bin
+/// landing); `ReviewedVersion` / `StandOnStored` through the
+/// standing fixed chain (consumption following, a trashed or
+/// purged end lands on the module's latest active formal
+/// version — non-frozen tiers keep that rule).
+fn resolve_strategy_identity(
+    conn: &Connection,
+    module_id: &str,
+    stored_version_id: &str,
+    directive: &StrategyDirective,
+) -> rusqlite::Result<String> {
+    match directive {
+        StrategyDirective::FrozenVersion(version_id) => Ok(version_id.clone()),
+        StrategyDirective::ReviewedVersion(version_id) => {
+            resolve_fixed_chain(conn, module_id, version_id)
+        }
+        StrategyDirective::StandOnStored => {
+            resolve_fixed_chain(conn, module_id, stored_version_id)
+        }
+        StrategyDirective::Standing => {
+            resolve_fixed_chain(conn, module_id, stored_version_id)
+        }
+    }
+}
+
+fn resolve_fixed_chain(
+    conn: &Connection,
+    module_id: &str,
+    version_id: &str,
+) -> rusqlite::Result<String> {
+    let chained_id = resolve_version_id(conn, version_id)?;
+    let chained_version = get_version(conn, &chained_id)?;
+    Ok(match &chained_version {
+        Some(version) if version.trashed_ms.is_none() => chained_id,
+        _ => match latest_active_formal_version(conn, module_id)? {
+            Some(version) => version.id,
+            None => chained_id,
+        },
+    })
+}
+
+/// Strategy-honouring entry read for one presenting face
+/// （演示 / 产品引用 / 分享， line B2c): `Latest` is exactly
+/// `read_index_entries_resolved_for_language` （始终最新现行
+/// 为）; `Reviewed` presents the reviewed list and never
+/// advances on unreviewed source changes （跟随审核版，未审不
+/// 更新）; `Frozen` presents the captured list verbatim
+/// （冻结按清单）. The working face keeps the standing read —
+/// only presenting faces come through here.
+pub fn read_index_entries_resolved_for_surface(
+    conn: &Connection,
+    index_id: &str,
+    commit_id: &str,
+    surface: StrategySurface,
+    requested_language: Option<&str>,
+    base_languages: &[String],
+) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
+    let tier = index_publish_strategy_tier(conn, index_id)?;
+    if tier == PublishStrategyTier::Latest {
+        return read_index_entries_resolved_for_language(
+            conn,
+            commit_id,
+            requested_language,
+            base_languages,
+        );
+    }
+    let listed = strategy_listed_versions(conn, index_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT module_id,version_id,language,policy_json,entry_json FROM module_index_entries
+         WHERE commit_id=?1 ORDER BY position",
+    )?;
+    let rows = stmt
+        .query_map(params![commit_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut resolved_entries = Vec::with_capacity(rows.len());
+    for (position, (module_id, version_id, language, policy_json, entry_json)) in
+        rows.into_iter().enumerate()
+    {
+        let directive = strategy_directive(
+            tier,
+            surface,
+            listed.get(&(position as i64)).map(|v| v.as_str()),
+        );
+        let resolved_id =
+            resolve_strategy_identity(conn, &module_id, &version_id, &directive)?;
+        let effective_language = requested_language
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                base_languages
+                    .first()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+            })
+            .or_else(|| {
+                let stored = language.trim().to_ascii_lowercase();
+                if stored.is_empty() {
+                    None
+                } else {
+                    Some(stored)
+                }
+            })
+            .unwrap_or_default();
+        let out_language = resolve_language(conn, &resolved_id, &effective_language, base_languages)?
+            .map(|content| content.language)
+            .unwrap_or_else(|| language.clone());
+        let resolved_entry_json = if resolved_id == version_id && out_language == language {
+            entry_json
+        } else {
+            let resolved_module_id = get_version(conn, &resolved_id)?
+                .map(|version| version.module_id)
+                .unwrap_or(module_id);
+            match serde_json::from_str::<serde_json::Value>(&entry_json) {
+                Ok(mut payload) if payload.is_object() => {
+                    let object = payload.as_object_mut().expect("payload checked as object");
+                    object.insert(
+                        "module_id".into(),
+                        serde_json::Value::String(resolved_module_id),
+                    );
+                    object.insert(
+                        "version_id".into(),
+                        serde_json::Value::String(resolved_id.clone()),
+                    );
+                    if object.contains_key("language") {
+                        object.insert(
+                            "language".into(),
+                            serde_json::Value::String(out_language.clone()),
+                        );
+                    }
+                    payload.to_string()
+                }
+                _ => entry_json,
+            }
+        };
+        resolved_entries.push(ModuleIndexEntry {
+            version_id: resolved_id,
+            language: out_language,
+            policy_json,
+            entry_json: resolved_entry_json,
+        });
+    }
+    Ok(resolved_entries)
+}
+
+/// Strategy-honouring pin-board read for one presenting face
+/// (line B2c): `Latest` is exactly
+/// `read_index_pins_resolved_for_language`; `Reviewed`
+/// presents the board as the reviewed list (the board only
+/// moves on a reviewed landing, so unreviewed head changes
+/// never enter) through the standing chain; `Frozen`
+/// presents the captured identities verbatim — a frozen
+/// target later deleted or merged does not drift to latest.
+pub fn read_index_pins_resolved_for_surface(
+    conn: &Connection,
+    index_id: &str,
+    surface: StrategySurface,
+    requested_language: Option<&str>,
+    base_languages: &[String],
+) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
+    let tier = index_publish_strategy_tier(conn, index_id)?;
+    if tier != PublishStrategyTier::Frozen {
+        // Latest: standing behaviour. Reviewed: the board is
+        // the reviewed list, read through the standing chain.
+        let _ = surface;
+        return read_index_pins_resolved_for_language(
+            conn,
+            index_id,
+            requested_language,
+            base_languages,
+        );
+    }
+    let Some(set) = list_index_pins(conn, index_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut resolved_entries = Vec::with_capacity(set.pins.len());
+    for pin in &set.pins {
+        let directive = strategy_directive(tier, surface, Some(&pin.version_id));
+        let resolved_id =
+            resolve_strategy_identity(conn, &pin.module_id, &pin.version_id, &directive)?;
+        let effective_language = requested_language
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                base_languages
+                    .first()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+            })
+            .or_else(|| {
+                let stored = pin.language.trim().to_ascii_lowercase();
+                if stored.is_empty() {
+                    None
+                } else {
+                    Some(stored)
+                }
+            })
+            .unwrap_or_default();
+        let resolved_language =
+            resolve_language(conn, &resolved_id, &effective_language, base_languages)?
+                .map(|content| content.language)
+                .unwrap_or_else(|| pin.language.clone());
+        let payload = serde_json::json!({
+            "module_id": pin.module_id,
+            "version_id": resolved_id,
+            "entry_id": pin.entry_id,
+            "language": resolved_language,
+            "pinned_version_id": pin.version_id,
+            "pin_commit_id": set.commit_id,
+        });
+        resolved_entries.push(ModuleIndexEntry {
+            version_id: resolved_id,
+            language: resolved_language,
+            policy_json: pin.policy_json.clone(),
+            entry_json: payload.to_string(),
+        });
+    }
+    Ok(resolved_entries)
+}
+
 /// One page of a deck being whole-deck duplicate-checked
 /// (fingerprint port design V2 §3): the page's exact content
 /// fingerprint, the language group it will land in, and the
@@ -900,6 +1147,11 @@ pub(crate) fn reanchor_index_branch_heads(
         drop(entry_stmt);
 
         if !rows.iter().any(|row| consumed_version_ids.contains(&row.2)) { continue; }
+        // Line B2c: a frozen index's fixed entries never
+        // convert to follow-latest on merge either — they
+        // keep their fixed identity (and policy) verbatim.
+        let conversion_allowed =
+            fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
         let commit_id = crate::auth::new_id("ic");
         tx.execute(
             "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
@@ -908,7 +1160,8 @@ pub(crate) fn reanchor_index_branch_heads(
         )?;
         for (position, module_id, version_id, language, policy_json, entry_json) in rows {
             let converts = |version_id: &str, policy_json: &str| {
-                convert_fixed_from.iter().any(|id| id == version_id)
+                conversion_allowed
+                    && convert_fixed_from.iter().any(|id| id == version_id)
                     && !entry_policy_is_latest(policy_json)
             };
             let (new_module, new_version, new_policy, new_payload) = if converts(&version_id, &policy_json) {
@@ -916,6 +1169,14 @@ pub(crate) fn reanchor_index_branch_heads(
                 // subject is consuming: convert it to the follow-latest
                 // policy in place instead of migrating it onto the draft.
                 (module_id, version_id,"{\"mode\":\"latest\"}".to_string(), entry_json)
+            } else if !conversion_allowed
+                && !entry_policy_is_latest(&policy_json)
+                && consumed_version_ids.contains(&version_id)
+            {
+                // Frozen index (line B2c): the fixed entry
+                // stands verbatim — no conversion, no
+                // migration onto the survivor.
+                (module_id, version_id, policy_json, entry_json)
             } else if consumed_version_ids.contains(&version_id) {
                 let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
                     .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;

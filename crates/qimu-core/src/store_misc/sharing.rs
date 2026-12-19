@@ -302,24 +302,23 @@ impl Store {
         }
         match item_kind {
             "module_index" => {
-                let material = crate::store::ProductMaterialRec {
-                    id: String::new(),
-                    product_id: String::new(),
-                    kind: "ppt".to_string(),
-                    title: String::new(),
-                    ref_kind: "module_index".to_string(),
-                    ref_id: item_id.to_string(),
-                    path: String::new(),
-                    url: String::new(),
-                    body: String::new(),
-                    folder_id: String::new(),
-                    sort: 0,
-                    created_ms: 0,
+                // Line B2c: the share snapshot resolves on
+                // the Share face (not through the product
+                // reference path), so it honours the publish
+                // strategy as a share.
+                let Some(head) = self.get_module_index_branch_head(item_id, "main")? else {
+                    return Ok(None);
                 };
-                match self.product_material_export(&material, None)? {
-                    Some(m) => finish(m),
-                    None => Ok(None),
+                let entries = self.read_module_index_entries_resolved_for_surface(
+                    item_id,
+                    &head,
+                    crate::module_model::StrategySurface::Share,
+                    None,
+                )?;
+                if entries.is_empty() {
+                    return Ok(None);
                 }
+                finish(self.canon_export_material(&entries)?)
             }
             "showroom" => {
                 let Some(item) = self.get_showroom(item_id)? else {
@@ -468,9 +467,15 @@ impl Store {
             }
             "module_index" => {
                 if let Ok(Some(head)) = self.get_module_index_branch_head(item_id, "main") {
-                    if let Ok(entries) =
-                        self.read_module_index_entries_resolved_for_language(&head, None)
-                    {
+                    // Line B2c: 分享 honours the publish
+                    // strategy — a reviewed/frozen share does
+                    // not report unreviewed movement.
+                    if let Ok(entries) = self.read_module_index_entries_resolved_for_surface(
+                        item_id,
+                        &head,
+                        crate::module_model::StrategySurface::Share,
+                        None,
+                    ) {
                         for e in &entries {
                             self.push_share_presented_entry_facts(&mut facts, e);
                         }

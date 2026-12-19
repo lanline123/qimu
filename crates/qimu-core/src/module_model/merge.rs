@@ -202,6 +202,11 @@ fn reanchor_index_branch_heads_for_module(
         drop(entry_stmt);
 
         if !rows.iter().any(|row| row.1 == source_module_id) { continue; }
+        // Line B2c: a frozen index's fixed entries stand
+        // verbatim through a module merge — no re-anchor, no
+        // convert-to-latest (non-frozen rule only).
+        let conversion_allowed =
+            fixed_conversion_allowed(index_publish_strategy_tier(tx, &index_id)?);
         let commit_id = crate::auth::new_id("ic");
         tx.execute(
             "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
@@ -209,7 +214,9 @@ fn reanchor_index_branch_heads_for_module(
             params![commit_id, index_id, branch, head_id, crate::auth::now_ms()],
         )?;
         for (position, module_id, version_id, language, policy_json, entry_json) in rows {
-            let (new_module, new_version, new_policy, new_payload) = if module_id != source_module_id {
+            let (new_module, new_version, new_policy, new_payload) = if module_id != source_module_id
+                || (!conversion_allowed && !entry_policy_is_latest(&policy_json))
+            {
                 (module_id, version_id, policy_json, entry_json)
             } else {
                 let mut payload: serde_json::Value = serde_json::from_str(&entry_json)

@@ -1552,6 +1552,29 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())
     }
 
+    /// Strategy-honouring entry read for one presenting face
+    /// （演示 / 产品引用 / 分享， line B2c); see
+    /// `read_index_entries_resolved_for_surface`. The working
+    /// face keeps `read_module_index_entries_resolved_for_language`.
+    pub fn read_module_index_entries_resolved_for_surface(
+        &self,
+        index_id: &str,
+        commit_id: &str,
+        surface: StrategySurface,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<ModuleIndexEntry>, String> {
+        let order = self.base_lang_order();
+        read_index_entries_resolved_for_surface(
+            &self.conn,
+            index_id,
+            commit_id,
+            surface,
+            requested_language,
+            &order,
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn latest_active_formal_module_version(&self, module_id: &str) -> Result<Option<ModuleVersion>, String> {
         latest_active_formal_version(&self.conn, module_id).map_err(|e| e.to_string())
     }
@@ -1733,13 +1756,28 @@ impl crate::store::Store {
         commit_id: Option<&str>,
         requested_language: Option<&str>,
     ) -> Result<Vec<ModuleIndexEntry>, String> {
+        // Line B2c: the showroom face honours the publish
+        // strategy — Latest is the standing chain, Reviewed
+        // presents the reviewed list, Frozen the captured
+        // list verbatim.
         if self.list_module_index_pins(index_id)?.is_some() {
-            return self.read_module_index_pins_resolved_for_language(index_id, requested_language);
+            let order = self.base_lang_order();
+            return read_index_pins_resolved_for_surface(
+                &self.conn,
+                index_id,
+                StrategySurface::Showroom,
+                requested_language,
+                &order,
+            )
+            .map_err(|e| e.to_string());
         }
         match commit_id {
-            Some(commit_id) => {
-                self.read_module_index_entries_resolved_for_language(commit_id, requested_language)
-            }
+            Some(commit_id) => self.read_module_index_entries_resolved_for_surface(
+                index_id,
+                commit_id,
+                StrategySurface::Showroom,
+                requested_language,
+            ),
             None => Ok(Vec::new()),
         }
     }

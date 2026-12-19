@@ -5803,3 +5803,114 @@
         // The source index is untouched.
         assert_eq!(get_index(&conn, &index.id).unwrap().unwrap().folder_id, "fa");
     }
+    // ---- Line B2c: the three presenting faces honour the
+    // publish strategy. The policy table is sibling line
+    // B2's; these tests create it in B2's shape to prove the
+    // seam reads it, and prove the no-table default keeps
+    // the standing behaviour.
+
+    fn b2c_seed(conn: &mut Connection, tier: Option<&str>) -> String {
+        install(conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(conn, "f1", "zh");
+        let index_id = create_index(conn, "Idx").unwrap();
+        let commit = commit_index_entries(conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"latest"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        // Publish freeze at f1: the reviewed/frozen list.
+        set_index_pins(conn, &index_id, &commit, &[]).unwrap();
+        if let Some(tier) = tier {
+            conn.execute(
+                "CREATE TABLE module_index_publish_policy(
+                    index_id TEXT PRIMARY KEY,
+                    strategy TEXT NOT NULL DEFAULT 'latest',
+                    updated_ms INTEGER NOT NULL DEFAULT 0)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO module_index_publish_policy(index_id,strategy,updated_ms) VALUES(?1,?2,1)",
+                params![index_id, tier],
+            ).unwrap();
+        }
+        // An unreviewed newer formal appears after publish.
+        insert_formal_version(conn, "m", "f2", "2.0.0", 2, 1);
+        add_language_group(conn, "f2", "zh");
+        index_id
+    }
+
+    #[test]
+    fn b2c_latest_and_no_policy_keep_the_standing_behaviour_on_all_faces() {
+        for tier in [None, Some("latest")] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let index_id = b2c_seed(&mut conn, tier);
+            let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+            for surface in [
+                StrategySurface::Showroom,
+                StrategySurface::ProductRef,
+                StrategySurface::Share,
+            ] {
+                let entries = read_index_entries_resolved_for_surface(
+                    &conn, &index_id, &head, surface, Some("zh"), &[],
+                ).unwrap();
+                assert_eq!(entries[0].version_id, "f2", "{tier:?} {}", surface.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn b2c_reviewed_and_frozen_do_not_advance_on_unreviewed_changes() {
+        for tier in ["reviewed", "frozen"] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let index_id = b2c_seed(&mut conn, Some(tier));
+            let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+            // The working face still follows latest.
+            assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id, "f2");
+            for surface in [
+                StrategySurface::Showroom,
+                StrategySurface::ProductRef,
+                StrategySurface::Share,
+            ] {
+                let entries = read_index_entries_resolved_for_surface(
+                    &conn, &index_id, &head, surface, Some("zh"), &[],
+                ).unwrap();
+                assert_eq!(entries[0].version_id, "f1", "{tier} {}", surface.as_str());
+                let pinned = read_index_pins_resolved_for_surface(
+                    &conn, &index_id, surface, Some("zh"), &[],
+                ).unwrap();
+                assert_eq!(pinned[0].version_id, "f1", "{tier} {}", surface.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn b2c_frozen_fixed_entry_survives_deletion_without_converting() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        insert_formal_version(&conn, "m", "f2", "2.0.0", 2, 1);
+        add_language_group(&conn, "f2", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        conn.execute(
+            "CREATE TABLE module_index_publish_policy(
+                index_id TEXT PRIMARY KEY,
+                strategy TEXT NOT NULL DEFAULT 'latest',
+                updated_ms INTEGER NOT NULL DEFAULT 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO module_index_publish_policy(index_id,strategy,updated_ms) VALUES(?1,'frozen',1)",
+            params![index_id],
+        ).unwrap();
+        delete_version(&mut conn, "f1").unwrap();
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        let entries = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(entries[0].version_id, "f1");
+        assert_eq!(entries[0].policy_json, r#"{"mode":"locked"}"#,
+            "frozen fixed entry must not convert to follow-latest on deletion");
+    }
