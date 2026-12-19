@@ -835,6 +835,10 @@ impl App {
     }
 
     pub(crate) fn deckbar_delete_selection(&mut self, targets: Vec<DelTarget>) {
+        if targets.len() > 1 && targets.iter().any(|t| t.kind == "showroom" && !self.showroom_is_local(&t.id)) {
+            self.msg = "组织演示请逐条选择「下架」或「从列表移除」，以免影响其他成员".into();
+            return;
+        }
         if targets.is_empty() {
             return;
         }

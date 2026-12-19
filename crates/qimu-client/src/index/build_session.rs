@@ -55,6 +55,7 @@ impl App {
         self.index.canonical_pick_open = false;
         self.index.canonical_pick_selection.clear();
         self.build_index = Some(BuildIndexSession {
+            pending_shell: None,
             picks: preset,
             name: String::new(),
             folder,

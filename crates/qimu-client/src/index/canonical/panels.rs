@@ -214,6 +214,20 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text("投稿".to_string()));
             ui.add_space(4.0);
+            let preview = self.index.submission_preview.clone();
+            egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 210.0).clamp(90.0, 490.0)).show(ui, |ui| {
+            if let Some(m) = &preview {
+                ui.strong(format!("实际投稿分支 {} · 含下列全部语言和备注", s(&m["commit"], "branch")));
+                for v in m["versions"].as_array().into_iter().flatten() {
+                    let module = m["modules"].as_array().into_iter().flatten()
+                        .find(|x| x["id"] == v["module_id"]).map(|x| s(x,"name")).unwrap_or_default();
+                    ui.label(format!("{} · v{}", module, s(v,"number")));
+                    for g in v["groups"].as_array().into_iter().flatten() {
+                        ui.label(format!("{} · {} 页", s(g,"language"), g["pages"].as_array().map_or(0, Vec::len)));
+                    }
+                }
+                ui.separator();
+            }
             // ── The title (line T7) ──
             // Seeded from the object's own name and
             // editable here — the CLI's --title. The
@@ -235,6 +249,10 @@ impl App {
             {
                 submission.folder_id = String::new();
             }
+            let search_id = ui.make_persistent_id("submission-folder-filter");
+            let mut search = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+            ui.add(egui::TextEdit::singleline(&mut search).hint_text("搜索文件夹"));
+            ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
             for folder in &self.folders {
                 if s(folder, "scope") != "showroom" {
                     continue;
@@ -245,6 +263,7 @@ impl App {
                 }
                 let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
                 let label = if path.is_empty() { fid.clone() } else { path };
+                if !label.to_lowercase().contains(&search.trim().to_lowercase()) { continue; }
                 if ui.selectable_label(submission.folder_id == fid, label).clicked() {
                     submission.folder_id = fid;
                 }
@@ -333,8 +352,17 @@ impl App {
                 }
             }
             ui.add_space(6.0);
+            });
+            let target = if submission.folder_id.is_empty() { "未分类".to_string() } else {
+                index_controls::resolve_folder_path(&self.folders, &submission.folder_id, &self.lang_priority_codes())
+            };
+            let scope = match submission.scope.as_str() {
+                "org_public" => "全公司及游客", "dept" => "仅本部门", "dept_sub" => "本部门及子部门",
+                "parent_org" => "上级组织", other => other,
+            };
+            ui.label(format!("{} · {}", target, scope));
             ui.horizontal(|ui| {
-                if ui.button("确认投稿").clicked() {
+                if ui.button(if preview.is_some() { "确认投稿" } else { "预览实际投稿内容" }).clicked() {
                     actions.push(CanonicalAction::ConfirmSubmission);
                 }
                 if ui.button("取消").clicked() {

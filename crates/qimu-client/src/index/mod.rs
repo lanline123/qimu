@@ -123,6 +123,7 @@ pub(super) struct CanonicalReselectSeed {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct BuildIndexSession {
+    pub(super) pending_shell: Option<String>,
     /// The picks so far, in pick order: the finish writes
     /// them as the new index's first commit in exactly
     /// this order (the top bar's reorder edits this Vec
@@ -490,6 +491,7 @@ mod build_index_session_tests {
 
     fn session_with(picks: Vec<(&str, Option<&str>)>) -> BuildIndexSession {
         BuildIndexSession {
+            pending_shell: None,
             picks: picks
                 .into_iter()
                 .map(|(m, v)| CanonicalPick {
@@ -959,6 +961,7 @@ pub(super) struct IndexState {
     /// surface, if any (line XM1): the folder + audience
     /// choices ride with the package, frozen at submission
     /// time (publish retired, user ruling 2026-12-07).
+    pub(super) submission_preview: Option<serde_json::Value>,
     pub(super) canonical_submission: Option<CanonicalSubmission>,
     /// The submission create picker (line T7), when it
     /// stands: pick an index or a local presentation,
@@ -1068,6 +1071,7 @@ impl Default for IndexState {
             canonical_index_folders: std::collections::HashMap::new(),
             canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
+            submission_preview: None,
             canonical_submission: None,
             canonical_submission_pick: None,
             canonical_merge: None,

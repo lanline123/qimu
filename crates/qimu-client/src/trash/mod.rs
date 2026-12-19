@@ -1365,19 +1365,12 @@ impl App {
             }
             crate::modal_kit::ConfirmOutcome::Confirmed => {
                 if confirm.purge {
-                    // Row by row through the standing face;
-                    // a multi-row landing reports the
-                    // count and leaves the selection
-                    // cleared (its rows are gone either
-                    // way — the load prune is the backstop).
-                    let n = confirm.rows.len();
+                    let mut failed = Vec::new();
                     for row in &confirm.rows {
-                        self.trash_canon_purge(row);
+                        if !self.trash_canon_purge(row) { failed.push(self.msg.clone()); }
                     }
-                    if n > 1 {
-                        self.msg = format!("{} {} {}", tr("已彻底删除"), n, tr("项"));
-                        self.trash.clear_version_selection();
-                    }
+                    if failed.is_empty() { self.trash.clear_version_selection(); }
+                    self.msg = format!("已彻底删除 {} 项，失败 {} 项 {}", confirm.rows.len()-failed.len(), failed.len(), failed.join("；"));
                 } else {
                     // One row (a card's own button) or the
                     // menu's effective set, row by row.
@@ -1462,14 +1455,17 @@ impl App {
             }
             crate::modal_kit::ConfirmOutcome::Confirmed => {
                 let n = confirm.rows.len();
+                let mut failed = Vec::new();
                 for row in &confirm.rows {
                     if confirm.purge {
-                        self.trash_canon_module_purge(row);
+                        if !self.trash_canon_module_purge(row) { failed.push(self.msg.clone()); }
                     } else {
                         self.trash_canon_module_restore(row);
                     }
                 }
-                if n > 1 {
+                if !failed.is_empty() {
+                    self.msg = format!("已删除 {} 个模块，失败 {} 个 {}", n-failed.len(), failed.len(), failed.join("；"));
+                } else if n > 1 {
                     self.msg = format!(
                         "{} {} {}",
                         if confirm.purge {
@@ -1633,24 +1629,21 @@ impl App {
                 let module_rows = self.trash.module_rows.clone();
                 let item_rows = self.trash.item_rows.clone();
                 let total = rows.len() + module_rows.len() + item_rows.len();
+                let mut failures = Vec::new();
                 for row in &rows {
-                    self.trash_canon_purge(row);
+                    if !self.trash_canon_purge(row) { failures.push(self.msg.clone()); }
                 }
                 for row in &module_rows {
-                    self.trash_canon_module_purge(row);
+                    if !self.trash_canon_module_purge(row) { failures.push(self.msg.clone()); }
                 }
                 for row in &item_rows {
-                    let _ = self.call_work(
-                        "POST",
-                        &format!("/v1/trash/{}/purge", s(row, "id")),
-                        Some(json!({})),
-                    );
+                    if let Err(e) = self.call_work("POST", &format!("/v1/trash/{}/purge", s(row, "id")), Some(json!({}))) {
+                        failures.push(e);
+                    }
                 }
                 self.trash.loaded = false;
-                self.trash.clear_selection();
-                if total > 1 {
-                    self.msg = format!("{} {} {}", tr("已彻底删除"), total, tr("项"));
-                }
+                if failures.is_empty() { self.trash.clear_selection(); }
+                self.msg = format!("已彻底删除 {} 项，失败 {} 项 {}", total-failures.len(), failures.len(), failures.join("；"));
             }
             _ => {
                 self.trash.empty_confirm = false;

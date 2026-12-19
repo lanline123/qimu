@@ -226,6 +226,20 @@ impl App {
                 return false;
             }
         };
+        if let Some(id) = self.build_index.as_ref().and_then(|x| x.pending_shell.clone()) {
+            let url = format!("/v1/module-indexes/{id}/branches/main");
+            match self.call_work("GET", &url, None) {
+                Ok(v) if v["head"].is_null() => {
+                    self.index.canonical_selected_id = Some(id.clone());
+                    self.index.canonical_branch = "main".into();
+                    return self.canonical_commit_entries(&id, rows, "重试创建索引");
+                }
+                _ => {
+                    self.msg = "索引已变更或暂时不可读，已保留选择，请核对后继续".into();
+                    return false;
+                }
+            }
+        }
         let body = canonical_create_index_body(name, folder);
         match self.call_work("POST", "/v1/module-indexes", Some(body)) {
             Ok(v) => {
@@ -246,13 +260,11 @@ impl App {
                 } else if self.canonical_commit_entries(&id, rows, "创建索引") {
                     self.msg = "索引已创建".to_string();
                 } else {
-                    // The create landed; only the first
-                    // commit failed. The empty index stands
-                    // locally and can be filled from its own
-                    // face — say exactly that (the commit
-                    // helper already named the failure; this
-                    // is the state it left behind).
-                    self.msg = "索引已创建（暂无条目）：条目提交失败，可在索引中继续添加".to_string();
+                    if let Some(session) = self.build_index.as_mut() {
+                        session.pending_shell = Some(id);
+                    }
+                    self.msg = format!("索引已建，已保留所选条目。再次完成可重试。{}", self.msg);
+                    return false;
                 }
                 true
             }

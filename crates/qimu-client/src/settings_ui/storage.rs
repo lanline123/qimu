@@ -39,7 +39,7 @@ impl App {
                 "管理本机自动缓存开关及已用容量；个人开关不得突破管理员策略上限。",
             );
             let policy_mode = cache_policy_mode(&self.cache_policy);
-            let allow_auto = can_enable_auto_cache(&self.cache_policy);
+
             let cap_mb = self
                 .cache_policy
                 .get("max_mb")
@@ -96,32 +96,15 @@ impl App {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let toggle_label = if self.cache_auto && allow_auto {
-                    "关闭自动缓存"
-                } else {
-                    "开启自动缓存我用过的稿件"
-                };
-                if btn_default_enabled(ui, allow_auto, tr(toggle_label)).clicked() {
-                    self.cache_auto = !self.cache_auto;
-                    save_client_settings(json!({ "auto_cache": self.cache_auto }));
-                    self.say(if self.cache_auto {
-                        if policy_mode == "manual" {
-                            "已开启自动缓存偏好（当前管理员策略为「仅手动缓存」，打开稿件时不会被动触发）"
-                        } else {
-                            "已开启自动缓存我用过的稿件"
-                        }
-                    } else {
-                        "已关闭自动缓存"
-                    });
-                }
-                if !self.cache_entries.is_empty() && btn_danger(ui, tr("清空本地缓存")).clicked()
+                ui.label("收藏跟随组织来源。离线使用请复制为本地演示，副本独立保存。此处仅清理旧版缓存。");
+                if !self.cache_entries.is_empty() && btn_danger(ui, tr("清理旧版缓存")).clicked()
                 {
                     let keys: Vec<String> =
                         self.cache_entries.iter().map(|e| s(e, "key")).collect();
                     for k in keys {
                         self.remove_cache(&k);
                     }
-                    self.say("已清空本机全部离线缓存");
+                    self.say("已清理旧版演示缓存");
                 }
             });
             if !allow_auto {

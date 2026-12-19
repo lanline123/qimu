@@ -69,14 +69,7 @@ impl App {
                 && self.local.is_some()
                 && !self.showroom_is_local(&t.id)
             {
-                // Offline with a session standing, the
-                // shared verdict decides the landing: a
-                // takedown the actor holds needs the
-                // server and fails by name (never a silent
-                // local shadow dressed as a takedown);
-                // everyone else's local removal works
-                // offline exactly as online.
-                if self.user.is_some() && !self.org_online() {
+                {
                     let item = self
                         .showroom_live
                         .iter()
@@ -98,18 +91,17 @@ impl App {
                                 .find(|it| s(it, "id") == t.id)
                                 .cloned()
                         });
-                    if item
-                        .as_ref()
-                        .is_some_and(|it| self.can_takedown_showroom_item(it))
-                    {
-                        failures.push((
-                            t.clone(),
-                            "下架需要连接组织服务器".to_string(),
-                        ));
+                    let can_take_down = item.as_ref().is_some_and(|it| self.can_takedown_showroom_item(it));
+                    if !can_take_down {
+                        self.org_remove_local(&t.id);
+                        removed_org.push(t.id.clone());
+                        any_ok = true;
                         continue;
                     }
-                }
-                if self.user.is_some() && self.org_online() {
+                    if self.user.is_none() || !self.org_online() {
+                        failures.push((t.clone(), "下架需要连接组织服务器".into()));
+                        continue;
+                    }
                     match self.call(
                         "POST",
                         &format!("/v1/showroom/{}/takedown", t.id),
@@ -121,22 +113,12 @@ impl App {
                             any_ok = true;
                             continue;
                         }
-                        Err(e) if e.contains("没有权限") => {
-                            self.org_remove_local(&t.id);
-                            removed_org.push(t.id.clone());
-                            any_ok = true;
-                            continue;
-                        }
                         Err(e) => {
                             failures.push((t.clone(), e));
                             continue;
                         }
                     }
                 }
-                self.org_remove_local(&t.id);
-                removed_org.push(t.id.clone());
-                any_ok = true;
-                continue;
             }
             match self.call_work(
                 "POST",
@@ -276,7 +258,7 @@ impl App {
     /// ever touches the bin itself — the version was
     /// already absent from every wall — so no wall refresh
     /// rides along (the delete-freeze caliber).
-    pub(crate) fn trash_canon_purge(&mut self, row: &CanonTrashRow) {
+    pub(crate) fn trash_canon_purge(&mut self, row: &CanonTrashRow) -> bool {
         match self.call_work(
             "POST",
             &format!("/v1/module-versions/{}/purge", row.version_id),
@@ -286,8 +268,9 @@ impl App {
                 self.msg = tr("已彻底删除").into();
                 self.trash.loaded = false;
                 self.changed(Change::Trash);
+                true
             }
-            Err(e) => self.msg = format!("{}：{e}", tr("彻底删除失败")),
+            Err(e) => { self.msg = format!("{}：{e}", tr("彻底删除失败")); false },
         }
     }
 
@@ -350,7 +333,7 @@ impl App {
     pub(crate) fn trash_canon_module_purge(
         &mut self,
         row: &CanonTrashModuleRow,
-    ) {
+    ) -> bool {
         match self.call_work(
             "POST",
             &format!("/v1/modules/{}/purge", row.module_id),
@@ -360,8 +343,9 @@ impl App {
                 self.msg = tr("已彻底删除").into();
                 self.trash.loaded = false;
                 self.changed(Change::Trash);
+                true
             }
-            Err(e) => self.msg = format!("{}：{e}", tr("彻底删除失败")),
+            Err(e) => { self.msg = format!("{}：{e}", tr("彻底删除失败")); false },
         }
     }
 }

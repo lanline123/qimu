@@ -287,6 +287,7 @@ impl App {
         self.index.canonical_pick_open = false;
         self.index.canonical_pick_selection.clear();
         self.build_index = Some(BuildIndexSession {
+            pending_shell: None,
             picks: canonical_reselect_seed_picks(&stored),
             name: String::new(),
             folder: String::new(),
@@ -1068,6 +1069,14 @@ impl App {
                 return;
             }
         };
+        // Rebuild at confirmation so changed content always requires a fresh preview.
+        if self.index.submission_preview.as_ref() != Some(&manifest) {
+            self.index.submission_preview = Some(manifest);
+            self.index.canonical_submission = Some(submission);
+            self.msg = "请核对本次实际投稿内容，含所有语言组和备注".into();
+            return;
+        }
+        self.index.submission_preview = None;
         let files = canonical_submission_files(&files);
         let body = canonical_submission_body(&submission, &manifest, &files);
         // The send is a remote call, deliberately
@@ -1107,6 +1116,7 @@ impl App {
     }
 
     fn canonical_action_cancel_submission(&mut self) {
+        self.index.submission_preview = None;
         self.index.canonical_submission = None;
     }
 

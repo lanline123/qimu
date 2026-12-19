@@ -560,7 +560,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 from_org && !in_library,
-                                egui::Button::new("保存到我的库"),
+                                egui::Button::new("收藏到我的库（跟随来源）"),
                             )
                             .clicked()
                         {
@@ -1028,7 +1028,18 @@ impl App {
                             index_id,
                             commit_id,
                         }) => {
-                            self.canonical_open_submission(index_id, commit_id.clone());
+                            let mut selected = commit_id.clone();
+                            if selected.is_none() && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str()) {
+                                let branch = self.index.canonical_branch.clone();
+                                let path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+                                selected = self.call_work("GET", &path, None).ok().map(|h| s(&h["head"], "id")).filter(|id| !id.is_empty());
+                                if selected.is_none() {
+                                    self.msg = "当前分支没有可投稿的提交，请先保存".into();
+                                }
+                            }
+                            if selected.is_some() || self.index.canonical_selected_id.as_deref() != Some(index_id.as_str()) {
+                                self.canonical_open_submission(index_id, selected);
+                            }
                         }
                         Some(SubmitObject::Module { module_id }) => {
                             self.canonical_open_submission_module(module_id);

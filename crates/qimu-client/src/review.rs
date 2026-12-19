@@ -197,8 +197,10 @@ impl App {
         // generation check's own rule); nothing lands.
         let Some(ctx) = ctx else { return };
         match outcome {
-            Ok(_) => {
-                if let Some(text) = &ctx.ok_text {
+            Ok(reply) => {
+                if s(&reply, "stage") == "pending_admin" {
+                    self.msg = "部门初审已通过，等待管理员终审".into();
+                } else if let Some(text) = &ctx.ok_text {
                     self.msg = text.clone();
                 }
                 if ctx.records {
@@ -262,7 +264,7 @@ impl App {
             target_id: sub_id.to_string(),
             started: std::time::Instant::now(),
             ok_text: Some(if state == "live" {
-                "已通过并落地".into()
+                "已通过终审并入库".into()
             } else {
                 "已驳回".into()
             }),
@@ -545,7 +547,7 @@ impl App {
                             }
                             ui.label(
                                 egui::RichText::new(tr(
-                                    "修改后在索引详情重新提交即可（会自动关联本次驳回）",
+                                    "修改后重新投稿，请在投稿窗口选择本次驳回记录",
                                 ))
                                 .size(11.5)
                                 .color(palette_color(TEXT_FAINT)),
@@ -570,7 +572,7 @@ impl App {
                             }
                             ui.label(
                                 egui::RichText::new(tr(
-                                    "在索引详情重新提交即可（会自动关联本次过期）",
+                                    "重新投稿时请选择本次过期记录",
                                 ))
                                 .size(11.5)
                                 .color(palette_color(TEXT_FAINT)),
@@ -716,7 +718,7 @@ impl App {
         let mut select_key: Option<String> = None;
         if tab == 0 {
             let subs = self.submissions_pending.clone();
-            let mut approve_sub: Option<String> = None;
+
             let mut open_sub: Option<String> = None;
             let mut confirm_sub_reject: Option<(String, String)> = None;
             let mut cancel_sub_reject = false;
@@ -756,9 +758,6 @@ impl App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             ui.vertical(|ui| {
-                                if q_primary_button(ui, tr("通过")).clicked() {
-                                    approve_sub = Some(sid.clone());
-                                }
                                 if btn_danger(ui, tr("驳回…")).clicked() {
                                     reject_draft = Some((sid.clone(), String::new()));
                                 }
@@ -867,12 +866,12 @@ impl App {
                         &signals.response,
                         160.0,
                         &[
-                            CardMenuNode::item(0, tr("通过")),
+                            CardMenuNode::item(0, tr("查看全部语言并审核")),
                             CardMenuNode::item(1, tr("驳回…")),
                             CardMenuNode::item(2, tr("查看内容")),
                         ],
                     ) {
-                        Some(0) => approve_sub = Some(sid.clone()),
+                        Some(0) => open_sub = Some(sid.clone()),
                         Some(1) => {
                             reject_draft = Some((sid.clone(), String::new()))
                         }
@@ -900,9 +899,6 @@ impl App {
                     reject_open: false,
                     reject_text: String::new(),
                 }));
-            }
-            if let Some(sid) = approve_sub {
-                self.review_submission_act(&sid, "live", "", ReviewAfter::None);
             }
             if let Some((sid, note)) = confirm_sub_reject {
                 // Async P2-C: the draft clears in the act's
@@ -1335,17 +1331,14 @@ impl App {
                         .strong()
                         .color(palette_color(TEXT_MAIN)),
                     );
-                    let language = s(e, "language");
-                    let groups = ver["groups"].as_array().cloned().unwrap_or_default();
-                    let pages = groups
-                        .iter()
-                        .find(|g| s(g, "language") == language)
-                        .and_then(|g| g["pages"].as_array().cloned())
-                        .unwrap_or_default();
+                    let selected = s(e, "language");
+                    for group in ver["groups"].as_array().into_iter().flatten() {
+                    let language = s(group, "language");
+                    let pages = group["pages"].as_array().cloned().unwrap_or_default();
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {} · {} {}",
-                            tr("条目语言"),
+                            if selected == language { tr("播放语言") } else { tr("随附入库语言") },
                             language,
                             pages.len(),
                             tr("页")
@@ -1386,11 +1379,14 @@ impl App {
                         }
                     });
                     ui.add_space(12.0);
+                    }
                 }
             }
             if review_state_is_pending(&state) {
                 ui.horizontal(|ui| {
-                    if q_primary_button(ui, tr("通过")).clicked() {
+                    if format == 2 && q_primary_button(ui, if state == "pending_dept" {
+                        tr("通过部门审核")
+                    } else { tr("通过终审并入库") }).clicked() {
                         approve = true;
                     }
                     if !reject_open && btn_danger(ui, tr("驳回…")).clicked() {

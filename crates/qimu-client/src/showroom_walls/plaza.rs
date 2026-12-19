@@ -422,7 +422,7 @@ impl App {
                 .iter()
                 .any(|entry| entry["item_id"] == item["id"])
         {
-            nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
+            nodes.push(CardMenuNode::item(2, tr("收藏到我的库（跟随来源）")));
         }
         if self.org_online() {
             let label = if self.showroom_is_local(&id) {
