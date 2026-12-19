@@ -835,9 +835,34 @@ impl App {
     }
 
     pub(crate) fn deckbar_delete_selection(&mut self, targets: Vec<DelTarget>) {
-        if targets.len() > 1 && targets.iter().any(|t| t.kind == "showroom" && !self.showroom_is_local(&t.id)) {
-            self.msg = "组织演示请逐条删除：下架会影响其他成员，不能随批量删除一并处理".into();
-            return;
+        // Organization decks refuse batch deletion whole
+        // (user ruling 2026-12-20, keeping the Codex guard):
+        // a batch naming any non-local showroom deck deletes
+        // NOTHING — the refusal returns before any target
+        // executes, so the batch is never half-deleted. The
+        // message names the blocking decks so the user can
+        // deselect them and retry, or delete them one by
+        // one (takedown affects other members; local list
+        // removal is likewise a per-deck decision). A
+        // single organization deck is unaffected.
+        if targets.len() > 1 {
+            let blockers: Vec<String> = targets
+                .iter()
+                .filter(|t| {
+                    t.kind == "showroom" && !self.showroom_is_local(&t.id)
+                })
+                .map(|t| {
+                    if t.label.trim().is_empty() {
+                        t.id.clone()
+                    } else {
+                        t.label.clone()
+                    }
+                })
+                .collect();
+            if !blockers.is_empty() {
+                self.msg = org_batch_delete_refusal(&blockers, targets.len());
+                return;
+            }
         }
         if targets.is_empty() {
             return;
@@ -1443,6 +1468,36 @@ impl App {
     }
 }
 
+/// The whole-batch refusal for a batch naming organization
+/// decks (user ruling 2026-12-20): names the blocking decks
+/// (title, or id when untitled), their count and the reason,
+/// and states that nothing in the batch was deleted — so
+/// the user can deselect the named decks and retry, or
+/// delete them one by one. Long blocker lists name the
+/// first few and count the rest.
+pub(crate) fn org_batch_delete_refusal(
+    blockers: &[String],
+    batch_len: usize,
+) -> String {
+    const NAMED: usize = 5;
+    let named = blockers
+        .iter()
+        .take(NAMED)
+        .map(|title| format!("「{title}」"))
+        .collect::<Vec<_>>()
+        .join("、");
+    let rest = if blockers.len() > NAMED {
+        format!("等 {} 个组织演示", blockers.len())
+    } else {
+        format!("共 {} 个组织演示", blockers.len())
+    };
+    format!(
+        "本批 {batch_len} 项未删除任何一项：{named}{rest}不能随批量删除一并处理\
+         （下架会影响其他成员，本地移除也须逐条决定）。\
+         请取消选中上述组织演示后重试，或逐条删除。"
+    )
+}
+
 /// Search hits → delete targets (old-tail T2): one kind
 /// per batch, the clipboard payload's caliber — a mixed
 /// selection, an empty selection, or any hit without the
@@ -1587,5 +1642,40 @@ mod search_delete_tests {
             },
         )];
         assert!(search_delete_targets(&no_reference).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod org_batch_delete_tests {
+    use super::org_batch_delete_refusal;
+
+    #[test]
+    fn refusal_names_blockers_count_reason_and_zero_deletion() {
+        let msg = org_batch_delete_refusal(
+            &["甲演示".to_string(), "乙演示".to_string()],
+            10,
+        );
+        // Zero deletion of the whole batch is stated, the
+        // blocking decks are named with their count, the
+        // reason is given, and the way out (deselect and
+        // retry, or delete one by one) is spelled out.
+        assert!(msg.contains("本批 10 项未删除任何一项"), "{msg}");
+        assert!(msg.contains("「甲演示」"), "{msg}");
+        assert!(msg.contains("「乙演示」"), "{msg}");
+        assert!(msg.contains("共 2 个组织演示"), "{msg}");
+        assert!(msg.contains("下架会影响其他成员"), "{msg}");
+        assert!(msg.contains("取消选中上述组织演示后重试"), "{msg}");
+        assert!(msg.contains("逐条删除"), "{msg}");
+    }
+
+    #[test]
+    fn refusal_caps_named_blockers_and_counts_the_rest() {
+        let blockers: Vec<String> =
+            (1..=8).map(|n| format!("演示{n}")).collect();
+        let msg = org_batch_delete_refusal(&blockers, 8);
+        assert!(msg.contains("「演示5」"), "{msg}");
+        assert!(!msg.contains("「演示6」"), "{msg}");
+        assert!(msg.contains("等 8 个组织演示"), "{msg}");
+        assert!(msg.contains("未删除任何一项"), "{msg}");
     }
 }

@@ -9,7 +9,10 @@ impl App {
     /// retired into this one, S7)
     /// (user ruling 2026-11-25: every selected object, of every
     /// kind, deletes in one click; failures report per item and
-    /// never block the rest). Each local target goes through
+    /// never block the rest — the one exception stands in
+    /// deckbar_delete_selection, which refuses a batch naming
+    /// organization decks whole, before anything reaches this
+    /// funnel; user ruling 2026-12-20). Each local target goes through
     /// the same POST /v1/trash the single-item path uses — the
     /// importing guard rides here, reporting its reason
     /// per item. Server decks never reach the trash route:
