@@ -252,12 +252,26 @@ pub(crate) async fn export_product_material_h(
     State(st): State<St>,
     headers: HeaderMap,
     Path((id, mid)): Path<(String, String)>,
+    body: Option<Json<Value>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    // Verify 5619ac56: direct playback presents the
+    // language the product face stands in; the standing
+    // callers send no language and keep the neutral
+    // resolution.
+    let language = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
     let store = st.store.lock().unwrap();
     let m = product_material_for_access(&store, &user, &id, &mid)?;
     let Some((pkgs, _bindings, binding_scripts)) =
-        store.product_material_export(&m, None).map_err(bad)?
+        store
+            .product_material_export(&m, language.as_deref())
+            .map_err(bad)?
     else {
         return Err(bad("该材料不是 canonical 引用"));
     };

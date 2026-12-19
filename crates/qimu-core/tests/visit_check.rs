@@ -241,3 +241,53 @@ fn broken_reference_and_empty_request_and_read_only() {
     assert_eq!(first.counts.indexes, 2);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn showroom_reference_material_judged_by_demo_state() {
+    // Verify 5619ac56 integration: line C-demo materials
+    // carry ref_kind = "showroom"; the visit audit must
+    // judge them by the demo's published state (live
+    // passes, down blocks), never as an unknown reference.
+    let root = temp_root("visit-showroom-material");
+    let mut store = Store::open(&root).unwrap();
+    let (_m, v1) = formal_module(&mut store, "模块戊", "页");
+    let index_id = index_of(&mut store, "索引戊", &[entry(&v1, "{\"mode\":\"latest\"}")]);
+    let head = store
+        .get_module_index_branch_head(&index_id, "main")
+        .unwrap()
+        .unwrap();
+    store.set_module_index_pins(&index_id, &head).unwrap();
+    let live = store
+        .insert_showroom_canonical(
+            "已发布演示戊", "", &index_id, &head, "u1", "live", None, "org_public",
+        )
+        .unwrap();
+
+    let product = store.create_product("产品戊", "", "personal", "u1", None).unwrap();
+    store
+        .add_product_material(&product.id, "ppt", "已发布演示戊", "showroom", &live.id, "", "")
+        .unwrap();
+
+    let request = VisitCheckRequest {
+        product_ids: vec![product.id.clone()],
+        language: Some("zh".to_string()),
+        ..Default::default()
+    };
+    let report = store.visit_check(&request).unwrap();
+    assert!(
+        !codes(&report).contains(&"material_ref_unknown"),
+        "issues: {:?}",
+        report.issues
+    );
+    assert!(report.offline_ready, "issues: {:?}", report.issues);
+
+    store.set_showroom_state(&live.id, "down").unwrap();
+    let report = store.visit_check(&request).unwrap();
+    assert!(!report.offline_ready, "issues: {:?}", report.issues);
+    assert!(
+        codes(&report).contains(&"showroom_not_live"),
+        "issues: {:?}",
+        report.issues
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

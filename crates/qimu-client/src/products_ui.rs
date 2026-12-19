@@ -2142,23 +2142,71 @@ impl App {
 
     pub(super) fn pd_open_material(&mut self, st: &mut ProductDetailState, m: &Value) {
         match s(m, "kind").as_str() {
-            "ppt" if !st.detail_edit => {
-                let mid = s(m,"id");
+            // Display face (and the customer face over it,
+            // however it was entered): play in place. The
+            // edit face keeps opening the canonical target.
+            "ppt" if !st.detail_edit || st.customer_mode => {
+                let mid = s(m, "id");
                 let bytes = if st.detail["local"] == true {
-                    self.local.as_ref().ok_or_else(|| "本地库未打开".to_string()).and_then(|local| {
-                        let snapshot = {
-                            let store = local.store.lock().map_err(|_| "本地库暂不可用".to_string())?;
-                            let material = store.get_product_material(&mid)?;
-                            store.product_material_export(&material, st.view_lang.as_deref())?
-                        };
-                        let (pages,_,_) = snapshot.ok_or("无法解析演示材料")?;
-                        if pages.is_empty() { return Err("没有可播放页面，请检查材料引用".into()); }
-                        let mut deck = qimu_core::assemble::assemble(&pages)?;
-                        for page in 0..pages.len() { qimu_core::pptx::set_notes_text(&mut deck, page, ""); }
-                        deck.to_bytes()
-                    })
+                    self.local
+                        .as_ref()
+                        .ok_or_else(|| "本地库未打开".to_string())
+                        .and_then(|local| {
+                            let snapshot = {
+                                let store = local
+                                    .store
+                                    .lock()
+                                    .map_err(|_| "本地库暂不可用".to_string())?;
+                                let material = store.get_product_material(&mid)?;
+                                // The row must be this
+                                // product's own material —
+                                // a stale detail payload
+                                // never plays another
+                                // product's deck.
+                                if material.product_id != st.product_id
+                                    || material.kind != "ppt"
+                                {
+                                    return Err("材料不属于当前产品".into());
+                                }
+                                store.product_material_export(
+                                    &material,
+                                    st.view_lang.as_deref(),
+                                )?
+                            };
+                            let (pages, _bindings, binding_scripts) =
+                                snapshot.ok_or("无法解析演示材料")?;
+                            if pages.is_empty() {
+                                return Err(
+                                    "没有可播放页面，请检查材料引用".into()
+                                );
+                            }
+                            let mut deck =
+                                qimu_core::assemble::assemble(&pages)?;
+                            // Speaker scripts ride along, as
+                            // on every other playback seat —
+                            // the presenter view reads them
+                            // from these same bytes.
+                            let mut cursor = 0usize;
+                            for scripts in &binding_scripts {
+                                for script in scripts {
+                                    if !script.is_empty() {
+                                        qimu_core::pptx::set_notes_text(
+                                            &mut deck, cursor, script,
+                                        );
+                                    }
+                                    cursor += 1;
+                                }
+                            }
+                            deck.to_bytes()
+                        })
                 } else {
-                    self.share_canonical_material_bytes(&st.product_id, &mid, &s(m,"ref_kind"), &s(m,"ref_id"))
+                    self.share_canonical_material_bytes_lang(
+                        &st.product_id,
+                        &mid,
+                        &s(m, "ref_kind"),
+                        &s(m, "ref_id"),
+                        st.view_lang.as_deref(),
+                    )
                 };
                 match bytes {
                     Ok(data) => { self.open_show_views(&s(m,"title"), &data, DcMode::Play, 0); }
@@ -2831,45 +2879,138 @@ impl App {
                 }
             });
         });
-        if !editable {
+        // Offline readiness (verify 5619ac56): the display
+        // face's one check, judged by the standing visit
+        // audit (line C-visit) plus an actual assembly of
+        // every PPT material in the language this face
+        // stands in — never a second, weaker verdict that
+        // can call a product ready while the visit check
+        // blocks it. The edit face does not carry it.
+        if !st.detail_edit {
+            // The report is keyed to the product state it
+            // judged: an edit, a cache refresh or a language
+            // switch retires it instead of presenting a
+            // stale verdict as the last check.
+            let report_id = egui::Id::new((
+                "offline-report",
+                &pid,
+                i(&product, "updated_ms"),
+                materials.len(),
+                st.view_lang.clone(),
+            ));
             ui.horizontal_wrapped(|ui| {
                 if st.detail["local"] == true {
-                    if ui.button("检查离线演示材料").clicked() {
-                        let mut errors = Vec::new();
-                        let mut online = 0;
-                        let mut external = 0;
-                        if let Some(local) = &self.local {
-                            for m in &materials {
-                                let title = s(m,"title");
-                                match s(m,"kind").as_str() {
-                                    "ppt" => {
-                                        let result = local.assemble_product_material_deck(&s(m,"ref_kind"), &s(m,"ref_id"));
-                                        if !matches!(result, Some(Ok((ref bytes,n))) if n > 0 && !bytes.is_empty()) {
-                                            errors.push(format!("{} 无法离线组装", title));
+                    if ui.button(tr("检查离线演示材料")).clicked() {
+                        let language = st
+                            .view_lang
+                            .clone()
+                            .or_else(|| self.content_lang_pref.clone());
+                        let mut blocking: Vec<String> = Vec::new();
+                        let mut warnings: Vec<String> = Vec::new();
+                        let mut online = 0usize;
+                        let mut external = 0usize;
+                        for m in &materials {
+                            match s(m, "kind").as_str() {
+                                "link" => online += 1,
+                                "pdf" | "video" | "word" | "excel"
+                                | "model3d" | "photo" => external += 1,
+                                _ => {}
+                            }
+                        }
+                        match &self.local {
+                            Some(local) => {
+                                // The visit audit first: its
+                                // blocking locations dedupe the
+                                // assembly failures below.
+                                let mut blocked_materials =
+                                    std::collections::HashSet::new();
+                                match local.store.lock() {
+                                    Ok(store) => match store.visit_check(
+                                        &qimu_core::visit_check::VisitCheckRequest {
+                                            product_ids: vec![pid.clone()],
+                                            language: language.clone(),
+                                            ..Default::default()
+                                        },
+                                    ) {
+                                        Ok(report) => {
+                                            for issue in report.issues {
+                                                let line = format!(
+                                                    "{}：{}",
+                                                    issue.location_name,
+                                                    issue.detail
+                                                );
+                                                match issue.severity {
+                                                    qimu_core::visit_check::VisitSeverity::Blocking => {
+                                                        blocked_materials
+                                                            .insert(issue.location_id);
+                                                        blocking.push(line);
+                                                    }
+                                                    qimu_core::visit_check::VisitSeverity::Warning => {
+                                                        warnings.push(line)
+                                                    }
+                                                }
+                                            }
                                         }
+                                        Err(e) => blocking.push(e),
+                                    },
+                                    Err(_) => blocking
+                                        .push("本地库暂不可用".into()),
+                                }
+                                for m in &materials {
+                                    if s(m, "kind") != "ppt"
+                                        || blocked_materials
+                                            .contains(&s(m, "id"))
+                                    {
+                                        continue;
                                     }
-                                    "link" => online += 1,
-                                    "word" | "excel" | "model3d" | "video" => external += 1,
-                                    _ => {}
+                                    let result = local
+                                        .assemble_product_material_deck_lang(
+                                            &s(m, "ref_kind"),
+                                            &s(m, "ref_id"),
+                                            language.as_deref(),
+                                        );
+                                    if !matches!(
+                                        result,
+                                        Some(Ok((ref bytes, n)))
+                                            if n > 0 && !bytes.is_empty()
+                                    ) {
+                                        blocking.push(format!(
+                                            "{}：无法离线组装",
+                                            s(m, "title")
+                                        ));
+                                    }
                                 }
                             }
-                            match local.store.lock() {
-                                Ok(store) => match store.product_material_issues(&pid) {
-                                    Ok(list) => for issue in list { errors.push(format!("{} {}",issue.title,issue.reason)); },
-                                    Err(e) => errors.push(e),
-                                },
-                                Err(_) => errors.push("本地库暂不可用".into()),
-                            }
-                        } else { errors.push("本地库未打开".into()); }
-                        let summary = format!("{} 项材料，{} 个网址需联网，{} 项需外部应用。{}",materials.len(),online,external,
-                            if errors.is_empty() { "未发现文件缺失，请在出发前试播。".to_string() } else { errors.join("；") });
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new(("offline-report",&pid)),summary));
+                            None => blocking.push("本地库未打开".into()),
+                        }
+                        let verdict = if !blocking.is_empty() {
+                            "不可离线"
+                        } else if !warnings.is_empty() {
+                            "可离线，但有提醒"
+                        } else {
+                            "全绿，可离线"
+                        };
+                        let mut parts = vec![format!(
+                            "{} 项材料，{} 个网址需联网，{} 项需外部应用",
+                            materials.len(),
+                            online,
+                            external
+                        )];
+                        parts.extend(blocking);
+                        parts.extend(warnings);
+                        let summary =
+                            format!("{verdict}。{}", parts.join("；"));
+                        ui.data_mut(|d| d.insert_temp(report_id, summary));
                     }
-                    if let Some(report) = ui.data_mut(|d| d.get_temp::<String>(egui::Id::new(("offline-report",&pid)))) {
+                    if let Some(report) = ui
+                        .data_mut(|d| d.get_temp::<String>(report_id))
+                    {
                         ui.label(format!("上次检查 · {report}"));
                     }
                 } else {
-                    ui.label("当前使用在线材料。外出前请在产品列表准备离线副本。");
+                    ui.label(tr(
+                        "当前使用在线材料。外出前请在产品列表准备离线副本。",
+                    ));
                 }
             });
         }
@@ -4884,28 +5025,105 @@ impl App {
 
     fn pd_add_ppt(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) {
         if st.detail["local"] == true {
-            ui.collapsing("已发布的本地演示 · 添加当前放映快照", |ui| {
-                ui.label("保留本次播放内容，不随原索引后续发布改变。");
-                let mut pick = None;
-                for item in &self.local_showroom {
-                    if s(item,"state") != "live" || s(item,"canon_index_id").is_empty() { continue; }
-                    let title = s(item,"title");
-                    if ui.button(format!("＋ {title}")).clicked() { pick = Some((s(item,"id"),title)); }
+            // Snapshot form (verify 5619ac56): the same
+            // published list the reference form below
+            // offers — read for this detail session, never
+            // the wall's cached rows — landed as its own
+            // module version, so later publishes of the
+            // source index do not move it. Page entities
+            // stay shared with the originals (the canonical
+            // model), and the label says so instead of
+            // promising a freeze the model does not make.
+            let published = self.pd_published_showroom(st).to_vec();
+            let mut pick: Option<(String, String)> = None;
+            ui.collapsing(tr("已发布的本地演示 · 添加当前放映快照"), |ui| {
+                ui.label(tr(
+                    "保留本次放映的页面与讲稿，不随原索引后续发布改变；页面与原页共享，之后改原页会同步到这份副本。",
+                ));
+                if published.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("暂无已发布演示"))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
                 }
-                if let Some((id,title)) = pick {
-                    let version = (|| -> Result<String,String> {
-                        let local = self.local.as_ref().ok_or("本地库未打开")?;
-                        let (bytes,_) = local.assemble_showroom_deck(&id,false).ok_or("本地演示不存在")??;
-                        let landing = local.store.lock().map_err(|_| "本地库暂不可用")?
-                            .land_paste_fragment("", &title, &bytes, None)?;
-                        Ok(landing.version_id)
-                    })();
-                    match version {
-                        Ok(v) => self.pd_add_material(st,json!({"kind":"ppt","title":title,"ref_kind":"module_version","ref_id":v})),
-                        Err(e) => self.msg = format!("无法添加演示快照：{e}"),
+                for item in &published {
+                    let title = s(item, "title");
+                    if ui.button(format!("＋ {title}")).clicked() {
+                        pick = Some((s(item, "id"), title));
                     }
                 }
             });
+            if let Some((id, title)) = pick {
+                let version = (|| -> Result<String, String> {
+                    let local = self.local.as_ref().ok_or("本地库未打开")?;
+                    // Re-judge at click time: a demo taken
+                    // down since the list was read must not
+                    // be snapshotted into a product — the
+                    // assembly seat itself does not check
+                    // the published state. The landed
+                    // language is the presentation's own,
+                    // never a hardcoded default.
+                    let language = {
+                        let store = local
+                            .store
+                            .lock()
+                            .map_err(|_| "本地库暂不可用".to_string())?;
+                        store.validate_showroom_material_ref(&id)?;
+                        let item = store
+                            .get_showroom(&id)?
+                            .ok_or("本地演示不存在")?;
+                        let index_id = item
+                            .canon_index_id
+                            .as_deref()
+                            .ok_or("该演示不是新版索引发布")?;
+                        store
+                            .read_showroom_canon_entries(
+                                index_id,
+                                item.canon_commit_id.as_deref(),
+                                None,
+                            )?
+                            .first()
+                            .map(|e| e.language.clone())
+                            .filter(|l| !l.is_empty())
+                    };
+                    let (bytes, _) = local
+                        .assemble_showroom_deck(&id, true)
+                        .ok_or("本地演示不存在")??;
+                    // Through the LocalStore seat, so the
+                    // snapshot module lands in the library's
+                    // default group like every other paste
+                    // landing — not ungrouped on the wall.
+                    let landing = local.land_paste_fragment(
+                        &title,
+                        &bytes,
+                        language.as_deref(),
+                    )?;
+                    Ok(landing.version_id)
+                })();
+                match version {
+                    Ok(v) => {
+                        let added = self.pd_add_material_inner(
+                            st,
+                            json!({
+                                "kind": "ppt",
+                                "title": title,
+                                "ref_kind": "module_version",
+                                "ref_id": v,
+                            }),
+                            false,
+                        );
+                        if !added {
+                            self.msg = format!(
+                                "快照已生成为模块「{title}」，但材料未能添加，可在模块墙找到它"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.msg = format!("无法添加演示快照：{e}")
+                    }
+                }
+            }
         }
         // Line R7a (D5): the legacy deck / index creation
         // segments are retired — a new ppt material can only
@@ -5601,20 +5819,61 @@ impl App {
                             // its reference names the server
                             // library's ids, so the cache
                             // landing rebuilds it locally
-                            // from this deck. A material the
-                            // server cannot export (legacy /
-                            // empty) caches without a deck and
-                            // stands in the integrity check
-                            // instead of blocking the cache.
+                            // from this deck. Verify
+                            // 5619ac56, corrected: a canonical
+                            // material whose deck cannot be
+                            // fetched as a real, non-empty
+                            // presentation stops the update
+                            // BEFORE the standing copy is
+                            // replaced — non-empty base64
+                            // alone proved nothing, and the
+                            // landing rebuild swallows a bad
+                            // deck only after the replace. A
+                            // legacy-form row keeps the A4
+                            // posture: it caches without a
+                            // deck and stands in the
+                            // integrity check instead of
+                            // blocking the whole product.
                             if kind == "ppt" {
-                                let mid = s(m,"id");
-                                match self.call("POST",&format!("/v1/products/{}/materials/{mid}/export",ctx.id),Some(json!({}))) {
-                                    Ok(v) if !s(&v,"data_base64").is_empty() => {
-                                        material_decks.insert(mid, v["data_base64"].clone());
-                                    }
-                                    _ => {
-                                        self.msg = format!("无法下载演示「{}」，已停止更新并保留原副本", s(m,"title"));
-                                        return;
+                                let canonical = matches!(
+                                    s(m, "ref_kind").as_str(),
+                                    "module_index"
+                                        | "module_version"
+                                        | "showroom"
+                                );
+                                if canonical {
+                                    let mid = s(m, "id");
+                                    let fetched = self.call(
+                                        "POST",
+                                        &format!(
+                                            "/v1/products/{}/materials/{mid}/export",
+                                            ctx.id
+                                        ),
+                                        Some(json!({})),
+                                    );
+                                    let valid = fetched.as_ref().ok().and_then(|v| {
+                                        let data = s(v, "data_base64");
+                                        let bytes = b64d(&data).ok()?;
+                                        let package =
+                                            qimu_core::pptx::Package::load(&bytes)
+                                                .ok()?;
+                                        let slides =
+                                            qimu_core::pptx::slides(&package)
+                                                .ok()?;
+                                        (!slides.is_empty()).then_some(data)
+                                    });
+                                    match valid {
+                                        Some(data) => {
+                                            material_decks
+                                                .insert(mid, json!(data));
+                                        }
+                                        None => {
+                                            self.msg = format!(
+                                                "无法下载演示「{}」，已停止更新并保留原副本",
+                                                s(m, "title")
+                                            );
+                                            return;
+                                        }
                                     }
                                 }
                                 continue;
@@ -5691,14 +5950,22 @@ impl App {
                                     None,
                                 ) {
                                     Ok(v) => {
-                                        if let Some(data) = v
+                                        match v
                                             .get("data_base64")
                                             .and_then(|x| x.as_str())
+                                            .filter(|d| !d.is_empty())
                                         {
-                                            blobs.insert(
-                                                hash.to_string(),
-                                                json!(data),
-                                            );
+                                            Some(data) => {
+                                                blobs.insert(
+                                                    hash.to_string(),
+                                                    json!(data),
+                                                );
+                                            }
+                                            None => {
+                                                pull_err =
+                                                    "服务器未返回产品图片"
+                                                        .into()
+                                            }
                                         }
                                     }
                                     Err(e) => pull_err = e,
@@ -5708,11 +5975,35 @@ impl App {
                     }
                     if let Some(mats) = detail["materials"].as_array() {
                         for m in mats {
-                            if !qimu_core::store_misc::product_material_is_file_kind(&s(m,"kind")) { continue; }
-                            let present = qimu_core::store_misc::product_material_blob_ref(&s(m,"path"))
-                                .is_some_and(|(hash,_)| blobs.get(&hash).and_then(Value::as_str).is_some_and(|data| !data.is_empty()));
+                            if !qimu_core::store_misc::product_material_is_file_kind(
+                                &s(m, "kind"),
+                            ) {
+                                continue;
+                            }
+                            // Only blob-form rows can arrive;
+                            // a legacy path row stands in the
+                            // integrity check after landing
+                            // (the A4 posture) instead of
+                            // blocking the whole update.
+                            let Some((hash, _)) =
+                                qimu_core::store_misc::product_material_blob_ref(
+                                    &s(m, "path"),
+                                )
+                            else {
+                                continue;
+                            };
+                            let present = blobs
+                                .get(&hash)
+                                .and_then(Value::as_str)
+                                .is_some_and(|data| {
+                                    b64d(data)
+                                        .is_ok_and(|bytes| !bytes.is_empty())
+                                });
                             if !present {
-                                self.msg = format!("材料「{}」未下载，已保留原副本", s(m,"title"));
+                                self.msg = format!(
+                                    "材料「{}」未下载，已保留原副本",
+                                    s(m, "title")
+                                );
                                 return;
                             }
                         }

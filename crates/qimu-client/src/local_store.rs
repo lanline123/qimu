@@ -1382,6 +1382,22 @@ impl LocalStore {
         ref_kind: &str,
         ref_id: &str,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
+        self.assemble_product_material_deck_lang(ref_kind, ref_id, None)
+    }
+
+    /// The same assembly at one requested presentation
+    /// language (verify 5619ac56): direct playback and the
+    /// offline check present the language the product face
+    /// stands in, so their verdicts judge the deck that
+    /// will actually play — the standing seat above keeps
+    /// the language-neutral resolution its share/export
+    /// callers have always taken.
+    pub fn assemble_product_material_deck_lang(
+        &self,
+        ref_kind: &str,
+        ref_id: &str,
+        language: Option<&str>,
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
         let store = self.lock_timed("assemble_product_material_deck");
         let held = match ref_kind {
             "module_index" => {
@@ -1420,7 +1436,7 @@ impl LocalStore {
         // lock-free (see assemble_showroom_deck).
         let snapshot = (|| -> Result<_, String> {
             let (pkgs, _bindings, binding_scripts) = store
-                .product_material_export(&material, None)?
+                .product_material_export(&material, language)?
                 .ok_or_else(|| "该材料不是 canonical 引用".to_string())?;
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());

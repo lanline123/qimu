@@ -2261,9 +2261,32 @@ Err(error) => {
         ref_kind: &str,
         ref_id: &str,
     ) -> Result<Vec<u8>, String> {
+        self.share_canonical_material_bytes_lang(
+            product_id,
+            material_id,
+            ref_kind,
+            ref_id,
+            None,
+        )
+    }
+
+    /// The same acquisition at one requested presentation
+    /// language (verify 5619ac56): whichever seat assembles
+    /// — this library or the server export — resolves the
+    /// material in that language, so a switched product
+    /// face plays the language it stands in instead of the
+    /// standing presentation.
+    pub(crate) fn share_canonical_material_bytes_lang(
+        &mut self,
+        product_id: &str,
+        material_id: &str,
+        ref_kind: &str,
+        ref_id: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         if let Some((bytes, _)) = local_first(
             self.local.as_ref().and_then(|local| {
-                local.assemble_product_material_deck(ref_kind, ref_id)
+                local.assemble_product_material_deck_lang(ref_kind, ref_id, language)
             }),
             "本地组装 canonical 材料失败，回退服务端导出",
         ) {
@@ -2272,7 +2295,7 @@ Err(error) => {
         let v = self.call(
             "POST",
             &format!("/v1/products/{product_id}/materials/{material_id}/export"),
-            Some(json!({})),
+            Some(json!({ "language": language })),
         )?;
         server_export_bytes(&v, "服务端导出未返回文件内容")
     }

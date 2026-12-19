@@ -657,7 +657,12 @@ impl<'a> Checker<'a> {
                             ),
                         }
                     }
-                    "deck" => self.check_showroom_ref(&mat.ref_id, &name, &mat.id),
+                    // Line C-demo materials reference the
+                    // published demo itself; the legacy
+                    // deck form names the same object.
+                    "showroom" | "deck" => {
+                        self.check_showroom_ref(&mat.ref_id, &name, &mat.id)
+                    }
                     _ => {
                         self.issue(
                             "reference_valid",
