@@ -727,6 +727,41 @@ impl App {
     /// same discipline as the external-open group (user
     /// ruling 2026-11-30).
     pub(crate) fn export_showroom_pptx(&mut self, item: &Value) {
+        self.showroom.pptx_export = Some((item.clone(), qimu_core::store_media::ExportImageQuality::Original));
+    }
+
+    pub(crate) fn showroom_pptx_export_ui(&mut self, ctx: &egui::Context) {
+        use qimu_core::store_media::ExportImageQuality::*;
+        let Some((item, mut quality)) = self.showroom.pptx_export.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut start = false;
+        let mut cancel = false;
+        egui::Window::new(tr("导出 PPTX：图片品质"))
+            .id(egui::Id::new("showroom_pptx_image_quality"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.radio_value(&mut quality, Original, tr("原始品质"));
+                ui.radio_value(&mut quality, Ppi220, tr("高清 220 PPI"));
+                ui.radio_value(&mut quality, Ppi150, tr("标准 150 PPI"));
+                ui.radio_value(&mut quality, Ppi96, tr("小文件 96 PPI"));
+                ui.label(tr("只复用当前档位且尺寸足够的压缩副本；没有合适的副本时保留当前页面图片。"));
+                ui.horizontal(|ui| {
+                    start = ui.button(tr("导出")).clicked();
+                    cancel = ui.button(tr("取消")).clicked();
+                });
+            });
+        if start {
+            self.save_showroom_pptx(&item, quality);
+        } else if open && !cancel {
+            self.showroom.pptx_export = Some((item, quality));
+        }
+    }
+
+    fn save_showroom_pptx(&mut self, item: &Value, image_quality: qimu_core::store_media::ExportImageQuality) {
         // Local-first P4: a deck that lives in the local library
         // is assembled in-process (the same LocalStore assembly
         // the PDF path uses since T1) — standalone sharing depends
@@ -734,7 +769,7 @@ impl App {
         // assembly failure falls back to the server path below,
         // unchanged (T1 discipline).
         if let Some(local) = &self.local {
-            match local.assemble_showroom_deck(&s(&item, "id"), true) {
+            match local.assemble_showroom_deck_with_quality(&s(item, "id"), true, image_quality) {
                 Some(Ok((bytes, _page_count))) => {
                     // Export gate, taken at the write point: the
                     // local assembly funnel is shared with the PDF
@@ -774,6 +809,7 @@ impl App {
             &format!("showroom-pptx:{}", s(item, "id")),
             ProduceJob::ShowroomExport {
                 item_id: s(item, "id"),
+                image_quality,
             },
             ProduceCtx::ShowroomExport {
                 title: s(item, "title"),

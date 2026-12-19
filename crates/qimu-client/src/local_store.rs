@@ -1334,6 +1334,15 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
+        self.assemble_showroom_deck_with_quality(item_id, include_notes, qimu_core::store_media::ExportImageQuality::Original)
+    }
+
+    pub fn assemble_showroom_deck_with_quality(
+        &self,
+        item_id: &str,
+        include_notes: bool,
+        image_quality: qimu_core::store_media::ExportImageQuality,
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
         let store = self.lock_timed("assemble_showroom_deck");
         let item = match store.get_showroom(item_id) {
             Ok(Some(it)) => it,
@@ -1373,7 +1382,7 @@ impl LocalStore {
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
-            let derivative_plan = store.media_derivative_plan(&pkgs)?;
+            let derivative_plan = store.media_derivative_plan(&pkgs, image_quality)?;
             // Personal binding (§3.14), kind "personal" with
             // the library owner as the exporter (the server
             // substitutes the requesting user; in the local

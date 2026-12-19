@@ -3045,6 +3045,7 @@ pub(crate) async fn export_showroom(
             Some(source),
             &kind_blk,
             include_notes,
+            req.image_quality,
         )
     })
     .await
@@ -3091,6 +3092,8 @@ pub(crate) struct PdfExportReq {
     form: Option<String>,
     page: Option<usize>,
     include_notes: Option<bool>,
+    #[serde(default)]
+    image_quality: qimu_core::store_media::ExportImageQuality,
 }
 
 /// Export a showroom item's deck as PDF (Q21): the same access funnel
@@ -3144,6 +3147,7 @@ pub(crate) async fn export_showroom_pdf(
                 Some(source),
                 &kind_blk,
                 include_notes,
+                req.image_quality,
             )?;
             if let Some(p) = page_opt {
                 if (p as i64) >= page_count {
@@ -3491,7 +3495,7 @@ mod share_route_tests {
             "a member without the index must not share it"
         );
         assert!(
-            crate::routes_module_indexes::export_module_index_h(State(st.clone()), headers(&carol_token), Path(index_id.clone()))
+            crate::routes_module_indexes::export_module_index_h(State(st.clone()), headers(&carol_token), Path(index_id.clone()), None)
                 .await
                 .is_err(),
             "a member without the index must not export it"
@@ -3577,6 +3581,7 @@ mod share_route_tests {
             State(st.clone()),
             headers(&bob_token),
             Path(index_id.clone()),
+            None,
         )
         .await
         .unwrap();

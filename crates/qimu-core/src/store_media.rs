@@ -13,11 +13,11 @@
 //!     page entities and published versions never change, and
 //!     deleting the registration is the whole rollback. Export
 //!     assembly consumes the registry (see
-//!     `apply_media_derivatives`).
+//!     `Store::media_derivative_plan` when a tier is requested).
 //!   * ORIGINAL (kept at the user's explicit request beside
 //!     the derivative line): the image bytes inside page
 //!     content packages are rewritten in place through the
-//!     canonical content-edit chain. It is IRREVERSIBLE, so
+//!     canonical content-edit chain. It changes shared page content, so
 //!     it lives behind its own entry points
 //!     (`media_original_impact` /
 //!     `compress_media_original`) and nothing defaults into
@@ -49,7 +49,7 @@ use crate::pptx::{
 use crate::store::*;
 use craft_xml::{El, Local, Node};
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -99,6 +99,32 @@ impl MediaTier {
             MediaTier::Ppi220 => 85,
             MediaTier::Ppi150 => 80,
             MediaTier::Ppi96 => 75,
+        }
+    }
+}
+
+/// Image quality requested for this one export. The default never consults
+/// the compression cache, and always keeps the rendered source bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum ExportImageQuality {
+    #[default]
+    #[serde(rename = "original")]
+    Original,
+    #[serde(rename = "220")]
+    Ppi220,
+    #[serde(rename = "150")]
+    Ppi150,
+    #[serde(rename = "96")]
+    Ppi96,
+}
+
+impl ExportImageQuality {
+    fn tier(self) -> Option<MediaTier> {
+        match self {
+            Self::Original => None,
+            Self::Ppi220 => Some(MediaTier::Ppi220),
+            Self::Ppi150 => Some(MediaTier::Ppi150),
+            Self::Ppi96 => Some(MediaTier::Ppi96),
         }
     }
 }
@@ -318,38 +344,37 @@ pub fn image_dimensions(bytes: &[u8], format: &str) -> Option<(i64, i64)> {
 /// Target pixel size for an image of `w`×`h` displayed at
 /// `disp_w_emu`×`disp_h_emu` under `ppi`: the display size in
 /// inches times the tier ppi, aspect preserved, never up.
-fn target_dims(w: i64, h: i64, disp_w_emu: i64, disp_h_emu: i64, ppi: i64) -> (i64, i64) {
+pub(crate) fn target_dims(
+    w: i64,
+    h: i64,
+    disp_w_emu: i64,
+    disp_h_emu: i64,
+    ppi: i64,
+) -> (i64, i64) {
     if w <= 0 || h <= 0 || disp_w_emu <= 0 || disp_h_emu <= 0 {
         return (w, h);
     }
-    let tw = (disp_w_emu as f64 * ppi as f64 / 914_400.0).ceil() as i64;
-    let th = (disp_h_emu as f64 * ppi as f64 / 914_400.0).ceil() as i64;
-    if tw >= w && th >= h {
-        return (w, h);
+    let (w, h) = (w as u128, h as u128);
+    let ppi = ppi.max(1) as u128;
+    let tw = (disp_w_emu as u128 * ppi).div_ceil(914_400).clamp(1, w);
+    let th = (disp_h_emu as u128 * ppi).div_ceil(914_400).clamp(1, h);
+    // Use the larger ratio; otherwise a stretched image can fall below
+    // the requested PPI on one axis. Round up without floating-point
+    // error so cached geometry matches a fresh encode.
+    if tw * h >= th * w {
+        (tw as i64, (h * tw).div_ceil(w) as i64)
+    } else {
+        ((w * th).div_ceil(h) as i64, th as i64)
     }
-    let s = (tw as f64 / w as f64).min(th as f64 / h as f64).min(1.0);
-    (
-        ((w as f64 * s).floor() as i64).max(1),
-        ((h as f64 * s).floor() as i64).max(1),
-    )
 }
 
-/// The one compression engine (DESIGN §2/§6), shared by the
-/// derivative line, the original line and — through the
-/// registry — export. Rules:
-///   * downscale only, sized by the display size passed in;
-///   * JPEG in: re-encoded at the tier quality only when it
-///     actually shrinks in pixels (re-encoding a fitting JPEG
-///     would just buy generation loss);
-///   * PNG with used alpha: stays PNG, downscale only;
-///   * PNG without used alpha: becomes JPEG at the tier
-///     quality when it is photo-sized (≥1MP or ≥256KB —
-///     the class the evaluation measured at 85–92% savings),
-///     otherwise stays PNG;
-///   * a result that is not smaller than the input is
-///     reported as `changed: false` with the input bytes —
-///     compression that does not compress is a no-op, never
-///     a quiet quality loss.
+fn derivative_satisfies(bytes: &[u8], format: &str, width: i64, height: i64) -> bool {
+    image_dimensions(bytes, format).is_some_and(|(w, h)| w >= width && h >= height)
+}
+
+/// Only downscale JPEG photos. Keep every PNG byte-for-byte: opacity and
+/// dimensions do not distinguish a photo from a screenshot, QR code or
+/// technical drawing. This also preserves alpha, color depth and APNG frames.
 pub fn compress_image_bytes(
     input: &[u8],
     format: &str,
@@ -357,96 +382,46 @@ pub fn compress_image_bytes(
     disp_h_emu: i64,
     tier: MediaTier,
 ) -> Result<CompressedImage, String> {
-    use image::GenericImageView;
     if format != "png" && format != "jpeg" {
         return Err(format!("格式 {format} 不在可压缩范围内"));
     }
     let (w, h) = image_dimensions(input, format).ok_or_else(|| "无法读取图片尺寸".to_string())?;
-    let unchanged = |fmt: &str, q: i64| CompressedImage {
+    let unchanged = || CompressedImage {
         bytes: input.to_vec(),
-        format: fmt.to_string(),
-        quality: q,
+        format: format.to_string(),
+        quality: 0,
         width: w,
         height: h,
         changed: false,
     };
     let (tw, th) = target_dims(w, h, disp_w_emu, disp_h_emu, tier.ppi());
-    let need_resize = (tw, th) != (w, h);
-    if format == "jpeg" && !need_resize {
-        return Ok(unchanged("jpeg", 0));
+    // Re-encoding an already fitting image just buys generation loss.
+    if format == "png" || (tw, th) == (w, h) {
+        return Ok(unchanged());
     }
-    let img = image::load_from_memory(input).map_err(|e| format!("图片解码失败：{e}"))?;
-    // Whether the alpha channel carries anything: a PNG whose
-    // alpha is uniformly opaque is a photograph in a PNG
-    // wrapper and takes the JPEG path.
-    let alpha_used = format == "png" && img.has_alpha() && {
-        let raw = img.to_rgba8().into_raw();
-        raw.chunks_exact(4).any(|px| px[3] < 255)
-    };
-    let out_format = if format == "jpeg" {
-        "jpeg"
-    } else if alpha_used {
-        "png"
-    } else if w * h >= 1_000_000 || input.len() as i64 >= 262_144 {
-        "jpeg"
-    } else {
-        "png"
-    };
-    if out_format == "png" && format == "png" && !need_resize {
-        return Ok(unchanged("png", 0));
-    }
-    let img = if need_resize {
-        img.resize(tw as u32, th as u32, image::imageops::FilterType::Lanczos3)
-    } else {
-        img
-    };
-    let (ow, oh) = {
-        let (a, b) = img.dimensions();
-        (i64::from(a), i64::from(b))
-    };
-    let quality = if out_format == "jpeg" {
-        i64::from(tier.jpeg_quality())
-    } else {
-        0
-    };
-    let bytes = if out_format == "jpeg" {
-        let rgb = img.to_rgb8();
-        let (bw, bh) = (rgb.width(), rgb.height());
-        let raw = rgb.into_raw();
-        let mut cur = std::io::Cursor::new(Vec::new());
-        let mut enc =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, tier.jpeg_quality());
-        enc.encode(&raw, bw, bh, image::ExtendedColorType::Rgb8)
-            .map_err(|e| format!("JPEG 编码失败：{e}"))?;
-        cur.into_inner()
-    } else {
-        use image::ImageEncoder;
-        let mut cur = std::io::Cursor::new(Vec::new());
-        let enc = image::codecs::png::PngEncoder::new(&mut cur);
-        if alpha_used {
-            let rgba = img.to_rgba8();
-            let (bw, bh) = (rgba.width(), rgba.height());
-            let raw = rgba.into_raw();
-            enc.write_image(&raw, bw, bh, image::ExtendedColorType::Rgba8)
-                .map_err(|e| format!("PNG 编码失败：{e}"))?;
-        } else {
-            let rgb = img.to_rgb8();
-            let (bw, bh) = (rgb.width(), rgb.height());
-            let raw = rgb.into_raw();
-            enc.write_image(&raw, bw, bh, image::ExtendedColorType::Rgb8)
-                .map_err(|e| format!("PNG 编码失败：{e}"))?;
-        }
-        cur.into_inner()
-    };
+    let img = image::load_from_memory_with_format(input, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("图片解码失败：{e}"))?;
+    let rgb = img
+        .resize_exact(tw as u32, th as u32, image::imageops::FilterType::Lanczos3)
+        .into_rgb8();
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, tier.jpeg_quality())
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("JPEG 编码失败：{e}"))?;
     if bytes.len() >= input.len() {
-        return Ok(unchanged(format, 0));
+        return Ok(unchanged());
     }
     Ok(CompressedImage {
         bytes,
-        format: out_format.to_string(),
-        quality,
-        width: ow,
-        height: oh,
+        format: "jpeg".to_string(),
+        quality: i64::from(tier.jpeg_quality()),
+        width: tw,
+        height: th,
         changed: true,
     })
 }
@@ -739,9 +714,7 @@ fn rename_part_with_bytes(
 /// Returns the number of parts swapped. An error mid-way
 /// leaves already-swapped parts swapped — callers that need
 /// atomicity (the original line) work on a throwaway package
-/// clone and only commit the result on success; the export
-/// path, which must never fail over a derivative, catches
-/// per package and keeps the original.
+/// clone and only commit the result on success.
 fn swap_media_parts(
     pkg: &mut Package,
     target_hash: &str,
@@ -1103,37 +1076,64 @@ impl Store {
         Ok(out)
     }
 
-    /// Compress one image into a registered derivative at
-    /// `tier` (the derivative line — originals untouched).
-    /// Idempotent per (image, tier): an existing registration
-    /// is returned as-is. `Ok(None)` when the engine finds
-    /// nothing to gain (the image already fits the tier) —
-    /// no registration is minted for a copy that is not
-    /// smaller. The derivative bytes are written to the CAS
-    /// BEFORE the registration row (DESIGN §2's ordering), so
-    /// a crash can only leave unreferenced bytes, never a
-    /// registration pointing at nothing.
+    /// A JPEG produced by Qimu's lossy encoder is not a new original.
+    /// Refuse another encode when the saved hash proves its provenance.
+    pub(crate) fn media_is_lossy_output(&self, hash: &str) -> SResult<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_inplace_log WHERE new_hash=?1 AND quality>0)
+                        OR EXISTS(SELECT 1 FROM media_derivatives WHERE derived_hash=?1 AND quality>0)",
+                params![hash],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+
+    /// Compress one image into a registered derivative at `tier`. Reuse a
+    /// same-tier record only if its bytes still exist and cover the current
+    /// display size. CAS bytes are written before the registry row.
     pub fn compress_media_derivative(
         &self,
         orig_hash: &str,
         tier_s: &str,
     ) -> SResult<Option<MediaDerivativeRec>> {
         let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
+        self.scan_media()?;
+        let (format, _bytes, disp_w, disp_h) = self
+            .media_aggregate(orig_hash)?
+            .ok_or_else(|| "未找到该图片（不在任何页面内容中）".to_string())?;
+        if format == "png" {
+            return Ok(None);
+        }
+        if format != "jpeg" {
+            return Err(format!("格式 {format} 不可压缩"));
+        }
+        let bytes = self.media_part_bytes(orig_hash)?;
+        let (w, h) =
+            image_dimensions(&bytes, &format).ok_or_else(|| "无法读取图片尺寸".to_string())?;
+        let (need_w, need_h) = target_dims(w, h, disp_w, disp_h, tier.ppi());
         if let Some(rec) = self
             .media_derivatives(orig_hash)?
             .into_iter()
             .find(|d| d.tier == tier.as_str())
         {
-            return Ok(Some(rec));
+            if rec.format == format
+                && self
+                    .file_get(&rec.derived_hash)
+                    .ok()
+                    .is_some_and(|cached| {
+                        derivative_satisfies(&cached, &format, need_w, need_h)
+                            && sha256_hex(&cached) == rec.derived_hash
+                    })
+            {
+                return Ok(Some(rec));
+            }
         }
-        self.scan_media()?;
-        let (format, _bytes, disp_w, disp_h) = self
-            .media_aggregate(orig_hash)?
-            .ok_or_else(|| "未找到该图片（不在任何页面内容中）".to_string())?;
-        if format != "png" && format != "jpeg" {
-            return Err(format!("格式 {format} 不可压缩"));
+        if (need_w, need_h) != (w, h) && self.media_is_lossy_output(orig_hash)? {
+            return Err(
+                "这张图片已被有损压缩。为避免再次损失画质，请从历史修订恢复原图后再压缩。".into(),
+            );
         }
-        let bytes = self.media_part_bytes(orig_hash)?;
         let out = compress_image_bytes(&bytes, &format, disp_w, disp_h, tier)?;
         if !out.changed {
             return Ok(None);
@@ -1176,10 +1176,9 @@ impl Store {
 
     /// Remove one registration — the derivative line's whole
     /// rollback (DESIGN §5 乙案）: exports stop substituting
-    /// the derivative immediately. The CAS bytes themselves
-    /// stay: the file store has no deletion anywhere in this
-    /// library (no GC exists), so they become unreferenced
-    /// bytes exactly like every other superseded fragment.
+    /// the derivative immediately. Unreferenced bytes may be
+    /// collected later; deleting this registration never
+    /// rewrites or deletes a page's image.
     pub fn delete_media_derivative(&self, orig_hash: &str, tier_s: &str) -> SResult<bool> {
         let n = self
             .conn
@@ -1193,152 +1192,239 @@ impl Store {
 
     // ---------------- export consumption ----------------
 
-    /// The export consumer of the registry: every media part
-    /// of an assembled package whose content hash carries a
-    /// registration is replaced by the derivative (the most
-    /// recently registered tier wins — tier-precise selection
-    /// belongs to the export dialog's own line; a registration
-    /// is the user's standing instruction to use it). A part
-    /// whose derivative bytes are missing from the CAS, or
-    /// whose swap fails validation, keeps its original bytes:
-    /// a derivative must never break an export, and the
-    /// caller's structural gate (`check_exportable`) still
-    /// runs on the result. Wired at the assembly exits
-    /// (local dispatch deck build, showroom deck assembly,
-    /// server export build) between assembly and the gate.
-    /// Returns the number of parts swapped.
+    /// Snapshot an export's cache hits while the store is available. Match
+    /// only the requested tier; a cache miss, stale dimensions, or a missing
+    /// or corrupt blob keeps the canonical image. Never chain derivatives.
     ///
-    /// This is the fused form of the snapshot pair below
-    /// (`media_derivative_plan` + `apply_media_derivative_plan`):
-    /// the registry lookups and the swap loop live in exactly
-    /// one place each, so the live path and the server's
-    /// lock-free assembly path cannot drift apart.
-    pub fn apply_media_derivatives(&self, pkg: &mut Package) -> SResult<usize> {
-        let plan = self.media_derivative_plan(std::slice::from_ref(&*pkg))?;
-        Ok(apply_media_derivative_plan(pkg, &plan))
-    }
-
-    /// Resolve the derivative registry against the content
-    /// hashes of `pkgs`' parts, for a caller that must apply
-    /// the swaps later without holding the store (the
-    /// server's export lock segmentation, 2026-12-03): the
-    /// plan is taken while the store is held, the assembly
-    /// then runs lock-free, and `apply_media_derivative_plan`
-    /// replays exactly the lookups this snapshot resolved.
-    ///
-    /// The seed set is every distinct part hash across
-    /// `pkgs`, closed over the derived hashes the winning
-    /// registrations point at: the swap loop re-reads each
-    /// part's CURRENT bytes, so after an earlier swap
-    /// rewrote a part to its derivative, a later part can
-    /// present the derived hash itself as a lookup key —
-    /// the plan must answer for those identically. Seed
-    /// coverage is the caller's contract: media parts (the
-    /// only content a registration can exist for) pass
-    /// through assembly byte-identical, so seeding from the
-    /// pre-assembly page packages covers every lookup the
-    /// post-assembly application can make.
-    pub fn media_derivative_plan(&self, pkgs: &[Package]) -> SResult<MediaDerivativePlan> {
+    /// Only JPEG-to-JPEG derivatives are eligible. Older PNG derivatives
+    /// may have lost transparency or sharpness and should not be selected
+    /// just because they happen to match the requested tier.
+    pub fn media_derivative_plan(
+        &self,
+        pkgs: &[Package],
+        quality: ExportImageQuality,
+    ) -> SResult<MediaDerivativePlan> {
         let mut plan = MediaDerivativePlan::default();
-        // A store whose schema predates the registry (a
-        // read-only handle on an old library) has no
-        // derivatives by definition.
-        let any: i64 =
-            match self
-                .conn
-                .query_row("SELECT COUNT(*) FROM media_derivatives", [], |r| r.get(0))
-            {
-                Ok(n) => n,
-                Err(_) => return Ok(plan),
-            };
-        if any == 0 {
+        let Some(tier) = quality.tier() else {
+            return Ok(plan);
+        };
+        let has_registry: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_derivatives')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !has_registry {
             return Ok(plan);
         }
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = Vec::new();
+        let mut query = self.conn.prepare(
+            "SELECT derived_hash FROM media_derivatives WHERE orig_hash=?1 AND tier=?2 AND format='jpeg'",
+        ).map_err(db_err)?;
+        // For each source, take the largest required dimensions across its
+        // placements. A missing extent is treated as requiring the source's
+        // dimensions (rather than trusting a derivative of unknown fitness).
+        let mut needed: HashMap<String, (i64, i64, i64, bool)> = HashMap::new();
         for pkg in pkgs {
-            for bytes in pkg.parts.values() {
-                let hash = sha256_hex(bytes);
-                if seen.insert(hash.clone()) {
-                    queue.push(hash);
+            let complex = has_complex_export_placement(pkg);
+            for part in package_media(pkg) {
+                if part.format != "jpeg" || part.width <= 0 || part.height <= 0 {
+                    continue;
                 }
+                let source_required = complex || part.disp_w_emu <= 0 || part.disp_h_emu <= 0;
+                let w = if source_required { part.width } else {
+                    ((part.disp_w_emu as f64 * tier.ppi() as f64 / 914_400.0).ceil() as i64)
+                        .min(part.width)
+                };
+                let h = if source_required { part.height } else {
+                    ((part.disp_h_emu as f64 * tier.ppi() as f64 / 914_400.0).ceil() as i64)
+                        .min(part.height)
+                };
+                // A crop, group, unknown extent, or already-fitting source
+                // is a byte-for-byte passthrough, not a same-size re-encode.
+                let size = needed.entry(part.hash).or_insert((0, 0, part.bytes, false));
+                size.0 = size.0.max(w);
+                size.1 = size.1.max(h);
+                size.3 |= source_required || (w == part.width && h == part.height);
             }
         }
-        while let Some(hash) = queue.pop() {
-            let rec: Option<MediaDerivativeRec> = self
-                .conn
-                .query_row(
-                    &format!(
-                        "SELECT {DERIVATIVE_COLS} FROM media_derivatives WHERE orig_hash=?1 ORDER BY created_ms DESC, CAST(tier AS INTEGER) DESC LIMIT 1"
-                    ),
-                    params![hash],
-                    row_to_derivative,
-                )
-                .ok();
-            let entry = match rec {
-                None => None,
-                Some(rec) => {
-                    if seen.insert(rec.derived_hash.clone()) {
-                        queue.push(rec.derived_hash.clone());
-                    }
-                    // A derivative whose bytes are missing
-                    // from the CAS resolves to a None payload:
-                    // the application keeps the original,
-                    // exactly the live path's failed-read arm.
-                    let bytes = self.file_get(&rec.derived_hash).ok();
-                    Some((rec.derived_hash, rec.format, bytes))
-                }
+        for (hash, (required_w, required_h, source_size, preserve)) in needed {
+            if preserve {
+                continue;
+            }
+            let derived: Result<String, _> =
+                query.query_row(params![hash, tier.as_str()], |r| r.get(0));
+            let derived = match derived {
+                Ok(derived) if derived != hash => derived,
+                Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                Err(err) => return Err(db_err(err)),
             };
-            plan.entries.insert(hash, entry);
+            let Ok(bytes) = self.file_get(&derived) else {
+                continue;
+            };
+            if bytes.len() as i64 >= source_size
+                || sha256_hex(&bytes) != derived
+                || media_format("", &bytes) != "jpeg"
+                || !image_dimensions(&bytes, "jpeg")
+                    .is_some_and(|(w, h)| w >= required_w && h >= required_h)
+            {
+                continue;
+            }
+            plan.entries.insert(hash, bytes);
         }
         Ok(plan)
     }
 }
 
-/// The registry resolved against a fixed set of content
-/// hashes at a point in time (see
-/// `Store::media_derivative_plan`): orig_hash → the winning
-/// registration as (derived_hash, format, derivative bytes),
-/// where a None value is a hash that was looked up and has
-/// no registration, and a None payload inside a registration
-/// is a CAS read that failed at snapshot time. A hash
-/// absent from the map was never seeded and reads the same
-/// as no registration.
-#[derive(Debug, Clone, Default)]
-pub struct MediaDerivativePlan {
-    entries: HashMap<String, Option<(String, String, Option<Vec<u8>>)>>,
+/// Groups can magnify a picture beyond its nearest transform, and a
+/// crop can enlarge the visible source pixels. Until those placements
+/// are modelled, do not cache-substitute their package's images.
+fn has_complex_export_placement(pkg: &Package) -> bool {
+    fn complex(el: &El) -> bool {
+        matches!(local_of(&el.name), "grpSp" | "srcRect") || el.elements().any(complex)
+    }
+    pkg.parts.iter().any(|(part, bytes)| {
+        part.ends_with(".xml")
+            && (part.starts_with("ppt/slides/")
+                || part.starts_with("ppt/slideLayouts/")
+                || part.starts_with("ppt/slideMasters/"))
+            && std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|xml| parse_xml(xml, part).ok())
+                .is_none_or(|root| complex(&root))
+    })
 }
 
-/// Apply a derivative plan to an assembled package: the
-/// swap loop of `Store::apply_media_derivatives` with its
-/// store reads replaced by plan lookups, so it can run
-/// after the store has been released. Every skip rule is
-/// the live path's own — no registration, a registration
-/// pointing at the part's own hash, missing derivative
-/// bytes, a failed swap: the original bytes stay. Returns
-/// the number of parts swapped.
+/// Canonical image hash → an eligible cached JPEG for this one export.
+#[derive(Debug, Clone, Default)]
+pub struct MediaDerivativePlan {
+    entries: HashMap<String, Vec<u8>>,
+}
+
+/// Replace media parts only, in the assembled copy. The replacement has
+/// the same format, so relationships and content types are unchanged.
+/// Iterate each part exactly once, preventing derivative-of-derivative swaps.
 pub fn apply_media_derivative_plan(pkg: &mut Package, plan: &MediaDerivativePlan) -> usize {
-    let names: Vec<String> = pkg.parts.keys().cloned().collect();
-    let mut swapped = 0usize;
-    for name in names {
-        let Some(bytes) = pkg.parts.get(&name).cloned() else {
-            continue;
-        };
-        let hash = sha256_hex(&bytes);
-        let Some(Some((derived_hash, format, derived))) = plan.entries.get(&hash) else {
-            continue;
-        };
-        if derived_hash == &hash {
+    if plan.entries.is_empty() {
+        return 0;
+    }
+    let mut swapped = 0;
+    for (name, bytes) in pkg.parts.iter_mut() {
+        if !name.starts_with("ppt/media/") || ext_format(name) != "jpeg" {
             continue;
         }
-        let Some(derived) = derived else {
-            continue;
-        };
-        if let Ok(n) = swap_media_parts(pkg, &hash, derived, format) {
-            swapped += n;
+        if let Some(replacement) = plan.entries.get(&sha256_hex(bytes)) {
+            *bytes = replacement.clone();
+            swapped += 1;
         }
     }
     swapped
+}
+
+#[cfg(test)]
+mod export_image_quality_tests {
+    use super::*;
+
+    fn jpeg(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(
+                &vec![120; (w * h * 3) as usize],
+                w,
+                h,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        bytes
+    }
+
+    fn package(source: &[u8], emu: i64) -> Package {
+        let mut parts = std::collections::BTreeMap::new();
+        parts.insert("ppt/media/photo.jpg".into(), source.to_vec());
+        parts.insert("ppt/slideLayouts/layout.xml".into(), format!(
+            r#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                <p:pic><p:blipFill><a:blip r:embed="rId1"/></p:blipFill>
+                <p:spPr><a:xfrm><a:ext cx="{emu}" cy="{emu}"/></a:xfrm></p:spPr></p:pic>
+              </p:sldLayout>"#
+        ).into_bytes());
+        let rels = vec![("rId1".into(), "image".into(), "../media/photo.jpg".into(), false)];
+        parts.insert(
+            "ppt/slideLayouts/_rels/layout.xml.rels".into(),
+            rels_xml(&rels).into_bytes(),
+        );
+        Package { parts }
+    }
+
+    fn register(store: &Store, original: &[u8], tier: &str, result: &[u8], created: i64) -> String {
+        let hash = store.file_put(result).unwrap();
+        store.conn.execute(
+            "INSERT INTO media_derivatives
+                (orig_hash,tier,derived_hash,format,orig_bytes,derived_bytes,width,height,created_ms)
+             VALUES(?1,?2,?3,'jpeg',?4,?5,0,0,?6)",
+            params![sha256_hex(original), tier, hash, original.len() as i64, result.len() as i64, created],
+        ).unwrap();
+        hash
+    }
+
+    #[test]
+    fn export_image_quality_is_explicit_and_never_falls_back_to_a_lower_tier() {
+        use ExportImageQuality::*;
+        let root = std::env::temp_dir().join(crate::auth::new_id("export-image-quality"));
+        let store = Store::open(&root).unwrap();
+        let source = jpeg(900, 900);
+        let high = jpeg(250, 250);
+        let low = jpeg(100, 100);
+        let high_hash = register(&store, &source, "220", &high, 1);
+        register(&store, &source, "96", &low, 2); // Most recent does not win.
+        let small = package(&source, 914_400);
+        let big = package(&source, 3 * 914_400);
+        let resolve = |quality: ExportImageQuality, pkgs: &[Package]| {
+            let plan = store.media_derivative_plan(pkgs, quality).unwrap();
+            let mut export = small.clone();
+            // Outside ppt/media the same bytes are not export media.
+            export.parts.insert("docProps/thumbnail.jpg".into(), source.clone());
+            apply_media_derivative_plan(&mut export, &plan);
+            assert_eq!(export.parts["docProps/thumbnail.jpg"], source);
+            export.parts.remove("ppt/media/photo.jpg").unwrap()
+        };
+        let just_small = std::slice::from_ref(&small);
+
+        assert_eq!(ExportImageQuality::default(), Original);
+        assert_eq!(resolve(Original, just_small), source);
+        assert_eq!(resolve(Ppi220, just_small), high);
+        assert_eq!(resolve(Ppi96, just_small), low);
+        assert_eq!(resolve(Ppi150, just_small), source);
+        assert_eq!(resolve(Ppi220, &[small.clone(), big]), source);
+        let mut grouped = small.clone();
+        grouped.parts.insert(
+            "ppt/slideMasters/grouped.xml".into(),
+            br#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:grpSp/></p:sldMaster>"#.to_vec(),
+        );
+        assert_eq!(resolve(Ppi220, &[grouped]), source);
+        std::fs::remove_file(store.file_path(&high_hash)).unwrap();
+        assert_eq!(resolve(Ppi220, just_small), source);
+        assert_eq!(small.parts["ppt/media/photo.jpg"], source);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_image_quality_wire_values_are_stable() {
+        for (value, quality) in [
+            ("original", ExportImageQuality::Original),
+            ("220", ExportImageQuality::Ppi220),
+            ("150", ExportImageQuality::Ppi150),
+            ("96", ExportImageQuality::Ppi96),
+        ] {
+            let wire = serde_json::json!(value);
+            assert_eq!(serde_json::to_value(quality).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<ExportImageQuality>(wire).unwrap(), quality);
+        }
+        assert!(serde_json::from_value::<ExportImageQuality>(serde_json::json!("latest")).is_err());
+    }
 }
 
 // ---------------- the original line (explicit, irreversible) ----------------
@@ -1532,6 +1618,12 @@ impl Store {
         }
         let (engine, new_media_hash) = if build {
             let bytes = self.media_part_bytes(media_hash)?;
+            if format == "jpeg" && self.media_is_lossy_output(media_hash)? {
+                return Err(
+                    "这张图片已被有损压缩。为避免再次损失画质，请从历史修订恢复原图后再压缩。"
+                        .into(),
+                );
+            }
             let out = compress_image_bytes(&bytes, &format, disp_w, disp_h, tier)?;
             let hash = sha256_hex(&out.bytes);
             (Some(out), hash)
@@ -1621,9 +1713,8 @@ impl Store {
         })
     }
 
-    /// Compress one image IN PLACE (the original line —
-    /// IRREVERSIBLE, kept at the user's explicit request;
-    /// nothing calls this by default). The canonical
+    /// Compress one image IN PLACE (nothing calls this by default).
+    /// The canonical
     /// semantics, exactly as executed:
     ///
     ///   * Every page entity whose content package carries
@@ -1649,15 +1740,12 @@ impl Store {
     ///     before the transaction and are content-addressed,
     ///     so a rolled-back operation leaves only
     ///     unreferenced bytes, never a dangling reference.
-    ///     The original image bytes themselves remain in the
-    ///     CAS and inside any derivative registration —
-    ///     "irreversible" means no operation re-points the
-    ///     content records back, not that bytes are
-    ///     destroyed. The audit row (`media_inplace_log`)
-    ///     lands in the same transaction, and the blob GC's
-    ///     mark set counts the canonical content columns, so
-    ///     the superseded package stays protected while any
-    ///     history or trash reference still names it.
+    ///     A page revision retains the old content package for
+    ///     per-page recovery; this is not a disk reclamation operation.
+    ///     The audit row (`media_inplace_log`) lands in the same
+    ///     transaction. The blob GC protects packages (and their
+    ///     resources) while referenced by revision history or
+    ///     a fully frozen snapshot.
     pub fn compress_media_original(
         &self,
         media_hash: &str,
@@ -1730,5 +1818,94 @@ impl Store {
         tx.commit().map_err(db_err)?;
         outcome.pages_migrated = active.len() as i64;
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod compression_safety_tests {
+    use super::*;
+    use image::{ExtendedColorType, ImageEncoder};
+
+    const INCH: i64 = 914_400;
+
+    fn jpeg(w: u32, h: u32) -> Vec<u8> {
+        let rgb: Vec<u8> = (0..w * h * 3)
+            .map(|i| (i.wrapping_mul(37) ^ (i / 113)) as u8)
+            .collect();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 96)
+            .encode(&rgb, w, h, ExtendedColorType::Rgb8)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn opaque_line_art_and_alpha_png_are_byte_identical() {
+        for color in [ExtendedColorType::Rgb8, ExtendedColorType::Rgba8] {
+            let mut bytes = Vec::new();
+            let channels = usize::from(color.channel_count());
+            let pixels: Vec<u8> = (0..1024 * 1024 * channels)
+                .map(|i| if i / channels % 7 == 0 { 0 } else { 255 })
+                .collect();
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(&pixels, 1024, 1024, color)
+                .unwrap();
+            let out = compress_image_bytes(&bytes, "png", INCH, INCH, MediaTier::Ppi96).unwrap();
+            assert!(!out.changed);
+            assert_eq!((out.width, out.height), (1024, 1024));
+            assert_eq!(out.bytes, bytes);
+        }
+    }
+
+    #[test]
+    fn jpeg_cache_needs_enough_pixels_for_larger_placement() {
+        let bytes = jpeg(600, 400);
+        let small =
+            compress_image_bytes(&bytes, "jpeg", 3 * INCH / 2, INCH, MediaTier::Ppi96).unwrap();
+        assert!(small.changed);
+        assert_eq!((small.width, small.height), (144, 96));
+        assert!(derivative_satisfies(&small.bytes, "jpeg", 144, 96));
+        assert!(!derivative_satisfies(&small.bytes, "jpeg", 288, 192));
+        assert!(!derivative_satisfies(b"missing/corrupt", "jpeg", 144, 96));
+        let large =
+            compress_image_bytes(&bytes, "jpeg", 3 * INCH, 2 * INCH, MediaTier::Ppi96).unwrap();
+        assert!(large.changed);
+        assert!(derivative_satisfies(&large.bytes, "jpeg", 288, 192));
+        let no_gain =
+            compress_image_bytes(&bytes, "jpeg", 20 * INCH, 20 * INCH, MediaTier::Ppi96).unwrap();
+        assert!(!no_gain.changed);
+        assert_eq!(no_gain.bytes, bytes);
+    }
+
+    #[test]
+    fn stretched_image_preserves_resolution_on_both_axes() {
+        assert_eq!(target_dims(600, 600, 2 * INCH, INCH, 150), (300, 300));
+    }
+
+    #[test]
+    fn lossy_lineage_detects_outputs_but_not_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-media-lineage-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = Store::open(&root).unwrap();
+        store.conn.execute(
+            "INSERT INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes, new_bytes, created_ms)
+             VALUES ('source','lossy','150',80,100,50,1), ('png','lossless','150',0,100,50,2)",
+            [],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO media_derivatives(orig_hash, tier, derived_hash, format, quality, orig_bytes,
+             derived_bytes, width, height, created_ms)
+             VALUES ('source','150','derivative','jpeg',80,100,50,100,100,1)",
+            [],
+        ).unwrap();
+        assert!(store.media_is_lossy_output("lossy").unwrap());
+        assert!(store.media_is_lossy_output("derivative").unwrap());
+        assert!(!store.media_is_lossy_output("source").unwrap());
+        assert!(!store.media_is_lossy_output("lossless").unwrap());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

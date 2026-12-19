@@ -773,6 +773,15 @@
 	已压原件	Original compressed
 	格式	Format
 	不可压缩	Not compressible
+	标准档已有副本：图片数据少 {size}	Existing standard copies: {size} less image data
+	默认保留原图，只生成压缩副本。替换当前原图前会核查影响范围，并保留页面历史。引用页数包含版式和母版的间接引用。	Keep original images by default and create compressed copies only. Replacing a current original checks the impact first and keeps page history. Counts include indirect layout and master references.
+	保留原图（推荐）	Keep originals (recommended)
+	生成供导出选用的压缩副本，不修改库内页面，也不会释放原图占用的本地空间。	Creates compressed copies for eligible exports. It does not change library pages or free local storage used by originals.
+	替换当前原图，保留历史恢复。旧图仍可能占用空间，库体积可能暂时增加。下一步核查受影响范围。	Replaces current originals but keeps history for recovery. Old images may still occupy storage, so the library can temporarily grow. Next, review the impact.
+	将对 {n} 张图片执行替换当前原图，而不是仅生成副本。	Replace the current original for {n} images, rather than only creating copies.
+	影响范围：{pages} 个共享页面。按图片合计，最多涉及 {versions} 个版本，其中正式版最多 {published} 个。仍引用该共享页的版本可能随之更新；冻结快照不变。	Impact: {pages} distinct shared pages. Summed by image, up to {versions} version references, including up to {published} formal versions, may be affected. Versions following the shared page can update; frozen snapshots are unchanged.
+	可以在页面版本历史中逐页恢复，但没有一次撤销整批的操作。历史、冻结演示或其他引用保留的原图不会释放空间；本次操作也可能增加本地占用。	You can restore pages individually through page history, but cannot undo the whole batch at once. Originals retained by history, frozen presentations or other references do not free space; the operation may increase local storage.
+	替换当前原图，保留历史	Replace current originals and keep history
 	媒体压缩	Media Compression
 	重新扫描	Rescan
 	默认压衍生：生成压缩副本供导出使用，库内原件不变；压原件会直接替换原图，执行前先核查受影响范围并再次确认。引用页数含经版式 / 母版的间接引用。	By default compression creates a derivative for export use and leaves the library original untouched; compressing the original replaces the image in place, after an impact check and a second confirmation. Reference counts include indirect references via layouts / masters.
@@ -810,6 +819,12 @@
 	压原件	Compress the original
 	直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹与标识会更新。下一步先核查受影响范围。	Replaces the image in the library in place, shrinking the library; the original cannot be recovered, and affected pages' fingerprints and identities are updated. The next step checks the impact scope first.
 	核查受影响范围	Check Impact Scope
+	导出 PPTX：图片品质	Export PPTX: Image quality
+	原始品质	Original quality
+	高清 220 PPI	High quality · 220 PPI
+	标准 150 PPI	Standard · 150 PPI
+	小文件 96 PPI	Smaller file · 96 PPI
+	只复用当前档位且尺寸足够的压缩副本；没有合适的副本时保留当前页面图片。	Reuse compressed copies only if they match the tier and meet the required size. If no eligible copy exists, keep the current page image.
 	开始压缩	Start Compression
 	压缩原件 · 确认	Compress Originals · Confirm
 	正在核查受影响范围…	Checking the impact scope…

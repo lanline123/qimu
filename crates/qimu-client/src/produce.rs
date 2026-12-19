@@ -31,7 +31,7 @@ pub(super) enum ProduceJob {
     /// settles at the entrance): the export POST + the data
     /// extraction; a missing payload is a silent no-op in the
     /// sync seat and rides the report as `nodata`.
-    ShowroomExport { item_id: String },
+    ShowroomExport { item_id: String, image_quality: qimu_core::store_media::ExportImageQuality },
     /// export_showroom_pdf's server arm alone.
     ShowroomPdfServer {
         item_id: String,
@@ -648,14 +648,14 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::ShowroomExport { item_id } => {
+        ProduceJob::ShowroomExport { item_id, image_quality } => {
             let r = client
                 .call(
                     &snap.server,
                     snap.token.as_deref(),
                     "POST",
                     &format!("/v1/showroom/{item_id}/export"),
-                    Some(json!({ "kind": "personal" })),
+                    Some(json!({ "kind": "personal", "image_quality": image_quality })),
                 )
                 .await;
             knocked = true;

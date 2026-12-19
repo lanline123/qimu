@@ -416,6 +416,9 @@ enum IndexesCommand {
         kind: Option<String>,
         #[arg(long)]
         lang: Option<String>,
+        /// Reuse a derivative of this tier when it fits; otherwise retain the source image.
+        #[arg(long, default_value = "original", value_parser = ["original", "220", "150", "96"])]
+        image_quality: String,
         #[arg(short, long)]
         out: String,
     },
@@ -522,6 +525,9 @@ enum ShowroomCommand {
         id: String,
         #[arg(long, default_value = "personal")]
         kind: String,
+        /// Reuse a derivative of this tier when it fits; otherwise retain the source image.
+        #[arg(long, default_value = "original", value_parser = ["original", "220", "150", "96"])]
+        image_quality: String,
         #[arg(short, long)]
         out: String,
     },
@@ -1555,12 +1561,13 @@ fn run() -> Result<i32, String> {
                     id,
                     kind,
                     lang,
+                    image_quality,
                     out,
                 } => {
                     let r = ctx.call(
                         "POST",
                         &format!("/v1/module-indexes/{id}/export"),
-                        Some(json!({ "kind": kind, "language": lang })),
+                        Some(json!({ "kind": kind, "language": lang, "image_quality": image_quality })),
                     )?;
                     let data = r
                         .get("data_base64")
@@ -1696,11 +1703,11 @@ fn run() -> Result<i32, String> {
                     let q = state.map(|s| format!("?state={s}")).unwrap_or_default();
                     print(&ctx.call("GET", &format!("/v1/showroom{q}"), None)?)
                 }
-                ShowroomCommand::Export { id, kind, out } => {
+                ShowroomCommand::Export { id, kind, image_quality, out } => {
                     let r = ctx.call(
                         "POST",
                         &format!("/v1/showroom/{id}/export"),
-                        Some(json!({ "kind": kind })),
+                        Some(json!({ "kind": kind, "image_quality": image_quality })),
                     )?;
                     let data = r
                         .get("data_base64")

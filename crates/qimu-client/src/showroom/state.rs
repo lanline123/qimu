@@ -52,6 +52,7 @@ pub(crate) enum OrgTreeSel {
 }
 
 pub(crate) struct ShowroomState {
+    pub(crate) pptx_export: Option<(Value, qimu_core::store_media::ExportImageQuality)>,
     pub(crate) zone: String, // all | org | library | inbox | groups
     /// One-shot landing correction for the org zone (org
     /// slice convergence, 2026-12-04): the state is born on
@@ -220,6 +221,7 @@ impl Default for ShowroomState {
         Self {
             zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "org".into()),
             org_landing_done: false,
+            pptx_export: None,
             folder: None,
             folder_anchor: None,
             folder_scroll: None,

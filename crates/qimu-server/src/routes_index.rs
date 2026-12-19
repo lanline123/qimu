@@ -125,6 +125,7 @@ pub(crate) fn build_export_canon(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
+    image_quality: qimu_core::store_media::ExportImageQuality,
 ) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
     let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
         let store = st.store.lock().unwrap();
@@ -136,7 +137,7 @@ pub(crate) fn build_export_canon(
         // The derivative registry and the personalization
         // profiles resolve against the snapshot under the
         // same short lock.
-        let derivative_plan = store.media_derivative_plan(&pkgs).map_err(bad)?;
+        let derivative_plan = store.media_derivative_plan(&pkgs, image_quality).map_err(bad)?;
         let company_profile = store.company_profile().map_err(bad)?;
         let user_profile = match user {
             Some(u) if kind != "company" => store.profile(&u.id).map_err(bad)?,
@@ -174,6 +175,8 @@ pub(crate) fn build_export_canon(
 pub(crate) struct ExportReq {
     pub(crate) kind: Option<String>,
     pub(crate) include_notes: Option<bool>,
+    #[serde(default)]
+    pub(crate) image_quality: qimu_core::store_media::ExportImageQuality,
 }
 
 // ---------------- LAN update mirror (craft-update local-mirror) ----------------

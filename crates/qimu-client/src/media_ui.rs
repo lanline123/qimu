@@ -9,7 +9,7 @@
 //! ——生成压缩衍生并登记，原件、页面指纹与已发布版本零改
 //! 动，删登记即回退；同时保留直接压原件——执行前先查受影
 //! 响范围，确认框逐字明示受影响页/版本数与「原图将被替
-//! 换、不可恢复」，用户确认后才走核心的原件压缩通路。
+//! 换，但保留可恢复记录」，用户确认后才走核心的原件压缩通路。
 //!
 //! 本页不直算指纹、不碰片段字节：数据面全部经下方「核心
 //! 对接面」一节的适配函数走 qimu-core 的 Store 方法。对接
@@ -245,7 +245,7 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 //       质/尺寸字段——本页原件作业只计成败，不读这些字段。
 
 pub(super) struct MediaImpactUi {
-    pub(super) pages: i64,
+    pub(super) page_ids: Vec<String>,
     /// 受影响版本总数（草稿 + 正式，核心两侧均为去重后
     /// 的版本行数）。
     pub(super) versions: i64,
@@ -365,7 +365,7 @@ fn core_media_original_impact(
     let store = local.store.lock().unwrap();
     let v = store.media_original_impact(hash, tier)?;
     Ok(MediaImpactUi {
-        pages: v.page_count,
+        page_ids: v.pages.into_iter().map(|page| page.page_id).collect(),
         versions: v.draft_versions + v.published_versions,
         published_versions: v.published_versions,
     })
@@ -906,18 +906,12 @@ impl App {
         let jpeg = rows.iter().filter(|r| r.format == "jpeg").count();
         let skipped = rows.iter().filter(|r| !r.compressible()).count();
         let total_bytes: i64 = rows.iter().map(|r| r.bytes).sum();
-        // 可省导出体积：与导出侧 apply_media_derivatives 的
-        // 挑选规则逐字一致——每张图只用一份衍生，即最近登
-        // 记的那档（created_ms 最大，同刻取档位数字大者，
-        // 对应核心 SQL 的 ORDER BY created_ms DESC,
-        // CAST(tier AS INTEGER) DESC LIMIT 1）。多档并存时
-        // 只计这一份的节省，不再逐档相加。
+        // This is an accounting of already-generated standard copies,
+        // not a PPTX size prediction or the default export policy.
         let saved: i64 = rows
             .iter()
             .filter_map(|r| {
-                r.derivatives
-                    .iter()
-                    .max_by_key(|d| (d.created_ms, d.tier.parse::<i64>().unwrap_or(0)))
+                r.derivatives.iter().find(|d| d.tier == "150")
                     .map(|d| (r.bytes - d.derived_bytes).max(0))
             })
             .sum();
@@ -984,7 +978,7 @@ impl App {
         if saved > 0 {
             ui.label(
                 egui::RichText::new(craft_i18n::fmt(
-                    tr("已压衍生可省导出体积 {size}"),
+                    tr("标准档已有副本：图片数据少 {size}"),
                     &[("size", media_fmt_bytes(saved).as_str())],
                 ))
                 .size(12.0)
@@ -1069,7 +1063,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "默认压衍生：生成压缩副本供导出使用，库内原件不变；压原件会直接替换原图，执行前先核查受影响范围并再次确认。引用页数含经版式 / 母版的间接引用。",
+                    "默认保留原图，只生成压缩副本。替换当前原图前会核查影响范围，并保留页面历史。引用页数包含版式和母版的间接引用。",
                 ))
                 .size(12.0)
                 .line_height(Some(12.0 * 1.45))
@@ -1728,8 +1722,8 @@ impl App {
                 ui.add_space(6.0);
                 if super::modal_kit::choice_row(
                     ui,
-                    tr("压衍生（推荐）"),
-                    tr("生成压缩副本供导出使用；库内原件、页面指纹与已发布版本不变，随时可删除衍生回退。"),
+                    tr("保留原图（推荐）"),
+                    tr("生成供导出选用的压缩副本，不修改库内页面，也不会释放原图占用的本地空间。"),
                     !dlg.original,
                 ) {
                     dlg.original = false;
@@ -1738,7 +1732,7 @@ impl App {
                 if super::modal_kit::choice_row(
                     ui,
                     tr("压原件"),
-                    tr("直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹会更新（页面标识不变）。下一步先核查受影响范围。"),
+                    tr("替换当前原图，保留历史恢复。旧图仍可能占用空间，库体积可能暂时增加。下一步核查受影响范围。"),
                     dlg.original,
                 ) {
                     dlg.original = true;
@@ -1796,7 +1790,7 @@ impl App {
         }
     }
 
-    /// 压原件二次确认：逐字明示受影响页/稿数与不可恢复，
+    /// 压原件二次确认：明示影响范围、逐页恢复与空间变化，
     /// 核查未回来或全部核查失败时确认按钮禁用。
     fn media_impact_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(dlg) = self.media.impact.take() else {
@@ -1822,15 +1816,16 @@ impl App {
                         );
                     });
                 } else {
-                    let (mut pages, mut versions, mut published) = (0i64, 0i64, 0i64);
+                    let mut pages = std::collections::HashSet::new();
+                    let (mut versions, mut published) = (0i64, 0i64);
                     for (_, v) in &dlg.items {
-                        pages += v.pages;
+                        pages.extend(v.page_ids.iter());
                         versions += v.versions;
                         published += v.published_versions;
                     }
                     ui.label(
                         egui::RichText::new(craft_i18n::fmt(
-                            tr("将直接替换库内原图 {n} 张，不是生成副本。"),
+                            tr("将对 {n} 张图片执行替换当前原图，而不是仅生成副本。"),
                             &[("n", dlg.items.len().to_string().as_str())],
                         ))
                         .size(12.5)
@@ -1840,9 +1835,9 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(craft_i18n::fmt(
-                            tr("受影响范围：{pages} 个页面 · {versions} 个版本引用这些页面（其中正式版本 {published} 个）。页面是全局共享实体，压缩后所有引用版本——正式版本在内——都会呈现压缩后的图片。"),
+                            tr("影响范围：{pages} 个共享页面。按图片合计，最多涉及 {versions} 个版本，其中正式版最多 {published} 个。仍引用该共享页的版本可能随之更新；冻结快照不变。"),
                             &[
-                                ("pages", pages.to_string().as_str()),
+                                ("pages", pages.len().to_string().as_str()),
                                 ("versions", versions.to_string().as_str()),
                                 ("published", published.to_string().as_str()),
                             ],
@@ -1854,7 +1849,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(tr(
-                            "原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹随之更新；此操作不能撤销。",
+                            "可以在页面版本历史中逐页恢复，但没有一次撤销整批的操作。历史、冻结演示或其他引用保留的原图不会释放空间；本次操作也可能增加本地占用。",
                         ))
                         .size(12.5)
                         .line_height(Some(12.5 * 1.45))
@@ -1875,7 +1870,7 @@ impl App {
                 }
                 if super::modal_kit::footer(
                     ui,
-                    tr("替换原件并压缩"),
+                    tr("替换当前原图，保留历史"),
                     !dlg.loading && !dlg.items.is_empty(),
                 ) {
                     confirm = true;
