@@ -155,9 +155,7 @@ impl App {
     /// would — pin board, opened history commit, or the
     /// standing branch head — and returns the deck plus the
     /// version snapshot for the export ledger.
-    fn canonical_index_deck_from_server(
-        &self, index_id: &str,
-    ) -> Result<(Vec<u8>, i64, Value), String> {
+    pub(crate) fn canonical_index_export_selection(&self, index_id: &str) -> Result<Value, String> {
         let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
         let pins = detail && self.index.canonical_pins_open;
         let commit_id = if detail && !pins && self.index.canonical_history.is_some() {
@@ -171,15 +169,20 @@ impl App {
         };
         let branch = if detail { self.index.canonical_branch.clone() } else { "main".to_string() };
         let lang = self.pref_lang();
+        Ok(json!({
+            "branch": branch,
+            "commit_id": commit_id,
+            "pins": pins,
+            "language": (!lang.is_empty()).then_some(lang.as_str()),
+        }))
+    }
+
+    fn canonical_index_deck_from_server(
+        &self, index_id: &str,
+    ) -> Result<(Vec<u8>, i64, Value), String> {
         let response = self.call(
-            "POST",
-            &format!("/v1/module-indexes/{index_id}/export"),
-            Some(json!({
-                "branch": branch,
-                "commit_id": commit_id,
-                "pins": pins,
-                "language": (!lang.is_empty()).then_some(lang.as_str()),
-            })),
+            "POST", &format!("/v1/module-indexes/{index_id}/export"),
+            Some(self.canonical_index_export_selection(index_id)?),
         )?;
         let bytes = crate::share_bytes::server_export_bytes(
             &response, "服务端导出未返回文件内容",

@@ -266,34 +266,30 @@ pub(crate) async fn export_product_material_h(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string);
-    let store = st.store.lock().unwrap();
-    let m = product_material_for_access(&store, &user, &id, &mid)?;
-    let Some((pkgs, _bindings, binding_scripts)) =
-        store
-            .product_material_export(&m, language.as_deref())
-            .map_err(bad)?
-    else {
-        return Err(bad("该材料不是 canonical 引用"));
-    };
-    if pkgs.is_empty() {
-        return Err(bad("没有可导出的页面"));
-    }
-    let page_count = pkgs.len();
-    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
-    let mut cursor = 0usize;
-    for scripts in &binding_scripts {
-        for script in scripts {
-            if !script.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
-            }
-            cursor += 1;
+    let image_quality: qimu_core::store_media::ExportImageQuality = body.as_ref()
+        .and_then(|Json(v)| v.get("image_quality"))
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(e.to_string())))
+        .transpose()?
+        .unwrap_or_default();
+    let (pkgs, binding_scripts, derivative_plan) = {
+        let store = st.store.lock().unwrap();
+        let m = product_material_for_access(&store, &user, &id, &mid)?;
+        let Some((pkgs, _bindings, binding_scripts)) =
+            store
+                .product_material_export(&m, language.as_deref())
+                .map_err(bad)?
+        else {
+            return Err(bad("该材料不是 canonical 引用"));
+        };
+        if pkgs.is_empty() {
+            return Err(bad("没有可导出的页面"));
         }
-    }
-    let deck = assembled.to_bytes().map_err(bad)?;
-    Ok(Json(json!({
-        "data_base64": b64e(&deck),
-        "page_count": page_count,
-    })))
+        let derivative_plan = store.media_derivative_plan(&pkgs, image_quality).map_err(bad)?;
+        (pkgs, binding_scripts, derivative_plan)
+    };
+    tokio::task::spawn_blocking(move || finish_material_deck(pkgs, binding_scripts, derivative_plan))
+        .await
+        .map_err(|e| bad(e.to_string()))?
 }
 
 #[derive(Deserialize)]

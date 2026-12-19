@@ -1136,3 +1136,72 @@ fn received_canonical_deck_lands_as_a_canon_anchored_local_copy() {
     assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
     assert!(rec.source_index_id.is_none());
 }
+
+#[test]
+fn desktop_pptx_quality_applies_to_the_assembled_deck_without_editing_pages() {
+    use qimu_core::module_model::VersionKind;
+    use qimu_core::pptx::Package;
+    use qimu_core::store_media::{image_dimensions, ExportImageQuality};
+
+    let dir = TestDir::new();
+    let local = LocalStore::open(&dir.0).unwrap();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(
+            &vec![122; 900 * 900 * 3],
+            900,
+            900,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    let mut page = Package::load(&page_package("Desktop image quality")).unwrap();
+    let slide = page.get_text("ppt/slides/slide1.xml").unwrap().replace(
+        "</p:spTree>",
+        r#"<p:pic xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:nvPicPr><p:cNvPr id="5" name="Picture"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree>"#,
+    );
+    let slide_rels = page.get_text("ppt/slides/_rels/slide1.xml.rels").unwrap().replace(
+        "</Relationships>",
+        r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/photo.jpg"/></Relationships>"#,
+    );
+    let content_types = page.get_text("[Content_Types].xml").unwrap().replace(
+        "</Types>",
+        r#"<Default Extension="jpg" ContentType="image/jpeg"/></Types>"#,
+    );
+    page.parts.insert("ppt/slides/slide1.xml".into(), slide.into_bytes());
+    page.parts.insert("ppt/slides/_rels/slide1.xml.rels".into(), slide_rels.into_bytes());
+    page.parts.insert("[Content_Types].xml".into(), content_types.into_bytes());
+    page.parts.insert("ppt/media/photo.jpg".into(), jpeg.clone());
+    let version = {
+        let mut store = local.store.lock().unwrap();
+        let module = store.create_module_record("Test", "").unwrap();
+        let version = store.create_module_version(&module.id, VersionKind::Draft, None).unwrap();
+        store.append_module_page_content_with_notes(
+            &version.id,
+            "zh",
+            &page.to_bytes().unwrap(),
+            "test-page",
+            "Test",
+            "",
+            "notes from canonical page",
+        ).unwrap();
+        version.id
+    };
+    let (bytes, _) = local.assemble_product_material_deck("module_version", &version)
+        .unwrap().unwrap();
+    let (original, degraded) = local.prepare_export_pptx(bytes.clone(), ExportImageQuality::Original).unwrap();
+    assert_eq!(original, bytes);
+    assert_eq!(degraded, 0);
+
+    let (compressed, degraded) = local.prepare_export_pptx(bytes, ExportImageQuality::Ppi96).unwrap();
+    assert_eq!(degraded, 0);
+    let exported = Package::load(&compressed).unwrap();
+    assert!(exported.parts.iter().any(|(path, data)| {
+        path.starts_with("ppt/media/") && image_dimensions(data, "jpeg") == Some((96, 96))
+    }));
+    assert!(exported.parts.iter().any(|(path, data)| {
+        path.contains("notesSlide") && String::from_utf8_lossy(data).contains("notes from canonical page")
+    }));
+    let (current, _) = local.assemble_product_material_deck("module_version", &version)
+        .unwrap().unwrap();
+    assert!(Package::load(&current).unwrap().parts.values().any(|data| data == &jpeg));
+}

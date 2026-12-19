@@ -9,7 +9,7 @@
 //! ——生成压缩衍生并登记，原件、页面指纹与已发布版本零改
 //! 动，删登记即回退；同时保留直接压原件——执行前先查受影
 //! 响范围，确认框逐字明示受影响页/版本数与「原图将被替
-//! 换、不可恢复」，用户确认后才走核心的原件压缩通路。
+//! 换，但保留可恢复记录」，用户确认后才走核心的原件压缩通路。
 //!
 //! 本页不直算指纹、不碰片段字节：数据面全部经下方「核心
 //! 对接面」一节的适配函数走 qimu-core 的 Store 方法。对接
@@ -61,15 +61,17 @@ pub(super) struct MediaRowUi {
 }
 
 impl MediaRowUi {
-    /// 可压缩 = PNG / JPEG。SVG/EMF/WDP/GIF 与其他格式按
+    /// 保留 PNG，压缩 JPEG。SVG/EMF/WDP/GIF 与其他格式按
     /// 评估口径跳过（矢量/专有/动画，PowerPoint 自己也不压）。
     pub(super) fn compressible(&self) -> bool {
-        matches!(self.format.as_str(), "png" | "jpeg")
+        self.format == "jpeg" && self.orig_quality == 0
     }
 
     /// 不可压的原因短句（置灰行注明用）。
     pub(super) fn skip_reason(&self) -> &'static str {
         match self.format.as_str() {
+            "png" => "保留 PNG，保护文字和透明背景",
+            "jpeg" => "已压缩，避免再次损失画质",
             "svg" => "矢量图，不压缩",
             "emf" => "矢量图，不压缩",
             "wdp" => "WDP 格式，不压缩",
@@ -245,7 +247,8 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 //       质/尺寸字段——本页原件作业只计成败，不读这些字段。
 
 pub(super) struct MediaImpactUi {
-    pub(super) pages: i64,
+    permanent_confirmation: Option<String>,
+    pub(super) page_ids: Vec<String>,
     /// 受影响版本总数（草稿 + 正式，核心两侧均为去重后
     /// 的版本行数）。
     pub(super) versions: i64,
@@ -361,11 +364,22 @@ fn core_media_original_impact(
     local: &std::sync::Arc<local_store::LocalStore>,
     hash: &str,
     tier: &str,
+    permanent: bool,
 ) -> Result<MediaImpactUi, String> {
     let store = local.store.lock().unwrap();
+    if permanent {
+        let info = store.media_permanent_impact(hash, tier)?;
+        return Ok(MediaImpactUi {
+            permanent_confirmation: Some(info.confirmation),
+            versions: info.page_ids.len() as i64,
+            published_versions: 0,
+            page_ids: info.page_ids,
+        });
+    }
     let v = store.media_original_impact(hash, tier)?;
     Ok(MediaImpactUi {
-        pages: v.page_count,
+        permanent_confirmation: None,
+        page_ids: v.pages.into_iter().map(|page| page.page_id).collect(),
         versions: v.draft_versions + v.published_versions,
         published_versions: v.published_versions,
     })
@@ -375,8 +389,21 @@ fn core_media_compress_original(
     local: &std::sync::Arc<local_store::LocalStore>,
     hash: &str,
     tier: &str,
+    permanent_confirmation: Option<&str>,
 ) -> Result<MediaOutcomeUi, String> {
     let store = local.store.lock().unwrap();
+    if let Some(confirmation) = permanent_confirmation {
+        let o = store.compress_media_permanent(hash, tier, &local.owner.display_name, confirmation)?;
+        return Ok(MediaOutcomeUi {
+            result_hash: String::new(),
+            format: String::new(),
+            quality: 0,
+            bytes: i64::try_from(o.estimated_net_bytes_after_gc).unwrap_or(i64::MAX),
+            width: 0,
+            height: 0,
+            created_ms: 0,
+        });
+    }
     let o = store.compress_media_original(hash, tier, &local.owner.display_name)?;
     // MediaOriginalOutcome 只有新图哈希与迁移计数，没有
     // 格式/品质/尺寸：原件作业在本页只计成败（收口整表
@@ -409,11 +436,13 @@ pub(super) struct MediaCompressDialog {
     pub(super) tier: usize,
     /// 语义：false = 压衍生（默认），true = 压原件。
     pub(super) original: bool,
+    permanent: bool,
 }
 
 /// 压原件的受影响范围确认（对话框二次确认）：先逐图查影
 /// 响，全部回来后才允许确认执行。
 pub(super) struct MediaImpactDialog {
+    permanent: bool,
     pub(super) targets: Vec<String>,
     pub(super) tier: usize,
     /// true = 影响查询仍在后台跑，确认按钮禁用。
@@ -431,6 +460,7 @@ pub(super) struct MediaJob {
     pub(super) total: usize,
     pub(super) done: usize,
     pub(super) ok: usize,
+    estimated_net_bytes_after_gc: i64,
     pub(super) failed: Vec<(String, String)>,
 }
 
@@ -438,6 +468,7 @@ pub(super) struct MediaJob {
 pub(super) enum MediaJobKind {
     Derivative,
     Original,
+    Permanent,
     DeleteDerivatives,
 }
 
@@ -712,6 +743,8 @@ impl App {
                                 job.ok += 1;
                                 if job.kind == MediaJobKind::Derivative {
                                     self.media_apply_derivative(&hash, &job.tier.clone(), &o);
+                                } else if job.kind == MediaJobKind::Permanent {
+                                    job.estimated_net_bytes_after_gc = o.bytes;
                                 }
                             }
                             Err(e) => job.failed.push((hash, e)),
@@ -756,6 +789,11 @@ impl App {
                                     ("failed", failed_n.to_string().as_str()),
                                 ],
                             ),
+                            MediaJobKind::Permanent if job.ok == 0 => tr("未执行永久压缩，原图未替换。").to_string(),
+                            MediaJobKind::Permanent => craft_i18n::fmt(
+                                tr("永久压缩完成。预计清理宽限期后可净减少 {size}，现在尚未释放空间。"),
+                                &[("size", media_fmt_bytes(job.estimated_net_bytes_after_gc).as_str())],
+                            ),
                             MediaJobKind::DeleteDerivatives => craft_i18n::fmt(
                                 tr("衍生删除完成：成功 {ok} 张，失败 {failed} 张"),
                                 &[
@@ -781,7 +819,7 @@ impl App {
                         if job.ok > 0
                             && matches!(
                                 job.kind,
-                                MediaJobKind::Original | MediaJobKind::DeleteDerivatives
+                                MediaJobKind::Original | MediaJobKind::Permanent | MediaJobKind::DeleteDerivatives
                             )
                         {
                             self.media_start_scan();
@@ -817,7 +855,10 @@ impl App {
         }
     }
 
-    fn media_start_job(&mut self, kind: MediaJobKind, tier: String, targets: Vec<String>) {
+    fn media_start_job(
+        &mut self, kind: MediaJobKind, tier: String, targets: Vec<String>,
+        permanent_confirmation: Option<String>,
+    ) {
         let Some(local) = self.local.clone() else {
             return;
         };
@@ -829,6 +870,7 @@ impl App {
             total: targets.len(),
             done: 0,
             ok: 0,
+            estimated_net_bytes_after_gc: 0,
             failed: Vec::new(),
         });
         std::thread::spawn(move || {
@@ -838,8 +880,12 @@ impl App {
                         let r = core_media_compress_derivative(&local, &hash, &tier);
                         let _ = tx.send(MediaEvent::ItemDone(gen, hash, r));
                     }
-                    MediaJobKind::Original => {
-                        let r = core_media_compress_original(&local, &hash, &tier);
+                    MediaJobKind::Original | MediaJobKind::Permanent => {
+                        let r = if kind == MediaJobKind::Permanent && permanent_confirmation.is_none() {
+                            Err("缺少永久压缩确认，未替换原图。".to_string())
+                        } else {
+                            core_media_compress_original(&local, &hash, &tier, permanent_confirmation.as_deref())
+                        };
                         let _ = tx.send(MediaEvent::ItemDone(gen, hash, r));
                     }
                     MediaJobKind::DeleteDerivatives => {
@@ -872,6 +918,7 @@ impl App {
             total: items.len(),
             done: 0,
             ok: 0,
+            estimated_net_bytes_after_gc: 0,
             failed: Vec::new(),
         });
         std::thread::spawn(move || {
@@ -906,18 +953,12 @@ impl App {
         let jpeg = rows.iter().filter(|r| r.format == "jpeg").count();
         let skipped = rows.iter().filter(|r| !r.compressible()).count();
         let total_bytes: i64 = rows.iter().map(|r| r.bytes).sum();
-        // 可省导出体积：与导出侧 apply_media_derivatives 的
-        // 挑选规则逐字一致——每张图只用一份衍生，即最近登
-        // 记的那档（created_ms 最大，同刻取档位数字大者，
-        // 对应核心 SQL 的 ORDER BY created_ms DESC,
-        // CAST(tier AS INTEGER) DESC LIMIT 1）。多档并存时
-        // 只计这一份的节省，不再逐档相加。
+        // This is an accounting of already-generated standard copies,
+        // not a PPTX size prediction or the default export policy.
         let saved: i64 = rows
             .iter()
             .filter_map(|r| {
-                r.derivatives
-                    .iter()
-                    .max_by_key(|d| (d.created_ms, d.tier.parse::<i64>().unwrap_or(0)))
+                r.derivatives.iter().find(|d| d.tier == "150")
                     .map(|d| (r.bytes - d.derived_bytes).max(0))
             })
             .sum();
@@ -984,7 +1025,7 @@ impl App {
         if saved > 0 {
             ui.label(
                 egui::RichText::new(craft_i18n::fmt(
-                    tr("已压衍生可省导出体积 {size}"),
+                    tr("标准档已有副本：图片数据少 {size}"),
                     &[("size", media_fmt_bytes(saved).as_str())],
                 ))
                 .size(12.0)
@@ -1069,7 +1110,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "默认压衍生：生成压缩副本供导出使用，库内原件不变；压原件会直接替换原图，执行前先核查受影响范围并再次确认。引用页数含经版式 / 母版的间接引用。",
+                    "默认保留原图，只生成压缩副本。替换当前原图前会核查影响范围，并保留页面历史。引用页数包含版式和母版的间接引用。",
                 ))
                 .size(12.0)
                 .line_height(Some(12.0 * 1.45))
@@ -1203,6 +1244,7 @@ impl App {
                             targets: compress_targets.clone(),
                             tier: self.media.tier,
                             original: false,
+                            permanent: false,
                         });
                     }
                 });
@@ -1233,6 +1275,7 @@ impl App {
                 let verb = match job.kind {
                     MediaJobKind::Derivative => tr("正在压衍生"),
                     MediaJobKind::Original => tr("正在压原件"),
+                    MediaJobKind::Permanent => tr("正在永久压缩"),
                     MediaJobKind::DeleteDerivatives => tr("正在删除衍生"),
                 };
                 let frac = if job.total > 0 {
@@ -1375,7 +1418,7 @@ impl App {
                         ui.allocate_exact_size(egui::vec2(width, MC_ROW_H), egui::Sense::click());
                     row_rects.push(rect);
                     let selected = self.media.selected.contains(&row.hash);
-                    let grey = !row.compressible();
+                    let grey = !row.compressible() && !row.has_derivative();
                     let painter = ui.painter();
                     if selected && !grey {
                         painter.rect_filled(rect, 4.0, palette_color(SEL_BG));
@@ -1636,7 +1679,7 @@ impl App {
                     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                     let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
                     for r in &visible[lo..=hi] {
-                        if r.compressible() {
+                        if r.compressible() || r.has_derivative() {
                             set.insert(r.hash.clone());
                         }
                     }
@@ -1728,20 +1771,34 @@ impl App {
                 ui.add_space(6.0);
                 if super::modal_kit::choice_row(
                     ui,
-                    tr("压衍生（推荐）"),
-                    tr("生成压缩副本供导出使用；库内原件、页面指纹与已发布版本不变，随时可删除衍生回退。"),
+                    tr("保留原图（推荐）"),
+                    tr("生成供导出选用的压缩副本，不修改库内页面，也不会释放原图占用的本地空间。"),
                     !dlg.original,
                 ) {
                     dlg.original = false;
+                    dlg.permanent = false;
                 }
                 ui.add_space(6.0);
                 if super::modal_kit::choice_row(
                     ui,
                     tr("压原件"),
-                    tr("直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹会更新（页面标识不变）。下一步先核查受影响范围。"),
-                    dlg.original,
+                    tr("替换当前原图，保留历史恢复。旧图仍可能占用空间，库体积可能暂时增加。下一步核查受影响范围。"),
+                    dlg.original && !dlg.permanent,
                 ) {
                     dlg.original = true;
+                    dlg.permanent = false;
+                }
+                if dlg.targets.len() == 1 {
+                    ui.add_space(6.0);
+                    if super::modal_kit::choice_row(
+                        ui,
+                        tr("永久压缩（单张）"),
+                        tr("仅适用于没有历史或共享引用的本地草稿。不会保留当前原图的恢复记录；空间由之后的清理回收。"),
+                        dlg.permanent,
+                    ) {
+                        dlg.original = true;
+                        dlg.permanent = true;
+                    }
                 }
                 let primary_label = if dlg.original {
                     tr("核查受影响范围")
@@ -1759,6 +1816,7 @@ impl App {
                 // 压原件：先逐图核查受影响范围，确认框回来
                 // 才允许执行（media_impact_dialog_ui）。
                 self.media.impact = Some(MediaImpactDialog {
+                    permanent: dlg.permanent,
                     targets: dlg.targets.clone(),
                     tier: dlg.tier,
                     loading: true,
@@ -1770,11 +1828,12 @@ impl App {
                     let tx = self.media.tx.clone();
                     let targets = dlg.targets.clone();
                     let tier_for_impact = tier_key.clone();
+                    let permanent = dlg.permanent;
                     std::thread::spawn(move || {
                         let results: Vec<(String, Result<MediaImpactUi, String>)> = targets
                             .into_iter()
                             .map(|h| {
-                                let r = core_media_original_impact(&local, &h, &tier_for_impact);
+                                let r = core_media_original_impact(&local, &h, &tier_for_impact, permanent);
                                 (h, r)
                             })
                             .collect();
@@ -1789,14 +1848,14 @@ impl App {
                         .collect();
                 }
             } else {
-                self.media_start_job(MediaJobKind::Derivative, tier_key, dlg.targets.clone());
+                self.media_start_job(MediaJobKind::Derivative, tier_key, dlg.targets.clone(), None);
             }
         } else if !dialog.should_close() {
             self.media.dialog = Some(dlg);
         }
     }
 
-    /// 压原件二次确认：逐字明示受影响页/稿数与不可恢复，
+    /// 压原件二次确认：明示影响范围、逐页恢复与空间变化，
     /// 核查未回来或全部核查失败时确认按钮禁用。
     fn media_impact_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(dlg) = self.media.impact.take() else {
@@ -1807,7 +1866,7 @@ impl App {
             ctx,
             super::modal_kit::ModalSpec::new(
                 egui::Id::unique("media-compress-original"),
-                tr("压缩原件 · 确认"),
+                if dlg.permanent { tr("永久压缩 · 二次确认") } else { tr("压缩原件 · 确认") },
                 ChromeIcon::Cache,
             )
             .width(520.0),
@@ -1821,16 +1880,28 @@ impl App {
                                 .color(palette_color(TEXT_WEAK)),
                         );
                     });
+                } else if dlg.permanent {
+                    if let Some((_, item)) = dlg.items.first() {
+                        ui.label(craft_i18n::fmt(
+                            tr("将永久替换 {pages} 个草稿页面中的原图，本次不会生成可恢复旧图的页面历史。"),
+                            &[("pages", item.page_ids.len().to_string().as_str())],
+                        ));
+                        ui.label(tr("如果还有冻结演示、历史或其他有效引用保留原图，或者预计不能减少占用，将拒绝此次压缩。空间不会立即释放。"));
+                    }
+                    for (_, reason) in &dlg.failed {
+                        ui.label(reason);
+                    }
                 } else {
-                    let (mut pages, mut versions, mut published) = (0i64, 0i64, 0i64);
+                    let mut pages = std::collections::HashSet::new();
+                    let (mut versions, mut published) = (0i64, 0i64);
                     for (_, v) in &dlg.items {
-                        pages += v.pages;
+                        pages.extend(v.page_ids.iter());
                         versions += v.versions;
                         published += v.published_versions;
                     }
                     ui.label(
                         egui::RichText::new(craft_i18n::fmt(
-                            tr("将直接替换库内原图 {n} 张，不是生成副本。"),
+                            tr("将对 {n} 张图片执行替换当前原图，而不是仅生成副本。"),
                             &[("n", dlg.items.len().to_string().as_str())],
                         ))
                         .size(12.5)
@@ -1840,9 +1911,9 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(craft_i18n::fmt(
-                            tr("受影响范围：{pages} 个页面 · {versions} 个版本引用这些页面（其中正式版本 {published} 个）。页面是全局共享实体，压缩后所有引用版本——正式版本在内——都会呈现压缩后的图片。"),
+                            tr("影响范围：{pages} 个共享页面。按图片合计，最多涉及 {versions} 个版本，其中正式版最多 {published} 个。仍引用该共享页的版本可能随之更新；冻结快照不变。"),
                             &[
-                                ("pages", pages.to_string().as_str()),
+                                ("pages", pages.len().to_string().as_str()),
                                 ("versions", versions.to_string().as_str()),
                                 ("published", published.to_string().as_str()),
                             ],
@@ -1854,7 +1925,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(tr(
-                            "原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹随之更新；此操作不能撤销。",
+                            "可以在页面版本历史中逐页恢复，但没有一次撤销整批的操作。历史、冻结演示或其他引用保留的原图不会释放空间；本次操作也可能增加本地占用。",
                         ))
                         .size(12.5)
                         .line_height(Some(12.5 * 1.45))
@@ -1875,7 +1946,7 @@ impl App {
                 }
                 if super::modal_kit::footer(
                     ui,
-                    tr("替换原件并压缩"),
+                    if dlg.permanent { tr("确认永久替换，不保留旧图修订") } else { tr("替换当前原图，保留历史") },
                     !dlg.loading && !dlg.items.is_empty(),
                 ) {
                     confirm = true;
@@ -1885,7 +1956,12 @@ impl App {
         if confirm {
             let targets: Vec<String> = dlg.items.iter().map(|(h, _)| h.clone()).collect();
             let tier_key = MEDIA_TIERS[dlg.tier].0.to_string();
-            self.media_start_job(MediaJobKind::Original, tier_key, targets);
+            let (kind, confirmation) = if dlg.permanent {
+                (MediaJobKind::Permanent, dlg.items.first().and_then(|(_, item)| item.permanent_confirmation.clone()))
+            } else {
+                (MediaJobKind::Original, None)
+            };
+            self.media_start_job(kind, tier_key, targets, confirmation);
         } else if !dialog.should_close() {
             self.media.impact = Some(dlg);
         }

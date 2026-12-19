@@ -15,23 +15,24 @@
 //! equivalence), so every 导出失败：{e} seat reads identically.
 
 use super::*;
+use qimu_core::store_media::ExportImageQuality;
 
 /// One production job (the worker's orders). The variants are
 /// the sync producers, ported.
 pub(super) enum ProduceJob {
     /// deck_pptx_bytes: local assembly, else the server
     /// export (the batch deck step + the share Item road).
-    DeckPptx { item_id: String },
+    DeckPptx { item_id: String, image_quality: ExportImageQuality },
+    ProductPptx { product_id: String, image_quality: ExportImageQuality },
     /// deck_pdf_bytes: local assembly + in-process render,
     /// else the server export-pdf (slides form; a local
     /// TextLoss is a per-item error string, the batch
     /// discipline).
     DeckPdf { item_id: String },
-    /// export_showroom_pptx's server arm alone (its local arm
-    /// settles at the entrance): the export POST + the data
-    /// extraction; a missing payload is a silent no-op in the
-    /// sync seat and rides the report as `nodata`.
-    ShowroomExport { item_id: String },
+    /// Apply image quality to a canonical module, index, or assembly
+    /// snapshot off the UI thread, then land through the PPTX save gate.
+    RemoteIndexPptx { id: String, selection: Value },
+    CanonicalPptx { bytes: Vec<u8>, image_quality: ExportImageQuality },
     /// export_showroom_pdf's server arm alone.
     ShowroomPdfServer {
         item_id: String,
@@ -102,7 +103,7 @@ pub(super) enum ProduceJob {
 /// What a landed production feeds: the waiting entrance's
 /// finish, with everything it needs carried home.
 pub(super) enum ProduceCtx {
-    ShowroomExport { title: String },
+    PptxExport { title: String, ledger: Option<(String, Value)> },
     ShowroomPdfServer { stem: String },
     ShowroomPdfRender {
         stem: String,
@@ -224,7 +225,7 @@ impl App {
             match ctx {
                 ProduceCtx::ShowroomPdfServer { .. }
                 | ProduceCtx::ShowroomPdfRender { .. } => pdf = true,
-                ProduceCtx::ShowroomExport { .. } => pptx = true,
+                ProduceCtx::PptxExport { .. } => pptx = true,
                 _ => {}
             }
         }
@@ -254,9 +255,7 @@ impl App {
             .and_then(|v| v.as_str())
             .and_then(|d| b64d(d).ok());
         match ctx {
-            ProduceCtx::ShowroomExport { title } => {
-                // Q8：无可用数据不再静默（用户点了导出却
-                // 什么都不发生）；与批量座同口径明说。
+            ProduceCtx::PptxExport { title, ledger } => {
                 if let Some(e) = err {
                     self.msg = format!("导出失败：{e}");
                     return;
@@ -269,14 +268,17 @@ impl App {
                     self.msg = format!("导出失败：{e}");
                     return;
                 }
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{title}.pptx"))
-                    .save_file()
-                {
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => "已保存".into(),
-                        Err(e) => format!("保存失败：{e}"),
+                let ledger = ledger.or_else(|| {
+                    let id = report["exported_index"].as_str()?;
+                    Some((id.to_string(), report["snapshot"].clone()))
+                });
+                if self.save_canon_pptx_with_ledger(&bytes, &title, ledger) {
+                    let notice = if report["product_image_quality_limited"].as_bool().unwrap_or(false) {
+                        tr("。部分图片此前已压缩，沿用现有品质，未放大。").to_string()
+                    } else {
+                        crate::deck_bar::image_quality_notice(image_quality_degraded(&report))
                     };
+                    self.msg.push_str(&notice);
                 }
             }
             ProduceCtx::ShowroomPdfServer { stem } => {
@@ -335,7 +337,7 @@ impl App {
                     }
                     (None, None) => Err(tr("服务端未返回导出数据").to_string()),
                 };
-                self.finish_batch_step(label, result);
+                self.finish_batch_step(label, result, image_quality_degraded(&report) > 0);
             }
             ProduceCtx::ShareLink { state } => {
                 self.finish_share_link(*state, &report);
@@ -502,7 +504,12 @@ impl App {
     /// The wall batch's per-step bookkeeping (the sync
     /// export_batch_step tail, verbatim): one file's failure
     /// never stops the rest; the last step lands the summary.
-    pub(super) fn finish_batch_step(&mut self, label: String, result: Result<(), String>) {
+    pub(super) fn finish_batch_step(
+        &mut self,
+        label: String,
+        result: Result<(), String>,
+        degraded: bool,
+    ) {
         let (done, total, finished) = {
             let Some(batch) = self.export_batch.as_mut() else {
                 return;
@@ -510,6 +517,8 @@ impl App {
             batch.done += 1;
             if let Err(e) = result {
                 batch.failed.push((label, e));
+            } else if degraded {
+                batch.degraded_files += 1;
             }
             (batch.done, batch.total, batch.queue.is_empty())
         };
@@ -544,6 +553,12 @@ impl App {
                     ],
                 )
             };
+            if batch.degraded_files > 0 {
+                self.msg.push_str(&craft_i18n::fmt(
+                    tr("。其中 {n} 个文件沿用了此前压缩的图片，未放大。"),
+                    &[("n", &batch.degraded_files.to_string())],
+                ));
+            }
         } else {
             self.msg = craft_i18n::fmt(
                 tr("正在导出 {done}/{total}"),
@@ -634,11 +649,17 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::DeckPptx { item_id } => {
-            match deck_bytes(&client, &snap, &item_id, true, &mut knocked).await {
-                Ok((bytes, pages)) => {
-                    json!({ "bytes_b64": b64e(&bytes), "page_count": pages })
+        ProduceJob::DeckPptx { item_id, image_quality } => {
+            match deck_bytes(&client, &snap, &item_id, true, image_quality, &mut knocked).await {
+                Ok((bytes, pages, degraded)) => {
+                    json!({ "bytes_b64": b64e(&bytes), "page_count": pages, "image_quality_degraded": degraded })
                 }
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        ProduceJob::ProductPptx { product_id, image_quality } => {
+            match product_deck_bytes(&client, &snap, &product_id, Some(image_quality), &mut knocked).await {
+                Ok((bytes, degraded)) => json!({ "bytes_b64": b64e(&bytes), "product_image_quality_limited": degraded }),
                 Err(e) => json!({ "error": e }),
             }
         }
@@ -648,26 +669,31 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::ShowroomExport { item_id } => {
-            let r = client
-                .call(
-                    &snap.server,
-                    snap.token.as_deref(),
-                    "POST",
-                    &format!("/v1/showroom/{item_id}/export"),
-                    Some(json!({ "kind": "personal" })),
-                )
-                .await;
+        ProduceJob::RemoteIndexPptx { id, selection } => {
             knocked = true;
-            match r {
-                Ok(v) => match v.get("data_base64").and_then(|x| x.as_str()) {
-                    Some(data) => match b64d(data) {
-                        Ok(bytes) => json!({ "bytes_b64": b64e(&bytes) }),
-                        Err(_) => json!({ "nodata": true }),
-                    },
-                    None => json!({ "nodata": true }),
-                },
-                Err(f) => json!({ "error": f.into_string() }),
+            match client.call(
+                &snap.server, snap.token.as_deref(), "POST",
+                &format!("/v1/module-indexes/{id}/export"), Some(selection),
+            ).await {
+                Ok(v) if v["snapshot"].is_object() && v["data_base64"].is_string() => json!({
+                    "bytes_b64": v["data_base64"],
+                    "snapshot": v["snapshot"],
+                    "exported_index": id,
+                    "image_quality_degraded": image_quality_degraded(&v),
+                }),
+                Ok(_) => json!({"error": "服务端未返回索引版本快照或文件内容"}),
+                Err(error) => json!({"error": error.into_string()}),
+            }
+        }
+        ProduceJob::CanonicalPptx { bytes, image_quality } => {
+            let prepared = match &snap.local {
+                Some(local) => local.prepare_export_pptx(bytes, image_quality),
+                None if image_quality == ExportImageQuality::Original => Ok((bytes, 0)),
+                None => Err(tr("本地库未打开").to_string()),
+            };
+            match prepared {
+                Ok((bytes, degraded)) => json!({ "bytes_b64": b64e(&bytes), "image_quality_degraded": degraded }),
+                Err(e) => json!({ "error": e }),
             }
         }
         ProduceJob::ShowroomPdfServer {
@@ -1173,15 +1199,20 @@ async fn canon_land(
 /// deck_pptx_bytes' port: the LocalStore assembly first
 /// (its failure only logs, exactly like the sync seat), the
 /// server export as the fallback.
+fn image_quality_degraded(report: &Value) -> usize {
+    report["image_quality_degraded"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+}
+
 async fn deck_bytes(
     client: &RemoteClient,
     snap: &RouteSnap,
     item_id: &str,
     include_notes: bool,
+    image_quality: ExportImageQuality,
     knocked: &mut bool,
-) -> Result<(Vec<u8>, i64), String> {
+) -> Result<(Vec<u8>, i64, usize), String> {
     if let Some(local) = &snap.local {
-        match local.assemble_showroom_deck(item_id, include_notes) {
+        match local.assemble_showroom_deck_with_quality(item_id, include_notes, image_quality) {
             Some(Ok(pair)) => return Ok(pair),
             Some(Err(e)) => {
                 startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
@@ -1195,7 +1226,7 @@ async fn deck_bytes(
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "kind": "personal" })),
+            Some(json!({ "kind": "personal", "include_notes": include_notes, "image_quality": image_quality })),
         )
         .await
         .map_err(|f| f.into_string())?;
@@ -1205,7 +1236,7 @@ async fn deck_bytes(
         .and_then(|x| x.as_str())
         .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
     let bytes = b64d(data)?;
-    Ok((bytes, i(&v, "page_count")))
+    Ok((bytes, i(&v, "page_count"), image_quality_degraded(&v)))
 }
 
 /// deck_pdf_bytes' port (the batch discipline: a local
@@ -1356,15 +1387,19 @@ async fn share_canonical_material_bytes(
     material_id: &str,
     ref_kind: &str,
     ref_id: &str,
+    image_quality: Option<ExportImageQuality>,
     knocked: &mut bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, usize), String> {
     if let Some((bytes, _)) = local_first(
         snap.local.as_ref().and_then(|local| {
             local.assemble_product_material_deck(ref_kind, ref_id)
         }),
         "本地组装 canonical 材料失败，回退服务端导出",
     ) {
-        return Ok(bytes);
+        if let (Some(quality), Some(local)) = (image_quality, &snap.local) {
+            return local.prepare_export_pptx(bytes, quality);
+        }
+        return Ok((bytes, 0));
     }
     let v = client
         .call(
@@ -1372,12 +1407,12 @@ async fn share_canonical_material_bytes(
             snap.token.as_deref(),
             "POST",
             &format!("/v1/products/{product_id}/materials/{material_id}/export"),
-            Some(json!({})),
+            Some(json!({ "image_quality": image_quality.unwrap_or_default() })),
         )
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
-    server_export_bytes(&v, "服务端导出未返回文件内容")
+    Ok((server_export_bytes(&v, "服务端导出未返回文件内容")?, image_quality_degraded(&v)))
 }
 
 /// A canonical index's deck bytes (line SR3-d): the
@@ -1412,6 +1447,57 @@ async fn share_module_index_bytes_w(
         .map_err(|f| f.into_string())?;
     *knocked = true;
     server_export_bytes(&v, "服务端导出未返回文件内容")
+}
+
+/// Assemble only the existing PPT material forms. Product files and links
+/// remain share/visit materials, not slide pages.
+async fn product_deck_bytes(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    product_id: &str,
+    image_quality: Option<ExportImageQuality>,
+    knocked: &mut bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let path = format!("/v1/products/{product_id}");
+    let (k, r) = exec_work_once(client, snap, "GET", &path, None).await;
+    *knocked |= k;
+    let detail = r.map_err(|f| f.into_string())?;
+    let materials =
+        detail["materials"].as_array().cloned().unwrap_or_default();
+    let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
+    let mut degraded = false;
+    for m in &materials {
+        if s(m, "kind") != "ppt" {
+            continue;
+        }
+        let (bytes, degraded_material_images) = match s(m, "ref_kind").as_str() {
+            // Canonical materials (line SR2-b):
+            // their pages enter the product deck
+            // from the canonical export snapshot —
+            // before this leg they were silently
+            // skipped and the product shared short.
+            "module_index" | "module_version" | "showroom" => {
+                share_canonical_material_bytes(
+                    client,
+                    snap,
+                    product_id,
+                    &s(m, "id"),
+                    &s(m, "ref_kind"),
+                    &s(m, "ref_id"),
+                    image_quality,
+                    knocked,
+                )
+                .await?
+            }
+            _ => continue,
+        };
+        degraded |= degraded_material_images > 0;
+        singles.extend(material_singles(&bytes)?);
+    }
+    if image_quality.is_some() && singles.is_empty() {
+        return Err(tr("产品暂无可导出的 PPT 材料，请先添加演示或索引").to_string());
+    }
+    Ok((finish_product_deck(&singles)?, degraded))
 }
 
 /// The share family's acquisition, ported subject by
@@ -1484,43 +1570,8 @@ async fn acquire_subject_unchecked(
                 share_module_index_bytes_w(client, snap, index_id, knocked).await?;
             Ok((bytes, title.clone()))
         }
-        ShareSubject::Product {
-            title, product_id, ..
-        } => {
-            let path = format!("/v1/products/{product_id}");
-            let (k, r) = exec_work_once(client, snap, "GET", &path, None).await;
-            *knocked |= k;
-            let detail = r.map_err(|f| f.into_string())?;
-            let materials =
-                detail["materials"].as_array().cloned().unwrap_or_default();
-            let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
-            for m in &materials {
-                if s(m, "kind") != "ppt" {
-                    continue;
-                }
-                let bytes = match s(m, "ref_kind").as_str() {
-                    // Canonical materials (line SR2-b):
-                    // their pages enter the product deck
-                    // from the canonical export snapshot —
-                    // before this leg they were silently
-                    // skipped and the product shared short.
-                    "module_index" | "module_version" | "showroom" => {
-                        share_canonical_material_bytes(
-                            client,
-                            snap,
-                            product_id,
-                            &s(m, "id"),
-                            &s(m, "ref_kind"),
-                            &s(m, "ref_id"),
-                            knocked,
-                        )
-                        .await?
-                    }
-                    _ => continue,
-                };
-                singles.extend(material_singles(&bytes)?);
-            }
-            let bytes = finish_product_deck(&singles)?;
+        ShareSubject::Product { title, product_id, .. } => {
+            let (bytes, _) = product_deck_bytes(client, snap, product_id, None, knocked).await?;
             Ok((bytes, title.clone()))
         }
         ShareSubject::ModuleVersion {

@@ -2,8 +2,118 @@
 
 use crate::*;
 use super::*;
+use qimu_core::store_media::ExportImageQuality;
+
+pub(crate) enum PptxExportTarget {
+    Showroom(Value),
+    WallBatch(Vec<WallExportItem>),
+    Canonical {
+        bytes: Vec<u8>,
+        stem: String,
+        ledger: Option<(String, Value)>,
+    },
+    RemoteIndex { id: String, title: String, selection: Value },
+    Product { id: String, title: String },
+}
+
+pub(crate) struct PptxExportDialog {
+    target: PptxExportTarget,
+    quality: ExportImageQuality,
+}
+
+pub(crate) fn image_quality_notice(degraded: usize) -> String {
+    if degraded == 0 {
+        return String::new();
+    }
+    craft_i18n::fmt(tr("。其中 {n} 张图片此前已压缩，沿用现有品质，未放大。"), &[("n", &degraded.to_string())])
+}
 
 impl App {
+    pub(crate) fn begin_pptx_export(&mut self, target: PptxExportTarget) {
+        if self.pptx_export.is_none() {
+            self.pptx_export = Some(PptxExportDialog {
+                target,
+                quality: ExportImageQuality::default(),
+            });
+        }
+    }
+
+    pub(crate) fn pptx_export_ui(&mut self, ctx: &egui::Context) {
+        use ExportImageQuality::*;
+        let Some(mut request) = self.pptx_export.take() else {
+            return;
+        };
+        let mut start = false;
+        let dialog = crate::modal_kit::show(
+            ctx,
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("pptx_export_image_quality"),
+                tr("导出 PPTX：图片品质"),
+                ChromeIcon::Export,
+            )
+            .width(420.0),
+            |ui| {
+                ui.radio_value(&mut request.quality, Original, tr("原始品质"));
+                ui.radio_value(&mut request.quality, Ppi220, tr("高清 220 PPI"));
+                ui.radio_value(&mut request.quality, Ppi150, tr("标准 150 PPI"));
+                ui.radio_value(&mut request.quality, Ppi96, tr("小文件 96 PPI"));
+                ui.label(tr("原始品质使用当前页面中的图片，不恢复历史原图。其他档位按需压缩 JPEG，保留 PNG、裁剪图和组合内图片。"));
+                ui.horizontal(|ui| {
+                    start = ui.button(tr("导出")).clicked();
+                    if ui.button(tr("取消")).clicked() {
+                        ui.close();
+                    }
+                });
+            },
+        );
+        if start {
+            match request.target {
+                PptxExportTarget::Showroom(item) => self.save_showroom_pptx(&item, request.quality),
+                PptxExportTarget::WallBatch(items) => self.start_wall_export(items, "pptx", request.quality),
+                PptxExportTarget::Canonical { bytes, stem, ledger } => {
+                    if let Err(e) = self.submit_produce(
+                        RemoteKind::ProducePptx,
+                        "canonical-pptx",
+                        ProduceJob::CanonicalPptx {
+                            bytes,
+                            image_quality: request.quality,
+                        },
+                        ProduceCtx::PptxExport { title: stem, ledger },
+                    ) {
+                        self.msg = format!("{}：{}", tr("导出失败"), e.into_string());
+                    }
+                }
+                PptxExportTarget::RemoteIndex { id, title, mut selection } => {
+                    selection["image_quality"] = json!(request.quality);
+                    if let Err(e) = self.submit_produce(
+                        RemoteKind::ProducePptx,
+                        &format!("index-pptx:{id}"),
+                        ProduceJob::RemoteIndexPptx { id, selection },
+                        ProduceCtx::PptxExport { title, ledger: None },
+                    ) {
+                        self.msg = format!("{}：{}", tr("导出失败"), e.into_string());
+                    }
+                }
+                PptxExportTarget::Product { id, title } => {
+                    let key = format!("product-pptx:{id}");
+                    if let Err(e) = self.submit_produce(
+                        RemoteKind::ProducePptx,
+                        &key,
+                        ProduceJob::ProductPptx {
+                            product_id: id,
+                            image_quality: request.quality,
+                        },
+                        ProduceCtx::PptxExport { title, ledger: None },
+                    ) {
+                        self.msg = format!("{}：{}", tr("导出失败"), e.into_string());
+                    }
+                }
+            }
+        } else if !dialog.should_close() {
+            self.pptx_export = Some(request);
+        }
+    }
+
     /// Display-ordered deck items for the showroom walls'
     /// effective selection (user rulings 2026-12-02: #10
     /// first, the sibling zones the same day): the wall's
@@ -79,6 +189,22 @@ impl App {
             }
             return;
         }
+        if kind == "pptx" {
+            self.begin_pptx_export(PptxExportTarget::WallBatch(items));
+        } else {
+            self.start_wall_export(items, kind, ExportImageQuality::Original);
+        }
+    }
+
+    fn start_wall_export(
+        &mut self,
+        items: Vec<WallExportItem>,
+        kind: &'static str,
+        image_quality: ExportImageQuality,
+    ) {
+        if self.export_batch.is_some() || items.is_empty() {
+            return;
+        }
         let Some(dir) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
@@ -100,10 +226,12 @@ impl App {
         let total = queue.len();
         self.export_batch = Some(ExportBatch {
             kind,
+            image_quality,
             dir,
             queue,
             total,
             done: 0,
+            degraded_files: 0,
             failed: Vec::new(),
         });
     }
@@ -124,8 +252,8 @@ impl App {
         {
             return;
         }
-        let (kind, next) = match &mut self.export_batch {
-            Some(batch) => (batch.kind, batch.queue.pop_front()),
+        let (kind, image_quality, next) = match &mut self.export_batch {
+            Some(batch) => (batch.kind, batch.image_quality, batch.queue.pop_front()),
             None => return,
         };
         let Some((item, dest)) = next else {
@@ -135,6 +263,7 @@ impl App {
         let job = match (&item, kind) {
             (WallExportItem::Deck(deck), "pptx") => ProduceJob::DeckPptx {
                 item_id: s(deck, "id"),
+                image_quality,
             },
             (WallExportItem::Deck(deck), _) => ProduceJob::DeckPdf {
                 item_id: s(deck, "id"),
@@ -146,7 +275,7 @@ impl App {
             job,
             ProduceCtx::BatchStep { item, dest },
         ) {
-            self.finish_batch_step(label, Err(f.into_string()));
+            self.finish_batch_step(label, Err(f.into_string()), false);
         }
     }
 
@@ -218,11 +347,15 @@ impl App {
     /// written (line YQ: the canonical export ledger's
     /// trace keys on this — a cancelled dialog or a failed
     /// write leaves no record).
-    pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: &[u8], stem: &str) -> bool {
-        self.export_canon_pptx_with_ledger(bytes, stem, None)
+    pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: Vec<u8>, stem: &str) {
+        self.begin_pptx_export(PptxExportTarget::Canonical {
+            bytes,
+            stem: stem.to_owned(),
+            ledger: None,
+        });
     }
 
-    pub(crate) fn export_canon_pptx_with_ledger(
+    pub(crate) fn save_canon_pptx_with_ledger(
         &mut self,
         bytes: &[u8],
         stem: &str,

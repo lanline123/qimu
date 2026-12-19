@@ -502,6 +502,8 @@ pub(crate) async fn get_module_index_lineage_v2(
 #[derive(Deserialize, Default)]
 pub(crate) struct ModuleIndexExportDeckReq {
     #[serde(default)]
+    image_quality: qimu_core::store_media::ExportImageQuality,
+    #[serde(default)]
     branch: Option<String>,
     #[serde(default)]
     commit_id: Option<String>,
@@ -515,110 +517,103 @@ pub(crate) async fn export_module_index_h(
     State(st): State<St>,
     headers: HeaderMap,
     Path(index_id): Path<String>,
-    Json(req): Json<ModuleIndexExportDeckReq>,
+    body: Option<Json<ModuleIndexExportDeckReq>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let index = store
-        .get_module_index(&index_id)
-        .map_err(bad)?
-        .ok_or_else(not_found)?;
-    if !store.module_index_access(&user, &index).map_err(bad)? {
-        return Err(forbidden());
-    }
-    // Audit B1: when the caller names a selection (pin
-    // board / history commit / branch), assemble exactly
-    // that — the organization-index leg of the client's
-    // current-view export/play — and return the version
-    // snapshot for the export ledger. A bare {} keeps the
-    // legacy share leg (standing material export).
-    let named_selection = req.pins || req.commit_id.is_some() || req.branch.is_some();
-    let (pkgs, bindings, binding_scripts, snapshot) = if named_selection {
-        let requested = req.language.as_deref().filter(|s| !s.is_empty());
-        let branch = req.branch.as_deref().unwrap_or("main");
-        let commit_id = if req.pins {
-            store.list_module_index_pins(&index_id).map_err(bad)?
-                .ok_or_else(|| bad("尚未发布到钉板"))?.commit_id
-        } else if let Some(id) = &req.commit_id {
-            id.clone()
-        } else {
-            store.get_module_index_branch_head(&index_id, branch).map_err(bad)?
-                .ok_or_else(|| bad("当前分支还没有提交"))?
-        };
-        let commit = store.get_module_index_commit(&commit_id).map_err(bad)?
-            .filter(|c| c.index_id == index_id)
-            .ok_or_else(|| bad("找不到此索引的提交"))?;
-        let entries = if req.pins {
-            store.read_module_index_pins_resolved_for_surface(
-                &index_id, qimu_core::module_model::StrategySurface::Showroom, requested,
-            ).map_err(bad)?
-        } else {
-            store.read_module_index_entries_resolved_for_language(&commit_id, requested)
-                .map_err(bad)?
-        };
-        let (pkgs, bindings, scripts) = if req.pins {
-            store.strategy_export_material(&index_id, &entries).map_err(bad)?
-        } else {
-            store.canon_export_material(&entries).map_err(bad)?
-        };
-        let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
-            "module_id": binding.unit_id,
-            "module_name": store.get_module_record(&binding.unit_id)
-                .ok().flatten().map(|m| m.name).unwrap_or_default(),
-            "version_id": binding.version_id,
-            "number": binding.version_semver,
-            "language": entries.get(i).map(|e| e.language.as_str()).unwrap_or_default(),
-            "page_count": binding.page_fps.len(),
-        })).collect();
-        let snapshot = json!({
-            "branch": if req.pins || req.commit_id.is_some() { commit.branch.as_str() } else { branch },
-            "commit_id": commit_id,
-            "entries": rows,
-        });
-        (pkgs, bindings, scripts, snapshot)
-    } else {
-        let material = qimu_core::store::ProductMaterialRec {
-            id: String::new(),
-            product_id: String::new(),
-            kind: "ppt".to_string(),
-            title: String::new(),
-            ref_kind: "module_index".to_string(),
-            ref_id: index_id.clone(),
-            path: String::new(),
-            url: String::new(),
-            body: String::new(),
-            folder_id: String::new(),
-            sort: 0,
-            created_ms: 0,
-        };
-        let Some((pkgs, bindings, binding_scripts)) =
-            store.product_material_export(&material, req.language.as_deref()).map_err(bad)?
-        else {
-            return Err(bad("该索引不是 canonical 引用"));
-        };
-        (pkgs, bindings, binding_scripts, json!({ "branch": "", "commit_id": "", "entries": [] }))
-    };
-    let _ = &bindings;
-    if pkgs.is_empty() {
-        return Err(bad("没有可导出的页面"));
-    }
-    let page_count = pkgs.len();
-    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
-    let mut cursor = 0usize;
-    for scripts in &binding_scripts {
-        for script in scripts {
-            if !script.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
-            }
-            cursor += 1;
+    let req = body.map(|Json(req)| req).unwrap_or_default();
+    let (pkgs, binding_scripts, derivative_plan, snapshot) = {
+        let store = st.store.lock().unwrap();
+        let index = store
+            .get_module_index(&index_id)
+            .map_err(bad)?
+            .ok_or_else(not_found)?;
+        if !store.module_index_access(&user, &index).map_err(bad)? {
+            return Err(forbidden());
         }
-    }
-    let deck = assembled.to_bytes().map_err(bad)?;
-    Ok(Json(json!({
-        "data_base64": b64e(&deck),
-        "page_count": page_count,
-        "snapshot": snapshot,
-    })))
+        // Audit B1: when the caller names a selection (pin
+        // board / history commit / branch), assemble exactly
+        // that — the organization-index leg of the client's
+        // current-view export/play — and return the version
+        // snapshot for the export ledger. A bare {} keeps the
+        // legacy share leg (standing material export).
+        let named_selection = req.pins || req.commit_id.is_some() || req.branch.is_some();
+        let (pkgs, bindings, binding_scripts, snapshot) = if named_selection {
+            let requested = req.language.as_deref().filter(|s| !s.is_empty());
+            let branch = req.branch.as_deref().unwrap_or("main");
+            let commit_id = if req.pins {
+                store.list_module_index_pins(&index_id).map_err(bad)?
+                    .ok_or_else(|| bad("尚未发布到钉板"))?.commit_id
+            } else if let Some(id) = &req.commit_id {
+                id.clone()
+            } else {
+                store.get_module_index_branch_head(&index_id, branch).map_err(bad)?
+                    .ok_or_else(|| bad("当前分支还没有提交"))?
+            };
+            let commit = store.get_module_index_commit(&commit_id).map_err(bad)?
+                .filter(|c| c.index_id == index_id)
+                .ok_or_else(|| bad("找不到此索引的提交"))?;
+            let entries = if req.pins {
+                store.read_module_index_pins_resolved_for_surface(
+                    &index_id, qimu_core::module_model::StrategySurface::Showroom, requested,
+                ).map_err(bad)?
+            } else {
+                store.read_module_index_entries_resolved_for_language(&commit_id, requested)
+                    .map_err(bad)?
+            };
+            let (pkgs, bindings, scripts) = if req.pins {
+                store.strategy_export_material(&index_id, &entries).map_err(bad)?
+            } else {
+                store.canon_export_material(&entries).map_err(bad)?
+            };
+            let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
+                "module_id": binding.unit_id,
+                "module_name": store.get_module_record(&binding.unit_id)
+                    .ok().flatten().map(|m| m.name).unwrap_or_default(),
+                "version_id": binding.version_id,
+                "number": binding.version_semver,
+                "language": entries.get(i).map(|e| e.language.as_str()).unwrap_or_default(),
+                "page_count": binding.page_fps.len(),
+            })).collect();
+            let snapshot = json!({
+                "branch": if req.pins || req.commit_id.is_some() { commit.branch.as_str() } else { branch },
+                "commit_id": commit_id,
+                "entries": rows,
+            });
+            (pkgs, bindings, scripts, snapshot)
+        } else {
+            let material = qimu_core::store::ProductMaterialRec {
+                id: String::new(),
+                product_id: String::new(),
+                kind: "ppt".to_string(),
+                title: String::new(),
+                ref_kind: "module_index".to_string(),
+                ref_id: index_id.clone(),
+                path: String::new(),
+                url: String::new(),
+                body: String::new(),
+                folder_id: String::new(),
+                sort: 0,
+                created_ms: 0,
+            };
+            let Some((pkgs, bindings, binding_scripts)) =
+                store.product_material_export(&material, req.language.as_deref()).map_err(bad)?
+            else {
+                return Err(bad("该索引不是 canonical 引用"));
+            };
+            (pkgs, bindings, binding_scripts, json!({ "branch": "", "commit_id": "", "entries": [] }))
+        };
+        let _ = &bindings;
+        if pkgs.is_empty() {
+            return Err(bad("没有可导出的页面"));
+        }
+        let plan = store.media_derivative_plan(&pkgs, req.image_quality).map_err(bad)?;
+        (pkgs, binding_scripts, plan, snapshot)
+    };
+    let Json(mut value) = tokio::task::spawn_blocking(move ||
+        finish_material_deck(pkgs, binding_scripts, derivative_plan))
+        .await.map_err(|e| bad(e.to_string()))??;
+    value["snapshot"] = snapshot;
+    Ok(Json(value))
 }
 
 /// Index duplicate body (tail line C): `folder_id` absent

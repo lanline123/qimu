@@ -149,7 +149,7 @@ impl App {
         if pdf {
             self.export_canon_bytes_pdf(bytes, &stem, None);
         } else {
-            self.export_canon_bytes_pptx(&bytes, &stem);
+            self.export_canon_bytes_pptx(bytes, &stem);
         }
     }
 

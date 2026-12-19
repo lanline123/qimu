@@ -2089,11 +2089,21 @@ impl crate::store::Store {
                 list_pages(&self.conn, &version.id, &entry.language).map_err(|e| e.to_string())?;
             let mut fps = Vec::with_capacity(pages.len());
             let mut scripts = Vec::with_capacity(pages.len());
-            for page in &pages {
+            for (position, page) in pages.iter().enumerate() {
+                let context = || format!(
+                    "模块 {}、版本 {}、{} 页面集第 {} 页（{}）",
+                    version.module_id,
+                    version.number.as_deref().unwrap_or(&version.id),
+                    entry.language,
+                    position + 1,
+                    page.id,
+                );
                 let bytes = self
-                    .get_module_page_content(&page.id)?
-                    .ok_or_else(|| format!("页面内容不存在：{}", page.id))?;
-                pkgs.push(crate::pptx::Package::load(&bytes)?);
+                    .get_module_page_content(&page.id)
+                    .map_err(|error| format!("{}的图片或页面资源无法读取：{error}", context()))?
+                    .ok_or_else(|| format!("{}的页面内容不存在", context()))?;
+                pkgs.push(crate::pptx::Package::load(&bytes)
+                    .map_err(|error| format!("{}的页面包无法打开：{error}", context()))?);
                 fps.push(page.fingerprint.clone());
                 scripts.push(page.notes_text.clone());
             }

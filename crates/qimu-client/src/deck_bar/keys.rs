@@ -1405,6 +1405,7 @@ impl App {
             || self.folder_sync_open
             || self.msg_clear_open
             || self.media.dialog_open()
+            || self.pptx_export.is_some()
             || self.must_change_pw
             || self.folder_delete_confirm.is_some()
             || self

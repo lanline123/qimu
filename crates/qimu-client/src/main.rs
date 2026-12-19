@@ -1078,6 +1078,7 @@ struct App {
     /// one directory pick, then drained one file per frame
     /// by the deck bar's pump until the queue empties.
     export_batch: Option<ExportBatch>,
+    pptx_export: Option<deck_bar::PptxExportDialog>,
     /// Page edit lock rows cache (phase 2): the #31
     /// version cards' 「编辑中」 badge reads the live rows
     /// through here; unit_version_history refreshes it on a
@@ -1642,6 +1643,7 @@ impl App {
             importing: None,
             editor_opening: None,
             export_batch: None,
+            pptx_export: None,
             edit_lock_cache: None,
             paste_import_queue: Vec::new(),
             drop_import_queue: Vec::new(),
@@ -3131,6 +3133,9 @@ impl eframe::App for App {
         self.page_merge_window(ui);
         self.organize_window(ui);
         self.overlay_stack_ui(ui, screen);
+        // A quality picker can be opened by the assembly panel, which is itself
+        // modal. Draw the picker last so its controls work above that panel.
+        self.pptx_export_ui(ui.ctx());
         self.force_change_pw_ui(ui);
     }
 }
@@ -3140,7 +3145,10 @@ impl App {
     /// the top overlay first (with the page editor's unsaved
     /// guard) and never touches the frame stacks below.
     fn overlay_stack_ui(&mut self, ui: &mut egui::Ui, screen: egui::Rect) {
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.overlays.is_empty() {
+        if self.pptx_export.is_none()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && !self.overlays.is_empty()
+        {
             match self.overlays.last() {
                 Some(Overlay::Confirm(_)) => {
                     self.overlays.pop();

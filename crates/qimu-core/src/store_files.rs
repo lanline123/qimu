@@ -10,6 +10,16 @@ use crate::store::*;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+pub(crate) fn ensure_blob(blob: &dyn BlobStore, hash: &str, bytes: &[u8]) -> SResult<()> {
+    if blob.exists(hash)? {
+        // A transient read error must not trigger a destructive repair.
+        if blob.get(hash)? == bytes { return Ok(()); }
+        eprintln!("[qimu-core] repairing corrupt file object {hash}");
+        blob.delete(hash)?;
+    }
+    blob.put(hash, bytes)
+}
+
 impl Store {
     // ---------- file store ----------
 
@@ -47,6 +57,9 @@ impl Store {
 // CRCs and the central directory. Reassembly never rewrites XML or ZIP.
 #[derive(Serialize, Deserialize)]
 struct Resource {
+    // Older recipes did not retain the part name; they remain readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     offset: usize,
     size: usize,
     hash: String,
@@ -95,10 +108,11 @@ impl Recipe {
             }
             output.extend_from_slice(&remainder[..gap]);
             remainder = &remainder[gap..];
+            let label = part.name.as_deref().unwrap_or(&part.hash);
             let bytes = backend.get(&part.hash)
-                .map_err(|e| format!("无法读取 PPTX 资源 {}：{e}", part.hash))?;
+                .map_err(|e| format!("无法读取 PPTX 资源 {label}：{e}"))?;
             if bytes.len() != part.size {
-                return Err(format!("PPTX 资源长度不符：{}", part.hash));
+                return Err(format!("PPTX 资源长度不符：{label}"));
             }
             output.extend_from_slice(&bytes);
         }
@@ -158,7 +172,7 @@ impl FileReader {
 // Only inspect the directory and raw payload offsets. Even deflated parts
 // can share identical encoded streams. The canonical split writer uses
 // Store, so its media and template bytes share across source encodings.
-fn resource_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+fn resource_ranges(bytes: &[u8]) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     if !bytes.starts_with(b"PK\x03\x04") { return None; }
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let mut ranges = Vec::new();
@@ -174,10 +188,10 @@ fn resource_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
         let start = usize::try_from(entry.data_start()?).ok()?;
         let end = start.checked_add(usize::try_from(entry.compressed_size()).ok()?)?;
         if end > bytes.len() { return None; }
-        ranges.push(start..end);
+        ranges.push((start..end, name.to_string()));
     }
-    ranges.sort_unstable_by_key(|r| r.start);
-    if !pptx || ranges.is_empty() || ranges.windows(2).any(|w| w[0].end > w[1].start) {
+    ranges.sort_unstable_by_key(|(range, _)| range.start);
+    if !pptx || ranges.is_empty() || ranges.windows(2).any(|w| w[0].0.end > w[1].0.start) {
         return None;
     }
     Some(ranges)
@@ -193,17 +207,9 @@ impl Store {
     /// replaced with the bytes in hand (delete first:
     /// the local backend's put is a no-op over an
     /// existing object).
-    fn ensure_object(&self, bytes: &[u8]) -> SResult<String> {
+    pub(crate) fn ensure_object(&self, bytes: &[u8]) -> SResult<String> {
         let hash = sha256_hex(bytes);
-        let blob = self.blob();
-        if blob.exists(&hash)? {
-            if blob.get(&hash).is_ok_and(|standing| standing == bytes) {
-                return Ok(hash);
-            }
-            eprintln!("[qimu-core] repairing corrupt file object {hash}");
-            blob.delete(&hash)?;
-        }
-        blob.put(&hash, bytes)?;
+        ensure_blob(self.blob().as_ref(), &hash, bytes)?;
         Ok(hash)
     }
 
@@ -215,10 +221,11 @@ impl Store {
         let mut skeleton = Vec::new();
         let mut resources = Vec::with_capacity(ranges.len());
         let mut cursor = 0;
-        for range in &ranges {
+        for (range, name) in &ranges {
             skeleton.extend_from_slice(&bytes[cursor..range.start]);
             cursor = range.end;
             resources.push(Resource {
+                name: Some(name.clone()),
                 offset: range.start, size: range.len(),
                 hash: self.ensure_object(&bytes[range.clone()])?,
             });
@@ -242,7 +249,7 @@ impl Store {
         // every object now that the recipe stands, so the
         // sweep's delete-time recheck and this repair
         // close the race from both sides.
-        for range in &ranges {
+        for (range, _) in &ranges {
             self.ensure_object(&bytes[range.clone()])?;
         }
         self.ensure_object(&skeleton)?;
@@ -494,6 +501,28 @@ mod resource_tests {
         store.sweep_orphan_files_at(now + 2 * FILE_GC_GRACE_MS).unwrap();
         store.sweep_orphan_files_at(now + 3 * FILE_GC_GRACE_MS).unwrap();
         assert!(shared.iter().all(|h| !store.file_path(h).exists()));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_picture_error_identifies_the_part_and_legacy_recipes_work() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("pptx-missing-picture"));
+        let store = Store::open(&root).unwrap();
+        let bytes = slide(1);
+        let hash = store.put_pptx(&bytes).unwrap();
+        let mut recipe = store.file_reader(&hash).unwrap().recipe.unwrap();
+        let media_hash = recipe.resources.iter()
+            .find(|r| r.name.as_deref() == Some("ppt/media/image1.png"))
+            .unwrap().hash.clone();
+        for resource in &mut recipe.resources {
+            resource.name = None;
+        }
+        let legacy = serde_json::to_string(&recipe).unwrap();
+        assert_eq!(Recipe::decode(&legacy).unwrap().assemble(store.blob().as_ref(), &hash).unwrap(), bytes);
+        std::fs::remove_file(store.file_path(&media_hash)).unwrap();
+        let error = store.file_get(&hash).unwrap_err();
+        assert!(error.contains("ppt/media/image1.png"), "{error}");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
