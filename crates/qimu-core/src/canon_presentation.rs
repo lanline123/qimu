@@ -200,6 +200,32 @@ impl Store {
         commit_id: Option<&str>,
         requested_language: Option<&str>,
     ) -> Result<CanonPresentation, String> {
+        // Complete freeze (lines B2/B2b): a frozen index
+        // presents the captured displayed list alone —
+        // page edits, reorders, trashes and renames behind
+        // it do not move this face. No manifest (never
+        // frozen through a publish door) falls back to the
+        // standing read rather than presenting nothing.
+        if self.get_module_index_publish_strategy(index_id)?
+            == crate::module_model::PublishStrategy::Frozen
+        {
+            if let Some(frozen) = self.read_frozen_presentation(index_id)? {
+                return Ok(frozen);
+            }
+        }
+        self.read_canon_presentation_standing(index_id, commit_id, requested_language)
+    }
+
+    /// The standing presentation read, strategy-blind:
+    /// capture seats (publish freeze, submission landing)
+    /// resolve through here so re-freezing captures what
+    /// stands NOW, never the previous frozen manifest.
+    pub(crate) fn read_canon_presentation_standing(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        requested_language: Option<&str>,
+    ) -> Result<CanonPresentation, String> {
         let index = self
             .get_module_index(index_id)?
             .ok_or_else(|| "演示锚定的索引不存在".to_string())?;

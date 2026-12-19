@@ -758,6 +758,36 @@ impl Store {
     ) -> SResult<Option<Vec<ProductMaterialPage>>> {
         match material.ref_kind.as_str() {
             PRODUCT_REF_MODULE_INDEX | PRODUCT_REF_SHOWROOM => {
+                // Complete freeze (lines B2/B2b): a frozen
+                // index presents its captured page sequence,
+                // not the live pages behind the pinned
+                // versions.
+                let frozen_index_id = match material.ref_kind.as_str() {
+                    PRODUCT_REF_MODULE_INDEX => Some(material.ref_id.clone()),
+                    _ => self
+                        .get_showroom(&material.ref_id)?
+                        .and_then(|item| item.canon_index_id),
+                };
+                if let Some(index_id) = frozen_index_id {
+                    if self.index_is_frozen_with_manifest(&index_id)? {
+                        if let Some(presentation) =
+                            self.read_frozen_presentation(&index_id)?
+                        {
+                            let mut pages = Vec::new();
+                            for entry in &presentation.entries {
+                                for page in &entry.pages {
+                                    pages.push(ProductMaterialPage {
+                                        version_id: entry.version_id.clone(),
+                                        language: entry.language.clone(),
+                                        reference_id: page.reference_id.clone(),
+                                        page_id: page.page_id.clone(),
+                                    });
+                                }
+                            }
+                            return Ok(Some(pages));
+                        }
+                    }
+                }
                 // A showroom reference flattens exactly the
                 // entries its published face presents
                 // (canon_entries below re-reads the anchor
@@ -917,7 +947,19 @@ impl Store {
         let Some(entries) = self.product_material_canon_entries(material, language)? else {
             return Ok(None);
         };
-        let materialized = self.canon_export_material(&entries)?;
+        // Complete freeze (lines B2/B2b): frozen exports
+        // come from the captured manifest alone.
+        let frozen_index_id = match material.ref_kind.as_str() {
+            PRODUCT_REF_MODULE_INDEX => Some(material.ref_id.clone()),
+            PRODUCT_REF_SHOWROOM => self
+                .get_showroom(&material.ref_id)?
+                .and_then(|item| item.canon_index_id),
+            _ => None,
+        };
+        let materialized = match frozen_index_id {
+            Some(index_id) => self.strategy_export_material(&index_id, &entries)?,
+            None => self.canon_export_material(&entries)?,
+        };
         Ok(Some(materialized))
     }
 

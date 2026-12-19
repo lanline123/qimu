@@ -437,8 +437,11 @@ impl Store {
         commit_id: Option<&str>,
         requested_language: Option<&str>,
     ) -> Result<FrozenManifest, String> {
-        let presentation =
-            self.read_canon_presentation(index_id, commit_id, requested_language)?;
+        let presentation = self.read_canon_presentation_standing(
+            index_id,
+            commit_id,
+            requested_language,
+        )?;
         self.capture_frozen_manifest(&presentation)
     }
 
@@ -593,5 +596,45 @@ impl Store {
             });
         }
         Ok(Some((pkgs, bindings, binding_scripts)))
+    }
+
+    /// Export material honouring the index's publish
+    /// strategy (lines B2/B2b/B2c): a frozen index exports
+    /// from its captured manifest alone (source page edits
+    /// after the freeze do not enter the export); every
+    /// other tier — and a frozen index with no manifest —
+    /// materializes the caller's resolved entries through
+    /// the standing funnel.
+    pub fn strategy_export_material(
+        &self,
+        index_id: &str,
+        entries: &[crate::module_model::ModuleIndexEntry],
+    ) -> Result<
+        (
+            Vec<crate::pptx::Package>,
+            Vec<crate::manifest::Binding>,
+            Vec<Vec<String>>,
+        ),
+        String,
+    > {
+        if self.get_module_index_publish_strategy(index_id)?
+            == crate::module_model::PublishStrategy::Frozen
+        {
+            if let Some(material) = self.frozen_export_material(index_id)? {
+                return Ok(material);
+            }
+        }
+        self.canon_export_material(entries)
+    }
+
+    /// True when this index stands fully frozen with a
+    /// captured manifest to present from.
+    pub fn index_is_frozen_with_manifest(
+        &self,
+        index_id: &str,
+    ) -> Result<bool, String> {
+        Ok(self.get_module_index_publish_strategy(index_id)?
+            == crate::module_model::PublishStrategy::Frozen
+            && self.read_module_index_frozen_manifest(index_id)?.is_some())
     }
 }

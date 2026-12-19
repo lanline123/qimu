@@ -1282,8 +1282,11 @@ impl Store {
             // publish freeze captures it — a landed item's
             // frozen list is the reviewed list, by hash
             // reference, from the moment it publishes.
-            let frozen_presentation =
-                self.read_canon_presentation(&index_id, Some(&commit_id), None)?;
+            let frozen_presentation = self.read_canon_presentation_standing(
+                &index_id,
+                Some(&commit_id),
+                None,
+            )?;
             self.capture_frozen_manifest_in_tx(&frozen_presentation)?;
             // One showroom entry per landed source: a repeat
             // landing refreshes the existing entry and
@@ -1387,6 +1390,53 @@ impl Store {
                     params![id, index_id, item_id, reviewer, reviewed_ms],
                 )
                 .map_err(db_err)?;
+            // Reviewed-landing follow (line B3c): every
+            // module this landing adopted now stands at a
+            // review-approved version, so subscribed demos /
+            // products follow in one pass inside this same
+            // transaction, respecting each index's publish
+            // strategy （未审不跟随 is the unreviewed seat;
+            // frozen / fixed faces hold). The newest adopted
+            // version per module is the candidate.
+            for m in &manifest.modules {
+                let landed_module_id = &module_map[m.id.as_str()];
+                let mut candidate: Option<(String, String)> = None;
+                for v in manifest
+                    .versions
+                    .iter()
+                    .filter(|v| v.module_id == m.id)
+                {
+                    let number = crate::store_org_source::normalize_formal_number(
+                        &v.number,
+                    )
+                    .unwrap_or_else(|| v.number.clone());
+                    let better = match &candidate {
+                        None => true,
+                        Some((_, cur)) => {
+                            match (
+                                crate::SemVer::parse(cur),
+                                crate::SemVer::parse(&number),
+                            ) {
+                                (Ok(cur_v), Ok(new_v)) => new_v > cur_v,
+                                _ => false,
+                            }
+                        }
+                    };
+                    if better {
+                        candidate = Some((
+                            version_map[v.id.as_str()].clone(),
+                            number,
+                        ));
+                    }
+                }
+                if let Some((version_id, revision)) = candidate {
+                    self.org_follow_on_reviewed_landing(
+                        landed_module_id,
+                        &version_id,
+                        &revision,
+                    )?;
+                }
+            }
             // The trail row rides this same transaction (A3):
             // an insert failure here rolls the whole landing
             // back and the submission stays pending, instead

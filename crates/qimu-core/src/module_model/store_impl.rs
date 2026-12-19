@@ -1809,6 +1809,26 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())
     }
 
+    /// Strategy-honouring pin-board read for one presenting
+    /// face (line B2c); see
+    /// `read_index_pins_resolved_for_surface`.
+    pub fn read_module_index_pins_resolved_for_surface(
+        &self,
+        index_id: &str,
+        surface: StrategySurface,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<ModuleIndexEntry>, String> {
+        let order = self.base_lang_order();
+        read_index_pins_resolved_for_surface(
+            &self.conn,
+            index_id,
+            surface,
+            requested_language,
+            &order,
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// The canonical presentation of a showroom item anchored
     /// on a module index (line SR1-a): the index's pin board
     /// read through the unified resolution chain — literally

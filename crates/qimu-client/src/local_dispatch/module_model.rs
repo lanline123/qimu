@@ -460,39 +460,116 @@ fn put_module_pages_by_page_id(local: &LocalStore, body: &Value, page_id: &str) 
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // Shared-page edit scope (line B1/B1b): when the caller
+    // names `edit_scope`, the edit MUST land under that
+    // scope through the core scoped seats and the response
+    // echoes it — never silently as update-all. An unknown
+    // scope is refused before anything writes. Callers that
+    // name no scope keep the standing behaviour exactly.
+    let scope = match body.get("edit_scope").and_then(Value::as_str) {
+        None => None,
+        Some("update_all") => Some(qimu_core::module_model::PageEditScope::UpdateAll),
+        Some("current_position_only") => {
+            Some(qimu_core::module_model::PageEditScope::CurrentPositionOnly)
+        }
+        Some("pending_publish") => {
+            Some(qimu_core::module_model::PageEditScope::PendingPublish)
+        }
+        Some(other) => return Err(format!("未知的页面编辑范围：{other}")),
+    };
+    let reference_id = body
+        .get("reference_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if scope == Some(qimu_core::module_model::PageEditScope::CurrentPositionOnly)
+        && reference_id.is_none()
+    {
+        return Err("仅改当前位置须指明当前引用".into());
+    }
+    let notes_text = body.get("notes_text").and_then(Value::as_str);
     let mut store = local.store.lock().unwrap();
     // With content bytes attached, the shared entity's
     // content is replaced through the canonical content
     // service (line C); the hash-only form keeps the
     // metadata-only edit semantics.
-    let response = if body
+    let has_bytes = body
         .get("data_base64")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        let bytes = b64_field(body, "data_base64")?;
-        let fingerprint = body
-            .get("fingerprint")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let new_hash = store.update_module_page_content(
-            page_id,
-            &bytes,
-            fingerprint,
-            title,
-            description,
-        )?;
-        json!({ "ok": true, "content_hash": new_hash })
-    } else {
-        store.update_module_page(page_id, hash, title, description)?;
-        json!({ "ok": true })
+        .is_some_and(|s| !s.is_empty());
+    let response = match scope {
+        Some(scope) if has_bytes => {
+            let bytes = b64_field(body, "data_base64")?;
+            // Notes ride the scoped snapshot itself: under a
+            // non-default scope a follow-up notes write would
+            // touch the original entity the scope isolates.
+            let outcome = store.update_module_page_content_with_scope(
+                page_id,
+                reference_id,
+                scope,
+                &bytes,
+                title,
+                description,
+                notes_text,
+            )?;
+            json!({
+                "ok": true,
+                "content_hash": outcome.revision.snapshot.content_hash,
+                "page_id": outcome.page_id,
+                "edit_scope": scope.as_str(),
+            })
+        }
+        Some(scope) => {
+            // Metadata form: absent notes keep the standing
+            // notes inside the snapshot.
+            let notes = match notes_text {
+                Some(notes) => notes.to_string(),
+                None => store
+                    .get_module_page_notes_text(page_id)?
+                    .unwrap_or_default(),
+            };
+            let outcome = store.edit_module_page_meta_with_scope(
+                page_id,
+                reference_id,
+                scope,
+                title,
+                description,
+                &notes,
+            )?;
+            json!({
+                "ok": true,
+                "page_id": outcome.page_id,
+                "edit_scope": scope.as_str(),
+            })
+        }
+        None if has_bytes => {
+            let bytes = b64_field(body, "data_base64")?;
+            let fingerprint = body
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let new_hash = store.update_module_page_content(
+                page_id,
+                &bytes,
+                fingerprint,
+                title,
+                description,
+            )?;
+            // Speaker notes (讲稿) ride the same edit when
+            // the caller sends the field (line N1); an absent
+            // field leaves the recorded notes untouched.
+            if let Some(notes_text) = notes_text {
+                store.set_module_page_notes_text(page_id, notes_text)?;
+            }
+            json!({ "ok": true, "content_hash": new_hash })
+        }
+        None => {
+            store.update_module_page(page_id, hash, title, description)?;
+            if let Some(notes_text) = notes_text {
+                store.set_module_page_notes_text(page_id, notes_text)?;
+            }
+            json!({ "ok": true })
+        }
     };
-    // Speaker notes (讲稿) ride the same edit when the
-    // caller sends the field (line N1); an absent field
-    // leaves the recorded notes untouched.
-    if let Some(notes_text) = body.get("notes_text").and_then(Value::as_str) {
-        store.set_module_page_notes_text(page_id, notes_text)?;
-    }
     Ok(response)
 }
 
@@ -1441,9 +1518,20 @@ fn post_module_indexes_by_index_id_pins(local: &LocalStore, body: &Value, index_
         .get("commit_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // Publish strategy (line B2): a named tier is recorded
+    // beside the freeze; absent leaves the stored policy
+    // standing (absent = 始终最新 default). Unknown refused.
+    let strategy = match body.get("publish_strategy").and_then(Value::as_str) {
+        None => None,
+        Some(raw) => Some(
+            qimu_core::module_model::PublishStrategy::parse(raw)?,
+        ),
+    };
     let mut store = local.store.lock().unwrap();
-    let pin_set = store.set_module_index_pins(index_id, commit_id)?;
-    Ok(json!({ "pin_set": pin_set }))
+    let pin_set =
+        store.set_module_index_pins_with_strategy(index_id, commit_id, strategy)?;
+    let publish_strategy = store.get_module_index_publish_strategy(index_id)?;
+    Ok(json!({ "pin_set": pin_set, "publish_strategy": publish_strategy.as_str() }))
 }
 
 fn get_module_indexes_by_index_id_pins(local: &LocalStore, query: &str, index_id: &str) -> Result<Value, String> {
@@ -1453,11 +1541,17 @@ fn get_module_indexes_by_index_id_pins(local: &LocalStore, query: &str, index_id
     let store = local.store.lock().unwrap();
     let pin_set = store.list_module_index_pins(index_id)?;
     let requested_language = query_value(query, "language");
-    let entries = store.read_module_index_pins_resolved_for_language(
+    // The published face honours the publish strategy
+    // (line B2c): reviewed presents the reviewed list,
+    // frozen the captured identities — not the standing
+    // chain the working face reads.
+    let entries = store.read_module_index_pins_resolved_for_surface(
         index_id,
+        qimu_core::module_model::StrategySurface::Showroom,
         requested_language.as_deref(),
     )?;
-    Ok(json!({ "pin_set": pin_set, "entries": entries }))
+    let publish_strategy = store.get_module_index_publish_strategy(index_id)?;
+    Ok(json!({ "pin_set": pin_set, "entries": entries, "publish_strategy": publish_strategy.as_str() }))
 }
 
 fn delete_module_indexes_by_index_id_pins(local: &LocalStore, index_id: &str) -> Result<Value, String> {

@@ -337,10 +337,12 @@ impl Store {
                     crate::module_model::StrategySurface::Share,
                     None,
                 )?;
-                if entries.is_empty() {
+                if entries.is_empty()
+                    && !self.index_is_frozen_with_manifest(item_id)?
+                {
                     return Ok(None);
                 }
-                finish(self.canon_export_material(&entries)?)
+                finish(self.strategy_export_material(item_id, &entries)?)
             }
             "showroom" => {
                 let Some(item) = self.get_showroom(item_id)? else {
@@ -354,10 +356,12 @@ impl Store {
                     item.canon_commit_id.as_deref(),
                     None,
                 )?;
-                if entries.is_empty() {
+                if entries.is_empty()
+                    && !self.index_is_frozen_with_manifest(index_id)?
+                {
                     return Ok(None);
                 }
-                finish(self.canon_export_material(&entries)?)
+                finish(self.strategy_export_material(index_id, &entries)?)
             }
             "product" => match if confine_legacy_paths {
                 self.product_snapshot_manifest_confined(item_id)?
@@ -475,6 +479,52 @@ impl Store {
     /// snapshot then simply stands).
     pub fn share_source_fingerprint(&self, item_kind: &str, item_id: &str) -> String {
         let mut facts = String::new();
+        // Complete freeze (lines B2/B2b): a frozen face's
+        // fingerprint is the captured manifest's facts —
+        // source movement behind the freeze must not read
+        // as a share update.
+        let frozen_index = match item_kind {
+            "module_index" => Some(item_id.to_string()),
+            "showroom" => self
+                .get_showroom(item_id)
+                .ok()
+                .flatten()
+                .and_then(|item| item.canon_index_id),
+            _ => None,
+        };
+        if let Some(index_id) = frozen_index {
+            if self.index_is_frozen_with_manifest(&index_id).unwrap_or(false) {
+                if let Ok(Some(presentation)) =
+                    self.read_frozen_presentation(&index_id)
+                {
+                    for entry in &presentation.entries {
+                        Self::push_share_content_fact(&mut facts, "frozen-entry");
+                        Self::push_share_content_fact(&mut facts, &entry.module_id);
+                        Self::push_share_content_fact(&mut facts, &entry.version_id);
+                        Self::push_share_content_fact(&mut facts, &entry.language);
+                        for page in &entry.pages {
+                            Self::push_share_content_fact(&mut facts, &page.page_id);
+                            Self::push_share_content_fact(
+                                &mut facts,
+                                &page.content_hash,
+                            );
+                            Self::push_share_content_fact(
+                                &mut facts,
+                                &page.fingerprint,
+                            );
+                            Self::push_share_content_fact(
+                                &mut facts,
+                                &crate::store::sha256_hex(
+                                    page.notes_text.as_bytes(),
+                                ),
+                            );
+                        }
+                        facts.push(';');
+                    }
+                    return facts;
+                }
+            }
+        }
         match item_kind {
             "showroom" => {
                 if let Ok(Some(item)) = self.get_showroom(item_id) {
