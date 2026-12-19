@@ -888,7 +888,7 @@ impl crate::store::Store {
                                 },
                             )
                             .optional()
-                            .map_err(|e| e)?;
+                            .map_err(db)?;
                         match anchor {
                             Some((Some(canon_index_id), canon_commit_id))
                                 if !canon_index_id.is_empty() =>
