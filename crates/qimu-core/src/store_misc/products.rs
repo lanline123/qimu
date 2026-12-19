@@ -1553,6 +1553,53 @@ impl Store {
     /// to import leaves the row untouched for the
     /// integrity check to name. Returns how many
     /// references were rebuilt.
+    /// The local version an earlier rebuild of this
+    /// exact deck already landed, if one stands: a ppt
+    /// material row carrying the deck blob in its path
+    /// whose reference resolves here. Re-landing the
+    /// same snapshot (cache refresh, re-claim) then
+    /// repoints at the standing version instead of
+    /// accumulating a duplicate module per landing.
+    fn rebuilt_version_for_deck(&self, hash: &str) -> Option<String> {
+        let pattern = format!("blob:{hash}:%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, product_id, kind, title, ref_kind,
+                        ref_id, path, url, body, folder_id, sort,
+                        created_ms
+                 FROM product_materials
+                 WHERE kind='ppt' AND path LIKE ?1",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![pattern], |r| {
+                Ok(ProductMaterialRec {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    title: r.get(3)?,
+                    ref_kind: r.get(4)?,
+                    ref_id: r.get(5)?,
+                    path: r.get(6)?,
+                    url: r.get(7)?,
+                    body: r.get(8)?,
+                    folder_id: r.get(9)?,
+                    sort: r.get(10)?,
+                    created_ms: r.get(11)?,
+                })
+            })
+            .ok()?
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        rows.into_iter()
+            .find(|m| {
+                m.ref_kind == PRODUCT_REF_MODULE_VERSION
+                    && self.ppt_material_resolves_here(m)
+            })
+            .map(|m| m.ref_id)
+    }
+
     fn rebuild_unresolved_ppt_materials(
         &mut self,
         product_id: &str,
@@ -1584,6 +1631,21 @@ impl Store {
                     );
                 }
                 continue;
+            }
+            // A deck this library already rebuilt once
+            // (an earlier claim / cache refresh of the
+            // same product, or another product citing
+            // the same deck) reuses that version instead
+            // of minting a duplicate module on every
+            // re-landing: the standing row carries the
+            // deck blob in its path beside the rebuilt
+            // reference, and the hash is the identity.
+            if !by_hash.contains_key(hash) {
+                if let Some(existing) =
+                    self.rebuilt_version_for_deck(hash)
+                {
+                    by_hash.insert(hash.clone(), existing);
+                }
             }
             let version_id = match by_hash.get(hash) {
                 Some(v) => v.clone(),
@@ -1676,6 +1738,9 @@ impl Store {
                             PRODUCT_REF_MODULE_INDEX
                             | PRODUCT_REF_MODULE_VERSION => {
                                 "演示引用在本机库中不存在或没有页面（可能来自其他电脑的库）"
+                            }
+                            PRODUCT_REF_SHOWROOM => {
+                                "引用的演示在本机库中不存在、未发布或没有页面"
                             }
                             _ => "演示引用形式已退役，无法打开",
                         };

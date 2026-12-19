@@ -112,6 +112,24 @@ fn snapshot_landing_rebuilds_foreign_ppt_references() {
         "a whole landing has no integrity issues"
     );
 
+    // Re-landing the same snapshot (a cache refresh /
+    // re-claim) reuses the versions the first landing
+    // rebuilt instead of minting duplicate modules.
+    let landed_again = b
+        .land_product_snapshot_manifest(&manifest, &blob_bytes, "bob")
+        .unwrap();
+    let again_mats = b.list_product_materials(&landed_again.id).unwrap();
+    let first_again = again_mats
+        .iter()
+        .find(|m| m.title == "甲演示")
+        .unwrap();
+    let second_again = again_mats
+        .iter()
+        .find(|m| m.title == "乙演示")
+        .unwrap();
+    assert_eq!(first_again.ref_id, first.ref_id);
+    assert_eq!(second_again.ref_id, second.ref_id);
+
     drop(a);
     drop(b);
     std::fs::remove_dir_all(root_a).unwrap();

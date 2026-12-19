@@ -25,8 +25,8 @@
 //!    exactly as `read_showroom_canon_entries` presents
 //!    them (pin board first, anchored commit second);
 //! 5. products — canonical ppt materials
-//!    (`module_index` / `module_version` ref kinds, the
-//!    `product_material_pages` caliber);
+//!    (`module_index` / `module_version` / `showroom`
+//!    ref kinds, the `product_material_pages` caliber);
 //! 6. shares — `shares` / `link_shares` rows whose source
 //!    object (index / showroom / product) is itself a hit
 //!    above, with the recipient set expanded by the standing
@@ -180,7 +180,7 @@ pub struct BackrefShowroom {
 pub struct BackrefProductMaterial {
     pub material_id: String,
     pub title: String,
-    /// "module_index" or "module_version".
+    /// "module_index", "module_version" or "showroom".
     pub ref_kind: String,
     pub ref_id: String,
     pub hits: Vec<BackrefEntryHit>,
@@ -820,7 +820,7 @@ impl crate::store::Store {
                             m.id, m.title, m.ref_kind, m.ref_id
                      FROM products p
                      JOIN product_materials m ON m.product_id=p.id
-                     WHERE m.ref_kind IN ('module_index','module_version')
+                     WHERE m.ref_kind IN ('module_index','module_version','showroom')
                      ORDER BY p.name, p.id, m.sort, m.created_ms, m.id",
                 )
                 .map_err(db)?;
@@ -868,6 +868,73 @@ impl crate::store::Store {
                         Ok(None) => Ok(Vec::new()),
                         Err(e) => Err(e),
                     },
+                    "showroom" => {
+                        // A published-demo material (line
+                        // C-demo) presents exactly what the
+                        // showroom row presents: pin board
+                        // first, anchored commit second —
+                        // the layer-4 caliber, reached
+                        // through the material's ref.
+                        let anchor: Option<(Option<String>, Option<String>)> = conn
+                            .query_row(
+                                "SELECT canon_index_id, canon_commit_id
+                                 FROM showroom WHERE id=?1",
+                                params![ref_id],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, Option<String>>(0)?,
+                                        r.get::<_, Option<String>>(1)?,
+                                    ))
+                                },
+                            )
+                            .optional()
+                            .map_err(|e| e)?;
+                        match anchor {
+                            Some((Some(canon_index_id), canon_commit_id))
+                                if !canon_index_id.is_empty() =>
+                            {
+                                let presented =
+                                    match list_index_pins(conn, &canon_index_id) {
+                                        Ok(Some(_)) => {
+                                            read_index_pins_resolved_for_language(
+                                                conn,
+                                                &canon_index_id,
+                                                None,
+                                                &base_languages,
+                                            )
+                                            .map(|entries| (entries, false))
+                                        }
+                                        Ok(None) => match &canon_commit_id {
+                                            Some(commit_id) => {
+                                                read_index_entries_resolved_for_language(
+                                                    conn,
+                                                    commit_id,
+                                                    None,
+                                                    &base_languages,
+                                                )
+                                                .map(|entries| (entries, true))
+                                            }
+                                            None => Ok((Vec::new(), false)),
+                                        },
+                                        Err(e) => Err(e),
+                                    };
+                                presented.and_then(|(entries, expand_latest)| {
+                                    entry_hits(
+                                        conn,
+                                        &entries,
+                                        "product",
+                                        "",
+                                        false,
+                                        expand_latest,
+                                        &base_languages,
+                                        &version_languages,
+                                        &mut latest_cache,
+                                    )
+                                })
+                            }
+                            _ => Ok(Vec::new()),
+                        }
+                    }
                     _ => match get_resolved_version(conn, &ref_id) {
                         Ok(Some(version)) => {
                             let entry = ModuleIndexEntry {
@@ -1252,6 +1319,8 @@ mod tests {
                  VALUES('prod-1','产品一','personal','alice',1,'on');
                  INSERT INTO product_materials(id,product_id,kind,title,ref_kind,ref_id,created_ms)
                  VALUES('mat-1','prod-1','ppt','材料','module_index','{index_id}',1);
+                 INSERT INTO product_materials(id,product_id,kind,title,ref_kind,ref_id,created_ms)
+                 VALUES('mat-2','prod-1','ppt','演示材料','showroom','show-1',1);
                  INSERT INTO shares(id,item_kind,item_id,title,from_user,target_kind,target_id,created_ms)
                  VALUES('share-1','module_index','{index_id}','分享','alice','user','bob',1);
                  INSERT INTO share_claims(share_id,user_id,claimed_ms)
@@ -1288,6 +1357,10 @@ mod tests {
         assert_eq!(report.counts.showroom, 1);
         assert_eq!(report.counts.live_showroom, 1);
         assert_eq!(report.counts.products, 1);
+        // Both material forms present the page: the index
+        // material and the published-demo (showroom)
+        // material beside it.
+        assert_eq!(report.products[0].materials.len(), 2);
         assert_eq!(report.counts.shares, 1);
         assert_eq!(report.counts.link_shares, 1);
         // bob (target) + carol (claimer) + dave (link claimer).
