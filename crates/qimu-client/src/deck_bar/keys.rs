@@ -3,6 +3,69 @@
 use crate::*;
 use super::*;
 
+/// Q7 键盘与无障碍全扫 (2026-12-19): the chord gate is
+/// TEXT-INPUT focus, not any-widget focus. The old gate
+/// (`memory.focused().is_some()`) swallowed every chord
+/// — Ctrl+C/X/V, Delete, Ctrl+Z/Y, Esc — whenever any
+/// widget held keyboard focus, so Tabbing onto a card or
+/// a button (the keyboard user's only way to reach a
+/// selection) killed the very chords that act on it.
+/// `egui_wants_keyboard_input` is true only while a text
+/// editor owns the keyboard (the #406 / normal-view
+/// paging keys already gate on it), which is exactly the
+/// protection the gate exists for: a focused TextEdit
+/// keeps its own copy / cut / paste / delete / undo and
+/// its Escape-cancel, and every other focus lets the
+/// app chords through.
+pub(crate) fn text_input_focused(ctx: &egui::Context) -> bool {
+    ctx.egui_wants_keyboard_input()
+}
+
+/// An open egui popup (context menu / menu button /
+/// combo box) owns the keyboard while it stands (Q7):
+/// Escape closes it, and no chord reaches the face
+/// behind it. The old any-focus gate covered part of
+/// this by accident (a clicked menu button holds
+/// focus); with the gate narrowed to text input, the
+/// popup stands as its own explicit gate.
+pub(crate) fn popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+}
+
+/// The home recent row that holds keyboard focus, as
+/// (widget id, kind, item id, title) — written by the
+/// recent list each frame it renders the focused row
+/// (home.rs), read by the copy / cut / Delete chords
+/// (Q7): recent rows open on click and carry no standing
+/// selection, so keyboard focus is their selection, and
+/// the chords spend the same seats the row's context
+/// menu spends. The widget id is checked against the
+/// live focus at read time, so a stale registration can
+/// never act after focus has moved on.
+pub(crate) type RecentFocus = (egui::Id, String, String, String);
+
+pub(crate) fn recent_focus_id() -> egui::Id {
+    egui::Id::new("q7-recent-focus")
+}
+
+/// The focused recent row, when focus still stands on it.
+pub(crate) fn focused_recent(ctx: &egui::Context) -> Option<(String, String, String)> {
+    let (widget, kind, id, title) =
+        ctx.data(|d| d.get_temp::<RecentFocus>(recent_focus_id()))?;
+    (ctx.memory(|m| m.focused()) == Some(widget)).then_some((kind, id, title))
+}
+
+/// One message's system-clipboard text (the message
+/// card menu's copy form, shared with Ctrl+C by Q7):
+/// title alone, or title over body.
+pub(crate) fn message_clip_text(title: &str, body: &str) -> String {
+    if body.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n{body}")
+    }
+}
+
 impl App {
     pub(crate) fn content_light_open(&self) -> bool {
         self.page == Page::Content
@@ -599,10 +662,13 @@ impl App {
         if !pressed {
             return;
         }
-        if ctx.memory(|m| m.focused().is_some()) {
+        if text_input_focused(ctx) {
             return;
         }
         if self.modal_dialog_open() {
+            return;
+        }
+        if popup_open(ctx) {
             return;
         }
         // Canonical #31 face (line W): Delete removes the
@@ -623,6 +689,31 @@ impl App {
         // face beneath must not receive the delete.
         if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
             return;
+        }
+        // Selection sessions are pure selection (user
+        // ruling 2026-12-15): Delete stands down while a
+        // pick is in flight, exactly as copy / cut / paste
+        // already do through clip_session_active — the
+        // wall under the session is never mutated by a
+        // chord aimed at the pick.
+        if self.clip_session_active() {
+            return;
+        }
+        // The home recent list (Q7): the focused row is
+        // the selection, and Delete spends the row menu's
+        // seat — remove the recent record, never the
+        // object it names.
+        if self.page == Page::Home {
+            if let Some((kind, id, _title)) = focused_recent(ctx) {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                });
+                let mut items = recent_items();
+                items.retain(|x| !(s(x, "kind") == kind && s(x, "id") == id));
+                save_client_settings(json!({ "recent_items": items }));
+                self.say("已从最近使用移除");
+                return;
+            }
         }
         // (The legacy #31 page arm below the canonical one —
         // clip_delete_working_pages over the shown version —
@@ -687,10 +778,13 @@ impl App {
         if !pressed {
             return;
         }
-        if ctx.memory(|m| m.focused().is_some()) {
+        if text_input_focused(ctx) {
             return;
         }
         if self.modal_dialog_open() {
+            return;
+        }
+        if popup_open(ctx) {
             return;
         }
         // Canonical page-reference faces (line W): the chord
@@ -766,10 +860,13 @@ impl App {
         let Some((mods, key)) = chord else {
             return;
         };
-        if ctx.memory(|m| m.focused().is_some()) {
+        if text_input_focused(ctx) {
             return;
         }
         if self.modal_dialog_open() {
+            return;
+        }
+        if popup_open(ctx) {
             return;
         }
         // Canonical page-reference faces (line W): see
@@ -843,12 +940,16 @@ impl App {
         // nothing" report can be read off the log — above all
         // the focused verdict, the one silent swallow on this
         // route.
-        if ctx.memory(|m| m.focused().is_some()) {
-            paste_log("paste_key", "pressed; guard focused=true -> swallowed");
+        if text_input_focused(ctx) {
+            paste_log("paste_key", "pressed; guard text-input-focused=true -> swallowed");
             return;
         }
         if self.modal_dialog_open() {
             paste_log("paste_key", "pressed; guard modal-dialog open -> swallowed");
+            return;
+        }
+        if popup_open(ctx) {
+            paste_log("paste_key", "pressed; guard popup open -> swallowed");
             return;
         }
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
@@ -992,10 +1093,13 @@ impl App {
         if !pressed {
             return;
         }
-        if ctx.memory(|m| m.focused().is_some()) {
+        if text_input_focused(ctx) {
             return;
         }
         if self.modal_dialog_open() {
+            return;
+        }
+        if popup_open(ctx) {
             return;
         }
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
@@ -1006,7 +1110,7 @@ impl App {
         // ones in front — with no rail selection the
         // chord stands down rather than reaching the #31
         // selection beneath); otherwise the #31 face's
-        // selection.
+        // page selection.
         let clip_source = if self.canon_light_topmost().is_some() {
             self.light_rail_clip_source()
         } else if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
@@ -1015,24 +1119,98 @@ impl App {
             self.canonical_clip_source()
         };
         if let Some((items, source)) = clip_source {
-            if items.is_empty() {
+            if !items.is_empty() {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key));
+                let count = items.len();
+                if cut {
+                    self.page_ref.clipboard.set_cut(items, source);
+                    self.say(format!(
+                        "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+                    ));
+                } else {
+                    self.page_ref.clipboard.set_copy(items, source);
+                    self.say(format!("已复制 {count} 页"));
+                }
                 return;
             }
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key));
-            let count = items.len();
-            if cut {
-                self.page_ref.clipboard.set_cut(items, source);
-                self.say(format!(
-                    "已剪切 {count} 页：粘贴成功后来源引用才会移除"
-                ));
-            } else {
-                self.page_ref.clipboard.set_copy(items, source);
-                self.say(format!("已复制 {count} 页"));
+            // An empty page selection falls through (Q7):
+            // the face's other standing selection — the
+            // #31 marked versions, the #20.1.1 active
+            // entry — is what the bottom bar's copy / cut
+            // seat would spend, and the chord mirrors the
+            // seat. It used to return here, so version and
+            // entry copy / cut were menu-and-bar only.
+        }
+        if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
+            // A Canon light with no rail selection seats
+            // its version whole — the bottom bar's seat,
+            // mirrored by the chord (Q7). Any other light
+            // seats nothing and the chord stands down.
+            if let Some(Overlay::Light(light)) = self.overlays.last() {
+                if matches!(light.ctx, LightCtx::Canon) {
+                    let version_id = s(&light.version, "id");
+                    let module_id = light.unit_id.clone();
+                    if !version_id.is_empty() && !module_id.is_empty() {
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::CTRL, key)
+                        });
+                        let versions =
+                            vec![crate::page_ref_state::ClipVersion {
+                                module_id: module_id.clone(),
+                                version_id,
+                            }];
+                        let source =
+                            crate::page_ref_state::ListId::versions(&module_id);
+                        if cut {
+                            self.page_ref
+                                .clipboard
+                                .set_cut_versions(versions, source);
+                            self.say("已剪切 1 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）");
+                        } else {
+                            self.page_ref
+                                .clipboard
+                                .set_copy_versions(versions, source);
+                            self.say("已复制 1 个版本：粘贴到索引将生成钉住该版本的条目");
+                        }
+                    }
+                }
             }
             return;
         }
-        if matches!(self.overlays.last(), Some(Overlay::Light(_))) {
-            return;
+        // The message center (Q7): copy is the card menu's
+        // system-clipboard text over the effective
+        // selection; cut and paste have no seat there
+        // (the menu greys them) and stay unclaimed.
+        if !cut && self.page == Page::Messages {
+            let ids = effective_selection(
+                &self.workspace_controls.msg_anchor,
+                &self.workspace_controls.msg_multi,
+            );
+            let texts: Vec<String> = ids
+                .iter()
+                .filter_map(|id| {
+                    self.messages
+                        .iter()
+                        .find(|m| s(m, "id") == *id)
+                        .map(|m| message_clip_text(&s(m, "title"), &s(m, "body")))
+                })
+                .collect();
+            if !texts.is_empty() {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key));
+                ctx.copy_text(texts.join("\n\n"));
+                self.say(format!("已复制 {} 条消息", texts.len()));
+                return;
+            }
+        }
+        // The home recent list (Q7): the focused row
+        // registers its object through the same typed
+        // seat the row menu spends.
+        if self.page == Page::Home {
+            if let Some((kind, id, title)) = focused_recent(ctx) {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key));
+                self.clip_register_typed(&kind, &id, &title, cut);
+                return;
+            }
         }
         // Line S3 faces: the #30 wall's modules, the #20
         // wall's indexes, the showroom walls' presentations
@@ -1165,10 +1343,13 @@ impl App {
         if !pressed {
             return;
         }
-        if ctx.memory(|m| m.focused().is_some()) {
+        if text_input_focused(ctx) {
             return;
         }
         if self.delete_key_dialog_open() {
+            return;
+        }
+        if popup_open(ctx) {
             return;
         }
         if self.esc_interaction_active() {
@@ -1244,5 +1425,23 @@ impl App {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod q7_key_tests {
+    use super::*;
+
+    #[test]
+    fn message_clip_text_matches_the_menu_form() {
+        assert_eq!(message_clip_text("标题", ""), "标题");
+        assert_eq!(message_clip_text("标题", "正文"), "标题\n正文");
+    }
+
+    #[test]
+    fn recent_focus_registry_id_is_stable() {
+        // The writer (home.rs) and the chord readers name
+        // the registration through this one constructor.
+        assert_eq!(recent_focus_id(), egui::Id::new("q7-recent-focus"));
     }
 }

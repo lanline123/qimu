@@ -152,6 +152,23 @@ impl App {
             found = true;
             let time = fmt_time(i(&r, "ms"));
             let response = home_recent_row(ui, [&title, &time, "—", kind], true);
+            // Q7: register the focused row as the chords'
+            // selection (copy / cut / Delete read it in
+            // deck_bar/keys.rs; the widget id is re-checked
+            // against live focus there).
+            if response.has_focus() {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        recent_focus_id(),
+                        (
+                            response.id,
+                            s(&r, "kind"),
+                            s(&r, "id"),
+                            title.clone(),
+                        ),
+                    );
+                });
+            }
             if !version.is_empty() {
                 response.clone().on_hover_text(version.clone());
             }
@@ -265,6 +282,9 @@ impl App {
             g,
             palette_color(TEXT_MAIN),
         );
+        // Q7: the action cards are exempt from the six
+        // abilities, not from visible keyboard focus.
+        paint_focus_ring(ui, &resp, 6.0);
         resp.clicked()
     }
 

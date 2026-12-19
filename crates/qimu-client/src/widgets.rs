@@ -298,6 +298,9 @@ pub(super) fn tree_row_ex(
     let galley = painter.layout_no_wrap(label.to_string(), font, color);
     let ty = rect.center().y - galley.size().y / 2.0;
     painter.galley(egui::pos2(tx, ty), galley, color);
+    // Q7: Tab focus on a tree row is visible (the shared
+    // ring seat); selection fill alone could not say it.
+    paint_focus_ring(ui, &resp, 6.0);
     resp
 }
 
@@ -464,6 +467,11 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive
             rect.max.y - 0.5,
             egui::Stroke::new(1.0, palette_color(SEPARATOR)),
         );
+    }
+    // Q7: the focused recent row wears the shared ring —
+    // focus is this list's selection for the chords.
+    if interactive {
+        paint_focus_ring(ui, &response, 6.0);
     }
     response
 }

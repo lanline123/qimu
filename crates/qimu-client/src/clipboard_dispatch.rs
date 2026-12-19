@@ -766,6 +766,61 @@ impl App {
                 None => false,
             };
         }
+        // #20.1.1 条目（Q7）：激活条目卡的整批登记走面内
+        // service copy / cut——底栏座位与条目菜单的同一
+        // 落点；此前弦在此面组装不出载荷（clip_face 的
+        // IndexEntries 不在组装表里），条目复制/剪切只
+        // 有菜单与底栏，Ctrl+C/X 是死的。
+        if self.clip_face() == PasteFace::IndexEntries
+            && self.canonical_entry_clip_ready()
+        {
+            if cut {
+                self.canonical_service_cut();
+            } else {
+                self.canonical_service_copy();
+            }
+            return true;
+        }
+        // #31 版本区（Q7）：标记版本集登记 Versions 载荷
+        // ——版本卡菜单 ClipCopyVersions / ClipCutVersions
+        // 与底栏座位的同一形状（来源身份与版本区缝同
+        // 形）。页选择优先由弦的上一段处理；到这里说明
+        // 页选择为空，标记集是本面站立的选择。无标记时
+        // 不登记（活动版本不是选择，复制它走版本卡菜
+        // 单/底栏的显式座位，不由弦猜）。
+        if self.clip_face() == PasteFace::UnitDetail {
+            let marked = match self.content.stack.top() {
+                ContentFrame::Unit(st) => st
+                    .canonical
+                    .as_ref()
+                    .filter(|cu| cu.found && !cu.clip_version_selection.is_empty())
+                    .map(|cu| (st.unit_id.clone(), cu.clip_version_selection.clone())),
+                _ => None,
+            };
+            if let Some((unit_id, version_ids)) = marked {
+                let count = version_ids.len();
+                let versions = version_ids
+                    .into_iter()
+                    .map(|version_id| crate::page_ref_state::ClipVersion {
+                        module_id: unit_id.clone(),
+                        version_id,
+                    })
+                    .collect();
+                let source = crate::page_ref_state::ListId::versions(&unit_id);
+                if cut {
+                    self.page_ref.clipboard.set_cut_versions(versions, source);
+                    self.msg = format!(
+                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                    );
+                } else {
+                    self.page_ref.clipboard.set_copy_versions(versions, source);
+                    self.msg =
+                        format!("已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目");
+                }
+                return true;
+            }
+            return false;
+        }
         let (payload, source, noun) = match self.clip_selection_payload_checked() {
             Ok(Some(assembled)) => assembled,
             Ok(None) => return false,

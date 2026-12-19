@@ -155,6 +155,9 @@ pub(super) fn show<T>(
                                         palette_color(ICON_HOVER),
                                     );
                                 }
+                                // Q7: the close mark is a Tab
+                                // seat; its focus is visible.
+                                paint_focus_ring(ui, &response, 7.0);
                                 ui.painter().text(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,

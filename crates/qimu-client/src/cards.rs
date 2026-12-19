@@ -786,10 +786,51 @@ impl App {
 pub(super) struct CardSignals {
     /// 单击：只选中。
     pub select: bool,
-    /// 双击：进入下钻页。
+    /// 双击：进入下钻页。键盘镜像（Q7，2026-12-19）：卡片
+    /// 持有键盘焦点时 Enter 与双击同义（下钻），Space 与
+    /// 单击同义（选中，egui 的 clicked 已含键盘激活）。
     pub open: bool,
+    /// 本帧的 open 来自键盘 Enter（而非双击）：无下钻落点
+    /// 的面（回收站）据此把 Enter 落为选中，不吞键。
+    pub enter: bool,
     /// The raw response the signals were read off.
     pub response: egui::Response,
+}
+
+/// The keyboard-open verdict (Q7): Enter opens only the
+/// card that holds keyboard focus — an Enter meant for a
+/// text field or a button elsewhere never drills a card
+/// behind it.
+pub(super) fn card_enter_open(focused: bool, enter_pressed: bool) -> bool {
+    focused && enter_pressed
+}
+
+/// The focus ring's rect (Q7): the card rect grown by a
+/// fixed band so the ring stands clear of the card's own
+/// 1.5px state border (selected / rejected / scope) —
+/// focus is a second, outer signal and never recolours
+/// or rewidths the state border itself.
+pub(super) fn focus_ring_rect(rect: egui::Rect) -> egui::Rect {
+    rect.expand(2.5)
+}
+
+/// Paint the keyboard focus ring for a custom interact
+/// (Q7 键盘与无障碍全扫): every hand-painted card / row /
+/// tile that takes Tab focus calls this one seat, so a
+/// focused card is visible on every face — the frame's
+/// selected stroke alone could not say it (a focused but
+/// unselected card looked exactly like a resting one).
+/// Paint-only: no layout moves, the 1.5px state border
+/// keeps its width and colour in every state.
+pub(super) fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response, radius: f32) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            focus_ring_rect(response.rect),
+            radius + 2.5,
+            egui::Stroke::new(1.5, ACCENT),
+            egui::StrokeKind::Outside,
+        );
+    }
 }
 
 impl CardSignals {
@@ -798,9 +839,16 @@ impl CardSignals {
     /// frame's own response instead of a second
     /// interact).
     pub(super) fn classify(response: egui::Response) -> CardSignals {
+        let enter = card_enter_open(
+            response.has_focus(),
+            response
+                .ctx
+                .input(|i| i.key_pressed(egui::Key::Enter)),
+        );
         CardSignals {
             select: response.clicked(),
-            open: response.double_clicked(),
+            open: response.double_clicked() || enter,
+            enter,
             response,
         }
     }
@@ -816,7 +864,36 @@ pub(super) fn std_card_signals(
     id: egui::Id,
     sense: egui::Sense,
 ) -> CardSignals {
-    CardSignals::classify(ui.interact(rect, id, sense))
+    let signals = CardSignals::classify(ui.interact(rect, id, sense));
+    // Q7: the shared card seat paints the focus ring, so
+    // every wall that senses through here shows Tab focus
+    // without a per-face painter.
+    paint_focus_ring(ui, &signals.response, CARD_RADIUS as f32);
+    signals
+}
+
+#[cfg(test)]
+mod q7_focus_tests {
+    use super::*;
+
+    #[test]
+    fn enter_opens_only_the_focused_card() {
+        assert!(card_enter_open(true, true));
+        assert!(!card_enter_open(false, true));
+        assert!(!card_enter_open(true, false));
+        assert!(!card_enter_open(false, false));
+    }
+
+    #[test]
+    fn focus_ring_stands_clear_of_the_state_border() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 80.0));
+        let ring = focus_ring_rect(rect);
+        assert_eq!(ring.min, egui::pos2(7.5, 17.5));
+        assert_eq!(ring.max, egui::pos2(112.5, 102.5));
+        // The ring never shrinks into the card: the state
+        // border keeps its own band in every state.
+        assert!(ring.contains_rect(rect));
+    }
 }
 
 /// One node of a card context menu (line WS): the shared

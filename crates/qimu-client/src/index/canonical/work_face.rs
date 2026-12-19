@@ -315,6 +315,9 @@ impl App {
                             ui.id().with(("canon_entry_card", i)),
                             egui::Sense::click(),
                         );
+                        // Q7: visible Tab focus on the
+                        // entry card (shared ring seat).
+                        paint_focus_ring(ui, &resp, CARD_RADIUS as f32);
                         if resp.clicked() {
                             // The shared wall selection
                             // model (tail line A): plain

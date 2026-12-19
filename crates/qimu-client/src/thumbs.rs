@@ -1558,6 +1558,10 @@ impl App {
                 );
             }
         }
+        // Q7: a Tab-focused tile wears the shared focus
+        // ring outside its state outline — current / alert
+        // / hover strokes keep their seat and width.
+        paint_focus_ring(ui, &resp, 6.0);
         resp
     }
 }

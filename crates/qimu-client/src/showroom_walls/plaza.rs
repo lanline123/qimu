@@ -614,6 +614,9 @@ impl App {
         // ruling 2026-12-06 21:42), classified in the
         // component (cards.rs CardSignals) off the cover
         // response this card already holds.
+        // Q7: the cover interact is this card's Tab seat;
+        // the shared ring makes its focus visible.
+        paint_focus_ring(ui, &response, CARD_RADIUS as f32);
         let signals = CardSignals::classify(response);
         if deck_armed {
             // An armed drag owns this gesture: no open, no

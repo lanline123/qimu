@@ -772,10 +772,13 @@ impl App {
                         // first, then the selecting click
                         // toggles the row.
                         if let Some(signals) = &signals {
-                            if signals.open {
+                            if signals.open && !signals.enter {
                                 // Consumed, no landing (the
-                                // wall note above).
-                            } else if signals.select {
+                                // wall note above). Enter
+                                // (Q7) falls to the select
+                                // below: no drill here, so
+                                // the key selects.
+                            } else if signals.select || signals.enter {
                                 click = Some((
                                     row.version_id.clone(),
                                     ui.input(|i| i.modifiers),
@@ -926,9 +929,9 @@ impl App {
                                 .module_card_rects
                                 .insert(row.module_id.clone(), resp.response.rect);
                             if let Some(signals) = &signals {
-                                if signals.open {
+                                if signals.open && !signals.enter {
                                     // Consumed, no landing.
-                                } else if signals.select {
+                                } else if signals.select || signals.enter {
                                     module_click = Some((
                                         row.module_id.clone(),
                                         ui.input(|i| i.modifiers),
@@ -1084,8 +1087,8 @@ impl App {
                                 .item_card_rects
                                 .insert(rid.clone(), resp.response.rect);
                             if let Some(signals) = &signals {
-                                if signals.open {
-                                } else if signals.select {
+                                if signals.open && !signals.enter {
+                                } else if signals.select || signals.enter {
                                     item_click = Some((
                                         rid.clone(),
                                         ui.input(|i| i.modifiers),

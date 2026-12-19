@@ -177,6 +177,16 @@ pub(super) struct WorkspaceControls {
     /// hand-rolling retired).
     pub(super) msg_anchor: Option<String>,
     pub(super) msg_multi: Vec<String>,
+    /// Message cards' previous-frame rects (Q7): the
+    /// whole-card gesture read is allocated BEFORE the
+    /// card over the previous rect — the product wall's
+    /// card_rects discipline — so the in-card delete
+    /// button keeps its own hit rect. The frame response
+    /// the card used to classify is hover-sensed: select,
+    /// context menu and Tab focus never landed on it, so
+    /// the message selection (and with it Delete / copy)
+    /// was unreachable by mouse and keyboard alike.
+    pub(super) msg_card_rects: std::collections::HashMap<String, egui::Rect>,
     search_error: Option<String>,
     messages: VecDeque<WorkspaceMessage>,
     pub(super) unread: usize,
@@ -1363,6 +1373,22 @@ impl App {
                             let id = s(message, "id");
                             let kind = s(message, "kind");
                             let unread = i(message, "read") == 0;
+                            // Q7 whole-card read, allocated
+                            // before the card (see
+                            // msg_card_rects); a card in its
+                            // first frame has no read yet.
+                            let signals = self
+                                .workspace_controls
+                                .msg_card_rects
+                                .get(&id)
+                                .map(|rect| {
+                                    std_card_signals(
+                                        ui,
+                                        *rect,
+                                        ui.id().with(("msg_card", id.as_str())),
+                                        egui::Sense::click(),
+                                    )
+                                });
                             let resp = standard_card(
                                 ui,
                                 selection_contains(
@@ -1441,9 +1467,15 @@ impl App {
                                     }
                                 },
                             );
-                            {
-                                let signals =
-                                    CardSignals::classify(resp.response.clone());
+                            self.workspace_controls
+                                .msg_card_rects
+                                .insert(id.clone(), resp.response.rect);
+                            if let Some(signals) = signals {
+                                // Enter is this face's select
+                                // too (no drill landing here):
+                                // the keyboard open signal
+                                // folds into the click.
+                                let select = signals.select || signals.enter;
                                 // Menu delete: the same resolver
                                 // the bottom bar and Delete key
                                 // spend (applied below).
@@ -1462,23 +1494,20 @@ impl App {
                                     ),
                                 );
                                 if let Some(n) = card_context_menu(
-                                    &resp.response,
+                                    &signals.response,
                                     140.0,
                                     &msg_nodes,
                                 ) {
                                     if n == SIX_COPY {
-                                        let title = s(message, "title");
-                                        let body = s(message, "body");
-                                        ui.ctx().copy_text(if body.is_empty() {
-                                            title
-                                        } else {
-                                            format!("{title}\n{body}")
-                                        });
+                                        ui.ctx().copy_text(message_clip_text(
+                                            &s(message, "title"),
+                                            &s(message, "body"),
+                                        ));
                                     } else if n == SIX_DELETE {
                                         menu_delete = Some(id.clone());
                                     }
                                 }
-                                if signals.select {
+                                if select {
                                     click = Some((
                                         id.clone(),
                                         ui.input(|i| i.modifiers),
