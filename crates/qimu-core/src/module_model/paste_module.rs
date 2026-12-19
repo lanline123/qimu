@@ -137,19 +137,30 @@ pub(super) fn rebind_references(
 /// A single-version operation cannot guess a replacement for an exact
 /// reference. Following-latest entries alone never block the move.
 pub(super) fn guard_exact_departure(tx: &Connection, id: &str) -> rusqlite::Result<()> {
-    let mut stmt = tx.prepare(
-        "SELECT e.policy_json FROM module_index_entries e
-         JOIN module_index_branches b ON b.head_commit_id=e.commit_id WHERE e.version_id=?1",
-    )?;
+    // Walk backwards from the survivor. Historical references may still name
+    // any consumed predecessor, including one no longer in module_versions.
+    // UNION deduplicates branches and terminates even on cyclic legacy data.
+    const LINEAGE: &str = "WITH RECURSIVE lineage(id) AS (
+        SELECT ?1
+        UNION
+        SELECT c.version_id FROM module_version_consumptions c
+        JOIN lineage l ON l.id=c.survivor_version_id
+    )";
+    let mut stmt = tx.prepare(&format!(
+        "{LINEAGE} SELECT e.policy_json FROM module_index_entries e
+         JOIN module_index_branches b ON b.head_commit_id=e.commit_id
+         WHERE e.version_id IN (SELECT id FROM lineage)"
+    ))?;
     for policy in stmt.query_map([id], |r| r.get::<_, String>(0))? {
         if !entry_policy_is_latest(&policy?) {
             return Err(invalid("该版本已被锁定。请先指定替代版本，或复制并保留原版"));
         }
     }
-    let mut stmt = tx.prepare(
-        "SELECT p.index_id,p.policy_json,EXISTS(SELECT 1 FROM module_index_frozen_manifests f
-            WHERE f.index_id=p.index_id) FROM module_index_pins p WHERE p.version_id=?1",
-    )?;
+    let mut stmt = tx.prepare(&format!(
+        "{LINEAGE} SELECT p.index_id,p.policy_json,EXISTS(SELECT 1 FROM module_index_frozen_manifests f
+            WHERE f.index_id=p.index_id) FROM module_index_pins p
+         WHERE p.version_id IN (SELECT id FROM lineage)"
+    ))?;
     for row in stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, bool>(2)?)))? {
         let (index, policy, has_snapshot) = row?;
         let protected = match index_publish_strategy_tier(tx, &index)? {
@@ -163,11 +174,12 @@ pub(super) fn guard_exact_departure(tx: &Connection, id: &str) -> rusqlite::Resu
     }
     if table_exists(tx, "product_materials")?
         && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?1)",
+            &format!("{LINEAGE} SELECT EXISTS(SELECT 1 FROM product_materials
+                WHERE ref_kind='module_version' AND ref_id IN (SELECT id FROM lineage))"),
             [id], |r| r.get::<_, bool>(0),
         )?
     {
-        return Err(invalid("该版本仍被产品直接引用。请替换引用，或复制并保留原版"));
+        return Err(invalid("该版本或其合并前的版本仍被产品引用。请替换引用，或复制并保留原版"));
     }
     Ok(())
 }
@@ -290,9 +302,9 @@ pub fn paste_cut_module(
     {
         let incoming_groups = list_languages(&tx, &incoming.id)?;
         let destination_groups = list_languages(&tx, &destination.id)?;
-        // Binding must not downgrade a formal source or implicitly
-        // publish a target draft. Keep it as a separate formal instead.
-        if (incoming.kind != VersionKind::Formal || destination.kind == VersionKind::Formal)
+        // Automatic language binding must never publish draft content or
+        // demote a formal. Mixed kinds travel as separate version cards.
+        if incoming.kind == destination.kind
             && !incoming_groups.is_empty()
             && incoming_groups.iter().all(|g| destination_groups.iter().all(|d| d.language != g.language))
         {
@@ -468,6 +480,45 @@ mod tests {
         assert_eq!(outcome.bound_version_id, None);
         assert_eq!(get_version(&conn, "s1").unwrap().unwrap().kind, VersionKind::Formal);
         assert_eq!(get_version(&conn, &target.id).unwrap().unwrap().kind, VersionKind::Draft);
+    }
+
+    #[test]
+    fn paste_module_keeps_incoming_draft_out_of_selected_formal() {
+        let mut conn = setup();
+        let draft = create_version(&conn, "s", VersionKind::Draft, None).unwrap();
+        ensure_language_group(&conn, &draft.id, "en").unwrap();
+        version(&conn, "t", "t1", "1.0.0", 10, 0, "zh");
+        let result = paste_cut_module(&mut conn, &request(Some("t1"))).unwrap();
+        assert!(result.bound_version_id.is_none());
+        let moved = get_version(&conn, &draft.id).unwrap().unwrap();
+        assert_eq!(moved.module_id, "t");
+        assert_eq!(moved.kind, VersionKind::Draft);
+        assert_eq!(list_languages(&conn, "t1").unwrap().len(), 1);
+        assert_eq!(list_languages(&conn, &draft.id).unwrap()[0].language, "en");
+    }
+
+    #[test]
+    fn exact_departure_checks_indirect_pins_and_products_without_blocking_latest() {
+        let mut conn = setup();
+        for (i, id) in ["v1", "v2", "v3"].into_iter().enumerate() {
+            version(&conn, "s", id, &format!("{}.0.0", i + 1), i as i64, i as i64, "en");
+        }
+        let (index, _) = lock_source(&mut conn, "v1");
+        conn.execute_batch(
+            "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms)
+                VALUES('v1','v2',1),('v2','v3',2);"
+        ).unwrap();
+        assert!(guard_exact_departure(&conn, "v3").is_err());
+        conn.execute("UPDATE module_index_entries SET policy_json='latest' WHERE version_id='v1'", []).unwrap();
+        assert!(guard_exact_departure(&conn, "v3").is_err());
+        conn.execute("DELETE FROM module_index_pins WHERE index_id=?1", [&index]).unwrap();
+        guard_exact_departure(&conn, "v3").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS product_materials(ref_kind TEXT, ref_id TEXT);
+             INSERT INTO product_materials(ref_kind,ref_id) VALUES('module_version','v1');"
+        ).unwrap();
+        assert!(guard_exact_departure(&conn, "v3").is_err());
+        guard_exact_departure(&conn, "unrelated").unwrap();
     }
 
     #[test]
