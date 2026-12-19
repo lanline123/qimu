@@ -410,7 +410,15 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
             ("v-b20", false, "zh"),
         ],
     );
-    let rec2 = submission("sub2", "pending_dept", "dept", Some("src-idx-1"));
+    // The repeat submission was approved at a wider scope and
+    // aimed at a destination folder (verify 78872dc4):
+    // refreshing the existing entry must apply both, not keep
+    // the first landing's dept scope and unfiled state.
+    let dest = store
+        .create_folder("季度汇报", None, "showroom", None)
+        .unwrap();
+    let mut rec2 = submission("sub2", "pending_admin", "org_public", Some("src-idx-1"));
+    rec2.folder_id = Some(dest.id.clone());
     stage_and_insert(&store, &rec2, &manifest2, &files2);
     let (index_id2, item_id2) = store
         .land_submission("sub2", &manifest2, "admin-1")
@@ -473,6 +481,8 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(board2.pins[0].version_id, entries2[0].version_id);
     let item2 = store.get_showroom_any(&item_id).unwrap().unwrap();
     assert_eq!(item2.canon_commit_id.as_deref(), Some(head2.as_str()));
+    assert_eq!(item2.scope, "org_public");
+    assert_eq!(item2.folder_id.as_deref(), Some(dest.id.as_str()));
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
