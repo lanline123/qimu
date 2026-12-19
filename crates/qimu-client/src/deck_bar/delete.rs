@@ -722,38 +722,22 @@ impl App {
                     .collect()
             }
             Page::Search => {
-                // Search page hits (tail line B): the
-                // selected hits delete as their anchor
-                // references (kind "page", the unified
-                // page-ref delete) — only when the whole
-                // effective selection is page hits; a mixed
-                // selection names nothing (module/index hit
-                // delete is not this seat's), so the bar
-                // greys instead of deleting a subset.
-                let hits = self.clip_search_selection();
-                if hits.is_empty()
-                    || !hits.iter().all(|hit| {
-                        matches!(
-                            hit.target,
-                            crate::workspace_controls::SearchTarget::Page { .. }
-                        )
-                    })
-                {
-                    return Vec::new();
-                }
-                hits.into_iter()
-                    .filter_map(|hit| match hit.target {
-                        crate::workspace_controls::SearchTarget::Page {
-                            reference_id,
-                            ..
-                        } if !reference_id.is_empty() => Some(DelTarget {
-                            kind: "page",
-                            id: reference_id,
-                            label: hit.title.clone(),
-                        }),
-                        _ => None,
-                    })
-                    .collect()
+                // Search page hits (tail line B page hits;
+                // old-tail T2 module/index hits): the whole
+                // effective selection deletes as one kind —
+                // page hits as their anchor references (kind
+                // "page"), module hits as whole modules (kind
+                // "module", the #30 wall's bin confirm),
+                // index hits as indexes (kind "module_index",
+                // the #20 face's delete confirm). Hits come
+                // from the local canonical library only, so
+                // these are the local objects' own deletes;
+                // no org/other-owner hit exists in this
+                // search to list-remove. A mixed selection
+                // names nothing (the clipboard's one-kind
+                // caliber), so the bar greys instead of
+                // deleting a subset.
+                search_delete_targets(&self.clip_search_selection())
             }
             _ => Vec::new(),
         }
@@ -1452,5 +1436,152 @@ impl App {
             })
             .collect();
         self.content.module_delete_confirm = Some(armed);
+    }
+}
+
+/// Search hits → delete targets (old-tail T2): one kind
+/// per batch, the clipboard payload's caliber — a mixed
+/// selection, an empty selection, or any hit without the
+/// identity its delete spends (module/index id, page
+/// reference id) names nothing, never a subset. Kinds are
+/// the standing families the execution above already
+/// routes: "module" arms the whole-module bin confirm,
+/// "module_index" arms the index delete confirm, "page"
+/// runs the unified page-ref delete.
+pub(crate) fn search_delete_targets(
+    hits: &[crate::workspace_controls::SearchHit],
+) -> Vec<DelTarget> {
+    use crate::workspace_controls::SearchTarget as T;
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let kind_of = |hit: &crate::workspace_controls::SearchHit| match hit.target {
+        T::Module(_) => "module",
+        T::Index(_) => "module_index",
+        T::Page { .. } => "page",
+    };
+    let kind = kind_of(&hits[0]);
+    if hits.iter().any(|hit| kind_of(hit) != kind) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let id = match &hit.target {
+            T::Module(id) | T::Index(id) => id.clone(),
+            T::Page { reference_id, .. } => reference_id.clone(),
+        };
+        if id.is_empty() {
+            return Vec::new();
+        }
+        out.push(DelTarget {
+            kind,
+            id,
+            label: hit.title.clone(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod search_delete_tests {
+    use super::search_delete_targets;
+    use crate::workspace_controls::{SearchHit, SearchTarget};
+
+    fn hit(title: &str, target: SearchTarget) -> SearchHit {
+        SearchHit {
+            title: title.to_string(),
+            detail: String::new(),
+            cover_version_id: String::new(),
+            language: String::new(),
+            target,
+        }
+    }
+
+    fn kinds_ids(
+        hits: &[SearchHit],
+    ) -> Vec<(&'static str, String, String)> {
+        search_delete_targets(hits)
+            .into_iter()
+            .map(|t| (t.kind, t.id, t.label))
+            .collect()
+    }
+
+    #[test]
+    fn module_hits_delete_as_whole_modules() {
+        let hits = vec![
+            hit("甲", SearchTarget::Module("m1".into())),
+            hit("乙", SearchTarget::Module("m2".into())),
+        ];
+        assert_eq!(
+            kinds_ids(&hits),
+            vec![
+                ("module", "m1".to_string(), "甲".to_string()),
+                ("module", "m2".to_string(), "乙".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn index_hits_delete_as_indexes() {
+        let hits = vec![hit("索引甲", SearchTarget::Index("i1".into()))];
+        assert_eq!(
+            kinds_ids(&hits),
+            vec![("module_index", "i1".to_string(), "索引甲".to_string())]
+        );
+    }
+
+    #[test]
+    fn page_hits_delete_as_anchor_references() {
+        let hits = vec![hit(
+            "页甲",
+            SearchTarget::Page {
+                module_id: "m1".into(),
+                version_id: "v1".into(),
+                page_id: "p1".into(),
+                reference_id: "r1".into(),
+            },
+        )];
+        assert_eq!(
+            kinds_ids(&hits),
+            vec![("page", "r1".to_string(), "页甲".to_string())]
+        );
+    }
+
+    #[test]
+    fn mixed_or_identity_less_selection_names_nothing() {
+        let mixed = vec![
+            hit("甲", SearchTarget::Module("m1".into())),
+            hit("索引甲", SearchTarget::Index("i1".into())),
+        ];
+        assert!(search_delete_targets(&mixed).is_empty());
+        let mixed_page = vec![
+            hit("索引甲", SearchTarget::Index("i1".into())),
+            hit(
+                "页甲",
+                SearchTarget::Page {
+                    module_id: "m1".into(),
+                    version_id: "v1".into(),
+                    page_id: "p1".into(),
+                    reference_id: "r1".into(),
+                },
+            ),
+        ];
+        assert!(search_delete_targets(&mixed_page).is_empty());
+        assert!(search_delete_targets(&[]).is_empty());
+        let no_identity = vec![
+            hit("甲", SearchTarget::Module("m1".into())),
+            hit("乙", SearchTarget::Module(String::new())),
+        ];
+        assert!(search_delete_targets(&no_identity).is_empty());
+        let no_reference = vec![hit(
+            "页甲",
+            SearchTarget::Page {
+                module_id: "m1".into(),
+                version_id: "v1".into(),
+                page_id: "p1".into(),
+                reference_id: String::new(),
+            },
+        )];
+        assert!(search_delete_targets(&no_reference).is_empty());
     }
 }

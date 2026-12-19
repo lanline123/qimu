@@ -381,6 +381,24 @@ impl App {
                 Err(e) => failures.push(e),
             }
         }
+        if !deleted.is_empty() {
+            // 搜索页武装的同一确认（旧尾 T2）：已删索引的
+            // 搜索命中摘除、位置选择清空（部分失败时已删
+            // 的同样失效，故不挂在全成功分支下）；在 #20
+            // 武装时命中含该索引亦同一事实。
+            let before = self.workspace_controls.search_hits.len();
+            self.workspace_controls.search_hits.retain(|hit| {
+                !matches!(
+                    &hit.target,
+                    crate::workspace_controls::SearchTarget::Index(id)
+                        if deleted.contains(id)
+                )
+            });
+            if self.workspace_controls.search_hits.len() != before {
+                self.workspace_controls.search_anchor = None;
+                self.workspace_controls.search_multi.clear();
+            }
+        }
         if failures.is_empty() {
             {
                 if self.index.canonical_wall_selected_id.as_ref().is_some_and(|x| deleted.contains(x)) {

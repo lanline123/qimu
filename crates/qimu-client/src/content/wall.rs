@@ -128,7 +128,7 @@ impl App {
     /// Only the confirmed answer runs the module-bin route
     /// (line XT-1) per module; successes shed their selection
     /// and drop the bin face's memo so it re-reads.
-    fn module_delete_confirm_ui(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn module_delete_confirm_ui(&mut self, ui: &mut egui::Ui) {
         let Some(pending) = self.content.module_delete_confirm.clone() else {
             return;
         };
@@ -220,11 +220,35 @@ impl App {
                     // every module the confirm binned.
                     self.hist_record_local(
                         crate::page_history::RefOpRecord::ModuleTrashed {
-                            module_ids: ok_ids,
+                            module_ids: ok_ids.clone(),
                         },
                     );
                     self.trash.loaded = false;
                     self.changed(Change::Trash);
+                    // 搜索页武装的同一确认（旧尾 T2）：已进
+                    // 回收站的模块命中、及其页面命中一并摘除，
+                    // 位置身份的选择随之清空（页命中删除的
+                    // 同一收尾）；在 #30 武装时搜索命中若含
+                    // 该模块同样失效，一并清是同一事实。
+                    let before = self.workspace_controls.search_hits.len();
+                    self.workspace_controls.search_hits.retain(|hit| {
+                        !match &hit.target {
+                            crate::workspace_controls::SearchTarget::Module(
+                                id,
+                            ) => ok_ids.contains(id),
+                            crate::workspace_controls::SearchTarget::Page {
+                                module_id,
+                                ..
+                            } => ok_ids.contains(module_id),
+                            crate::workspace_controls::SearchTarget::Index(
+                                _,
+                            ) => false,
+                        }
+                    });
+                    if self.workspace_controls.search_hits.len() != before {
+                        self.workspace_controls.search_anchor = None;
+                        self.workspace_controls.search_multi.clear();
+                    }
                 }
                 let mut lines: Vec<String> = Vec::new();
                 if pending.len() == 1 && ok == 1 {

@@ -1128,20 +1128,18 @@ impl App {
                                         );
                                         // 六能力段（第二批线 A；
                                         // 搜索豁免缝/拖，尾巴线 B
-                                        // 补页面命中）：模块/索引/
-                                        // 页面命中复制/剪切登记
+                                        // 补页面命中，旧尾 T2 补
+                                        // 模块/索引命中删除）：模块/
+                                        // 索引/页面命中复制/剪切登记
                                         // 对应载荷（页面登记引用
-                                        // 身份，core 锚引用）；页面
-                                        // 命中删除走统一解析器
-                                        // （kind page，删该引用）；
-                                        // 模块/索引删除仍置灰（不
-                                        // 在本线），粘贴无落点置灰。
-                                        // 右键先选中本卡，菜单读
-                                        // 选择全集（同类整批登记）。
-                                        let is_page = matches!(
-                                            hit.target,
-                                            SearchTarget::Page { .. }
-                                        );
+                                        // 身份，core 锚引用）；删除
+                                        // 走统一解析器同类整批
+                                        // （页面删引用、模块整模块
+                                        // 进回收站确认、索引走索引
+                                        // 删除确认；混选整单拒绝），
+                                        // 粘贴无落点置灰。右键先选中
+                                        // 本卡，菜单读选择全集
+                                        // （同类整批登记）。
                                         if !selection_contains(
                                             &anchor,
                                             &multi,
@@ -1158,7 +1156,7 @@ impl App {
                                                 Some(true),
                                                 Some(true),
                                                 Some(false),
-                                                Some(is_page),
+                                                Some(true),
                                             ),
                                         );
                                         if let Some(n) = card_context_menu(
@@ -1184,14 +1182,21 @@ impl App {
                                                 self.clip_register_selection(
                                                     true,
                                                 );
-                                            } else if n == SIX_DELETE
-                                                && is_page
-                                            {
+                                            } else if n == SIX_DELETE {
                                                 let targets = self
                                                     .deckbar_delete_targets();
-                                                self.deckbar_delete_selection(
-                                                    targets,
-                                                );
+                                                if targets.is_empty() {
+                                                    // 混选/无身份：
+                                                    // 解析器整单拒绝，
+                                                    // 明说不静默（复制
+                                                    // 的拒绝口径）。
+                                                    self.msg = "所选命中种类不同（模块/索引/页面），请同类选择后删除"
+                                                        .to_string();
+                                                } else {
+                                                    self.deckbar_delete_selection(
+                                                        targets,
+                                                    );
+                                                }
                                                 anchor = self
                                                     .workspace_controls
                                                     .search_anchor
@@ -1224,6 +1229,14 @@ impl App {
             });
         self.workspace_controls.search_anchor = anchor;
         self.workspace_controls.search_multi = multi;
+        // 模块/索引命中删除的确认（旧尾 T2）：统一执行只
+        // 武装 #30 整模块进回收站确认 / #20 索引删除确认，
+        // 两确认的渲染座位原在各自面——搜索页武装时必须在
+        // 本页渲染应答，否则确认悬空到下次进那两面才出现。
+        // 同一确认状态一份，渲染函数与原面共用，不另起
+        // 第二套删除。
+        self.module_delete_confirm_ui(ui);
+        self.canonical_index_delete_confirm_ui(ui);
         if let Some(target) = drill {
             self.workspace_controls.search_anchor = None;
             self.workspace_controls.search_multi.clear();

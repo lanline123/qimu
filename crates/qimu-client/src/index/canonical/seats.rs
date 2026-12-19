@@ -334,6 +334,34 @@ impl App {
         missing
     }
 
+    /// Render + answer the armed index-delete confirm
+    /// outside the index face (old-tail T2: the search
+    /// page's index hits arm the same confirm through the
+    /// one delete resolver, and it must answer on the page
+    /// that armed it, not wait for the next visit to #20).
+    /// Delete kind only — the other manage kinds stay the
+    /// index face's own panels. Same panel, same actions,
+    /// same execution as on the face.
+    pub(crate) fn canonical_index_delete_confirm_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+    ) {
+        if !matches!(
+            self.index
+                .canonical_index_manage
+                .as_ref()
+                .map(|m| m.kind),
+            Some(CanonicalIndexManageKind::Delete)
+        ) {
+            return;
+        }
+        let mut actions: Vec<CanonicalAction> = Vec::new();
+        self.canonical_index_manage_panel(ui, &mut actions);
+        if !actions.is_empty() {
+            self.canonical_apply_actions(actions, &[], &[]);
+        }
+    }
+
     /// The entry card currently active on the open index's
     /// wall, if any — the activation read both toolbar
     /// seats and the review ladder key on.
