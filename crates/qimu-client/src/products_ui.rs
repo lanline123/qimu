@@ -894,6 +894,7 @@ impl App {
                 .cloned()
                 .collect();
             for p in missing {
+                self.pd_ensure_cover_blob(&s(&p, "id"), &s(&p, "cover_ref"));
                 let resolved = self.pd_cover_resolve(&p);
                 self.pd_covers.insert((s(&p, "id"), pref.clone()), resolved);
             }
@@ -1338,11 +1339,11 @@ impl App {
     /// 2026-12-13): returns the cover_ref `img:<hash>`
     /// form. The pick is validated by decoding its
     /// header before anything is stored, so a non-image
-    /// file never becomes a cover. Local products only
-    /// this phase: a dispatched (admin) product's image
-    /// would need blob distribution with the snapshot,
-    /// which is not built — its seats stay read-only.
-    fn pd_pick_cover_image(&mut self) -> Option<String> {
+    /// file never becomes a cover. The bytes ride along
+    /// (line T4): a server-held product's image uploads
+    /// through the cover channel and distributes to
+    /// members by the same content hash.
+    pub(crate) fn pd_pick_cover_image(&mut self) -> Option<(String, Vec<u8>)> {
         let path = rfd::FileDialog::new()
             .add_filter(tr("图片"), &["png", "jpg", "jpeg", "webp"])
             .pick_file()?;
@@ -1369,7 +1370,7 @@ impl App {
             return None;
         };
         match local.file_put(&bytes) {
-            Ok(hash) => Some(format!("img:{hash}")),
+            Ok(hash) => Some((format!("img:{hash}"), bytes)),
             Err(e) => {
                 self.msg = format!("保存产品图片失败：{e}");
                 None
@@ -1397,6 +1398,68 @@ impl App {
             Err(e) => {
                 self.msg = format!("设置产品图片失败：{e}");
                 false
+            }
+        }
+    }
+
+    /// Set a product's image cover through the cover
+    /// channel (line T4): the local dispatch lands the
+    /// bytes in this library for a locally held product;
+    /// a server-held product (own on the server, or the
+    /// admin-dispatched catalog from the enterprise
+    /// face) stores them server-side, where members land
+    /// them by content hash. One call, both seats.
+    fn pd_upload_cover(&mut self, pid: &str, bytes: &[u8]) -> bool {
+        match self.call_work(
+            "POST",
+            &format!("/v1/products/{pid}/cover"),
+            Some(json!({ "data_base64": b64e(bytes) })),
+        ) {
+            Ok(_) => {
+                self.products.stale = true;
+                self.pd_covers.retain(|(id, _), _| id != pid);
+                true
+            }
+            Err(e) => {
+                self.msg = format!("设置产品图片失败：{e}");
+                false
+            }
+        }
+    }
+
+    /// Land a server-held product's image cover into
+    /// this library's blob store when it is not here yet
+    /// (line T4, admin 下发产品图片）: the wall and the
+    /// detail paint `img:<hash>` from the local store
+    /// only, so a dispatched image must arrive before it
+    /// can show. Best-effort and silent — offline, the
+    /// placeholder glyph stands and the next wall fill
+    /// retries; the hash check refuses bytes that do not
+    /// name themselves.
+    fn pd_ensure_cover_blob(&self, pid: &str, cover_ref: &str) {
+        let Some(hash) =
+            qimu_core::store_misc::product_cover_image_hash(cover_ref)
+        else {
+            return;
+        };
+        let Some(local) = self.local.as_ref() else {
+            return;
+        };
+        if local.file_get(hash).is_ok() || self.token.is_none() {
+            return;
+        }
+        if let Ok(v) = self.call("GET", &format!("/v1/products/{pid}/cover"), None)
+        {
+            if let Some(bytes) = v
+                .get("data_base64")
+                .and_then(|x| x.as_str())
+                .and_then(|d| b64d(d).ok())
+            {
+                if local.file_put(&bytes).map(|h| h == hash).unwrap_or(false) {
+                    // The thumbnail seat may hold a Failed
+                    // verdict from before the blob landed;
+                    // it retries within its bounded window.
+                }
             }
         }
     }
@@ -1496,7 +1559,9 @@ impl App {
                         )
                         .clicked()
                         {
-                            if let Some(picked) = self.pd_pick_cover_image() {
+                            if let Some((picked, _bytes)) =
+                                self.pd_pick_cover_image()
+                            {
                                 self.products.create_cover = Some(picked);
                             }
                         }
@@ -1905,8 +1970,10 @@ impl App {
                 Some(1) => self.pd_cache_product(&id, &name),
                 Some(2) => self.pd_uncache_product(&id, &name),
                 Some(3) => {
-                    if let Some(picked) = self.pd_pick_cover_image() {
-                        if self.pd_set_cover(&id, &picked) {
+                    if let Some((_picked, bytes)) =
+                        self.pd_pick_cover_image()
+                    {
+                        if self.pd_upload_cover(&id, &bytes) {
                             self.msg = "产品图片已设置".into();
                         }
                     }
@@ -1952,6 +2019,8 @@ impl App {
         if let Ok(v) = self.call_work("GET", &format!("/v1/products/{}", st.product_id), None) {
             st.detail = v;
         }
+        let cover_ref = s(&st.detail["product"], "cover_ref");
+        self.pd_ensure_cover_blob(&st.product_id.clone(), &cover_ref);
         // A reload lands back on the standing
         // presentation (the index face's discipline: the
         // switch is not remembered) and re-arms the
@@ -2723,8 +2792,10 @@ impl App {
                         "点击设置产品图片"
                     }));
                     if resp.clicked() {
-                        if let Some(picked) = self.pd_pick_cover_image() {
-                            if self.pd_set_cover(&pid, &picked) {
+                        if let Some((_picked, bytes)) =
+                            self.pd_pick_cover_image()
+                        {
+                            if self.pd_upload_cover(&pid, &bytes) {
                                 self.pd_reload_detail(st);
                                 self.msg = "产品图片已设置".into();
                             }
@@ -3762,7 +3833,16 @@ impl App {
             if is_all {
                 st.mat_folder_filter = None;
                 st.mat_folder_scroll = Some(None);
+            } else if st.mat_folder_filter.is_some() {
+                // Dual-state tree (user ruling 2026-12-04):
+                // in the filter state a single click on
+                // any folder exits the filter and locates
+                // that folder's section on the full wall.
+                st.mat_folder_filter = None;
+                st.mat_folder_scroll = Some(Some(fid.to_string()));
             } else {
+                // Single click locates only — the wall
+                // keeps every section (no filtering).
                 st.mat_folder_scroll = Some(Some(fid.to_string()));
             }
         }
@@ -5080,6 +5160,49 @@ impl App {
                                     }
                                 }
                                 Err(e) => pull_err = e,
+                            }
+                        }
+                    }
+                    // The dispatched cover image rides the
+                    // cache landing too (line T4): without
+                    // its blob the cached copy's wall card
+                    // would fall back to the glyph offline.
+                    let cover_ref = s(&detail["product"], "cover_ref");
+                    if let Some(hash) =
+                        qimu_core::store_misc::product_cover_image_hash(
+                            &cover_ref,
+                        )
+                    {
+                        if !blobs.contains_key(hash) {
+                            let local_bytes = self
+                                .local
+                                .as_ref()
+                                .and_then(|l| l.file_get(hash).ok());
+                            match local_bytes {
+                                Some(bytes) => {
+                                    blobs.insert(
+                                        hash.to_string(),
+                                        json!(b64e(&bytes)),
+                                    );
+                                }
+                                None => match self.call(
+                                    "GET",
+                                    &format!("/v1/products/{}/cover", ctx.id),
+                                    None,
+                                ) {
+                                    Ok(v) => {
+                                        if let Some(data) = v
+                                            .get("data_base64")
+                                            .and_then(|x| x.as_str())
+                                        {
+                                            blobs.insert(
+                                                hash.to_string(),
+                                                json!(data),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => pull_err = e,
+                                },
                             }
                         }
                     }

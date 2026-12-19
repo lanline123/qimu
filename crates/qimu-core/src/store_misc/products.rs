@@ -80,6 +80,26 @@ pub fn product_material_display_path(path: &str) -> String {
     }
 }
 
+/// The blob hash a product cover image names
+/// (`img:<hash>`, user ruling 2026-12-13), or None for
+/// the version form / no cover. Line T4 (server material
+/// tree): the one parse the server cover channel, the
+/// snapshot assembly and the client's cover landing all
+/// read, so a dispatched product's image distributes by
+/// the same content hash the local form already names.
+pub fn product_cover_image_hash(cover_ref: &str) -> Option<&str> {
+    let hash = cover_ref.strip_prefix("img:")?;
+    if hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
 /// One page of a canonical product material's presentation
 /// sequence (see `Store::product_material_pages`): the
 /// shared page entity the resolution landed on, the
@@ -949,6 +969,19 @@ impl Store {
         parent_id: &str,
         name: &str,
     ) -> SResult<ProductMaterialFolderRec> {
+        // Line T4: the tree is per-product on every seat
+        // (local, own-on-server, admin-dispatched) — a
+        // parent from another product's tree never files
+        // here, and an empty name never lands.
+        if name.trim().is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+        if !parent_id.is_empty() {
+            let parent = self.get_product_material_folder(parent_id)?;
+            if parent.product_id != product_id {
+                return Err("父文件夹不属于该产品".to_string());
+            }
+        }
         let id = new_id("pmf");
         let sort: i64 = self
             .conn
@@ -970,11 +1003,95 @@ impl Store {
             .ok_or_else(|| "folder vanished".to_string())
     }
 
+    pub fn get_product_material_folder(
+        &self,
+        id: &str,
+    ) -> SResult<ProductMaterialFolderRec> {
+        self.conn
+            .query_row(
+                "SELECT id, product_id, parent_id, name, sort, created_ms FROM product_material_folders WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(ProductMaterialFolderRec {
+                        id: r.get(0)?,
+                        product_id: r.get(1)?,
+                        parent_id: r.get(2)?,
+                        name: r.get(3)?,
+                        sort: r.get(4)?,
+                        created_ms: r.get(5)?,
+                    })
+                },
+            )
+            .map_err(|_| "材料文件夹不存在".to_string())
+    }
+
+    /// Reparent one material folder (line T4, the server
+    /// material tree's folder move): '' lifts to the
+    /// product root. The new parent must stand in the
+    /// same product's tree and outside the moved folder's
+    /// own subtree — a cycle would orphan the whole
+    /// branch from every tree walk.
+    pub fn move_product_material_folder(
+        &self,
+        id: &str,
+        parent_id: &str,
+    ) -> SResult<ProductMaterialFolderRec> {
+        let folder = self.get_product_material_folder(id)?;
+        if parent_id == id {
+            return Err("文件夹不能移动到自身之下".to_string());
+        }
+        if !parent_id.is_empty() {
+            let parent = self.get_product_material_folder(parent_id)?;
+            if parent.product_id != folder.product_id {
+                return Err("父文件夹不属于该产品".to_string());
+            }
+            // Walk the new parent's ancestry: meeting the
+            // moved folder means the target stands inside
+            // its subtree.
+            let all = self.list_product_material_folders(&folder.product_id)?;
+            let mut cur = parent_id.to_string();
+            let mut guard = 0usize;
+            while !cur.is_empty() {
+                if cur == id {
+                    return Err("文件夹不能移动到自身子文件夹之下".to_string());
+                }
+                guard += 1;
+                if guard > all.len() + 1 {
+                    return Err("材料文件夹树已损坏（存在环）".to_string());
+                }
+                cur = all
+                    .iter()
+                    .find(|f| f.id == cur)
+                    .map(|f| f.parent_id.clone())
+                    .unwrap_or_default();
+            }
+        }
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_material_folders WHERE product_id=?1 AND parent_id=?2",
+                params![folder.product_id, parent_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE product_material_folders SET parent_id=?2, sort=?3 WHERE id=?1",
+                params![id, parent_id, sort],
+            )
+            .map_err(db_err)?;
+        self.get_product_material_folder(id)
+    }
+
     pub fn rename_product_material_folder(
         &self,
         id: &str,
         name: &str,
     ) -> SResult<()> {
+        if name.trim().is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+        self.get_product_material_folder(id)?;
         self.conn
             .execute(
                 "UPDATE product_material_folders SET name=?2 WHERE id=?1",
@@ -989,14 +1106,7 @@ impl Store {
     /// lift to the deleted folder's parent, nothing is
     /// deleted with it.
     pub fn delete_product_material_folder(&self, id: &str) -> SResult<()> {
-        let parent: String = self
-            .conn
-            .query_row(
-                "SELECT parent_id FROM product_material_folders WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
+        let parent = self.get_product_material_folder(id)?.parent_id;
         self.conn
             .execute(
                 "UPDATE product_material_folders SET parent_id=?2 WHERE parent_id=?1",
@@ -1019,11 +1129,22 @@ impl Store {
     }
 
     /// File one material under a folder ('' = unfiled).
+    /// Line T4: the folder must stand in the material's
+    /// own product tree — filing across products would
+    /// strand the row under a tree its detail never
+    /// renders.
     pub fn move_product_material(
         &self,
         id: &str,
         folder_id: &str,
     ) -> SResult<ProductMaterialRec> {
+        if !folder_id.is_empty() {
+            let material = self.get_product_material(id)?;
+            let folder = self.get_product_material_folder(folder_id)?;
+            if folder.product_id != material.product_id {
+                return Err("文件夹不属于该产品".to_string());
+            }
+        }
         self.conn
             .execute(
                 "UPDATE product_materials SET folder_id=?2 WHERE id=?1",

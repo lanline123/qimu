@@ -16,6 +16,16 @@ pub(crate) fn product_json(store: &Store, p: &ProductRec, with_materials: bool) 
     let materials = store.list_product_materials(&p.id)?;
     if with_materials {
         v["materials"] = serde_json::to_value(&materials).unwrap_or(Value::Null);
+        // Line T4: the per-product material file tree
+        // rides every whole-product payload (dispatched
+        // catalog, admin list, create/patch answers), so
+        // a recipient's tree presentation never waits on
+        // a second fetch and the admin face manages the
+        // same tree members see.
+        v["material_folders"] = serde_json::to_value(
+            store.list_product_material_folders(&p.id)?,
+        )
+        .unwrap_or(Value::Null);
     } else {
         v["material_count"] = json!(materials.len());
         let mut kinds = serde_json::Map::new();
@@ -415,6 +425,10 @@ pub(crate) struct ProductMaterialReq {
     url: String,
     #[serde(default)]
     body: String,
+    /// Line T4: file the new material under this folder
+    /// of the same product's tree ('' / absent = unfiled).
+    #[serde(default)]
+    folder_id: String,
 }
 
 /// One NEW material's shape rules, shared by the personal
@@ -475,18 +489,7 @@ pub(crate) async fn add_product_material_h(
     validate_new_product_material(&req)?;
     let store = st.store.lock().unwrap();
     own_product(&store, &user, &id)?;
-    let m = store
-        .add_product_material_body(
-            &id,
-            &req.kind,
-            req.title.trim(),
-            &req.ref_kind,
-            &req.ref_id,
-            &req.path,
-            &req.url,
-            &req.body,
-        )
-        .map_err(bad)?;
+    let m = add_material_filed(&store, &id, &req)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
 }
 
@@ -755,18 +758,7 @@ pub(crate) async fn add_admin_product_material_h(
     validate_new_product_material(&req)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
-    let m = store
-        .add_product_material_body(
-            &id,
-            &req.kind,
-            req.title.trim(),
-            &req.ref_kind,
-            &req.ref_id,
-            &req.path,
-            &req.url,
-            &req.body,
-        )
-        .map_err(bad)?;
+    let m = add_material_filed(&store, &id, &req)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
 }
 
@@ -955,4 +947,473 @@ pub(crate) async fn transfer_product_material_h(
         .transfer_product_material(&mid, target)
         .map_err(bad)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
+}
+
+
+// ---------------- server material tree + cover image (line T4) ----------------
+//
+// The per-product material file tree (user ruling
+// 2026-12-13: 每产品自有文件树) existed in core and on
+// the local dispatch, but the server face never grew it:
+// a product held on the server (own, shared, or the
+// admin-dispatched catalog) returned its folders in the
+// detail read yet offered no folder create / rename /
+// move / delete, no material filing (PATCH), and no
+// material reorder — the client's tree gestures fell
+// through to routes that did not exist. This section is
+// that face, in the local dispatch's exact shapes, under
+// the standing permission posture:
+//   * personal face — the owner (own_product; a super
+//     passes the same gate, as on the material add);
+//   * admin face — super only, origin='admin' rows only
+//     (发布归管理员: the dispatched tree belongs to the
+//     dispatching administrator level; members read it
+//     through the detail / dispatched payloads and a
+//     takedown stays the shelf door, never a tree edit,
+//     so already-cached copies stand untouched);
+//   * reads — the detail read's access funnel.
+// Folder delete lifts children and filed materials to
+// the parent (core's file-manager posture); nothing is
+// deleted with a folder. No schema change: the tree
+// tables already stand in every store, so migration is
+// additive-only by construction (nothing to add).
+
+#[derive(Deserialize)]
+pub(crate) struct MaterialFolderReq {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parent_id: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MaterialFolderPatchReq {
+    name: Option<String>,
+    parent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MaterialPatchReq {
+    title: Option<String>,
+    body: Option<String>,
+    folder_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MaterialReorderReq {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProductCoverReq {
+    /// Absent / empty clears the image cover; otherwise
+    /// the image bytes, landed in the server blob store
+    /// and named by cover_ref `img:<hash>`.
+    #[serde(default)]
+    data_base64: String,
+}
+
+/// One material folder of this product, or not found —
+/// a folder id from another product's tree reads exactly
+/// like a missing one.
+fn material_folder_of(
+    store: &Store,
+    product_id: &str,
+    folder_id: &str,
+) -> Result<qimu_core::store::ProductMaterialFolderRec, (StatusCode, Json<Value>)> {
+    match store.get_product_material_folder(folder_id) {
+        Ok(f) if f.product_id == product_id => Ok(f),
+        _ => Err(not_found()),
+    }
+}
+
+/// Add one material and file it under the requested
+/// folder of the same tree. The folder is validated
+/// before the row lands, so a bad folder never leaves
+/// an unfiled orphan behind.
+fn add_material_filed(
+    store: &Store,
+    product_id: &str,
+    req: &ProductMaterialReq,
+) -> Result<qimu_core::store::ProductMaterialRec, (StatusCode, Json<Value>)> {
+    if !req.folder_id.is_empty() {
+        material_folder_of(store, product_id, &req.folder_id)?;
+    }
+    let m = store
+        .add_product_material_body(
+            product_id,
+            &req.kind,
+            req.title.trim(),
+            &req.ref_kind,
+            &req.ref_id,
+            &req.path,
+            &req.url,
+            &req.body,
+        )
+        .map_err(bad)?;
+    if req.folder_id.is_empty() {
+        Ok(m)
+    } else {
+        store
+            .move_product_material(&m.id, &req.folder_id)
+            .map_err(bad)
+    }
+}
+
+fn material_folders_json(store: &Store, product_id: &str) -> Api<Value> {
+    Ok(Json(json!({
+        "folders": serde_json::to_value(
+            store.list_product_material_folders(product_id).map_err(bad)?,
+        )
+        .unwrap_or(Value::Null),
+    })))
+}
+
+fn create_material_folder(
+    store: &Store,
+    product_id: &str,
+    req: &MaterialFolderReq,
+) -> Api<Value> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad("文件夹名称不能为空"));
+    }
+    if !req.parent_id.is_empty() {
+        material_folder_of(store, product_id, &req.parent_id)?;
+    }
+    let f = store
+        .create_product_material_folder(product_id, &req.parent_id, name)
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&f).unwrap_or(Value::Null)))
+}
+
+fn patch_material_folder(
+    store: &Store,
+    product_id: &str,
+    folder_id: &str,
+    req: &MaterialFolderPatchReq,
+) -> Api<Value> {
+    material_folder_of(store, product_id, folder_id)?;
+    if let Some(name) = &req.name {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(bad("文件夹名称不能为空"));
+        }
+        store
+            .rename_product_material_folder(folder_id, name)
+            .map_err(bad)?;
+    }
+    if let Some(parent_id) = &req.parent_id {
+        if !parent_id.is_empty() {
+            material_folder_of(store, product_id, parent_id)?;
+        }
+        store
+            .move_product_material_folder(folder_id, parent_id)
+            .map_err(bad)?;
+    }
+    let f = material_folder_of(store, product_id, folder_id)?;
+    Ok(Json(serde_json::to_value(&f).unwrap_or(Value::Null)))
+}
+
+fn delete_material_folder(
+    store: &Store,
+    product_id: &str,
+    folder_id: &str,
+) -> Api<Value> {
+    material_folder_of(store, product_id, folder_id)?;
+    store
+        .delete_product_material_folder(folder_id)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn patch_material(
+    store: &Store,
+    product_id: &str,
+    material_id: &str,
+    req: &MaterialPatchReq,
+) -> Api<Value> {
+    let m = store.get_product_material(material_id).map_err(|_| not_found())?;
+    if m.product_id != product_id {
+        return Err(not_found());
+    }
+    if let Some(folder_id) = &req.folder_id {
+        if !folder_id.is_empty() {
+            material_folder_of(store, product_id, folder_id)?;
+        }
+    }
+    let mut m = store
+        .update_product_material(
+            material_id,
+            req.title.as_deref(),
+            req.body.as_deref(),
+        )
+        .map_err(bad)?;
+    if let Some(folder_id) = &req.folder_id {
+        m = store
+            .move_product_material(material_id, folder_id)
+            .map_err(bad)?;
+    }
+    Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
+}
+
+/// Land (or clear) a product's image cover on the
+/// server: bytes into the blob store, cover_ref naming
+/// the content hash — the same `img:<hash>` form the
+/// local pick writes, so the snapshot assembly and the
+/// client's cover landing need no second shape. The
+/// magic-byte gate keeps a non-image out of the cover
+/// seat; full decode stays the client's pick-time check
+/// and the thumbnail decode.
+fn set_product_cover_image(
+    store: &Store,
+    product_id: &str,
+    req: &ProductCoverReq,
+) -> Api<Value> {
+    if req.data_base64.trim().is_empty() {
+        let p = store
+            .update_product(product_id, None, None, Some(""), None)
+            .map_err(bad)?;
+        return Ok(Json(product_json(store, &p, true).map_err(bad)?));
+    }
+    let bytes = b64d(&req.data_base64)?;
+    let is_image = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF8")
+        || (bytes.len() > 12
+            && &bytes[0..4] == b"RIFF"
+            && &bytes[8..12] == b"WEBP");
+    if !is_image {
+        return Err(bad("所选文件不是可用的图片"));
+    }
+    let hash = store.file_put(&bytes).map_err(bad)?;
+    let cover_ref = format!("img:{hash}");
+    let p = store
+        .update_product(product_id, None, None, Some(&cover_ref), None)
+        .map_err(bad)?;
+    Ok(Json(product_json(store, &p, true).map_err(bad)?))
+}
+
+// ---- personal face (owner posture) ----
+
+pub(crate) async fn list_material_folders_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    product_for_read(&store, &user, &id)?;
+    material_folders_json(&store, &id)
+}
+
+pub(crate) async fn create_material_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MaterialFolderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    create_material_folder(&store, &id, &req)
+}
+
+pub(crate) async fn patch_material_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, fid)): Path<(String, String)>,
+    Json(req): Json<MaterialFolderPatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    patch_material_folder(&store, &id, &fid, &req)
+}
+
+pub(crate) async fn delete_material_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, fid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    delete_material_folder(&store, &id, &fid)
+}
+
+pub(crate) async fn patch_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Json(req): Json<MaterialPatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    patch_material(&store, &id, &mid, &req)
+}
+
+pub(crate) async fn reorder_product_materials_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MaterialReorderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    store
+        .reorder_product_materials(&id, &req.ids)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn set_product_cover_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductCoverReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    set_product_cover_image(&store, &id, &req)
+}
+
+/// GET /v1/products/:id/cover — the image cover's bytes
+/// under the detail read's access funnel: how a member
+/// opening a dispatched (or shared) product lands the
+/// admin-dispatched image into their local blob store,
+/// where the standing thumbnail seat paints it. A
+/// version-form or absent cover answers honestly.
+pub(crate) async fn get_product_cover_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let p = product_for_read(&store, &user, &id)?;
+    let Some(hash) =
+        qimu_core::store_misc::product_cover_image_hash(&p.cover_ref)
+    else {
+        return Err(not_found());
+    };
+    let bytes = store.file_get(hash).map_err(bad)?;
+    Ok(Json(json!({
+        "hash": hash,
+        "data_base64": b64e(&bytes),
+    })))
+}
+
+// ---- admin face (super, origin='admin' only; audited) ----
+
+pub(crate) async fn list_admin_material_folders_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    material_folders_json(&store, &id)
+}
+
+pub(crate) async fn create_admin_material_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MaterialFolderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let out = create_material_folder(&store, &id, &req)?;
+    let _ = store.record_org_audit(&user, "product.material_folder_create", &id, "");
+    Ok(out)
+}
+
+pub(crate) async fn patch_admin_material_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, fid)): Path<(String, String)>,
+    Json(req): Json<MaterialFolderPatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let out = patch_material_folder(&store, &id, &fid, &req)?;
+    let _ = store.record_org_audit(&user, "product.material_folder_patch", &id, &fid);
+    Ok(out)
+}
+
+pub(crate) async fn delete_admin_material_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, fid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let out = delete_material_folder(&store, &id, &fid)?;
+    let _ = store.record_org_audit(&user, "product.material_folder_delete", &id, &fid);
+    Ok(out)
+}
+
+pub(crate) async fn patch_admin_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Json(req): Json<MaterialPatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let out = patch_material(&store, &id, &mid, &req)?;
+    let _ = store.record_org_audit(&user, "product.material_patch", &id, &mid);
+    Ok(out)
+}
+
+pub(crate) async fn reorder_admin_product_materials_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MaterialReorderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    store
+        .reorder_product_materials(&id, &req.ids)
+        .map_err(bad)?;
+    let _ = store.record_org_audit(&user, "product.material_reorder", &id, "");
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /v1/admin/products/:id/cover — admin 下发产品图片
+/// (line T4): the dispatching administrator sets (or
+/// clears) the dispatched product's image; members land
+/// the bytes through GET /v1/products/:id/cover and the
+/// cache snapshot carries the same blob.
+pub(crate) async fn set_admin_product_cover_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductCoverReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let out = set_product_cover_image(&store, &id, &req)?;
+    let _ = store.record_org_audit(&user, "product.cover_set", &id, "");
+    Ok(out)
 }

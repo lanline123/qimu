@@ -1069,6 +1069,13 @@ pub(super) struct SettingsState {
     pub(super) pd_admin_mat_title: String,
     pub(super) pd_admin_mat_ref: String,
     pub(super) pd_admin_confirm: String,
+    // 材料文件夹树（T4 服务器材料树）：下发产品自有文件树的
+    // 新建/改名草稿与新材料归档目标。
+    pub(super) pd_admin_mat_folder_name: String,
+    pub(super) pd_admin_mat_folder_parent: String,
+    pub(super) pd_admin_mat_new_folder: String,
+    pub(super) pd_admin_mat_rename_for: String,
+    pub(super) pd_admin_mat_rename_draft: String,
     pub(super) mig_status_loaded: bool,
     // 本地迁移面板运行态（二期）：链接输入/输出、阶段与进度、
     // 待确认的接收清单、终局说明。worker 在 main.rs 的 mig_* 方法。

@@ -24,7 +24,7 @@ mod share_recipient_counts;
 mod sharing;
 pub use share_recipient_counts::{PageShareRecipientCount, ShareRecipientCounts};
 pub use products::{
-    product_material_blob_path, product_material_blob_ref,
-    product_material_display_path, product_material_is_file_kind,
-    ProductMaterialIssue,
+    product_cover_image_hash, product_material_blob_path,
+    product_material_blob_ref, product_material_display_path,
+    product_material_is_file_kind, ProductMaterialIssue,
 };

@@ -1369,6 +1369,68 @@ impl LocalStore {
                     store.delete_product(id)?;
                     Ok(json!({ "ok": true }))
                 }
+                // Cover image twin (line T4): a locally
+                // held product lands the bytes in this
+                // library's blob store and names them by
+                // cover_ref `img:<hash>`; a product this
+                // library does not hold falls through to
+                // the server face, which stores the same
+                // form server-side (admin-dispatched and
+                // own-on-server products alike). GET is
+                // the read twin for a held product.
+                ("POST", ["v1", "products", id, "cover"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let data = str_field(&body, "data_base64")
+                        .unwrap_or_default();
+                    if data.trim().is_empty() {
+                        let p = store.update_product(
+                            id,
+                            None,
+                            None,
+                            Some(""),
+                            None,
+                        )?;
+                        return Ok(json!({
+                            "product": serde_json::to_value(&p)
+                                .unwrap_or(Value::Null),
+                        }));
+                    }
+                    let bytes = crate::b64d(&data)?;
+                    let hash = store.file_put(&bytes)?;
+                    let cover_ref = format!("img:{hash}");
+                    let p = store.update_product(
+                        id,
+                        None,
+                        None,
+                        Some(&cover_ref),
+                        None,
+                    )?;
+                    Ok(json!({
+                        "product": serde_json::to_value(&p)
+                            .unwrap_or(Value::Null),
+                    }))
+                }
+                ("GET", ["v1", "products", id, "cover"]) => {
+                    let store = self.store.lock().unwrap();
+                    let Ok(p) = store.get_product(id) else {
+                        return Err(UNHANDLED.to_string());
+                    };
+                    let Some(hash) =
+                        qimu_core::store_misc::product_cover_image_hash(
+                            &p.cover_ref,
+                        )
+                    else {
+                        return Err(NOT_FOUND.to_string());
+                    };
+                    let bytes = store.file_get(hash)?;
+                    Ok(json!({
+                        "hash": hash,
+                        "data_base64": crate::b64e(&bytes),
+                    }))
+                }
                 ("GET", ["v1", "products", id, "material-folders"]) => {
                     let store = self.store.lock().unwrap();
                     if store.get_product(id).is_err() {
@@ -1398,10 +1460,16 @@ impl LocalStore {
                     if store.get_product(id).is_err() {
                         return Err(UNHANDLED.to_string());
                     }
-                    store.rename_product_material_folder(
-                        fid,
-                        &str_field(&body, "name").unwrap_or_default(),
-                    )?;
+                    // Rename and/or reparent (line T4:
+                    // the server face's exact reading —
+                    // an absent name keeps the standing
+                    // one, parent_id moves the folder).
+                    if let Some(name) = str_field(&body, "name") {
+                        store.rename_product_material_folder(fid, &name)?;
+                    }
+                    if let Some(parent_id) = str_field(&body, "parent_id") {
+                        store.move_product_material_folder(fid, &parent_id)?;
+                    }
                     Ok(json!({ "ok": true }))
                 }
                 ("POST", ["v1", "products", id, "material-folders", fid, "delete"]) => {
@@ -1417,6 +1485,20 @@ impl LocalStore {
                     if store.get_product(id).is_err() {
                         return Err(UNHANDLED.to_string());
                     }
+                    // folder_id files the new material
+                    // in the same call (line T4, the
+                    // server face's reading); validated
+                    // before the row lands.
+                    let folder_id =
+                        str_field(&body, "folder_id").unwrap_or_default();
+                    if !folder_id.is_empty() {
+                        let f = store
+                            .get_product_material_folder(&folder_id)
+                            .map_err(|_| NOT_FOUND.to_string())?;
+                        if f.product_id != *id {
+                            return Err(NOT_FOUND.to_string());
+                        }
+                    }
                     let m = store.add_product_material_body(
                         id,
                         &str_field(&body, "kind").unwrap_or_default(),
@@ -1427,6 +1509,11 @@ impl LocalStore {
                         &str_field(&body, "url").unwrap_or_default(),
                         &str_field(&body, "body").unwrap_or_default(),
                     )?;
+                    let m = if folder_id.is_empty() {
+                        m
+                    } else {
+                        store.move_product_material(&m.id, &folder_id)?
+                    };
                     Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
                 }
                 ("PATCH", ["v1", "products", id, "materials", mid]) => {

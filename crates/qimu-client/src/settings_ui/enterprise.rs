@@ -554,8 +554,244 @@ impl App {
                     });
                 }
 
+                // ---- dispatched cover image (line T4) ----
+                if self.settings.pd_admin_edit_id == pid {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("产品图片"));
+                        if s(item, "cover_ref").starts_with("img:") {
+                            ui.label(
+                                egui::RichText::new(tr("已设置，随下发到达成员"))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                        if ui.button(tr("上传产品图片…")).clicked()
+                            && self.require_org_online("上传下发产品图片")
+                        {
+                            if let Some((_picked, bytes)) =
+                                self.pd_pick_cover_image()
+                            {
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
+                                    "POST",
+                                    format!("/v1/admin/products/{pid}/cover"),
+                                    Some(json!({
+                                        "data_base64": b64e(&bytes),
+                                    })),
+                                    OrgWriteCtx::new("pd-admin")
+                                        .say("产品图片已下发")
+                                        .refresh(OrgRefresh::PdReload),
+                                );
+                            }
+                        }
+                        if s(item, "cover_ref").starts_with("img:")
+                            && ui.button(tr("移除产品图片")).clicked()
+                            && self.require_org_online("移除下发产品图片")
+                        {
+                            self.org_write_submit(
+                                OrgChannel::Rest,
+                                "POST",
+                                format!("/v1/admin/products/{pid}/cover"),
+                                Some(json!({ "data_base64": "" })),
+                                OrgWriteCtx::new("pd-admin")
+                                    .say("产品图片已移除")
+                                    .refresh(OrgRefresh::PdReload),
+                            );
+                        }
+                    });
+                }
+
                 // ---- materials panel ----
                 if self.settings.pd_admin_mat_for == pid {
+                    // The product's own material file tree
+                    // (line T4): folders in tree order with
+                    // rename / delete, create under a chosen
+                    // parent; materials below file into it.
+                    let mat_folders = item
+                        .get("material_folders")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mat_folder_name = |fid: &str| -> String {
+                        if fid.is_empty() {
+                            return "未分组".to_string();
+                        }
+                        mat_folders
+                            .iter()
+                            .find(|f| s(f, "id") == fid)
+                            .map(|f| s(f, "name"))
+                            .unwrap_or_else(|| "未分组".to_string())
+                    };
+                    fn walk_mat_folders(
+                        folders: &[Value],
+                        parent: &str,
+                        depth: usize,
+                        out: &mut Vec<(String, String, usize)>,
+                    ) {
+                        for f in folders
+                            .iter()
+                            .filter(|f| s(f, "parent_id") == parent)
+                        {
+                            out.push((s(f, "id"), s(f, "name"), depth));
+                            walk_mat_folders(
+                                folders,
+                                &s(f, "id"),
+                                depth + 1,
+                                out,
+                            );
+                        }
+                    }
+                    let mut mat_tree: Vec<(String, String, usize)> =
+                        Vec::new();
+                    walk_mat_folders(&mat_folders, "", 0, &mut mat_tree);
+                    ui.label(mini_title_text(tr("材料文件夹")));
+                    for (mfid, mfname, depth) in &mat_tree {
+                        ui.horizontal(|ui| {
+                            ui.add_space(*depth as f32 * 16.0);
+                            ui.label(mfname);
+                            let count = materials
+                                .iter()
+                                .filter(|m| s(m, "folder_id") == *mfid)
+                                .count();
+                            ui.label(
+                                egui::RichText::new(format!("{count} 个材料"))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            if self.settings.pd_admin_mat_rename_for
+                                == *mfid
+                            {
+                                ui.add(egui::TextEdit::singleline(
+                                    &mut self
+                                        .settings
+                                        .pd_admin_mat_rename_draft,
+                                ));
+                                if q_primary_button(ui, tr("保存")).clicked()
+                                    && self.require_org_online(
+                                        "重命名材料文件夹",
+                                    )
+                                {
+                                    let name = self
+                                        .settings
+                                        .pd_admin_mat_rename_draft
+                                        .trim()
+                                        .to_string();
+                                    if name.is_empty() {
+                                        self.msg =
+                                            "文件夹名称不能为空".to_string();
+                                    } else {
+                                        self.settings
+                                            .pd_admin_mat_rename_for
+                                            .clear();
+                                        self.org_write_submit(
+                                            OrgChannel::Rest,
+                                            "PATCH",
+                                            format!(
+                                                "/v1/admin/products/{pid}/material-folders/{mfid}"
+                                            ),
+                                            Some(json!({ "name": name })),
+                                            OrgWriteCtx::new("pd-admin")
+                                                .say("文件夹已重命名")
+                                                .refresh(
+                                                    OrgRefresh::PdReload,
+                                                ),
+                                        );
+                                    }
+                                }
+                            } else if ui.button(tr("重命名")).clicked() {
+                                self.settings.pd_admin_mat_rename_for =
+                                    mfid.clone();
+                                self.settings.pd_admin_mat_rename_draft =
+                                    mfname.clone();
+                            }
+                            if ui.button(tr("删除文件夹")).clicked()
+                                && self
+                                    .require_org_online("删除材料文件夹")
+                            {
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
+                                    "POST",
+                                    format!(
+                                        "/v1/admin/products/{pid}/material-folders/{mfid}/delete"
+                                    ),
+                                    None,
+                                    OrgWriteCtx::new("pd-admin")
+                                        .say("文件夹已删除，内容已上移")
+                                        .refresh(OrgRefresh::PdReload),
+                                );
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(
+                                &mut self.settings.pd_admin_mat_folder_name,
+                            )
+                            .hint_text(tr("新文件夹名称")),
+                        );
+                        egui::ComboBox::from_id_salt(format!(
+                            "pd_admin_mat_folder_parent_{pid}"
+                        ))
+                        .selected_text(mat_folder_name(
+                            &self.settings.pd_admin_mat_folder_parent.clone(),
+                        ))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self
+                                    .settings
+                                    .pd_admin_mat_folder_parent,
+                                String::new(),
+                                "未分组（根）",
+                            );
+                            for (mfid, mfname, depth) in &mat_tree {
+                                ui.selectable_value(
+                                    &mut self
+                                        .settings
+                                        .pd_admin_mat_folder_parent,
+                                    mfid.clone(),
+                                    format!(
+                                        "{}{}",
+                                        "　".repeat(*depth),
+                                        mfname
+                                    ),
+                                );
+                            }
+                        });
+                        if ui.button(tr("新建文件夹")).clicked()
+                            && self.require_org_online("新建材料文件夹")
+                        {
+                            let name = self
+                                .settings
+                                .pd_admin_mat_folder_name
+                                .trim()
+                                .to_string();
+                            if name.is_empty() {
+                                self.msg = "文件夹名称不能为空".to_string();
+                            } else {
+                                let parent = self
+                                    .settings
+                                    .pd_admin_mat_folder_parent
+                                    .clone();
+                                self.settings
+                                    .pd_admin_mat_folder_name
+                                    .clear();
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
+                                    "POST",
+                                    format!(
+                                        "/v1/admin/products/{pid}/material-folders"
+                                    ),
+                                    Some(json!({
+                                        "name": name,
+                                        "parent_id": parent,
+                                    })),
+                                    OrgWriteCtx::new("pd-admin")
+                                        .say("文件夹已新建")
+                                        .refresh(OrgRefresh::PdReload),
+                                );
+                            }
+                        }
+                    });
                     for m in &materials {
                         let mid = s(m, "id");
                         let kind_label = match s(m, "kind").as_str() {
@@ -581,6 +817,63 @@ impl App {
                                     .size(12.0)
                                     .color(palette_color(TEXT_WEAK)),
                             );
+                            ui.label(
+                                egui::RichText::new(mat_folder_name(
+                                    &s(m, "folder_id"),
+                                ))
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            let mut move_target = s(m, "folder_id");
+                            egui::ComboBox::from_id_salt(format!(
+                                "pd_admin_mat_move_{mid}"
+                            ))
+                            .selected_text(tr("移动到…"))
+                            .show_ui(ui, |ui| {
+                                let mut pick = |ui: &mut egui::Ui,
+                                                target: String,
+                                                label: String| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut move_target,
+                                            target.clone(),
+                                            label,
+                                        )
+                                        .clicked()
+                                        && self.require_org_online(
+                                            "移动下发产品材料",
+                                        )
+                                    {
+                                        self.org_write_submit(
+                                            OrgChannel::Rest,
+                                            "PATCH",
+                                            format!(
+                                                "/v1/admin/products/{pid}/materials/{mid}"
+                                            ),
+                                            Some(json!({
+                                                "folder_id": target,
+                                            })),
+                                            OrgWriteCtx::new("pd-admin")
+                                                .say("材料已移动")
+                                                .refresh(
+                                                    OrgRefresh::PdReload,
+                                                ),
+                                        );
+                                    }
+                                };
+                                pick(ui, String::new(), "未分组".to_string());
+                                for (mfid, mfname, depth) in &mat_tree {
+                                    pick(
+                                        ui,
+                                        mfid.clone(),
+                                        format!(
+                                            "{}{}",
+                                            "　".repeat(*depth),
+                                            mfname
+                                        ),
+                                    );
+                                }
+                            });
                             if ui.button(tr("删除")).clicked()
                                 && self.require_org_online("删除下发产品材料")
                             {
@@ -645,6 +938,35 @@ impl App {
                             &mut self.settings.pd_admin_mat_ref,
                         ));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("归档到"));
+                        egui::ComboBox::from_id_salt(format!(
+                            "pd_admin_mat_new_folder_{pid}"
+                        ))
+                        .selected_text(mat_folder_name(
+                            &self.settings.pd_admin_mat_new_folder.clone(),
+                        ))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.pd_admin_mat_new_folder,
+                                String::new(),
+                                "未分组",
+                            );
+                            for (mfid, mfname, depth) in &mat_tree {
+                                ui.selectable_value(
+                                    &mut self
+                                        .settings
+                                        .pd_admin_mat_new_folder,
+                                    mfid.clone(),
+                                    format!(
+                                        "{}{}",
+                                        "　".repeat(*depth),
+                                        mfname
+                                    ),
+                                );
+                            }
+                        });
+                    });
                     if self.settings.pd_admin_mat_kind == "pdf" {
                         ui.label(note_rt(
                             tr("PDF 材料文件会上传到服务器，成员打开与缓存时随产品一同获取。"),
@@ -694,7 +1016,7 @@ impl App {
                             }
                         }
                         if !refr.is_empty() {
-                        let body = match kind.as_str() {
+                        let mut body = match kind.as_str() {
                             "ppt" => json!({
                                 "kind": "ppt",
                                 "title": self.settings.pd_admin_mat_title.clone(),
@@ -712,6 +1034,9 @@ impl App {
                                 "url": refr,
                             }),
                         };
+                        body["folder_id"] = json!(
+                            self.settings.pd_admin_mat_new_folder.clone()
+                        );
                         let mat_title_snap = self.settings.pd_admin_mat_title.clone();
                         let mat_ref_snap = self.settings.pd_admin_mat_ref.clone();
                         self.org_write_submit(
