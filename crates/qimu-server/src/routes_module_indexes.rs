@@ -382,7 +382,11 @@ pub(crate) async fn get_module_index_pins_v2(
     module_index_for_access(&st, &user, &index_id, "read")?;
     let store = st.store.lock().unwrap();
     let pin_set = store.list_module_index_pins(&index_id).map_err(bad)?;
-    let entries = store.read_module_index_pins_resolved_for_language(&index_id, query.get("language").map(String::as_str)).map_err(bad)?;
+    // The published face honours the publish strategy, the
+    // same surface read the local dispatch serves: 始终最新
+    // follows a newer formal at read time, 跟随审核版 stands
+    // on the reviewed board, 完全冻结 presents it verbatim.
+    let entries = store.read_module_index_pins_resolved_for_surface(&index_id, qimu_core::module_model::StrategySurface::Showroom, query.get("language").map(String::as_str)).map_err(bad)?;
     let publish_strategy = store.get_module_index_publish_strategy(&index_id).map_err(bad)?;
     Ok(Json(json!({ "pin_set": pin_set, "entries": entries, "publish_strategy": publish_strategy.as_str() })))
 }

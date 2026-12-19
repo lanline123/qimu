@@ -6127,7 +6127,21 @@
                     &conn, &index_id, &head, surface, Some("zh"), &[],
                 ).unwrap();
                 assert_eq!(entries[0].version_id, "f2", "{tier:?} {}", surface.as_str());
+                // The pin-board face a published demo actually
+                // presents through follows the same tier: the
+                // board froze f1 at publish, and 始终最新
+                // still advances the follow-latest pin to f2
+                // at read time (the board row itself stands).
+                let pinned = read_index_pins_resolved_for_surface(
+                    &conn, &index_id, surface, Some("zh"), &[],
+                ).unwrap();
+                assert_eq!(pinned[0].version_id, "f2", "{tier:?} {}", surface.as_str());
             }
+            assert_eq!(
+                list_index_pins(&conn, &index_id).unwrap().unwrap().pins[0].version_id,
+                "f1",
+                "following latest never rewrites the frozen board"
+            );
         }
     }
 

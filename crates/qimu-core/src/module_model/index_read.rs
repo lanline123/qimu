@@ -808,13 +808,22 @@ pub fn read_index_entries_resolved_for_surface(
 }
 
 /// Strategy-honouring pin-board read for one presenting face
-/// (line B2c): `Latest` is exactly
-/// `read_index_pins_resolved_for_language`; `Reviewed`
-/// presents the board as the reviewed list (the board only
-/// moves on a reviewed landing, so unreviewed head changes
-/// never enter) through the standing chain; `Frozen`
-/// presents the captured identities verbatim — a frozen
-/// target later deleted or merged does not drift to latest.
+/// (line B2c): `Latest` （始终最新） is the standing chain
+/// the entries surface read serves — a follow-latest pin
+/// follows its module's latest active formal version per
+/// language, a fixed pin resolves through the consumption /
+/// recycle-bin chain; `Reviewed` presents the board as the
+/// reviewed list (the board only moves on a reviewed
+/// landing, so unreviewed head changes never enter) through
+/// the standing chain; `Frozen` presents the captured
+/// identities verbatim — a frozen target later deleted or
+/// merged does not drift to latest. The board itself is
+/// never rewritten by any tier's read: `Latest` following a
+/// newer formal is a read-time resolution, exactly as the
+/// working face's follow-latest entry resolves, so a demo
+/// (and a product material referencing it) follows updates
+/// while the frozen board keeps recording what publish
+/// presented.
 pub fn read_index_pins_resolved_for_surface(
     conn: &Connection,
     index_id: &str,
@@ -823,9 +832,10 @@ pub fn read_index_pins_resolved_for_surface(
     base_languages: &[String],
 ) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     let tier = index_publish_strategy_tier(conn, index_id)?;
-    if tier != PublishStrategyTier::Frozen {
-        // Latest: standing behaviour. Reviewed: the board is
-        // the reviewed list, read through the standing chain.
+    if tier == PublishStrategyTier::Reviewed {
+        // Reviewed: the board is the reviewed list, read
+        // through the standing chain — its identities stand
+        // until a reviewed landing rewrites the board.
         let _ = surface;
         return read_index_pins_resolved_for_language(
             conn,
@@ -839,9 +849,6 @@ pub fn read_index_pins_resolved_for_surface(
     };
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
-        let directive = strategy_directive(tier, surface, Some(&pin.version_id));
-        let resolved_id =
-            resolve_strategy_identity(conn, &pin.module_id, &pin.version_id, &directive)?;
         let effective_language = requested_language
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
@@ -860,10 +867,45 @@ pub fn read_index_pins_resolved_for_surface(
                 }
             })
             .unwrap_or_default();
-        let resolved_language =
-            resolve_language(conn, &resolved_id, &effective_language, base_languages)?
+        // Latest + follow-latest policy: per-language latest,
+        // the same resolution the entries read performs. A
+        // module with no active formal version in any
+        // candidate language falls back to the pinned
+        // identity's chain, never to nothing.
+        let followed = if tier == PublishStrategyTier::Latest
+            && entry_policy_is_latest(&pin.policy_json)
+        {
+            latest_active_formal_version_for_language(
+                conn,
+                &pin.module_id,
+                &effective_language,
+                base_languages,
+            )?
+        } else {
+            None
+        };
+        let (resolved_id, resolved_language) = match followed {
+            Some(resolution) => (resolution.version.id, resolution.language),
+            None => {
+                let directive =
+                    strategy_directive(tier, surface, Some(&pin.version_id));
+                let resolved_id = resolve_strategy_identity(
+                    conn,
+                    &pin.module_id,
+                    &pin.version_id,
+                    &directive,
+                )?;
+                let resolved_language = resolve_language(
+                    conn,
+                    &resolved_id,
+                    &effective_language,
+                    base_languages,
+                )?
                 .map(|content| content.language)
                 .unwrap_or_else(|| pin.language.clone());
+                (resolved_id, resolved_language)
+            }
+        };
         let payload = serde_json::json!({
             "module_id": pin.module_id,
             "version_id": resolved_id,
