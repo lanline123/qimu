@@ -96,9 +96,17 @@ pub(crate) async fn list_attachments(
     // rides on the rows themselves. An empty list leaks nothing
     // and needs no check; a non-empty one must pass the parent
     // ACL before any row is served (audit M3).
-    if let Some(first) = rows.first() {
+    let rows = if let Some(first) = rows.first() {
         attachment_parent_check(&st, &user, &first.parent_type, &first.parent_id)?;
-    }
+        // Q1: rows are keyed by parent id alone — serve
+        // only the checked parent type's rows, never a
+        // same-id parent of another type riding along.
+        rows.into_iter()
+            .filter(|r| r.parent_type == first.parent_type)
+            .collect::<Vec<_>>()
+    } else {
+        rows
+    };
     Ok(Json(json!({ "attachments": rows })))
 }
 

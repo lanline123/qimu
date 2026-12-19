@@ -343,11 +343,20 @@ pub(crate) async fn get_product_material_file_h(
                 (name, store.file_get(&hash).map_err(bad)?)
             }
             None => {
-                let name = std::path::Path::new(&m.path)
+                // Q1: a legacy path-form row names a path
+                // its adder typed — serving it verbatim
+                // read any file the server process can
+                // read. Only paths inside the store root
+                // (canonicalized, so `..` and symlinks
+                // cannot walk out) are served; anything
+                // else answers as not on this server.
+                let confined = legacy_material_path(store.root(), &m.path)
+                    .ok_or_else(|| bad("该材料文件不在服务器上"))?;
+                let name = confined
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "material.bin".to_string());
-                let bytes = std::fs::read(&m.path)
+                let bytes = std::fs::read(&confined)
                     .map_err(|_| bad("该材料文件不在服务器上"))?;
                 (name, bytes)
             }
@@ -479,6 +488,51 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
     Ok(())
 }
 
+/// Q1 revalidation for a new PPT material's reference:
+/// the adder must actually hold the referenced index /
+/// version under the canonical read funnels (group
+/// visibility, or a live share for an index). Without
+/// this, naming an invisible group's index id in one's
+/// own product turned the material export / snapshot
+/// seats into a read channel for content the adder
+/// never held. Unknown and unheld references both read
+/// as not found.
+fn validate_material_ref_access(
+    store: &Store,
+    user: &UserRec,
+    req: &ProductMaterialReq,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if req.kind != "ppt" {
+        return Ok(());
+    }
+    match req.ref_kind.as_str() {
+        "module_index" => {
+            let index = store
+                .get_module_index(req.ref_id.trim())
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.module_index_access(user, &index).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        "module_version" => {
+            let version = store
+                .get_module_version(req.ref_id.trim())
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            let module = store
+                .get_module_record(&version.module_id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.can_see_group(user, &module.group_id).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) async fn add_product_material_h(
     State(st): State<St>,
     headers: HeaderMap,
@@ -489,6 +543,7 @@ pub(crate) async fn add_product_material_h(
     validate_new_product_material(&req)?;
     let store = st.store.lock().unwrap();
     own_product(&store, &user, &id)?;
+    validate_material_ref_access(&store, &user, &req)?;
     let m = add_material_filed(&store, &id, &req)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
 }
@@ -758,6 +813,7 @@ pub(crate) async fn add_admin_product_material_h(
     validate_new_product_material(&req)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
+    validate_material_ref_access(&store, &user, &req)?;
     let m = add_material_filed(&store, &id, &req)?;
     Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
 }
@@ -1416,4 +1472,55 @@ pub(crate) async fn set_admin_product_cover_h(
     let out = set_product_cover_image(&store, &id, &req)?;
     let _ = store.record_org_audit(&user, "product.cover_set", &id, "");
     Ok(out)
+}
+
+/// The confined form of a legacy path-form material
+/// path (Q1): the canonicalized path when it stays
+/// inside the canonicalized store root, else None.
+fn legacy_material_path(
+    root: &std::path::Path,
+    path: &str,
+) -> Option<std::path::PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let candidate = std::path::Path::new(path).canonicalize().ok()?;
+    candidate.starts_with(&root).then_some(candidate)
+}
+
+#[cfg(test)]
+mod q1_material_path_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_paths_are_confined_to_the_store_root() {
+        let base = std::env::temp_dir().join(format!(
+            "qimu-q1-path-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("store");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("inside.bin"), b"in").unwrap();
+        std::fs::write(base.join("outside.bin"), b"out").unwrap();
+        assert!(legacy_material_path(
+            &root,
+            root.join("inside.bin").to_str().unwrap()
+        )
+        .is_some());
+        // A sibling of the root, and a `..` walk out of
+        // it, are both refused.
+        assert!(legacy_material_path(
+            &root,
+            base.join("outside.bin").to_str().unwrap()
+        )
+        .is_none());
+        assert!(legacy_material_path(
+            &root,
+            root.join("../outside.bin").to_str().unwrap()
+        )
+        .is_none());
+        assert!(legacy_material_path(&root, "/etc/hostname").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

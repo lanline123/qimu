@@ -1312,6 +1312,15 @@ pub(crate) async fn create_share(
             if !store.showroom_item_access(&user, &item).map_err(bad)? {
                 return Err(forbidden());
             }
+            // Q1 revalidation: the funnel passes the
+            // submitter / a super for their own pending,
+            // rejected or taken-down row — sharing it
+            // would hand unpublished content to
+            // recipients (snapshot included). Only a
+            // published (live) item may be shared.
+            if item.state != "live" {
+                return Err(bad("待审、驳回或已下架的演示不能分享；发布通过后才能分享"));
+            }
             item.title.clone()
         }
         "module_index" => {
@@ -1347,6 +1356,13 @@ pub(crate) async fn create_share(
             }
             if !store.product_access(&user, &p).map_err(bad)? {
                 return Err(forbidden());
+            }
+            // Q1: an off-shelf dispatched product is
+            // taken down for the whole organization; the
+            // owner / super arm of product_access must
+            // not re-issue it through a share.
+            if p.origin == "admin" && p.status == "off" {
+                return Err(bad("已下架的产品不能分享"));
             }
             p.name.clone()
         }
@@ -1477,6 +1493,19 @@ pub(crate) fn refresh_share_snapshot_changed(
     }
     let item_kind = share["item_kind"].as_str().unwrap_or("");
     let item_id = share["item_id"].as_str().unwrap_or("");
+    // Q1: follow-latest never advances a snapshot from
+    // a source that is no longer published (pending /
+    // rejected / taken down / off shelf) or that the
+    // sharer no longer holds — the standing snapshot
+    // simply stands, exactly as for a vanished source.
+    if !share_source_refreshable(
+        store,
+        item_kind,
+        item_id,
+        share["from_user"].as_str().unwrap_or(""),
+    ) {
+        return (share.clone(), false);
+    }
     let fingerprint = store.share_source_fingerprint(item_kind, item_id);
     if fingerprint.is_empty() {
         return (share.clone(), false);
@@ -1519,43 +1548,130 @@ pub(crate) fn refresh_share_snapshot_changed(
     }
 }
 
-/// Revalidate a share's payload at read / accept time: the share
-/// record alone is not proof the content is still there. Showroom
-/// items must still exist and pass the same access funnel the read
-/// surfaces use (`showroom_item_access` — a rejected, deleted or
-/// no-longer-reachable item fails it). A canonical index share
-/// (`module_index`, line SR3-d) revalidates against the module
-/// index's existence; its grant is counted by
-/// `module_index_access`. Stock legacy unit/index shares fail
-/// explicitly (retire batch 5): no arm names them, so they
-/// leave the inbox and refuse accept/resolve instead of
-/// resolving through a fallthrough.
-pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
-    // A share carrying its server snapshot stands on the
-    // snapshot (share architecture, 2026-12-15): the
-    // sharer offline, the source delisted or deleted —
-    // recipients still see and save the snapshot until
-    // withdraw/expiry. Legacy kinds never carry one.
-    if share["has_snapshot"] == true
-        && matches!(
-            share["item_kind"].as_str(),
-            Some("showroom" | "module_index" | "product")
-        )
-    {
-        return Ok(true);
+/// Whether a share's source may still feed a follow-latest
+/// refresh (Q1): the source exists, is published (a live
+/// showroom item; a dispatched product on shelf), and the
+/// sharer still holds it under the same funnel creation
+/// used. A source that was rejected / taken down / taken
+/// off shelf after sharing, or that the sharer has since
+/// lost, stops advancing the snapshot — the standing
+/// package is never refreshed from unpublished or
+/// no-longer-held content.
+pub(crate) fn share_source_refreshable(
+    store: &Store,
+    item_kind: &str,
+    item_id: &str,
+    from_user_id: &str,
+) -> bool {
+    let Ok(sharer) = store.user_by_id(from_user_id) else {
+        return false;
+    };
+    if sharer.disabled {
+        return false;
     }
+    match item_kind {
+        "showroom" => match store.get_showroom(item_id) {
+            Ok(Some(item)) => {
+                item.state == "live"
+                    && store
+                        .showroom_item_access(&sharer, &item)
+                        .unwrap_or(false)
+            }
+            _ => false,
+        },
+        "module_index" => match store.get_module_index(item_id) {
+            Ok(Some(index)) => store
+                .module_index_access(&sharer, &index)
+                .unwrap_or(false),
+            _ => false,
+        },
+        "product" => match store.get_product(item_id) {
+            Ok(p) => {
+                !(p.origin == "admin" && p.status == "off")
+                    && store.product_access(&sharer, &p).unwrap_or(false)
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a share's payload is published at all, without
+/// asking who is looking (Q1): the code-resolve seat,
+/// where the code itself is the credential and the
+/// claimer is not a recipient yet. A showroom payload
+/// must be live, a dispatched product on shelf; a
+/// vanished source stands only on its server snapshot
+/// (share architecture, 2026-12-15). Legacy kinds fail.
+pub(crate) fn share_payload_published(store: &Store, share: &Value) -> SResult<bool> {
     let item_id = share["item_id"].as_str().unwrap_or("");
-    match share["item_kind"].as_str() {
-        Some("product") => {
-            // Existence only (assembly-style): the share itself
-            // is the access grant, and product_access honors it
-            // at read time.
-            Ok(store.get_product(item_id).is_ok())
-        }
-        Some("module_index") => Ok(store.get_module_index(item_id)?.is_some()),
+    let has_snapshot = share["has_snapshot"] == true;
+    Ok(match share["item_kind"].as_str() {
         Some("showroom") => match store.get_showroom(item_id)? {
-            Some(item) => store.showroom_item_access(user, &item),
-            None => Ok(false),
+            Some(item) => item.state == "live",
+            None => has_snapshot,
+        },
+        Some("product") => match store.get_product(item_id) {
+            Ok(p) => !(p.origin == "admin" && p.status == "off"),
+            Err(_) => has_snapshot,
+        },
+        Some("module_index") => {
+            store.get_module_index(item_id)?.is_some() || has_snapshot
+        }
+        _ => false,
+    })
+}
+
+/// Revalidate a share's payload at read / accept time (Q1):
+/// the share record alone is not proof the content is
+/// still there, still published, and still reachable by
+/// this user. A showroom item that still exists must be
+/// live — pending / rejected / taken-down content is
+/// never displayed to or received by a recipient, server
+/// snapshot or not (the snapshot stands only when the
+/// source itself is gone, per the 2026-12-15 share
+/// architecture). A dispatched product off shelf is
+/// likewise closed to everyone but its owner / a super.
+/// Reachability is the read funnel OR being a current
+/// recipient of this very share (targeted, department,
+/// group, or code claimer — `share_recipient_ok`), so a
+/// password-locked card still stands in the inbox for
+/// its unlock while a recipient who left the group /
+/// department loses the share with the membership.
+/// Stock legacy unit/index shares fail explicitly
+/// (retire batch 5).
+pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
+    let item_id = share["item_id"].as_str().unwrap_or("");
+    let has_snapshot = share["has_snapshot"] == true;
+    match share["item_kind"].as_str() {
+        Some("product") => match store.get_product(item_id) {
+            Ok(p) => {
+                if p.origin == "admin"
+                    && p.status == "off"
+                    && user.role != "super"
+                    && p.owner_id != user.id
+                {
+                    return Ok(false);
+                }
+                Ok(store.product_access(user, &p)?
+                    || share_recipient_ok(store, user, share)?)
+            }
+            Err(_) => Ok(has_snapshot),
+        },
+        Some("module_index") => match store.get_module_index(item_id)? {
+            Some(index) => Ok(store.module_index_access(user, &index)?
+                || share_recipient_ok(store, user, share)?),
+            None => Ok(has_snapshot),
+        },
+        Some("showroom") => match store.get_showroom(item_id)? {
+            Some(item) => {
+                if item.state != "live" {
+                    return Ok(false);
+                }
+                Ok(store.showroom_item_access(user, &item)?
+                    || share_recipient_ok(store, user, share)?)
+            }
+            None => Ok(has_snapshot),
         },
         // Stock legacy kinds (unit / index) and anything
         // unknown: explicitly invalid, never a fallthrough
@@ -1706,6 +1822,16 @@ pub(crate) async fn unlock_share(
     {
         return Err(forbidden());
     }
+    // Q1: a recipient who deleted their share record
+    // receives no updates through it (2026-12-15) — the
+    // unlock door does not resurrect it.
+    if store
+        .dismissed_share_ids(&user.id)
+        .map_err(bad)?
+        .contains(&id)
+    {
+        return Err(forbidden());
+    }
     let presented = req.password.as_deref().unwrap_or("");
     if !store.share_password_ok(&id, presented).map_err(bad)? {
         return Err(bad(if presented.is_empty() {
@@ -1751,34 +1877,36 @@ pub(crate) async fn accept_share(
     if !share_recipient_ok(&store, &user, &share).map_err(bad)? {
         return Err(forbidden());
     }
+    // Q1: a deleted share record receives nothing —
+    // accepting by bare id does not resurrect it.
+    if store
+        .dismissed_share_ids(&user.id)
+        .map_err(bad)?
+        .contains(&id)
+    {
+        return Err(forbidden());
+    }
     // Inbox password gate (tail D): identity delivery
     // no longer bypasses the share password.
     if !store.share_password_gate_ok(&share, &user).map_err(bad)? {
         return Err(bad("该分享需要密码，请先在收件箱输入分享密码解锁"));
     }
-    // The share record alone is not proof: revalidate the payload
-    // the way save_to_library does — gone is 404, unreachable is 403.
-    // A snapshot-carrying share stands on its snapshot.
-    if share["has_snapshot"] != true {
-    match share["item_kind"].as_str() {
-        Some("module_index" | "product") => {
-            if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
-                return Err(not_found());
+    // The share record alone is not proof (Q1):
+    // revalidate existence, published state and current
+    // reachability — gone without a snapshot is 404,
+    // unpublished / off-shelf / no-longer-reachable is
+    // 403. A snapshot stands only for a vanished source.
+    if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
+        let item_id = share["item_id"].as_str().unwrap_or("");
+        let exists = match share["item_kind"].as_str() {
+            Some("showroom") => store.get_showroom(item_id).map_err(bad)?.is_some(),
+            Some("product") => store.get_product(item_id).is_ok(),
+            Some("module_index") => {
+                store.get_module_index(item_id).map_err(bad)?.is_some()
             }
-        }
-        Some("showroom") => {
-            let item = store
-                .get_showroom(share["item_id"].as_str().unwrap_or(""))
-                .map_err(bad)?
-                .ok_or_else(|| not_found())?;
-            if !store.showroom_item_access(&user, &item).map_err(bad)? {
-                return Err(forbidden());
-            }
-        }
-        // Stock legacy kinds (unit / index): explicitly
-        // refused, never accepted through the showroom arm.
-        _ => return Err(not_found()),
-    }
+            _ => false,
+        };
+        return Err(if exists { forbidden() } else { not_found() });
     }
     let lib_id = store
         .add_library_entry(
@@ -1844,6 +1972,18 @@ pub(crate) async fn claim_share_snapshot(
     }
     if !store.share_password_gate_ok(&share, &user).map_err(bad)? {
         return Err(bad("该分享需要密码，请先在收件箱输入分享密码解锁"));
+    }
+    // Q1: claiming the package is receiving the content
+    // — a recipient revalidates like accept does (the
+    // sender and a managing super claim their own /
+    // managed snapshot as before). A source since
+    // rejected, taken down or taken off shelf no longer
+    // delivers through its snapshot.
+    if share["from_user"] != user.id.as_str()
+        && user.role != "super"
+        && !share_item_still_valid(&store, &user, &share).map_err(bad)?
+    {
+        return Err(forbidden());
     }
     let (file_hash, file_name, _) = store
         .share_snapshot(&id)
@@ -2063,23 +2203,14 @@ pub(crate) async fn resolve_share(
         }));
     }
     let share = refresh_share_snapshot(&store, &share);
-    // The payload must still exist. Existence only — access
-    // is what the code itself grants, so the recipient-based
-    // funnels do not apply here.
-    let item_id = share["item_id"].as_str().unwrap_or("");
-    let exists = share["has_snapshot"] == true || match share["item_kind"].as_str() {
-        Some("module_index") => store
-            .get_module_index(item_id)
-            .map_err(bad)?
-            .is_some(),
-        Some("product") => store.get_product(item_id).is_ok(),
-        Some("showroom") => store.get_showroom(item_id).map_err(bad)?.is_some(),
-        // Stock legacy kinds (unit / index): explicitly
-        // gone, never resolved through the showroom arm.
-        _ => false,
-    };
-    if !exists {
-        return Err(bad("分享内容已不存在"));
+    // The payload must still exist and still be
+    // published (Q1). Access is what the code itself
+    // grants, so the recipient-based funnels do not
+    // apply here — but a pending / rejected /
+    // taken-down showroom item or an off-shelf product
+    // is not claimable by code either, snapshot or not.
+    if !share_payload_published(&store, &share).map_err(bad)? {
+        return Err(bad("分享内容已不存在或未发布"));
     }
     store
         .claim_share(share["id"].as_str().unwrap_or(""), &user.id)
@@ -2234,10 +2365,15 @@ pub(crate) async fn create_link_share(
     // uploaded.
     let source_kind = req.source_kind.as_deref().unwrap_or("").trim();
     let source_id = req.source_id.as_deref().unwrap_or("").trim();
+    // Q1: the follow source is a standing pull from the
+    // server's content — record it only when the
+    // creator actually holds that source, published,
+    // under the same funnel share creation uses.
+    // Naming someone else's (or an unpublished) source
+    // leaves the uploaded package standing as uploaded,
+    // following nothing.
     let (source_kind, source_id) =
-        if matches!(source_kind, "showroom" | "module_index" | "product")
-            && !source_id.is_empty()
-        {
+        if share_source_refreshable(&store, source_kind, source_id, &user.id) {
             (source_kind, source_id)
         } else {
             ("", "")
@@ -2340,6 +2476,17 @@ pub(crate) fn refresh_link_share(
     let source_kind = share["source_kind"].as_str().unwrap_or("");
     let source_id = share["source_id"].as_str().unwrap_or("");
     if source_kind.is_empty() || source_id.is_empty() {
+        return (Some(share), false);
+    }
+    // Q1: same refresh seat rule as identity shares —
+    // no advancing from an unpublished source or one
+    // the link's creator no longer holds.
+    if !share_source_refreshable(
+        store,
+        source_kind,
+        source_id,
+        share["from_user"].as_str().unwrap_or(""),
+    ) {
         return (Some(share), false);
     }
     let fingerprint = store.share_source_fingerprint(source_kind, source_id);
@@ -3685,6 +3832,203 @@ mod share_route_tests {
                 ref_id: token_hash,
                 transfer: None,
             }),
+        )
+        .await
+        .is_err());
+    }
+
+    /// Q1 permission-revalidation sweep: unpublished
+    /// content is never shared, displayed or received.
+    /// A live item shared (snapshot landed) and then
+    /// rejected / taken down leaves the recipient's
+    /// inbox and refuses accept, snapshot claim and
+    /// code resolve; creating a share of a pending or
+    /// rejected item refuses at the door. A
+    /// password-locked private share's card still
+    /// stands in the inbox for its unlock, and a
+    /// dismissed share record cannot be accepted or
+    /// unlocked back to life by bare id.
+    #[tokio::test]
+    async fn q1_unpublished_share_never_reaches_recipient() {
+        let (st, _group, root_token, bob_token, carol_token, bob_id, index_id, item_id) =
+            fixture("q1reval");
+
+        let created = create_share_h(&st, &root_token, "showroom", &item_id, &bob_id)
+            .await
+            .unwrap();
+        assert_eq!(created["has_snapshot"], true);
+        let share_id = created["share_id"].as_str().unwrap().to_string();
+        let code = created["code"].as_str().unwrap().to_string();
+
+        // The item is rejected after sharing: every
+        // recipient seat closes despite the snapshot.
+        st.store
+            .lock()
+            .unwrap()
+            .set_showroom_state(&item_id, "rejected")
+            .unwrap();
+        let Json(inbox) = list_inbox(State(st.clone()), headers(&bob_token))
+            .await
+            .unwrap();
+        assert!(
+            inbox["shares"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["id"] != share_id.as_str()),
+            "rejected share must leave the inbox: {inbox}"
+        );
+        assert!(accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .is_err());
+        assert!(claim_share_snapshot(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+        )
+        .await
+        .is_err());
+        assert!(resolve_share(
+            State(st.clone()),
+            headers(&carol_token),
+            Json(ResolveShareReq {
+                code: code.clone(),
+                password: None
+            }),
+        )
+        .await
+        .is_err());
+        // And a fresh share of the rejected (or pending)
+        // item refuses at creation, submitter/super
+        // funnel notwithstanding.
+        assert!(
+            create_share_h(&st, &root_token, "showroom", &item_id, &bob_id)
+                .await
+                .is_err()
+        );
+        st.store
+            .lock()
+            .unwrap()
+            .set_showroom_state(&item_id, "pending_admin")
+            .unwrap();
+        assert!(
+            create_share_h(&st, &root_token, "showroom", &item_id, &bob_id)
+                .await
+                .is_err()
+        );
+
+        // Back to live: the standing share reaches bob
+        // again without re-sharing.
+        st.store
+            .lock()
+            .unwrap()
+            .set_showroom_state(&item_id, "live")
+            .unwrap();
+        let Json(inbox) = list_inbox(State(st.clone()), headers(&bob_token))
+            .await
+            .unwrap();
+        assert!(inbox["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == share_id.as_str()));
+        accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id.clone()),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .unwrap();
+
+        // A password-locked share of a private live item:
+        // the card stands locked in the inbox (the
+        // recipient test, not the password-skipping
+        // funnel, carries it), the note stays hidden,
+        // and unlock + accept proceed.
+        let private_id = {
+            let store = st.store.lock().unwrap();
+            let item = store.get_showroom(&item_id).unwrap().unwrap();
+            let root_id = store
+                .list_users()
+                .unwrap()
+                .iter()
+                .find(|u| u.username == "root")
+                .unwrap()
+                .id
+                .clone();
+            store
+                .insert_showroom_canonical(
+                    "私有演示",
+                    "",
+                    &index_id,
+                    item.canon_commit_id.as_deref().unwrap_or(""),
+                    &root_id,
+                    "live",
+                    None,
+                    "private",
+                )
+                .unwrap()
+                .id
+        };
+        let Json(created) = create_share(
+            State(st.clone()),
+            headers(&root_token),
+            Json(ShareReq {
+                item_kind: "showroom".to_string(),
+                item_id: private_id,
+                target_kind: "user".to_string(),
+                target_id: bob_id.clone(),
+                note: Some("秘密备注".to_string()),
+                valid_days: None,
+                password: Some("open-sesame".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        let locked_id = created["share_id"].as_str().unwrap().to_string();
+        let Json(inbox) = list_inbox(State(st.clone()), headers(&bob_token))
+            .await
+            .unwrap();
+        let row = inbox["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == locked_id.as_str())
+            .expect("locked private share card must stand in the inbox")
+            .clone();
+        assert_eq!(row["password_unlocked"], false);
+        assert_eq!(row["note"], "");
+
+        // Dismissing the record closes accept and unlock
+        // by bare id, even with the right password.
+        dismiss_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(locked_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(unlock_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(locked_id.clone()),
+            Json(UnlockShareReq {
+                password: Some("open-sesame".to_string())
+            }),
+        )
+        .await
+        .is_err());
+        assert!(accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(locked_id),
+            Json(AcceptReq { folder: None }),
         )
         .await
         .is_err());

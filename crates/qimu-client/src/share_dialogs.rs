@@ -913,9 +913,22 @@ impl App {
                                         .color(palette_color(TEXT_WEAK)),
                                 );
                                 for name in &self.my_contacts {
-                                    let matched = state.contacts.iter().find(|c| {
+                                    // Q1: frequent contacts are
+                                    // remembered by name, but a
+                                    // name is not an identity —
+                                    // auto-pick only on a unique
+                                    // match. Same-name colleagues
+                                    // fall back to search, where
+                                    // the picker rows carry the
+                                    // department / username and
+                                    // the target lands by user id.
+                                    let mut matches = state.contacts.iter().filter(|c| {
                                         s(c, "display_name") == *name || s(c, "username") == *name
                                     });
+                                    let matched = match (matches.next(), matches.next()) {
+                                        (Some(only), None) => Some(only),
+                                        _ => None,
+                                    };
                                     let selected = matched
                                         .map(|c| s(c, "id") == state.target)
                                         .unwrap_or(false);

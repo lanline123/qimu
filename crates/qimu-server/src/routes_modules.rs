@@ -1082,13 +1082,43 @@ pub(crate) async fn merge_preview_module_pages_v2(
     headers: HeaderMap,
     Json(req): Json<ModulePageMergePreviewReq>,
 ) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let preview = st
         .store
         .lock()
         .unwrap()
         .module_page_merge_preview(&req.a_id, &req.b_id)
         .map_err(bad)?;
+    // Q1 revalidation: the preview returns both pages'
+    // titles, descriptions and container names — each
+    // resolved side must be readable by the caller (the
+    // page-content read rule: work-face read on a
+    // referencing module, or the derived publication
+    // grant for exactly that page), or the whole preview
+    // refuses. A bare page id is not a grant.
+    for side in [&preview.a, &preview.b] {
+        let versions = st
+            .store
+            .lock()
+            .unwrap()
+            .get_module_versions_for_page(&side.id)
+            .map_err(bad)?;
+        let mut visible = versions.iter().any(|version| {
+            module_for_access(&st, &user, &version.module_id, "read").is_ok()
+        });
+        if !visible {
+            visible = versions.iter().any(|version| {
+                st.store
+                    .lock()
+                    .unwrap()
+                    .canon_version_access_derived(&user, &version.id, Some(&side.id))
+                    .unwrap_or(false)
+            });
+        }
+        if !visible {
+            return Err(forbidden());
+        }
+    }
     Ok(Json(serde_json::to_value(preview).unwrap_or(Value::Null)))
 }
 
@@ -1102,15 +1132,42 @@ pub(crate) async fn suspected_module_page_pairs_v2(
     State(st): State<St>,
     headers: HeaderMap,
 ) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let pairs = st
         .store
         .lock()
         .unwrap()
         .suspected_module_page_pairs()
         .map_err(bad)?;
+    // Q1 revalidation: a pair names both pages' titles
+    // and modules — only pairs whose both sides sit in
+    // modules the caller can see are returned. The
+    // merge work face is the audience; an invisible
+    // group's pages do not surface here.
+    let mut visible_pairs = Vec::new();
+    for pair in pairs {
+        let mut both_visible = true;
+        for module_id in [&pair.a.module_id, &pair.b.module_id] {
+            let seen = {
+                let store = st.store.lock().unwrap();
+                match store.get_module_record(module_id).map_err(bad)? {
+                    Some(module) => {
+                        store.can_see_group(&user, &module.group_id).map_err(bad)?
+                    }
+                    None => false,
+                }
+            };
+            if !seen {
+                both_visible = false;
+                break;
+            }
+        }
+        if both_visible {
+            visible_pairs.push(pair);
+        }
+    }
     Ok(Json(
-        json!({ "pairs": serde_json::to_value(pairs).unwrap_or(Value::Null) }),
+        json!({ "pairs": serde_json::to_value(visible_pairs).unwrap_or(Value::Null) }),
     ))
 }
 
