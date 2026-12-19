@@ -1,0 +1,217 @@
+//! Data-safety recovery coverage (quality line Q3,
+//! 2026-12-19): whole-library backup restore, the pre-open
+//! migration snapshot, and recycle-bin no-expiry at the
+//! Store level. Rulings pinned here: local-library upgrades
+//! migrate incrementally with a whole-database backup taken
+//! first (2026-12-07), and the recycle bin only ever
+//! destroys on an explicit manual purge, never on age
+//! (2026-12-05 23:48).
+
+mod common;
+
+use common::temp_root;
+
+use qimu_core::store::{restore_library_backup, Store};
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+
+fn folder_names(store: &Store) -> Vec<String> {
+    let mut names: Vec<String> = store
+        .list_folders()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    names.sort();
+    names
+}
+
+fn bak_files(root: &Path, tag: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(root)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains(&format!(".bak-{tag}-")))
+                .unwrap_or(false)
+                && !p.to_string_lossy().ends_with("-wal")
+                && !p.to_string_lossy().ends_with("-shm")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn backup_directory_restores_and_snapshots_the_current_library_first() {
+    let root = temp_root("q3-restore-dir");
+    let backup_dir = temp_root("q3-restore-src");
+    let blob_hash;
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("before-backup", None, "library", None).unwrap();
+        blob_hash = store.file_put(b"content-bytes").unwrap();
+        store.backup_to(&backup_dir).unwrap();
+        // Mutate after the backup: a new folder, and the
+        // content file deleted from the live library.
+        store.create_folder("after-backup", None, "library", None).unwrap();
+        std::fs::remove_file(store.file_path(&blob_hash)).unwrap();
+    }
+    let outcome = restore_library_backup(&root, &backup_dir).unwrap();
+    assert!(outcome.files_copied >= 1, "content file merged back in");
+    let pre = outcome
+        .pre_restore_backup
+        .expect("current library snapshotted before restore");
+    assert!(pre.is_file());
+    // The pre-restore snapshot still holds the mutated state:
+    // restoring it would undo this restore.
+    let pre_conn = Connection::open(&pre).unwrap();
+    let after: i64 = pre_conn
+        .query_row(
+            "SELECT COUNT(*) FROM folders WHERE name='after-backup'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, 1);
+    drop(pre_conn);
+
+    let store = Store::open(&root).unwrap();
+    assert_eq!(folder_names(&store), vec!["before-backup".to_string()]);
+    assert!(store.file_path(&blob_hash).exists());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&backup_dir).unwrap();
+}
+
+#[test]
+fn single_file_migration_snapshot_restores() {
+    // The qimu.db.bak-* single-file shape (migration and
+    // pre-open snapshots) is a restore source too.
+    let root = temp_root("q3-restore-file");
+    let snapshot;
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("snapshotted", None, "library", None).unwrap();
+        drop(store);
+        snapshot = root.join("qimu.db.bak-v19-20261219-000000");
+        std::fs::copy(root.join("qimu.db"), &snapshot).unwrap();
+        let store = Store::open(&root).unwrap();
+        store.create_folder("later", None, "library", None).unwrap();
+    }
+    let outcome = restore_library_backup(&root, &snapshot).unwrap();
+    assert_eq!(outcome.files_copied, 0);
+    let store = Store::open(&root).unwrap();
+    assert_eq!(folder_names(&store), vec!["snapshotted".to_string()]);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn corrupt_or_newer_backup_is_refused_and_current_library_untouched() {
+    let root = temp_root("q3-restore-refuse");
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("keep-me", None, "library", None).unwrap();
+    }
+    let garbage = root.join("garbage.bak");
+    std::fs::write(&garbage, b"definitely not sqlite").unwrap();
+    assert!(restore_library_backup(&root, &garbage).is_err());
+
+    // A library stamped by a newer build is refused by name.
+    let newer = root.join("newer.bak");
+    std::fs::copy(root.join("qimu.db"), &newer).unwrap();
+    Connection::open(&newer)
+        .unwrap()
+        .execute(
+            "UPDATE module_model_meta SET value='99' WHERE key='schema_version'",
+            [],
+        )
+        .unwrap();
+    assert!(restore_library_backup(&root, &newer).is_err());
+
+    // Restoring the live database onto itself is refused.
+    assert!(restore_library_backup(&root, &root.join("qimu.db")).is_err());
+
+    let store = Store::open(&root).unwrap();
+    assert_eq!(folder_names(&store), vec!["keep-me".to_string()]);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn open_snapshots_before_dropping_retired_tables() {
+    // Q3: a stock library holding retired old-model tables
+    // (canonical stamp already current, so the canonical
+    // chain takes no backup) must still get a verified
+    // whole-database snapshot before the drop - the dropped
+    // rows remain recoverable from it.
+    let root = temp_root("q3-preopen");
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("live", None, "library", None).unwrap();
+    }
+    Connection::open(root.join("qimu.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE units(id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO units VALUES('u1','legacy unit');",
+        )
+        .unwrap();
+    assert!(bak_files(&root, "preopen").is_empty());
+    let store = Store::open(&root).unwrap();
+    assert_eq!(folder_names(&store), vec!["live".to_string()]);
+    drop(store);
+    let backups = bak_files(&root, "preopen");
+    assert_eq!(backups.len(), 1, "one pre-open snapshot: {backups:?}");
+    let backup = Connection::open(&backups[0]).unwrap();
+    let legacy: String = backup
+        .query_row("SELECT name FROM units WHERE id='u1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy, "legacy unit");
+    drop(backup);
+    // A current library opens without owing another backup.
+    let store = Store::open(&root).unwrap();
+    drop(store);
+    assert_eq!(bak_files(&root, "preopen").len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn ancient_trash_items_survive_open_and_restore() {
+    // No automatic expiry for the overlay bin either: an
+    // item deleted at the epoch is still listed after a
+    // reopen (which runs every open-time sweep) and the
+    // restore road still works.
+    let root = temp_root("q3-trash-ancient");
+    let rec_id;
+    {
+        let store = Store::open(&root).unwrap();
+        let rec = store
+            .trash_add("product", "p1", "Old product", "local", "tester")
+            .unwrap();
+        rec_id = rec.id.clone();
+    }
+    Connection::open(root.join("qimu.db"))
+        .unwrap()
+        .execute("UPDATE trash_items SET deleted_ms=1", [])
+        .unwrap();
+    let store = Store::open(&root).unwrap();
+    let listed = store.trash_list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, rec_id);
+    store.trash_restore(&rec_id).unwrap();
+    assert!(store.trash_list().unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn backup_into_the_library_itself_is_refused() {
+    let root = temp_root("q3-backup-inside");
+    let store = Store::open(&root).unwrap();
+    assert!(store.backup_to(&root.join("backup")).is_err());
+    assert!(store.backup_to(&root).is_err());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}

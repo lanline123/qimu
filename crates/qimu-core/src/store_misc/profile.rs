@@ -145,17 +145,43 @@ impl Store {
     /// when one is still there; an object missing from both is counted and
     /// logged, never silently treated as backed up.
     pub fn backup_to(&self, dest_dir: &Path) -> SResult<usize> {
+        // Q3: a backup inside the library itself would copy
+        // files/ into itself recursively and snapshot a
+        // database that contains its own backup; refuse it.
+        if let (Ok(dest_abs), Ok(root_abs)) = (
+            std::path::absolute(dest_dir),
+            std::path::absolute(&self.root),
+        ) {
+            if dest_abs == root_abs || dest_abs.starts_with(&root_abs) {
+                return Err("备份目录不能位于当前库目录之内".into());
+            }
+        }
         std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
         let dest_db = dest_dir.join("qimu.db");
+        // Q3: vacuum to a staged name and verify it
+        // restorable BEFORE replacing any previous backup.
+        // The old order deleted the previous backup first,
+        // so a failed VACUUM destroyed the last good copy.
+        let staged = dest_dir.join(format!(
+            ".qimu.db.backup-{}-{}",
+            std::process::id(),
+            crate::auth::now_ms()
+        ));
+        let staged_result = crate::module_model::vacuum_into_verified(
+            &self.conn,
+            &staged,
+            None,
+        )
+        .map_err(db_err);
+        if let Err(e) = staged_result {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("备份数据库失败（旧备份未受影响）：{e}"));
+        }
         if dest_db.exists() {
             std::fs::remove_file(&dest_db).map_err(|e| format!("清理旧备份数据库失败：{e}"))?;
         }
-        self.conn
-            .execute(
-                "VACUUM INTO ?1",
-                params![dest_db.to_string_lossy().as_ref()],
-            )
-            .map_err(db_err)?;
+        std::fs::rename(&staged, &dest_db)
+            .map_err(|e| format!("备份数据库落位失败：{e}"))?;
 
         fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
             if !src.exists() {

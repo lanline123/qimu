@@ -995,6 +995,171 @@
     }
 
     #[test]
+    fn schema_19_library_migrates_to_20_adding_version_name_preserving_rows() {
+        // Q3: the 19->20 step (version card name) was the one
+        // chain step with no historical-library test.
+        let conn = historical_library(16);
+        seed_historical_library(&conn, 16);
+        conn.execute_batch(
+            "ALTER TABLE modules ADD COLUMN pinned_in_use_version_id TEXT;
+             CREATE TABLE module_index_exports (
+                id TEXT PRIMARY KEY,
+                index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                file_name TEXT NOT NULL DEFAULT '',
+                byte_count INTEGER NOT NULL DEFAULT 0,
+                created_ms INTEGER NOT NULL
+             );
+             CREATE TABLE module_index_lineage (
+                index_id TEXT PRIMARY KEY,
+                source_index_id TEXT NOT NULL DEFAULT '',
+                source_index_name TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '',
+                created_ms INTEGER NOT NULL
+             );
+             CREATE TABLE module_assemblies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                updated_ms INTEGER NOT NULL
+             );
+             CREATE TABLE module_assembly_pages (
+                id TEXT PRIMARY KEY,
+                assembly_id TEXT NOT NULL REFERENCES module_assemblies(id) ON DELETE CASCADE,
+                page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE RESTRICT,
+                position INTEGER NOT NULL CHECK(position>=0),
+                created_ms INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(assembly_id, position)
+             );
+             UPDATE module_model_meta SET value='19' WHERE key='schema_version';",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        assert_migrated_library_intact(&conn, 16);
+        // The new column arrives empty (unnamed), rows intact.
+        let name: String = conn
+            .query_row("SELECT name FROM module_versions WHERE id='v1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "");
+    }
+
+    #[test]
+    fn unstamped_canonical_tables_are_refused_and_left_untouched() {
+        // Q3: canonical tables with no schema_version stamp
+        // must not be stamped current (that would mask the
+        // columns their real version lacks).
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE modules(id TEXT PRIMARY KEY,name TEXT NOT NULL,created_ms INTEGER NOT NULL);
+             INSERT INTO modules(id,name,created_ms) VALUES('m1','Keep me',1);",
+        )
+        .unwrap();
+        assert!(install(&conn).is_err());
+        let name: String = conn
+            .query_row("SELECT name FROM modules WHERE id='m1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Keep me");
+        // And no stamp was written over the unknown shape.
+        let stamped: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM module_model_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamped, 0);
+    }
+
+    #[test]
+    fn failed_migration_step_rolls_back_to_the_pre_migration_shape() {
+        // Q3: force the 13->14 step to fail (module_indexes
+        // replaced by a view, which cannot take ADD COLUMN)
+        // and prove the whole chain rolls back: stamp stays
+        // 13, seeded rows stay, no half-added column.
+        let conn = historical_library(13);
+        seed_historical_library(&conn, 13);
+        conn.execute_batch(
+            "ALTER TABLE module_indexes RENAME TO module_indexes_real;
+             CREATE VIEW module_indexes AS SELECT * FROM module_indexes_real;",
+        )
+        .unwrap();
+        assert!(install(&conn).is_err());
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM module_model_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamped, "13");
+        let name: String = conn
+            .query_row("SELECT name FROM modules WHERE id='m1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Alpha");
+        let seat_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('module_indexes_real') WHERE name='seat'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seat_cols, 0);
+    }
+
+    #[test]
+    fn backup_verification_rejects_unrestorable_snapshots() {
+        // Q3: the verified-backup gate - a target that cannot
+        // be written and a file that is not a database both
+        // fail, which is what aborts the migration upstream.
+        let conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "qimu-q3-backup-verify-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_parent = dir.join("nope").join("x.db");
+        assert!(vacuum_into_verified(&conn, &missing_parent, None).is_err());
+        let garbage = dir.join("garbage.db");
+        std::fs::write(&garbage, b"not a sqlite database").unwrap();
+        assert!(verify_backup_file(&garbage, None).is_err());
+        // A good snapshot verifies, stamp included; a wrong
+        // expected stamp does not.
+        let good = dir.join("good.db");
+        vacuum_into_verified(&conn, &good, Some(SCHEMA_VERSION)).unwrap();
+        assert!(verify_backup_file(&good, Some(SCHEMA_VERSION - 1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ancient_trashed_version_never_expires_and_still_restores() {
+        // Q3 / ruling 2026-12-05 23:48: the recycle bin has
+        // no automatic expiry. A version trashed at the epoch
+        // survives reinstall and orphan collection, and the
+        // restore road still brings it back with its number.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn,"m","f-old","1.0.0", 1, 0);
+        insert_formal_version(&conn,"m","f-keep","2.0.0", 2, 1);
+        delete_version(&mut conn,"f-old").unwrap();
+        conn.execute(
+            "UPDATE module_version_trash SET trashed_ms=1 WHERE version_id='f-old'",
+            [],
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        collect_orphaned_pages(&mut conn).unwrap();
+        let trashed = list_trashed_versions(&conn, "m").unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].id, "f-old");
+        let outcome = restore_version(&mut conn, "f-old").unwrap();
+        assert!(!outcome.renumbered);
+        assert_eq!(outcome.version.number.as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
     fn module_reseat_renumbers_one_group_and_rehome_clears_seat() {
         let conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();

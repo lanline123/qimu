@@ -239,3 +239,43 @@ fn reference_appearing_rescues_candidate() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn saved_library_snapshot_and_delivered_package_survive_sweep() {
+    // Q3: a snapshot named only by library_entries (the
+    // share was withdrawn, deleting the shares row) and a
+    // package named only by link_share_claims.delivered_hash
+    // are live references. The sweep must keep both blobs
+    // and the snapshot manifest's inner blobs past grace.
+    let root = temp_root("saved-snapshot");
+    let store = Store::open(&root).unwrap();
+    let inner = store.file_put(b"snapshot-inner-deck").unwrap();
+    let manifest = serde_json::json!({
+        "format": "qimu-product-snapshot",
+        "blobs": [inner],
+    });
+    let snapshot = store
+        .file_put(manifest.to_string().as_bytes())
+        .unwrap();
+    let delivered = store.file_put(b"delivered-package").unwrap();
+    raw(&root)
+        .execute_batch(&format!(
+            "INSERT INTO library_entries(id, user_id, item_kind, item_id, title, added_ms, share_id, snapshot_hash)
+               VALUES('le1', 'u1', 'product', 'p1', 'Saved', 1, 'gone-share', '{snapshot}');
+             INSERT INTO link_share_claims(token_hash, user_id, claimed_ms, delivered_hash)
+               VALUES('tok1', 'u1', 1, '{delivered}');"
+        ))
+        .unwrap();
+    reset_gc_state(&root);
+    let r1 = store.sweep_orphan_files_at(T0).unwrap();
+    assert_eq!(r1.deleted, 0);
+    let r2 = store
+        .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
+        .unwrap();
+    assert_eq!(r2.deleted, 0);
+    assert!(store.file_path(&snapshot).exists());
+    assert!(store.file_path(&inner).exists());
+    assert!(store.file_path(&delivered).exists());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}

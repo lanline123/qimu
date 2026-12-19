@@ -188,15 +188,34 @@ impl Store {
         // manifest survives but whose file bytes were
         // swept would be a hollow save.
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT DISTINCT snapshot_hash FROM shares")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db_err)?;
-            for v in rows {
-                let v = v.map_err(db_err)?;
+            // Q3: the same snapshot package is also named by
+            // library_entries.snapshot_hash (a saved share
+            // stays readable after the share itself is
+            // withdrawn, which deletes the shares row) and by
+            // link_share_claims.delivered_hash (the package
+            // last delivered to a claimer). Marking only
+            // shares.snapshot_hash let the sweep delete a
+            // saved entry's snapshot - and, through the
+            // manifest, its inner blobs - one grace window
+            // after withdrawal.
+            let mut snapshot_hashes: Vec<String> = Vec::new();
+            for (table, col) in [
+                ("shares", "snapshot_hash"),
+                ("library_entries", "snapshot_hash"),
+                ("link_share_claims", "delivered_hash"),
+            ] {
+                let mut stmt = self
+                    .conn
+                    .prepare(&format!("SELECT DISTINCT {col} FROM {table}"))
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?;
+                for v in rows {
+                    snapshot_hashes.push(v.map_err(db_err)?);
+                }
+            }
+            for v in snapshot_hashes {
                 if is_file_hash(&v) {
                     if let Ok(bytes) = self.file_get(&v) {
                         if let Ok(manifest) =

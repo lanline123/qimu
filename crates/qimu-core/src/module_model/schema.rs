@@ -44,6 +44,27 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         [],
         |r| r.get(0),
     ).optional()?;
+    if installed.is_none() {
+        // Data-safety (Q3): canonical tables without a version
+        // stamp are NOT a fresh library. Stamping them current
+        // would mask whatever columns their real version lacks
+        // (CREATE TABLE IF NOT EXISTS never adds a column to an
+        // existing table) and strand the data behind later
+        // "no such column" failures. Refuse, untouched, exactly
+        // like an out-of-range stamp; a genuinely fresh library
+        // has no canonical tables yet and proceeds.
+        let canonical_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+             AND name IN ('modules','module_versions','module_indexes')",
+            [],
+            |r| r.get(0),
+        )?;
+        if canonical_tables > 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "canonical tables exist but schema_version is missing;                  library left untouched".into(),
+            ));
+        }
+    }
     if let Some(raw) = installed.as_deref() {
         let stored = raw.trim().parse::<i64>().ok();
         if stored != Some(SCHEMA_VERSION) {
@@ -684,10 +705,82 @@ fn backup_database_before_migration(
         return Ok(None);
     };
     let (compact, _) = migration_timestamp(unix_now_ms());
-    let backup = PathBuf::from(format!("{db_path}.bak-v{from}-{compact}"));
-    let target = backup.to_string_lossy().replace('\'', "''");
-    conn.execute_batch(&format!("VACUUM INTO '{target}'"))?;
+    // Unique name (Q3): the second-resolution stamp alone made
+    // a retry inside the same second collide with the previous
+    // attempt's backup, and VACUUM INTO refuses an existing
+    // target — the migration then aborted forever on a name,
+    // not on data. Suffix until free instead.
+    let backup = unique_backup_path(&format!("{db_path}.bak-v{from}-{compact}"));
+    vacuum_into_verified(conn, &backup, Some(from))?;
     Ok(Some(backup))
+}
+
+/// First free path at or after `base` (`base`, `base-2`, ...).
+pub(crate) fn unique_backup_path(base: &str) -> PathBuf {
+    let first = PathBuf::from(base);
+    if !first.exists() {
+        return first;
+    }
+    for n in 2.. {
+        let cand = PathBuf::from(format!("{base}-{n}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
+/// VACUUM INTO `target`, then prove the snapshot is actually
+/// restorable before anyone relies on it (Q3): open it
+/// read-only, require PRAGMA integrity_check = ok, and when
+/// `expect_stamp` is given require the canonical stamp inside
+/// to be exactly that version (the pre-migration shape). Any
+/// failure is an error the caller must treat as "no backup" —
+/// for the migration chain that aborts before any rewrite.
+pub(crate) fn vacuum_into_verified(
+    conn: &Connection,
+    target: &PathBuf,
+    expect_stamp: Option<i64>,
+) -> rusqlite::Result<()> {
+    let escaped = target.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+    verify_backup_file(target, expect_stamp)
+}
+
+/// The read-only half of `vacuum_into_verified`, shared with
+/// the whole-library restore path in store.rs.
+pub(crate) fn verify_backup_file(
+    target: &std::path::Path,
+    expect_stamp: Option<i64>,
+) -> rusqlite::Result<()> {
+    let backup = Connection::open_with_flags(
+        target,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let integrity: String =
+        backup.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "backup {} failed integrity_check: {integrity}",
+            target.display()
+        )));
+    }
+    if let Some(expect) = expect_stamp {
+        let stamped: Option<String> = backup
+            .query_row(
+                "SELECT value FROM module_model_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stamped.as_deref().and_then(|v| v.trim().parse::<i64>().ok()) != Some(expect) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "backup {} does not carry schema_version {expect}",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Append the human-readable record of one migration to

@@ -277,6 +277,16 @@ pub enum LibCommand {
         #[arg(long)]
         to: String,
     },
+    /// 从整库备份恢复（备份目录或 qimu.db.bak-* 单文件；
+    /// core restore_library_backup）。恢复前自动快照当前库，
+    /// 备份先校验后换入；须先关闭占用该库的客户端。
+    /// 破坏性操作，必须显式 --yes。
+    Restore {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// 库内组装导出台账。
     Exports {
         #[arg(long)]
@@ -1070,6 +1080,43 @@ fn dir_tree_bytes(path: &Path) -> u64 {
 
 pub fn run(cmd: LibCommand, library: &Option<String>, json_out: bool) -> Result<i32, String> {
     let out = Out { json: json_out };
+    // Restore replaces the database file, so it runs WITHOUT
+    // opening the store (an open Store would hold the very
+    // file being swapped, and opening would migrate the
+    // library the user is trying to roll back).
+    if let LibCommand::Restore { from, yes } = &cmd {
+        if !yes {
+            return Err(
+                "恢复会替换当前库（恢复前会自动快照），确认请加 --yes".into(),
+            );
+        }
+        let (root, via) = resolve_library(library);
+        let outcome =
+            qimu_core::store::restore_library_backup(&root, Path::new(from))?;
+        let pre = outcome
+            .pre_restore_backup
+            .as_ref()
+            .map(|p| p.display().to_string());
+        out.emit(
+            &json!({
+                "ok": true,
+                "library_dir": root.to_string_lossy(),
+                "resolved_via": via,
+                "restored_from": outcome.restored_from.to_string_lossy(),
+                "pre_restore_backup": pre,
+                "files_copied": outcome.files_copied,
+            }),
+            format!(
+                "已从 {} 恢复到 {}（{}）；恢复前快照：{}；合并内容文件 {} 个",
+                outcome.restored_from.display(),
+                root.display(),
+                via,
+                pre.as_deref().unwrap_or("无（此前无库）"),
+                outcome.files_copied,
+            ),
+        );
+        return Ok(0);
+    }
     let mut ctx = LibCtx::open(library)?;
     dispatch(&mut ctx, &out, cmd)
 }
@@ -1119,6 +1166,9 @@ fn dispatch(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String>
             );
             out.data(&v, human);
             Ok(0)
+        }
+        LibCommand::Restore { .. } => {
+            unreachable!("restore runs before LibCtx::open")
         }
         LibCommand::Backup { to } => {
             let n = store.backup_to(Path::new(&to))?;

@@ -1208,6 +1208,177 @@ CREATE TABLE IF NOT EXISTS param_bindings(id TEXT PRIMARY KEY, param_id TEXT NOT
 CREATE INDEX IF NOT EXISTS idx_param_bindings_param ON param_bindings(param_id);
 ";
 
+/// Retired old-model tables dropped on open (see Store::open).
+/// Named once so the pre-open migration detector and the drop
+/// itself can never drift apart (Q3).
+pub(crate) const RETIRED_TABLES: [&str; 20] = [
+    "assemblies", "showroom_pins", "pending_imports", "version_tags",
+    "version_renumbers", "product_folders", "unit_publications", "units",
+    "renditions", "versions", "version_use_sel", "version_lang_mounts",
+    "indexes_tbl", "index_branches", "index_commits", "index_tags",
+    "page_bindings", "pages", "page_aliases", "page_variants",
+];
+
+/// Additive columns for databases created before they existed
+/// (see Store::open). Named once for the same reason (Q3):
+/// the detector that decides whether a pre-migration backup is
+/// owed reads exactly the list the migration applies.
+pub(crate) const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("exports", "deck_id", "TEXT NOT NULL DEFAULT ''"),
+    ("exports", "manifest_json", "TEXT NOT NULL DEFAULT ''"),
+    ("folders", "main_index_id", "TEXT"),
+    ("folders", "scope", "TEXT NOT NULL DEFAULT ''"),
+    ("folders", "color", "TEXT"),
+    ("folders", "note", "TEXT NOT NULL DEFAULT ''"),
+    ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
+    ("folders", "owner_id", "TEXT"),
+    ("showroom", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
+    ("sessions", "kind", "TEXT NOT NULL DEFAULT 'user'"),
+    ("sessions", "client_ip", "TEXT"),
+    ("sessions", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "install_id", "TEXT"),
+    ("showroom", "review_note", "TEXT NOT NULL DEFAULT ''"),
+    ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
+    ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
+    // Share architecture (user ruling 2026-12-15): optional
+    // acquisition password (hash only), the server-held
+    // snapshot package of a group share (content-addressed
+    // file hash + the source fingerprint it was assembled
+    // from, the follow-latest change detector), and the last
+    // follow-update stamp. Link shares carry the same
+    // password seat plus their source identity, so their
+    // server package can follow the source's latest; a
+    // library entry saved from a share remembers which share
+    // it follows and the snapshot hash it last saw.
+    ("shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "snapshot_name", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "snapshot_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("shares", "snapshot_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("link_shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("link_shares", "source_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("link_shares", "source_id", "TEXT NOT NULL DEFAULT ''"),
+    ("link_shares", "source_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("link_shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("library_entries", "share_id", "TEXT NOT NULL DEFAULT ''"),
+    ("library_entries", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
+    // Share tail D (2026-12-15): a link claimer remembers
+    // the package hash last delivered to them, so a
+    // follow-latest update can be claimed by identity alone
+    // (no link re-paste) exactly once per new package.
+    ("link_share_claims", "delivered_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+    ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
+    // Product intro material text (2026-12-13): additive
+    // column on the non-canonical materials table, stock
+    // rows read ''.
+    ("product_materials", "body", "TEXT NOT NULL DEFAULT ''"),
+    ("product_materials", "folder_id", "TEXT NOT NULL DEFAULT ''"),
+    ("showroom", "folder_id", "TEXT"),
+    ("showroom", "canon_index_id", "TEXT"),
+    ("showroom", "canon_commit_id", "TEXT"),
+    ("folders", "dept_id", "TEXT"),
+    ("submissions", "folder_id", "TEXT"),
+    ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
+    ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
+];
+
+fn table_exists(conn: &Connection, table: &str) -> SResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![table],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
+    .map_err(db_err)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> SResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+/// Whether opening this database will run a non-canonical
+/// migration step: a retired-table drop, the sessions rebuild,
+/// an additive column, or the pending-state rename. The
+/// canonical chain is deliberately not counted here - it
+/// takes and verifies its own pre-migration backup inside
+/// `module_model::install`. Everything else used to run
+/// unprotected: a stock library whose canonical stamp was
+/// already current but which still held retired tables lost
+/// them on open with no backup anywhere (Q3 audit).
+fn pending_open_migration(conn: &Connection) -> SResult<bool> {
+    for table in RETIRED_TABLES {
+        if table_exists(conn, table)? {
+            return Ok(true);
+        }
+    }
+    if table_exists(conn, "sessions")? {
+        let notnull: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('sessions') WHERE name='user_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if notnull == 1 {
+            return Ok(true);
+        }
+    }
+    for (table, col, _) in ADDITIVE_COLUMNS {
+        if table_exists(conn, table)?
+            && !table_columns(conn, table)?.iter().any(|c| c == col)
+        {
+            return Ok(true);
+        }
+    }
+    for table in ["submissions", "showroom"] {
+        if table_exists(conn, table)?
+            && table_columns(conn, table)?.iter().any(|c| c == "state")
+        {
+            let pending: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE state='pending'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if pending > 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whole-database snapshot next to `db_path`, named
+/// `<db>.bak-<tag>-<yyyymmdd-hhmmss>` (suffixed until free),
+/// taken with VACUUM INTO and verified restorable
+/// (integrity_check) before it counts as a backup. Failure
+/// is an error: callers abort the migration/restore that
+/// needed the snapshot rather than proceed unprotected.
+pub(crate) fn snapshot_database_file(
+    conn: &Connection,
+    db_path: &Path,
+    tag: &str,
+) -> SResult<PathBuf> {
+    let secs = now_ms() / 1000;
+    let base = format!("{}.bak-{tag}-{secs}", db_path.display());
+    let target = crate::module_model::unique_backup_path(&base);
+    crate::module_model::vacuum_into_verified(conn, &target, None)
+        .map_err(db_err)?;
+    Ok(target)
+}
+
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) root: PathBuf,
@@ -1274,58 +1445,82 @@ impl Store {
         // commits are the accepted cost.
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(db_err)?;
+        // Pre-migration whole-database backup (Q3; user
+        // ruling 2026-12-07: incremental migration only,
+        // whole-library backup before migrating). The
+        // canonical chain backs itself up inside install,
+        // but the retired-table drop, sessions rebuild,
+        // additive columns and state rename below ran with
+        // no snapshot at all - and the drop's errors were
+        // swallowed. Now: if any of those steps is pending
+        // on a non-empty database file, snapshot first
+        // (verified restorable) and abort the open when the
+        // snapshot cannot be taken. A current library owes
+        // nothing and opens without a backup, as before.
+        let db_path = root.join("qimu.db");
+        let db_nonempty = std::fs::metadata(&db_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if db_nonempty && pending_open_migration(&conn)? {
+            let backup = snapshot_database_file(&conn, &db_path, "preopen")
+                .map_err(|e| {
+                    format!(
+                        "迁移前整库备份失败，已中止打开（原库未改动）：{e}"
+                    )
+                })?;
+            eprintln!(
+                "[qimu] pre-migration backup written: {}",
+                backup.display()
+            );
+        }
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         crate::module_model::install(&conn).map_err(db_err)?;
 
-        // Retired old-model tables, one-time DROP (batch 7,
-        // user ruling D10, 2026-12-06; version_tags and
-        // version_renumbers joined in retire batch 1,
-        // 2026-12-12; unit_publications in retire batch 3;
-        // the thirteen old object tables — units, renditions,
-        // versions, version_use_sel, version_lang_mounts,
-        // indexes_tbl, index_branches, index_commits,
-        // index_tags, page_bindings, pages, page_aliases,
-        // page_variants — in retire batch 5 slice 4, once
-        // their last store faces were deleted): their CREATE
-        // statements are gone from the schema above, so fresh
-        // libraries never build them; stock libraries lose
-        // them here, before any migration below could touch
-        // them. DROP TABLE IF EXISTS keeps the segment
-        // idempotent — after the first open it is a permanent
-        // no-op. exports stays: its ledger disposition is
-        // still undecided, so neither its CREATE nor its rows
-        // are touched here.
-        let _ = conn.execute_batch(
-            "DROP TABLE IF EXISTS assemblies;
-             DROP TABLE IF EXISTS showroom_pins;
-             DROP TABLE IF EXISTS pending_imports;
-             DROP TABLE IF EXISTS version_tags;
-             DROP TABLE IF EXISTS version_renumbers;
-             DROP TABLE IF EXISTS product_folders;
-             DROP TABLE IF EXISTS unit_publications;
-             DROP TABLE IF EXISTS units;
-             DROP TABLE IF EXISTS renditions;
-             DROP TABLE IF EXISTS versions;
-             DROP TABLE IF EXISTS version_use_sel;
-             DROP TABLE IF EXISTS version_lang_mounts;
-             DROP TABLE IF EXISTS indexes_tbl;
-             DROP TABLE IF EXISTS index_branches;
-             DROP TABLE IF EXISTS index_commits;
-             DROP TABLE IF EXISTS index_tags;
-             DROP TABLE IF EXISTS page_bindings;
-             DROP TABLE IF EXISTS pages;
-             DROP TABLE IF EXISTS page_aliases;
-             DROP TABLE IF EXISTS page_variants;",
-        );
-        // Sessions rebuild (org-model G1): guest sessions carry a
-        // NULL user_id, which the original `user_id TEXT NOT NULL`
-        // shape forbids, so a pre-G1 sessions table is rebuilt in
-        // the new shape. Rows are preserved as kind='user';
-        // last_seen_ms starts at the migration moment, so no
-        // existing login is cut off by the new 30-day idle expiry
-        // the day it lands — the window simply starts at upgrade.
-        {
-            let user_id_notnull: i64 = conn
+        // Every non-canonical migration step below runs in
+        // ONE transaction (Q3): the retired-table drop, the
+        // sessions rebuild, the additive columns and the
+        // pending-state rename commit together or roll back
+        // together, so a failure mid-open can no longer leave
+        // a half-migrated library (dropped tables beside
+        // un-added columns) for the next open to guess at.
+        // The verified pre-open snapshot above is the second
+        // line of defence. Errors propagate - the drop used
+        // to be fired with `let _ =`, so a failed DROP was
+        // indistinguishable from a completed one.
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let migrated = (|| -> SResult<()> {
+            // Retired old-model tables, one-time DROP (batch
+            // 7, user ruling D10, 2026-12-06; version_tags
+            // and version_renumbers joined in retire batch 1,
+            // 2026-12-12; unit_publications in retire batch
+            // 3; the thirteen old object tables in retire
+            // batch 5 slice 4, once their last store faces
+            // were deleted): their CREATE statements are gone
+            // from the schema above, so fresh libraries never
+            // build them; stock libraries lose them here,
+            // after the pre-open snapshot. DROP TABLE IF
+            // EXISTS keeps the segment idempotent - after the
+            // first open it is a permanent no-op. exports
+            // stays: its ledger disposition is still
+            // undecided, so neither its CREATE nor its rows
+            // are touched here.
+            for table in RETIRED_TABLES {
+                tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
+                    .map_err(db_err)?;
+            }
+            // Sessions rebuild (org-model G1): guest sessions
+            // carry a NULL user_id, which the original
+            // `user_id TEXT NOT NULL` shape forbids, so a
+            // pre-G1 sessions table is rebuilt in the new
+            // shape. Rows are preserved as kind='user';
+            // last_seen_ms starts at the migration moment, so
+            // no existing login is cut off by the new 30-day
+            // idle expiry the day it lands - the window
+            // simply starts at upgrade. Column set matches
+            // the current SCHEMA shape exactly (install_id
+            // included), so a rebuilt table needs no additive
+            // pass afterwards.
+            let user_id_notnull: i64 = tx
                 .query_row(
                     "SELECT \"notnull\" FROM pragma_table_info('sessions') WHERE name='user_id'",
                     [],
@@ -1333,13 +1528,8 @@ impl Store {
                 )
                 .unwrap_or(0);
             if user_id_notnull == 1 {
-                // One transaction (audit L9): the previous
-                // batch-by-batch rebuild could lose the whole
-                // sessions table to a crash between DROP and
-                // RENAME.
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
                 tx.execute_batch(
-                    "CREATE TABLE sessions_new(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0);",
+                    "DROP TABLE IF EXISTS sessions_new; CREATE TABLE sessions_new(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT);",
                 )
                 .map_err(db_err)?;
                 tx.execute(
@@ -1351,108 +1541,46 @@ impl Store {
                     "DROP TABLE sessions; ALTER TABLE sessions_new RENAME TO sessions;",
                 )
                 .map_err(db_err)?;
-                tx.commit().map_err(db_err)?;
             }
-        }
-        // migrations for databases created before these columns existed
-        for (table, col, decl) in [
-            ("exports", "deck_id", "TEXT NOT NULL DEFAULT ''"),
-            ("exports", "manifest_json", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "main_index_id", "TEXT"),
-            ("folders", "scope", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "color", "TEXT"),
-            ("folders", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
-            ("folders", "owner_id", "TEXT"),
-            ("showroom", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-            ("sessions", "kind", "TEXT NOT NULL DEFAULT 'user'"),
-            ("sessions", "client_ip", "TEXT"),
-            ("sessions", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("sessions", "install_id", "TEXT"),
-            ("showroom", "review_note", "TEXT NOT NULL DEFAULT ''"),
-            ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
-            ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
-            // Share architecture (user ruling 2026-12-15):
-            // optional acquisition password (hash only),
-            // the server-held snapshot package of a group
-            // share (content-addressed file hash + the
-            // source fingerprint it was assembled from,
-            // the follow-latest change detector), and the
-            // last follow-update stamp. Link shares carry
-            // the same password seat plus their source
-            // identity, so their server package can follow
-            // the source's latest; a library entry saved
-            // from a share remembers which share it follows
-            // and the snapshot hash it last saw.
-            ("shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "snapshot_name", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "snapshot_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("shares", "snapshot_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-            ("shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("link_shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "source_kind", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "source_id", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "source_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-            ("link_shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("library_entries", "share_id", "TEXT NOT NULL DEFAULT ''"),
-            ("library_entries", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
-            // Share tail D (2026-12-15): a link claimer
-            // remembers the package hash last delivered
-            // to them, so a follow-latest update can be
-            // claimed by identity alone (no link re-paste)
-            // exactly once per new package.
-            ("link_share_claims", "delivered_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
-            ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
-            // Product intro material text (2026-12-13):
-            // additive column on the non-canonical
-            // materials table, stock rows read ''.
-            ("product_materials", "body", "TEXT NOT NULL DEFAULT ''"),
-            ("product_materials", "folder_id", "TEXT NOT NULL DEFAULT ''"),
-            ("showroom", "folder_id", "TEXT"),
-            ("showroom", "canon_index_id", "TEXT"),
-            ("showroom", "canon_commit_id", "TEXT"),
-            ("folders", "dept_id", "TEXT"),
-            ("submissions", "folder_id", "TEXT"),
-            ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
-            ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-        ] {
-            let has: bool = conn
-                .prepare(&format!("PRAGMA table_info({table})"))
-                .and_then(|mut s| {
-                    let rows = s.query_map([], |r| r.get::<_, String>(1))?;
-                    Ok(rows
-                        .collect::<Result<Vec<_>, _>>()?
-                        .iter()
-                        .any(|n| n == col))
-                })
-                .unwrap_or(false);
-            if !has {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))
+            // Additive columns for databases created before
+            // they existed: ADD COLUMN only, never a rebuild
+            // that could drop a column, and only where the
+            // column is actually missing.
+            for (table, col, decl) in ADDITIVE_COLUMNS {
+                if !table_columns(&tx, table)?.iter().any(|c| c == col) {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {col} {decl}"
+                    ))
                     .map_err(db_err)?;
+                }
+            }
+            // Two-gate review chain (relay-model DESIGN
+            // 2.3): the single historical `pending` state
+            // word splits into pending_dept / pending_admin.
+            // Every stock row in `pending` was waiting on a
+            // super admin - which is exactly the admin gate -
+            // so the rename is lossless: no row changes
+            // queue, reviewer or meaning. Idempotent:
+            // renamed rows no longer match.
+            tx.execute(
+                "UPDATE submissions SET state='pending_admin' WHERE state='pending'",
+                [],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE showroom SET state='pending_admin' WHERE state='pending'",
+                [],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })();
+        match migrated {
+            Ok(()) => tx.commit().map_err(db_err)?,
+            Err(e) => {
+                let _ = tx.rollback();
+                return Err(e);
             }
         }
-        // Two-gate review chain (relay-model DESIGN §2.3):
-        // the single historical `pending` state word splits
-        // into pending_dept / pending_admin. Every stock row
-        // in `pending` was waiting on a super admin — which
-        // is exactly the admin gate — so the rename is
-        // lossless: no row changes queue, reviewer or
-        // meaning. Idempotent: renamed rows no longer match.
-        conn.execute(
-            "UPDATE submissions SET state='pending_admin' WHERE state='pending'",
-            [],
-        )
-        .map_err(db_err)?;
-        conn.execute(
-            "UPDATE showroom SET state='pending_admin' WHERE state='pending'",
-            [],
-        )
-        .map_err(db_err)?;
 
         let store = Store {
             conn,
@@ -1634,6 +1762,226 @@ impl Store {
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// Outcome of `restore_library_backup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryRestoreOutcome {
+    /// Snapshot of the library as it stood before the
+    /// restore (`qimu.db.bak-prerestore-*` next to the
+    /// database), or None when there was no database yet.
+    /// Restoring that file undoes this restore.
+    pub pre_restore_backup: Option<PathBuf>,
+    /// The backup database that was restored from.
+    pub restored_from: PathBuf,
+    /// Content files copied in from a backup directory
+    /// (0 for a single-file database backup).
+    pub files_copied: usize,
+}
+
+/// Restore a whole-library backup into `root` (Q3: the
+/// recovery half that backup_to and the migration snapshots
+/// never had - until now a backup could only be used by
+/// hand-copying files over a live WAL database, sidecars
+/// and all).
+///
+/// `backup` is either a backup directory as `backup_to`
+/// writes it (`qimu.db` plus `files/`) or a single database
+/// file (a `qimu.db.bak-*` migration/pre-open snapshot).
+/// The caller must have closed every Store on `root` first;
+/// this function replaces the database file.
+///
+/// Safety order, each step aborting before the next:
+/// 1. The backup is verified first - integrity_check ok,
+///    and its canonical stamp, when present, inside the
+///    range this build can open (a newer build's library is
+///    refused, canonical tables without a stamp are
+///    refused). A bad backup changes nothing.
+/// 2. The current database is snapshotted next to itself
+///    (`bak-prerestore`, verified). If VACUUM cannot read
+///    it - the corrupt-library case restore exists for -
+///    the raw db/-wal/-shm bytes are copied instead, so
+///    the pre-restore state survives either way; only a
+///    failure of both aborts.
+/// 3. Backup content files merge into `files/`
+///    additively (content-addressed: existing files are
+///    never overwritten or deleted).
+/// 4. The database swaps in via a staged copy, and the
+///    old -wal/-shm sidecars are removed so they can never
+///    replay over the restored database.
+pub fn restore_library_backup(
+    root: &Path,
+    backup: &Path,
+) -> SResult<LibraryRestoreOutcome> {
+    let (src_db, src_files) = if backup.is_dir() {
+        (backup.join("qimu.db"), Some(backup.join("files")))
+    } else {
+        (backup.to_path_buf(), None)
+    };
+    if !src_db.is_file() {
+        return Err(format!("备份数据库不存在：{}", src_db.display()));
+    }
+    std::fs::create_dir_all(root.join("files")).map_err(|e| e.to_string())?;
+    let db_path = root.join("qimu.db");
+    let same = match (
+        std::fs::canonicalize(&src_db),
+        std::fs::canonicalize(&db_path),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src_db == db_path,
+    };
+    if same {
+        return Err("备份与当前库是同一个文件，已拒绝恢复".into());
+    }
+    // 1. Verify the backup before touching anything.
+    crate::module_model::verify_backup_file(&src_db, None).map_err(|e| {
+        format!("备份校验失败，已拒绝恢复（当前库未改动）：{e}")
+    })?;
+    {
+        let probe = Connection::open_with_flags(
+            &src_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(db_err)?;
+        let canonical_tables: i64 = probe
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('modules','module_versions','module_indexes')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let stamp: Option<String> = if table_exists(&probe, "module_model_meta")? {
+            probe
+                .query_row(
+                    "SELECT value FROM module_model_meta WHERE key='schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?
+        } else {
+            None
+        };
+        match stamp.as_deref().map(|v| v.trim().parse::<i64>()) {
+            Some(Ok(v))
+                if (crate::module_model::MIGRATION_BASE_VERSION
+                    ..=crate::module_model::SCHEMA_VERSION)
+                    .contains(&v) => {}
+            Some(_) => {
+                return Err(format!(
+                    "备份的 schema_version {:?} 超出本版本可打开的范围 {}..={}，已拒绝恢复（当前库未改动）",
+                    stamp,
+                    crate::module_model::MIGRATION_BASE_VERSION,
+                    crate::module_model::SCHEMA_VERSION
+                ));
+            }
+            None if canonical_tables > 0 => {
+                return Err(
+                    "备份含 canonical 表但没有 schema_version，已拒绝恢复（当前库未改动）"
+                        .into(),
+                );
+            }
+            None => {}
+        }
+    }
+    // 2. Snapshot the current database.
+    let mut pre_restore_backup = None;
+    if std::fs::metadata(&db_path).map(|m| m.len() > 0).unwrap_or(false) {
+        let vacuumed = Connection::open(&db_path)
+            .map_err(db_err)
+            .and_then(|conn| snapshot_database_file(&conn, &db_path, "prerestore"));
+        match vacuumed {
+            Ok(path) => pre_restore_backup = Some(path),
+            Err(vacuum_err) => {
+                // Corrupt current library: keep its raw bytes.
+                let secs = now_ms() / 1000;
+                let raw = crate::module_model::unique_backup_path(&format!(
+                    "{}.bak-prerestore-{secs}",
+                    db_path.display()
+                ));
+                std::fs::copy(&db_path, &raw).map_err(|e| {
+                    format!(
+                        "恢复前快照失败（VACUUM：{vacuum_err}；原始文件复制：{e}），已中止恢复"
+                    )
+                })?;
+                for suffix in ["-wal", "-shm"] {
+                    let side = PathBuf::from(format!("{}{suffix}", db_path.display()));
+                    if side.is_file() {
+                        let _ = std::fs::copy(
+                            &side,
+                            PathBuf::from(format!("{}{suffix}", raw.display())),
+                        );
+                    }
+                }
+                pre_restore_backup = Some(raw);
+            }
+        }
+    }
+    // 3. Merge backup content files additively.
+    let mut files_copied = 0usize;
+    if let Some(src) = src_files.filter(|d| d.is_dir()) {
+        fn merge_dir(src: &Path, dst: &Path, copied: &mut usize) -> SResult<()> {
+            std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+            for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let to = dst.join(entry.file_name());
+                if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                    merge_dir(&entry.path(), &to, copied)?;
+                } else if !to.exists() {
+                    std::fs::copy(entry.path(), &to)
+                        .map_err(|e| e.to_string())?;
+                    *copied += 1;
+                }
+            }
+            Ok(())
+        }
+        merge_dir(&src, &root.join("files"), &mut files_copied)?;
+    }
+    // 4. Swap the database in; stale sidecars never replay.
+    let staged = root.join(format!(
+        ".qimu.db.restore-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::copy(&src_db, &staged).map_err(|e| e.to_string())?;
+    {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)
+            .map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if side.exists() {
+            std::fs::remove_file(&side).map_err(|e| e.to_string())?;
+        }
+    }
+    let displaced = root.join(format!(
+        ".qimu.db.displaced-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let had_db = db_path.exists();
+    if had_db {
+        std::fs::rename(&db_path, &displaced).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = std::fs::rename(&staged, &db_path) {
+        if had_db {
+            let _ = std::fs::rename(&displaced, &db_path);
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("恢复换入数据库失败，已还原原库：{e}"));
+    }
+    if had_db {
+        let _ = std::fs::remove_file(&displaced);
+    }
+    Ok(LibraryRestoreOutcome {
+        pre_restore_backup,
+        restored_from: src_db,
+        files_copied,
+    })
 }
 
 #[cfg(test)]
