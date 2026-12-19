@@ -56,6 +56,9 @@ impl crate::store::Store {
         ordered_version_ids: &[String],
         increment: Option<Increment>,
     ) -> Result<ModuleVersion, String> {
+        // Cache identity (line C): reordering renumbers —
+        // a cache version's number is the server version's.
+        self.ensure_version_not_org_cache(moved_version_id, None)?;
         reorder_versions(&mut self.conn, module_id, moved_version_id, ordered_version_ids, increment)
             .map_err(|e| e.to_string())
     }
@@ -63,10 +66,12 @@ impl crate::store::Store {
     pub fn append_module_page(
         &mut self, version_id: &str, language: &str, content_hash: &str, title: &str, description: &str
     ) -> Result<Page, String> {
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         append_page(&mut self.conn, version_id, language, content_hash, title, description).map_err(|e| e.to_string())
     }
 
     pub fn reference_module_page(&mut self, version_id: &str, language: &str, page_id: &str) -> Result<Page, String> {
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         reference_page(&mut self.conn, version_id, language, page_id).map_err(|e| e.to_string())
     }
 
@@ -77,6 +82,7 @@ impl crate::store::Store {
     /// the returned entity's content is served by
     /// `get_module_page_content` without touching the legacy store.
     pub fn append_module_page_content(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str) -> Result<Page, String> {
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         let hash = self.file_put(bytes)?;
         let text_fp = crate::store::page_text_fp(bytes);
         let loose_fp = crate::store::page_loose_fp(bytes);
@@ -88,6 +94,7 @@ impl crate::store::Store {
     /// slide's speaker notes (讲稿) are recorded on the new
     /// entity's canonical content record in the same transaction.
     pub fn append_module_page_content_with_notes(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str, notes_text: &str) -> Result<Page, String> {
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         let hash = self.file_put(bytes)?;
         let text_fp = crate::store::page_text_fp(bytes);
         let loose_fp = crate::store::page_loose_fp(bytes);
@@ -119,6 +126,7 @@ impl crate::store::Store {
     /// Record-less entities keep having no record; the
     /// returned bool reports whether a record was updated.
     pub fn set_module_page_notes_text(&mut self, page_id: &str, notes_text: &str) -> Result<bool, String> {
+        self.ensure_page_not_org_cache(page_id)?;
         let Some(hash) = page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())? else {
             return Ok(false);
         };
@@ -255,6 +263,7 @@ impl crate::store::Store {
         description: &str,
         notes_override: Option<&str>,
     ) -> Result<PageEditOutcome, String> {
+        self.ensure_page_edit_not_org_cache(page_id, reference_id, scope)?;
         let package = crate::pptx::Package::load(bytes).map_err(|e| e.to_string())?;
         let slides = crate::pptx::slides(&package).map_err(|e| e.to_string())?;
         if slides.len() != 1 {
@@ -307,6 +316,7 @@ impl crate::store::Store {
         description: &str,
         notes_text: &str,
     ) -> Result<PageEditOutcome, String> {
+        self.ensure_page_edit_not_org_cache(page_id, reference_id, scope)?;
         let mut snapshot =
             page_content_snapshot(&self.conn, page_id).map_err(|e| e.to_string())?;
         snapshot.title = title.to_string();
@@ -344,6 +354,7 @@ impl crate::store::Store {
         page_id: &str,
         revision_id: &str,
     ) -> Result<PageRevision, String> {
+        self.ensure_page_not_org_cache(page_id)?;
         restore_page_revision(&mut self.conn, page_id, revision_id, "restore")
             .map_err(|e| e.to_string())
     }
@@ -357,6 +368,7 @@ impl crate::store::Store {
         &mut self,
         version_id: &str,
     ) -> Result<usize, String> {
+        self.ensure_version_not_org_cache(version_id, None)?;
         publish_pending_page_revisions_for_version(&mut self.conn, version_id)
             .map_err(|e| e.to_string())
     }
@@ -435,6 +447,7 @@ impl crate::store::Store {
         let version = self
             .get_module_version(version_id)?
             .ok_or_else(|| "版本不存在".to_string())?;
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         if version.kind != VersionKind::Draft {
             return Err("正式版本不能整稿覆盖保存".to_string());
         }
@@ -829,6 +842,7 @@ impl crate::store::Store {
     /// arrives demoted to a numberless draft, the source keeps
     /// at least one formal. See `transfer_version`.
     pub fn transfer_module_version(&mut self, version_id: &str, target_module_id: &str) -> Result<ModuleVersion, String> {
+        self.ensure_version_not_org_cache(version_id, None)?;
         transfer_version(&mut self.conn, version_id, target_module_id).map_err(|e| e.to_string())
     }
 
@@ -844,6 +858,7 @@ impl crate::store::Store {
         language: &str,
         ordered_reference_ids: &[String],
     ) -> Result<(), String> {
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         reorder_pages(&mut self.conn, version_id, language, ordered_reference_ids)
             .map_err(|e| e.to_string())
     }
@@ -852,6 +867,10 @@ impl crate::store::Store {
         &mut self,
         request: &VersionMergeRequest,
     ) -> Result<VersionMergeOutcome, String> {
+        self.ensure_version_not_org_cache(&request.subject_version_id, None)?;
+        for consumed in &request.consumed_version_ids {
+            self.ensure_version_not_org_cache(consumed, None)?;
+        }
         merge_versions(&mut self.conn, request).map_err(|e| e.to_string())
     }
 
@@ -859,12 +878,18 @@ impl crate::store::Store {
         &mut self,
         request: &ModuleMergeRequest,
     ) -> Result<ModuleMergeOutcome, String> {
+        if !self.list_org_cache_versions(&request.source_module_id)?.is_empty() {
+            return Err(crate::store_org_cache::ORG_CACHE_READONLY.to_string());
+        }
         merge_modules(&mut self.conn, request).map_err(|e| e.to_string())
     }
 
     /// Read-only simple-bind probe (line YO): the #30 drop's
     /// eligibility check — writes nothing.
     pub fn paste_cut_module(&mut self, request: &ModulePasteRequest) -> Result<ModulePasteOutcome, String> {
+        if !self.list_org_cache_versions(&request.source_module_id)?.is_empty() {
+            return Err(crate::store_org_cache::ORG_CACHE_READONLY.to_string());
+        }
         paste_cut_module(&mut self.conn, request).map_err(|e| e.to_string())
     }
 
@@ -880,6 +905,9 @@ impl crate::store::Store {
         &mut self,
         request: &ModuleMergeRequest,
     ) -> Result<SimpleBindOutcome, String> {
+        if !self.list_org_cache_versions(&request.source_module_id)?.is_empty() {
+            return Err(crate::store_org_cache::ORG_CACHE_READONLY.to_string());
+        }
         merge_modules_simple_bind(&mut self.conn, request).map_err(|e| e.to_string())
     }
     pub fn create_module_index(&mut self, name: &str) -> Result<String, String> {
@@ -1267,6 +1295,7 @@ impl crate::store::Store {
         title: &str,
         description: &str,
     ) -> Result<(), String> {
+        self.ensure_page_not_org_cache(page_id)?;
         // Metadata edit entry (fingerprint freshness, line
         // P5-1): the caller asserts the entity's content
         // pointer without sending bytes. When the entity owns
@@ -1297,6 +1326,7 @@ impl crate::store::Store {
     }
 
     pub fn delete_module_page_reference(&mut self, reference_id: &str) -> Result<(), String> {
+        self.ensure_reference_not_org_cache(reference_id)?;
         delete_page(&mut self.conn, reference_id).map_err(|e| e.to_string())
     }
 
@@ -1320,10 +1350,14 @@ impl crate::store::Store {
     /// IDs, groups and positions, in one transaction (history
     /// undo/redo primitive). See `restore_page_references`.
     pub fn restore_module_page_references(&mut self,snapshots:&[PageReferenceSnapshot])->Result<(),String>{
+        for snapshot in snapshots {
+            self.ensure_group_not_org_cache(&snapshot.group_id)?;
+        }
         restore_page_references(&mut self.conn,snapshots).map_err(|e|e.to_string())
     }
 
     pub fn delete_module_language(&mut self, version_id: &str, language: &str) -> Result<(), String> {
+        self.ensure_version_not_org_cache(version_id, Some(language))?;
         delete_language(&mut self.conn, version_id, language).map_err(|e| e.to_string())
     }
 
@@ -1334,6 +1368,7 @@ impl crate::store::Store {
         version_id: &str,
         new_language: &str,
     ) -> Result<LanguageContent, String> {
+        self.ensure_version_not_org_cache(version_id, None)?;
         revise_language(&mut self.conn, version_id, new_language).map_err(|e| e.to_string())
     }
 
@@ -1359,11 +1394,16 @@ impl crate::store::Store {
     }
 
     pub fn purge_module_version(&mut self, version_id: &str) -> Result<(), String> {
-        purge_version(&mut self.conn, version_id).map_err(|e| e.to_string())
+        purge_version(&mut self.conn, version_id).map_err(|e| e.to_string())?;
+        self.forget_org_cache_version(version_id)
     }
 
     pub fn purge_module_versions(&mut self, version_ids: &[String]) -> Result<(), String> {
-        purge_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())
+        purge_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())?;
+        for version_id in version_ids {
+            self.forget_org_cache_version(version_id)?;
+        }
+        Ok(())
     }
 
     /// Move a whole module into the recycle bin atomically:

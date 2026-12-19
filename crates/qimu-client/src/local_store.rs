@@ -750,6 +750,97 @@ impl LocalStore {
         store.build_module_submission_package(module_id, version_id)
     }
 
+    /// The single page-set form of the module package
+    /// (line C): only the named language group travels.
+    /// The submission dialog's page-set selector is the
+    /// intended caller; core refuses a group the version
+    /// does not carry.
+    pub fn build_module_submission_package_language(
+        &self,
+        module_id: &str,
+        version_id: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<
+        (
+            qimu_core::store::CanonSubmissionManifest,
+            Vec<(String, Vec<u8>)>,
+        ),
+        String,
+    > {
+        let store = self.store.lock().unwrap();
+        store.build_module_submission_package_language(module_id, version_id, language)
+    }
+
+    /// Language groups for the dialog's single page-set
+    /// selector (user model 2026-12-20).
+    pub fn submission_page_set_languages(
+        &self,
+        module_id: &str,
+        version_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let store = self.store.lock().unwrap();
+        store.submission_page_set_languages(module_id, version_id)
+    }
+
+    /// Record the pending cache conversion of a just-sent
+    /// submission (line C): approval converts the local
+    /// versions the package carried into read-only cache
+    /// of the landed server versions. Best-effort at the
+    /// send seat — a recording failure must not un-send a
+    /// submission the server already holds.
+    pub fn record_org_cache_pending(
+        &self,
+        submission_id: &str,
+        manifest: &qimu_core::store::CanonSubmissionManifest,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.record_org_cache_pending(submission_id, manifest)
+    }
+
+    /// Apply one of my submissions' verdict to the pending
+    /// conversions (line C): landed converts, rejected /
+    /// expired drops. Other states change nothing.
+    pub fn apply_org_cache_verdict(
+        &self,
+        submission_id: &str,
+        state: &str,
+        landed_index_id: &str,
+        landed_showroom_id: &str,
+    ) -> Result<qimu_core::store_org_cache::OrgCacheConversion, String> {
+        let store = self.store.lock().unwrap();
+        match state {
+            "landed" => store.convert_org_cache_submission(
+                submission_id,
+                landed_index_id,
+                landed_showroom_id,
+            ),
+            "rejected" | "expired" => {
+                store.drop_org_cache_pending(submission_id)?;
+                Ok(Default::default())
+            }
+            _ => Ok(Default::default()),
+        }
+    }
+
+    /// Whether a local version is server-version cache
+    /// (read-only; editing starts from a draft).
+    pub fn is_org_cache_version(&self, version_id: &str) -> bool {
+        self.store
+            .lock()
+            .map(|store| store.is_org_cache_version(version_id).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// Create the editable draft of a cache version (same
+    /// module, independent pages — line C).
+    pub fn create_draft_from_org_cache(
+        &self,
+        version_id: &str,
+    ) -> Result<qimu_core::module_model::ModuleVersion, String> {
+        let mut store = self.store.lock().unwrap();
+        store.create_draft_from_org_cache(version_id)
+    }
+
     /// Fix one index THIS library holds down as a local
     /// presentation (line YH — the local-fix road): core
     /// freezes the index at its current resolution into a

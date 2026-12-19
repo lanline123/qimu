@@ -599,8 +599,12 @@ impl Store {
                 }
             };
             if version_built.insert(entry.version_id.clone()) {
-                versions[vpos].groups =
-                    self.collect_submission_version(&version, &mut files, &mut file_seen)?;
+                versions[vpos].groups = self.collect_submission_version(
+                    &version,
+                    None,
+                    &mut files,
+                    &mut file_seen,
+                )?;
             }
             entries.push(crate::store::CanonSubmissionEntry {
                 entry: ModuleIndexEntry {
@@ -647,11 +651,20 @@ impl Store {
     fn collect_submission_version(
         &self,
         version: &crate::module_model::ModuleVersion,
+        only_language: Option<&str>,
         files: &mut Vec<(String, Vec<u8>)>,
         file_seen: &mut std::collections::HashSet<String>,
     ) -> Result<Vec<crate::store::CanonSubmissionGroup>, String> {
         let mut groups = Vec::new();
         for content in self.list_module_languages(&version.id)? {
+            // Single page-set form (line C): only the named
+            // language group travels; the version's other
+            // groups stay local and unsubmitted.
+            if let Some(only) = only_language {
+                if !content.language.eq_ignore_ascii_case(only) {
+                    continue;
+                }
+            }
             let pages = self.list_module_pages(&version.id, &content.language)?;
             if pages.is_empty() {
                 continue;
@@ -683,6 +696,11 @@ impl Store {
             });
         }
         if groups.is_empty() {
+            if let Some(only) = only_language {
+                return Err(format!(
+                    "投稿的版本没有 {only} 页面集（语言组），不能只上传该页面集"
+                ));
+            }
             return Err(format!(
                 "投稿条目解析到的版本没有任何页面，不能投稿：{}",
                 version.id
@@ -736,6 +754,65 @@ impl Store {
         module_id: &str,
         version_id: Option<&str>,
     ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
+        self.build_module_submission_package_language(module_id, version_id, None)
+    }
+
+    /// The single page-set form (line C, user model
+    /// 2026-12-20: 可只上传某一个页面集): the same
+    /// one-entry frozen package, but the carried version
+    /// travels with ONLY the named language group. The
+    /// landing needs no new shape — a manifest version
+    /// with one group is already landing-legal, and the
+    /// landed version then presents that language while
+    /// other languages keep resolving through the standing
+    /// per-language fallback to older versions. The entry
+    /// language is the named group. `language: None` is
+    /// the whole-version form above. A named group the
+    /// version does not carry (or carries empty) refuses
+    /// by name instead of packaging an empty submission.
+    /// Language groups the version a module package
+    /// would carry owns (the dialog's single page-set
+    /// selector reads this once at arm time). Mirrors
+    /// the package resolution: the named version, else
+    /// the standing latest formal version.
+    pub fn submission_page_set_languages(
+        &self,
+        module_id: &str,
+        version_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let version = match version_id {
+            Some(id) => self
+                .get_module_version(id)?
+                .ok_or_else(|| "投稿的版本不存在".to_string())?,
+            None => {
+                let base_order = self.base_lang_order();
+                crate::module_model::latest_active_formal_version_for_language(
+                    &self.conn,
+                    module_id,
+                    "",
+                    &base_order,
+                )
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "模块没有可投稿的正式版".to_string())?
+                .version
+            }
+        };
+        Ok(self
+            .list_module_languages(&version.id)?
+            .into_iter()
+            .map(|c| c.language)
+            .collect())
+    }
+
+    pub fn build_module_submission_package_language(
+        &self,
+        module_id: &str,
+        version_id: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
+        let only_language = language
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
         let module = self
             .get_module_record(module_id)?
             .ok_or_else(|| "投稿的模块不存在".to_string())?;
@@ -783,7 +860,23 @@ impl Store {
             .ok_or_else(|| "投稿的正式版没有版本号".to_string())?;
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut file_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let groups = self.collect_submission_version(&version, &mut files, &mut file_seen)?;
+        let groups = self.collect_submission_version(
+            &version,
+            only_language.as_deref(),
+            &mut files,
+            &mut file_seen,
+        )?;
+        if let Some(only) = &only_language {
+            if !groups
+                .iter()
+                .any(|g| g.language.eq_ignore_ascii_case(only))
+            {
+                return Err(format!(
+                    "投稿的版本没有 {only} 页面集（语言组），不能只上传该页面集"
+                ));
+            }
+        }
+        let language = only_language.clone().unwrap_or(language);
         let entry = ModuleIndexEntry {
             version_id: version.id.clone(),
             language,

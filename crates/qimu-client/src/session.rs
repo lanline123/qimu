@@ -313,7 +313,7 @@ impl App {
         let r = self.call(
             "POST",
             "/v1/auth/login",
-            Some(json!({ "username": self.username, "password": self.password, "installId": install_id(), "appVersion": app_version(), "os": os_name(), "deviceId": device_id() })),
+            Some(json!({ "username": self.username, "password": self.password, "installId": install_id(), "appVersion": app_version(), "os": os_name() })),
         );
         match r {
             Ok(v) => {
@@ -747,7 +747,7 @@ impl App {
             None,
             "POST",
             "/v1/auth/login",
-            Some(json!({ "username": username, "password": self.add_pass, "installId": install_id(), "appVersion": app_version(), "os": os_name(), "deviceId": device_id() })),
+            Some(json!({ "username": username, "password": self.add_pass, "installId": install_id(), "appVersion": app_version(), "os": os_name() })),
             false,
         ) {
             Ok(v) => {

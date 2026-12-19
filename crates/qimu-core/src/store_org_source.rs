@@ -12,6 +12,16 @@
 //! of minting a fresh module every time (the duplicate
 //! landing that took the module count 2 → 4 on a re-submit).
 //!
+//! Under the 2026-12-20 upload model this mapping is the
+//! whole targeting判读: the four upload intents are
+//! abolished, a local modification upload always submits a
+//! new version, and the mapping decides which enterprise
+//! module's chain that version joins (a legacy client's
+//! intent/target fields are ignored server-side). Editing
+//! means drafting locally and submitting the draft as a
+//! new version; the landing refuses a same-number changed
+//! version instead of editing the published one in place.
+//!
 //! Identity key: (submitter, source server, source module
 //! id). The submitter is part of the key because source ids
 //! live in the submitter's local id space — two members can
@@ -212,8 +222,11 @@ impl Store {
     }
 
     /// Every source mapping a submitter holds — the read
-    /// face later lines (upload intent, follow policy)
-    ///判别 against.
+    /// face later lines (follow policy, the submitter's
+    /// server-cache conversion after approval)判别 against.
+    /// (The upload-intent判别 this once anticipated is
+    /// abolished by the 2026-12-20 model; the mapping
+    /// itself is the targeting.)
     pub fn list_org_source_mappings(
         &self,
         submitter_id: &str,

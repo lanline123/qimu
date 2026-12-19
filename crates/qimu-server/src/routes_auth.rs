@@ -17,14 +17,6 @@ pub(crate) struct LoginReq {
     app_version: Option<String>,
     #[serde(default)]
     os: Option<String>,
-    /// Business device id (user ruling 2026-12-20):
-    /// distinguishes one account's machines for
-    /// per-device share-claim cursors. Separate from
-    /// the statistics installId above; optional —
-    /// older clients omit it and keep the legacy
-    /// shared-bucket behaviour.
-    #[serde(default)]
-    device_id: Option<String>,
 }
 
 pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): Json<LoginReq>) -> Api<Value> {
@@ -48,18 +40,15 @@ pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): J
             }
         }
     }
-    let carry = if req.install_id.as_deref().is_some_and(|s| !s.is_empty())
-        || req.device_id.as_deref().is_some_and(|s| !s.is_empty())
-    {
-        Some(InstallCarry {
-            install_id: req.install_id.as_deref().unwrap_or(""),
+    let carry = req
+        .install_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|id| InstallCarry {
+            install_id: id,
             app_version: req.app_version.as_deref().unwrap_or(""),
             os: req.os.as_deref().unwrap_or(""),
-            device_id: req.device_id.as_deref().unwrap_or(""),
-        })
-    } else {
-        None
-    };
+        });
     let result = {
         let store = st.store.lock().unwrap();
         store.login_with_ip_carry(

@@ -261,14 +261,13 @@ impl Store {
         let now = now_ms();
         self.conn
             .execute(
-                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms, install_id, device_id) VALUES(?1,?2,?3,'user',?4,?3,?5,?6)",
+                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms, install_id) VALUES(?1,?2,?3,'user',?4,?3,?5)",
                 params![
                     token,
                     user.id,
                     now,
                     client_ip,
                     carry.map(|c| c.install_id),
-                    carry.map(|c| c.device_id).filter(|d| !d.is_empty()),
                 ],
             )
             .map_err(db_err)?;
@@ -293,7 +292,7 @@ impl Store {
     /// the touch is throttled so plain reads stay reads, mostly.
     pub fn session_by_token(&self, token: &str) -> SResult<Option<SessionRec>> {
         let row = self.conn.query_row(
-            "SELECT kind, user_id, client_ip, created_ms, last_seen_ms, install_id, device_id FROM sessions WHERE token=?1",
+            "SELECT kind, user_id, client_ip, created_ms, last_seen_ms, install_id FROM sessions WHERE token=?1",
             params![token],
             |r| {
                 Ok((
@@ -304,7 +303,6 @@ impl Store {
                         created_ms: r.get(3)?,
                         last_seen_ms: r.get(4)?,
                         install_id: r.get(5)?,
-                        device_id: r.get(6)?,
                     },
                     r.get::<_, Option<String>>(5)?,
                 ))

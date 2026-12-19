@@ -1267,6 +1267,41 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    // Cache identity conversion (line C):
+                    // a landed verdict converts the local
+                    // versions that submission carried into
+                    // read-only cache of the server versions
+                    // (the pending rows recorded at send
+                    // time name them); rejected / expired
+                    // drops the pending rows and the local
+                    // copy stays editable. Idempotent — a
+                    // converted submission has no pending
+                    // rows left for the next sweep.
+                    if let Some(local) = self.local.clone() {
+                        let mut converted = 0usize;
+                        let mut diverged = 0usize;
+                        for item in &self.my_submissions {
+                            if let Ok(outcome) = local.apply_org_cache_verdict(
+                                &s(item, "id"),
+                                &s(item, "state"),
+                                &s(item, "landed_index_id"),
+                                &s(item, "landed_showroom_id"),
+                            ) {
+                                converted += outcome.converted;
+                                diverged += outcome.diverged;
+                            }
+                        }
+                        if converted > 0 {
+                            self.msg = format!(
+                                "投稿已通过：本地 {converted} 个版本已转为服务器版本缓存（只读，修改请创建草稿）"
+                            );
+                            self.refresh_local();
+                        } else if diverged > 0 {
+                            self.msg = format!(
+                                "投稿已通过，但本地 {diverged} 个版本在投稿后已被修改，未转为缓存，仍可编辑"
+                            );
+                        }
+                    }
                 }
             }
             RemoteKind::SweepCachePolicy => {

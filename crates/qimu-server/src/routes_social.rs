@@ -72,20 +72,30 @@ pub(crate) struct SubmissionReq {
     folder_name: Option<String>,
     /// Publication scope (§7.8), carried to the landing item.
     scope: Option<String>,
-    /// Upload intent (line B3b): one of
-    /// `new_enterprise_module` / `update_existing_module` /
-    /// `independent_copy` / `reference_standard_module`,
-    /// chosen in the submission dialog for module/version
-    /// targets. Accepted and validated here; the landing
-    /// discrimination is line B3's source-mapping work —
-    /// until it reads the intent, the landing keeps
-    /// today's behaviour.
-    #[serde(default)]
-    upload_intent: Option<String>,
-    /// The existing enterprise module an update/reference
-    /// intent names (line B3b).
-    #[serde(default)]
-    target_module_id: Option<String>,
+    /// Legacy upload intent (line B3b), abolished by the
+    /// 2026-12-20 upload model: a local modification upload
+    /// is always "submit a new version of the module"
+    /// through the standing submission/review chain (every
+    /// submitter is reviewed, super admins included), so
+    /// the four old intents
+    /// (`new_enterprise_module` / `update_existing_module` /
+    /// `independent_copy` / `reference_standard_module`)
+    /// no longer discriminate anything. The field stays on
+    /// the wire for old clients and is received but
+    /// IGNORED — any spelling (or none) maps to the one
+    /// submit-new-version behaviour and is never a reason
+    /// to refuse the package.
+    #[serde(default, rename = "upload_intent")]
+    _upload_intent: Option<String>,
+    /// Legacy target of an update/reference intent (line
+    /// B3b), likewise received but ignored under the
+    /// 2026-12-20 model: which enterprise module a package
+    /// version joins is decided by the source mapping at
+    /// landing (same source → same module, new version in
+    /// its chain), never by a client-named target, and a
+    /// missing/empty target refuses nothing.
+    #[serde(default, rename = "target_module_id")]
+    _target_module_id: Option<String>,
     /// Publish strategy tier chosen at submit time (line
     /// B2): `latest` （始终最新， the default) / `reviewed`
     /// （跟随审核版） / `frozen` （完全冻结）. Absent reads as the
@@ -164,25 +174,12 @@ pub(crate) async fn create_submission(
     if manifest.format != 2 {
         return Err(bad("提交包格式版本不受支持"));
     }
-    // Upload-intent adapter validation (line B3b): a
-    // named intent must be one of the four wire spellings,
-    // and the two intents that act on an existing module
-    // must name it. Absent intent (index submissions,
-    // older clients) is today's behaviour, untouched.
-    match req.upload_intent.as_deref() {
-        None | Some("new_enterprise_module") | Some("independent_copy") => {}
-        Some("update_existing_module") | Some("reference_standard_module") => {
-            if req
-                .target_module_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                return Err(bad("更新已有/引用标准模块须选择已有的企业模块"));
-            }
-        }
-        Some(_) => return Err(bad("上传方式不受支持")),
-    }
+    // No upload-intent validation (2026-12-20 upload
+    // model): the four intents are abolished and every
+    // upload is the one submit-new-version flow, so a
+    // legacy client's `upload_intent` / `target_module_id`
+    // (any spelling, target present or missing) is
+    // accepted and ignored above — never refused here.
     if manifest.commit.entries.is_empty() {
         return Err(bad("提交包没有任何条目"));
     }
@@ -3347,6 +3344,76 @@ mod share_route_tests {
             format!("Bearer {token}").parse().unwrap(),
         );
         headers
+    }
+
+    /// Legacy upload-intent compatibility (2026-12-20
+    /// upload model): the four intents are abolished and
+    /// every upload is submit-new-version, so an old
+    /// client's `upload_intent` / `target_module_id` is
+    /// received but ignored — an update/reference intent
+    /// naming no target, and even an unknown spelling,
+    /// must be accepted into review exactly like a
+    /// current client's intent-free package, never
+    /// refused. The submitter here is the super admin:
+    /// approval is universal under the new model, so the
+    /// package still lands in the pending queue.
+    #[tokio::test]
+    async fn legacy_upload_intent_is_ignored_never_refused() {
+        let (st, _group, root_token, _bob_token, _carol_token, _bob_id, _index_id, _item_id) =
+            fixture("intent-compat");
+        let body = |intent: Option<&str>, source: &str| {
+            let mut v = json!({
+                "title": "旧客户端提交",
+                "source_index_id": source,
+                "manifest": {
+                    "format": 2,
+                    "index_name": "落地索引",
+                    "commit": {
+                        "branch": "main",
+                        "message": "",
+                        "entries": [{
+                            "version_id": "v-1",
+                            "language": "zh",
+                            "policy_json": "{\"mode\":\"locked\"}",
+                            "entry_json": "{}"
+                        }]
+                    },
+                    "modules": [{ "id": "m-1", "name": "模块甲", "description": "" }],
+                    "versions": [{
+                        "id": "v-1",
+                        "module_id": "m-1",
+                        "number": "1.0",
+                        "created_ms": 1,
+                        "groups": [{ "language": "zh", "pages": [] }]
+                    }]
+                },
+                "files": {}
+            });
+            if let Some(intent) = intent {
+                v["upload_intent"] = json!(intent);
+            }
+            v
+        };
+        // Update/reference intents without a target, an
+        // unknown spelling, and no intent at all: all four
+        // enter review; none is refused for its intent.
+        for (intent, source) in [
+            (Some("update_existing_module"), "src-intent-1"),
+            (Some("reference_standard_module"), "src-intent-2"),
+            (Some("some_future_spelling"), "src-intent-3"),
+            (None, "src-intent-4"),
+        ] {
+            let req: SubmissionReq =
+                serde_json::from_value(body(intent, source)).unwrap();
+            let Json(rec) = create_submission(
+                State(st.clone()),
+                headers(&root_token),
+                Json(req),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("intent {intent:?} must be accepted"));
+            assert_eq!(rec["state"], "pending_admin", "intent {intent:?}");
+        }
     }
 
     async fn create_share_h(

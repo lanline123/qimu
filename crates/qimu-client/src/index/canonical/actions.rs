@@ -1011,19 +1011,6 @@ impl App {
             self.index.canonical_submission = Some(submission);
             return;
         }
-        // Upload intent (line B3b): update/reference must
-        // name an existing enterprise module before
-        // anything is packaged or sent — the dialog
-        // reopens with the choices intact.
-        if let Some(reason) = submission
-            .upload
-            .as_ref()
-            .and_then(|u| u.block_reason())
-        {
-            self.msg = format!("投稿失败：{reason}");
-            self.index.canonical_submission = Some(submission);
-            return;
-        }
         // The title is the one required word (line T7):
         // refuse a blank one here, before packaging, with
         // the dialog left standing — never a package the
@@ -1050,15 +1037,21 @@ impl App {
                 index_id,
                 commit_id.as_deref(),
             ),
-            CanonicalSubmissionTarget::Module { module_id } => {
-                l.build_module_submission_package(module_id, None)
-            }
+            CanonicalSubmissionTarget::Module { module_id } => l
+                .build_module_submission_package_language(
+                    module_id,
+                    None,
+                    Some(submission.page_set_language.as_str())
+                        .filter(|s| !s.is_empty()),
+                ),
             CanonicalSubmissionTarget::Version {
                 module_id,
                 version_id,
-            } => l.build_module_submission_package(
+            } => l.build_module_submission_package_language(
                 module_id,
                 Some(version_id.as_str()),
+                Some(submission.page_set_language.as_str())
+                    .filter(|s| !s.is_empty()),
             ),
         });
         let (manifest, files) = match package {
@@ -1074,6 +1067,9 @@ impl App {
                 return;
             }
         };
+        // Kept typed for the pending cache conversion
+        // recorded at send time (line C).
+        let typed_manifest = manifest.clone();
         let manifest = match serde_json::to_value(&manifest) {
             Ok(v) => v,
             Err(e) => {
@@ -1100,6 +1096,18 @@ impl App {
         // straight to the server's submission door.
         match self.call("POST", "/v1/submissions", Some(body)) {
             Ok(v) => {
+                // Pending cache conversion (line C): the
+                // server now holds this package under its
+                // submission id; when the my-submissions
+                // sweep later reports it landed, the local
+                // versions it carried convert into read-only
+                // cache of the landed server versions.
+                // Best-effort — the submission already
+                // committed server-side.
+                if let Some(local) = &self.local {
+                    let _ = local
+                        .record_org_cache_pending(&s(&v, "id"), &typed_manifest);
+                }
                 // The answer's state names the gate
                 // the package entered: it waits at
                 // its scope's gate, and the message

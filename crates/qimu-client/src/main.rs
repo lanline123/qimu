@@ -16,7 +16,6 @@ mod community;
 mod content;
 mod content_detail;
 mod unit_create;
-mod upload_intent;
 mod unit_header;
 mod unit_notes;
 mod unit_text;

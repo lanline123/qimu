@@ -988,10 +988,35 @@ impl App {
     /// canonical and legacy version ids live in disjoint
     /// spaces, so the bring-forward check below can never
     /// meet a legacy session.
-    pub(super) fn open_canonical_page_editor(&mut self, spec: CanonEditorSpec, page: usize) {
+    pub(super) fn open_canonical_page_editor(&mut self, mut spec: CanonEditorSpec, page: usize) {
         if self.editor_opening.is_some() {
             self.say("编辑器正在打开，请稍候");
             return;
+        }
+        // Cache identity (line C): a server-version cache
+        // is read-only — the edit entry creates the draft
+        // (same module, independent pages) and opens THAT,
+        // instead of opening the cache and refusing at
+        // save time. The read-only open stays the viewing
+        // road and never diverts.
+        if let Some(local) = self.local.clone() {
+            if local.is_org_cache_version(&spec.version_id) {
+                match local.create_draft_from_org_cache(&spec.version_id) {
+                    Ok(draft) => {
+                        self.msg =
+                            "该版本是服务器版本缓存（只读），已创建草稿并打开草稿编辑"
+                                .to_string();
+                        spec.version_id = draft.id;
+                        spec.kind = "draft".to_string();
+                        spec.number = None;
+                        self.refresh_local();
+                    }
+                    Err(e) => {
+                        self.msg = format!("创建草稿失败：{e}");
+                        return;
+                    }
+                }
+            }
         }
         if let Some(pos) = self.overlays.iter().rposition(|o| {
             matches!(o, Overlay::PageEdit(pe) if pe.version_id == spec.version_id && !pe.readonly)

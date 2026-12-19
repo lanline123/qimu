@@ -211,19 +211,21 @@ impl App {
             return;
         };
         let mut keep = true;
+        // A module/version submission is one thing only
+        // (user ruling 2026-12-20): submit a new version of
+        // that module for review — no landing choice stands
+        // in the dialog. An index submission keeps the
+        // standing 投稿 wording.
+        let new_version = matches!(
+            submission.target,
+            CanonicalSubmissionTarget::Module { .. }
+                | CanonicalSubmissionTarget::Version { .. }
+        );
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(panel_title_text("投稿".to_string()));
+            ui.label(panel_title_text(
+                if new_version { "提交新版本" } else { "投稿" }.to_string(),
+            ));
             ui.add_space(4.0);
-            // ── What the landing means (line B3b) ──
-            // Module/version targets pick one of the four
-            // upload intents; update/reference also name
-            // the existing enterprise module through the
-            // shared selector. Index targets carry no
-            // single intent and skip the seat entirely.
-            if let Some(upload) = submission.upload.as_mut() {
-                crate::upload_intent::upload_intent_picker(ui, upload);
-                ui.add_space(6.0);
-            }
             let preview = self.index.submission_preview.clone();
             egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 210.0).clamp(90.0, 490.0)).show(ui, |ui| {
             if let Some(m) = &preview {
@@ -346,6 +348,35 @@ impl App {
                     submission.publish_strategy = value.to_string();
                 }
             }
+            // ── Single page set (user model 2026-12-20) ──
+            // A module/version submission may carry only
+            // one page set (language group); the rest is
+            // carried over from the server's current
+            // version when the new version lands.
+            if new_version && submission.page_set_options.len() > 1 {
+                ui.add_space(6.0);
+                ui.label("提交范围");
+                if ui
+                    .selectable_label(
+                        submission.page_set_language.is_empty(),
+                        "全部页面集（整版提交）",
+                    )
+                    .clicked()
+                {
+                    submission.page_set_language = String::new();
+                }
+                for lang in submission.page_set_options.clone() {
+                    if ui
+                        .selectable_label(
+                            submission.page_set_language == lang,
+                            format!("只提交{}页面集", lang_display_name(&lang)),
+                        )
+                        .clicked()
+                    {
+                        submission.page_set_language = lang;
+                    }
+                }
+            }
             ui.add_space(6.0);
             // ── The words ──
             ui.label("投稿说明");
@@ -399,7 +430,11 @@ impl App {
             };
             ui.label(format!("{} · {}", target, scope));
             ui.horizontal(|ui| {
-                if ui.button(if preview.is_some() { "确认投稿" } else { "预览实际投稿内容" }).clicked() {
+                if ui.button(if preview.is_some() {
+                    if new_version { "提交新版本" } else { "确认投稿" }
+                } else {
+                    "预览实际投稿内容"
+                }).clicked() {
                     actions.push(CanonicalAction::ConfirmSubmission);
                 }
                 if ui.button("取消").clicked() {

@@ -676,15 +676,23 @@ fn format_one_package_is_refused_by_name() {
 }
 
 #[test]
-fn same_source_changed_formal_version_updates_in_place_and_other_submitter_is_isolated() {
-    // Line B3: a third package from the same source whose
-    // standing formal version changed content at the source
-    // (same number, different pages) updates that version
-    // in place — same module, same version id, new pages —
-    // and the module count never grows. The same source
-    // module ids from a DIFFERENT submitter are a different
-    // source identity and adopt as their own modules.
-    let root = temp_root("b3-inplace");
+fn same_source_same_number_changed_version_is_refused_and_other_submitter_is_isolated() {
+    // 2026-12-20 upload model: a local modification upload
+    // adds a NEW version to the server module — editing
+    // means drafting locally and submitting under a new
+    // number. A package whose standing formal version
+    // changed content at the source under the SAME number
+    // is therefore refused by name (never edited in place:
+    // fixed entries pinning that version must not silently
+    // change content), the landing rolls back, the
+    // submission stays pending, and the standing version —
+    // including the en group this single-group package does
+    // not carry — is untouched. (Line B3's source mapping
+    // still decides the module: the count never grows.)
+    // The same source module ids from a DIFFERENT submitter
+    // are a different source identity and adopt as their
+    // own modules.
+    let root = temp_root("b3-same-number");
     let store = Store::open(&root).unwrap();
     let (manifest, files) = build_package(
         vec![a10(), b20()],
@@ -704,7 +712,9 @@ fn same_source_changed_formal_version_updates_in_place_and_other_submitter_is_is
         .unwrap();
     let a10_id = store.list_module_versions(&mod_a.id).unwrap()[0].id.clone();
 
-    // Same source, 甲 1.0 content changed at the source.
+    // Same source, 甲 1.0 content changed at the source,
+    // resubmitted under the same number as a single zh
+    // page set.
     let a10_changed = VSpec {
         id: "v-a10",
         module: "m-a",
@@ -718,16 +728,24 @@ fn same_source_changed_formal_version_updates_in_place_and_other_submitter_is_is
     );
     let rec2 = submission("sub-b3-2", "pending_dept", "dept", Some("src-b3"));
     stage_and_insert(&store, &rec2, &manifest2, &files2);
-    store
+    let err = store
         .land_submission("sub-b3-2", &manifest2, "admin-1")
-        .unwrap();
+        .unwrap_err();
+    assert!(err.contains("新版本号"), "unexpected error: {err}");
+    assert!(err.contains("改号"), "unexpected error: {err}");
+    assert_eq!(
+        store.get_submission("sub-b3-2").unwrap().unwrap().state,
+        "pending_dept"
+    );
     assert_eq!(store.list_module_records().unwrap().len(), 2);
     let a_versions = store.list_module_versions(&mod_a.id).unwrap();
     assert_eq!(a_versions.len(), 1);
     assert_eq!(a_versions[0].id, a10_id);
     let zh_pages = store.list_module_pages(&a10_id, "zh").unwrap();
     assert_eq!(zh_pages.len(), 2);
-    assert_eq!(zh_pages[0].title, "甲一·原位改");
+    assert_eq!(zh_pages[0].title, "甲一");
+    // The en group the package did not carry survives.
+    assert_eq!(store.list_module_pages(&a10_id, "en").unwrap().len(), 2);
 
     // A different submitter with the same local module ids
     // is a different source: fresh enterprise modules, its
@@ -746,6 +764,90 @@ fn same_source_changed_formal_version_updates_in_place_and_other_submitter_is_is
     assert_eq!(store.list_module_records().unwrap().len(), 4);
     assert_eq!(store.list_org_source_mappings("user-1").unwrap().len(), 2);
     assert_eq!(store.list_org_source_mappings("user-2").unwrap().len(), 2);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn single_language_group_upload_composes_new_version_with_current_groups_carried_over() {
+    // 2026-12-20 upload model, single page set: after 甲
+    // 1.0 (zh + en) has landed, a package carrying only a
+    // new zh group as 甲 1.1 lands a NEW version composed
+    // of the uploaded zh group plus the server current
+    // version's en group carried over — the en language
+    // does not drop out of the chain, and the carried
+    // pages are the standing entities themselves.
+    let root = temp_root("single-group");
+    let store = Store::open(&root).unwrap();
+    let (manifest, files) = build_package(
+        vec![a10(), b20()],
+        vec![("v-a10", false, "zh"), ("v-b20", false, "zh")],
+    );
+    let rec = submission("sub-sg-1", "pending_dept", "dept", Some("src-sg"));
+    stage_and_insert(&store, &rec, &manifest, &files);
+    store
+        .land_submission("sub-sg-1", &manifest, "admin-1")
+        .unwrap();
+    let mod_a = store
+        .list_module_records()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.name == "模块甲")
+        .unwrap();
+    let a10_id = store.list_module_versions(&mod_a.id).unwrap()[0].id.clone();
+    let en_before: Vec<String> = store
+        .list_module_pages(&a10_id, "en")
+        .unwrap()
+        .iter()
+        .map(|pg| pg.id.clone())
+        .collect();
+    assert_eq!(en_before.len(), 2);
+
+    // Only the zh page set travels, as the new number 1.1.
+    let a11_zh_only = VSpec {
+        id: "v-a11",
+        module: "m-a",
+        number: "1.1",
+        groups: vec![("zh", vec!["甲一·改", "甲二"], vec![])],
+        created_ms: 110,
+    };
+    let (manifest2, files2) = build_package(
+        vec![a11_zh_only, b20()],
+        vec![("v-a11", true, "zh"), ("v-b20", false, "zh")],
+    );
+    let rec2 = submission("sub-sg-2", "pending_dept", "dept", Some("src-sg"));
+    stage_and_insert(&store, &rec2, &manifest2, &files2);
+    store
+        .land_submission("sub-sg-2", &manifest2, "admin-1")
+        .unwrap();
+    // Same enterprise module, chain grew by the new version.
+    assert_eq!(store.list_module_records().unwrap().len(), 2);
+    let a_versions = store.list_module_versions(&mod_a.id).unwrap();
+    assert_eq!(a_versions.len(), 2);
+    let a11 = a_versions
+        .iter()
+        .find(|v| v.number.as_deref() == Some("1.1.0"))
+        .unwrap();
+    let mut langs: Vec<String> = store
+        .list_module_languages(&a11.id)
+        .unwrap()
+        .iter()
+        .map(|l| l.language.clone())
+        .collect();
+    langs.sort();
+    assert_eq!(langs, vec!["en".to_string(), "zh".to_string()]);
+    let zh_pages = store.list_module_pages(&a11.id, "zh").unwrap();
+    assert_eq!(zh_pages[0].title, "甲一·改");
+    // Carried en: same page entities, same order.
+    let en_after: Vec<String> = store
+        .list_module_pages(&a11.id, "en")
+        .unwrap()
+        .iter()
+        .map(|pg| pg.id.clone())
+        .collect();
+    assert_eq!(en_after, en_before);
+    // The standing 1.0 is untouched.
+    assert_eq!(store.list_module_pages(&a10_id, "zh").unwrap()[0].title, "甲一");
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

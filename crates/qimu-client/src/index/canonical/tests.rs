@@ -153,7 +153,6 @@
                 index_id: "midx-1".to_string(),
                 commit_id: None,
             },
-            upload: None,
             title: "演示索引".to_string(),
             folder_id: String::new(),
             scope: "org_public".to_string(),
@@ -162,6 +161,8 @@
             note: String::new(),
             supersedes: String::new(),
             supersedes_options: Vec::new(),
+            page_set_language: String::new(),
+            page_set_options: Vec::new(),
         }
     }
 
@@ -258,38 +259,40 @@
     }
 
     #[test]
-    fn submission_body_carries_upload_intent_adapter_params() {
-        // Line B3b: a module submission's four-choice
-        // intent rides the body verbatim; update/reference
-        // also carry the picked existing module, and an
-        // index submission (no single intent) carries
-        // neither field.
+    fn submission_body_carries_no_landing_choice_params() {
+        // User ruling 2026-12-20: the four upload intents
+        // are retired — a module/version submission means
+        // one thing, a new version of that module entering
+        // review, and no landing choice stands in the
+        // dialog. The body therefore carries neither
+        // adapter key for any target kind, while the
+        // standing choices (title, scope, manifest, files)
+        // ride exactly as before.
         let manifest = json!({ "format": 2 });
         let files = json!({});
-        let mut submission = submission_fixture();
-        submission.target = CanonicalSubmissionTarget::Module {
-            module_id: "mod-1".to_string(),
-        };
-        let mut upload = crate::upload_intent::UploadIntentChoice::new(
-            vec![("ent-9".to_string(), "标准封面".to_string())],
-            true,
-        );
-        submission.upload = Some(upload.clone());
-        let body = canonical_submission_body(&submission, &manifest, &files);
-        assert_eq!(body["upload_intent"], "new_enterprise_module");
-        assert!(body.get("target_module_id").is_none());
-
-        upload.intent = crate::upload_intent::UploadIntent::UpdateExistingModule;
-        upload.existing_module_id = "ent-9".to_string();
-        upload.existing_module_name = "标准封面".to_string();
-        submission.upload = Some(upload);
-        let body = canonical_submission_body(&submission, &manifest, &files);
-        assert_eq!(body["upload_intent"], "update_existing_module");
-        assert_eq!(body["target_module_id"], "ent-9");
-
-        let bare = canonical_submission_body(&submission_fixture(), &manifest, &files);
-        assert!(bare.get("upload_intent").is_none());
-        assert!(bare.get("target_module_id").is_none());
+        for target in [
+            CanonicalSubmissionTarget::Index {
+                index_id: "midx-1".to_string(),
+                commit_id: None,
+            },
+            CanonicalSubmissionTarget::Module {
+                module_id: "mod-1".to_string(),
+            },
+            CanonicalSubmissionTarget::Version {
+                module_id: "mod-1".to_string(),
+                version_id: "ver-1".to_string(),
+            },
+        ] {
+            let mut submission = submission_fixture();
+            submission.target = target;
+            let body = canonical_submission_body(&submission, &manifest, &files);
+            assert!(body.get("upload_intent").is_none());
+            assert!(body.get("target_module_id").is_none());
+            assert_eq!(body["title"], "演示索引");
+            assert_eq!(body["scope"], "org_public");
+            assert_eq!(body["manifest"], manifest);
+            assert_eq!(body["files"], files);
+        }
     }
 
     #[test]

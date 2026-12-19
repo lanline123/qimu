@@ -590,7 +590,17 @@ impl Store {
 
     /// The landing transaction (design §6.3): rebuild a pending
     /// submission's package as organization content and stamp
-    /// the submission landed. The package is a format-2
+    /// the submission landed. Under the 2026-12-20 upload
+    /// model this is the one upload road: a local modification
+    /// arrives as a submission (reviewed for every submitter,
+    /// super admins included — the gate state is decided
+    /// before this seat) and lands as a NEW version of the
+    /// server module its source mapping names; a same-number
+    /// changed version is refused rather than edited in
+    /// place, and a single-language-group package composes
+    /// its new version with the current version's remaining
+    /// groups carried over (both判读s at the version loop).
+    /// The package is a format-2
     /// canonical manifest (line SR3-a manifest refactor) and
     /// the rebuild consumes it natively: one module per
     /// manifest module, one formal module version per manifest
@@ -951,20 +961,54 @@ impl Store {
                         }
                     }
                 }
-                // Version-chain reuse: a formal version with
-                // this number already standing on the reused
-                // module IS this package version's landed
-                // counterpart. Identical page sequences reuse
-                // it untouched; a changed sequence is the
-                // formal version edited in place at the
-                // source, so its language groups are replaced
-                // in place under the same version id (formal
-                // versions are editable in place — the id is
-                // the identity, the number the business
-                // label). Page entities are never deleted by
-                // the replacement: the cascade drops only
-                // this version's references, and re-landing
-                // reuses entities by fingerprint.
+                // Single page-set upload (2026-12-20 upload
+                // model): a package carrying exactly ONE
+                // version of this module, and that version
+                // exactly one language group, is the
+                // "只传单个页面集" shape — the new version it
+                // lands is composed of that group plus the
+                // server current version's remaining groups
+                // carried over (below). The manifest carries
+                // no partial flag, so this shape is the
+                //判读: a multi-version package (an index
+                // bundle carrying history) or a multi-group
+                // version is a full bundle exactly as
+                // reviewed, and a language it omits stays
+                // omitted (a removed language is not
+                // resurrected).
+                let partial_single_group = v.groups.len() == 1
+                    && manifest
+                        .versions
+                        .iter()
+                        .filter(|other| other.module_id == v.module_id)
+                        .count()
+                        == 1;
+                // Version-chain reuse under the 2026-12-20
+                // model (a local modification upload adds a
+                // NEW version to the server module; editing
+                // means drafting locally and submitting that
+                // draft as a new version): a formal version
+                // with this number already standing on the
+                // reused module IS this package version's
+                // landed counterpart ONLY when the content is
+                // identical — the unchanged re-adoption an
+                // index bundle carries beside its new
+                // versions, reused untouched. The same number
+                // with changed content is an in-place edit of
+                // an already-published formal version, which
+                // the new model abolishes: it is refused by
+                // name below (the whole landing rolls back,
+                // the submission stays pending) and the
+                // submitter re-submits under a new number.
+                // Refusing — rather than silently minting the
+                // next number server-side — keeps the landed
+                // number the one review saw (the
+                // formalize-with-exact-number contract) and
+                // the active-formal number uniqueness the
+                // model stands on; no numbering policy is
+                // invented here. A genuinely new number joins
+                // the chain as a new formal version (the
+                // None arm).
                 let standing_version = match &normalized {
                     Some(number) => crate::module_model::list_versions(
                         &self.conn,
@@ -987,7 +1031,16 @@ impl Store {
                             .into_iter()
                             .map(|c| c.language)
                             .collect();
-                        if standing_langs.len() != v.groups.len() {
+                        // A single page-set package is judged
+                        // on the one group it carries: the
+                        // standing version's other groups are
+                        // exactly what composition carries
+                        // over, so their absence from the
+                        // package is not a change. A full
+                        // bundle must match group for group.
+                        if !partial_single_group
+                            && standing_langs.len() != v.groups.len()
+                        {
                             identical = false;
                         }
                         if identical {
@@ -1023,40 +1076,27 @@ impl Store {
                             }
                         }
                         if !identical {
-                            self.conn
-                                .execute(
-                                    "DELETE FROM module_language_contents WHERE version_id=?1",
-                                    params![sv.id],
-                                )
-                                .map_err(db_err)?;
-                            for g in &v.groups {
-                                let language =
-                                    g.language.trim().to_ascii_lowercase();
-                                for pg in &g.pages {
-                                    let bytes = self
-                                        .staged_file_get(id, &pg.content_hash)?;
-                                    let landed_page_id = self
-                                        .land_page_package_into_version(
-                                            &sv.id,
-                                            &language,
-                                            &bytes,
-                                            &pg.fingerprint,
-                                            &pg.notes_text,
-                                        )?;
-                                    self.org_source_record_page(
-                                        &sub.submitter_id,
-                                        &source_server,
-                                        &v.module_id,
-                                        &v.id,
-                                        &pg.source_page_id,
-                                        &language,
-                                        &module_id,
-                                        &sv.id,
-                                        &landed_page_id,
-                                        normalized.as_deref().unwrap_or_default(),
-                                    )?;
-                                }
-                            }
+                            // Same number, changed content:
+                            // refused, never edited in place
+                            // (see the version-chain note
+                            // above). The error names the
+                            // remedy — draft locally, submit
+                            // under a new number — and the
+                            // landing transaction rolls back
+                            // with the submission still
+                            // pending, so the standing formal
+                            // version every fixed entry pins
+                            // is untouched.
+                            let module_name = manifest
+                                .modules
+                                .iter()
+                                .find(|m| m.id == v.module_id)
+                                .map(|m| m.name.as_str())
+                                .unwrap_or_default();
+                            return Err(format!(
+                                "模块「{module_name}」的正式版 {} 已在服务器存在且内容与提交包不同：本地修改须建草稿并以新版本号提交新版本，不能原位修改已发布的正式版，请改号后重新提交",
+                                normalized.as_deref().unwrap_or(&v.number)
+                            ));
                         } else {
                             // Identical re-adoption: still
                             // refresh the page mapping onto
@@ -1120,6 +1160,74 @@ impl Store {
                                     &landed_page_id,
                                     normalized.as_deref().unwrap_or_default(),
                                 )?;
+                            }
+                        }
+                        // Single page-set composition
+                        // (2026-12-20 model): the one uploaded
+                        // group alone does not make the new
+                        // version — the server current
+                        // version's remaining language groups
+                        // carry over into it, so the landed
+                        // version is a complete bundle and no
+                        // language silently drops out of the
+                        // chain. "Current" is the standing
+                        // latest-active-formal resolution
+                        // (in-use pin honoured), read before
+                        // this draft formalizes. Carried
+                        // groups reference the standing page
+                        // entities themselves (page identity
+                        // is shared, the copy-version rule) —
+                        // no bytes move and no source-page
+                        // mapping is rewritten for pages the
+                        // package did not carry. A first
+                        // landing has no current version and
+                        // composes nothing.
+                        if partial_single_group {
+                            let carried_language = v.groups[0]
+                                .language
+                                .trim()
+                                .to_ascii_lowercase();
+                            if let Some(current) =
+                                crate::module_model::latest_active_formal_version(
+                                    &self.conn,
+                                    &module_id,
+                                )
+                                .map_err(db_err)?
+                            {
+                                for content in
+                                    self.list_module_languages(&current.id)?
+                                {
+                                    if content.language == carried_language {
+                                        continue;
+                                    }
+                                    let (_, group) =
+                                        crate::module_model::ensure_language_group(
+                                            &self.conn,
+                                            &draft.id,
+                                            &content.language,
+                                        )
+                                        .map_err(db_err)?;
+                                    let pages = self.list_module_pages(
+                                        &current.id,
+                                        &content.language,
+                                    )?;
+                                    for (position, page) in
+                                        pages.iter().enumerate()
+                                    {
+                                        self.conn
+                                            .execute(
+                                                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance) VALUES(?1,?2,?3,?4,?5,'explicit')",
+                                                params![
+                                                    new_id("pref"),
+                                                    group.id,
+                                                    page.id,
+                                                    position as i64,
+                                                    now_ms()
+                                                ],
+                                            )
+                                            .map_err(db_err)?;
+                                    }
+                                }
                             }
                         }
                         crate::module_model::formalize_version_with_number(
@@ -1456,10 +1564,14 @@ impl Store {
                     params![id, index_id, item_id, reviewer, reviewed_ms],
                 )
                 .map_err(db_err)?;
-            // Reviewed-landing follow (line B3c): every
+            // Reviewed-landing follow (line B3c, retained
+            // under the 2026-12-20 upload model): every
             // module this landing adopted now stands at a
-            // review-approved version, so subscribed demos /
-            // products follow in one pass inside this same
+            // review-approved version — under the new model
+            // that is the new version the upload added to
+            // its chain (a composed single-group version
+            // included) — so subscribed demos / products
+            // follow in one pass inside this same
             // transaction, respecting each index's publish
             // strategy （未审不跟随 is the unreviewed seat;
             // frozen / fixed faces hold). The newest adopted

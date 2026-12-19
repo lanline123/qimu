@@ -572,7 +572,9 @@ fn source_still_valid(
             if expires_ms > 0 && expires_ms <= qimu_core::auth::now_ms() {
                 return Ok(false);
             }
-            Ok(link_delivered_of(&store, headers, &meta.source_id, &user.id)?
+            let device_id = device_id_of(&store, headers);
+            Ok(store
+                .link_claim_delivered(&meta.source_id, &user.id, &device_id)?
                 .is_some())
         }
         "showroom" => {

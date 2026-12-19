@@ -727,12 +727,6 @@ pub(super) enum CanonicalSubmissionTarget {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CanonicalSubmission {
     pub(super) target: CanonicalSubmissionTarget,
-    /// The four upload intents (line B3b): present for
-    /// module/version targets, whose landing is one
-    /// enterprise module; an index target packages many
-    /// modules and carries no single intent (each package
-    /// module lands by source identity, line B3).
-    pub(super) upload: Option<crate::upload_intent::UploadIntentChoice>,
     /// Editable in the dialog (line T7): seeded from the
     /// object's own name, but the submitter may retitle the
     /// package — the CLI's --title, in the dialog. An empty
@@ -756,6 +750,16 @@ pub(super) struct CanonicalSubmission {
     /// (id, label) rows the supersedes selector offers,
     /// read once when the dialog arms.
     pub(super) supersedes_options: Vec<(String, String)>,
+    /// Single page-set choice (user model 2026-12-20):
+    /// "" = the whole version travels; a language code =
+    /// only that page set (language group) is submitted,
+    /// the rest carried over from the server's current
+    /// version at landing. Module/version targets only.
+    pub(super) page_set_language: String,
+    /// Language groups the carried version owns, read
+    /// once when the dialog arms; the selector shows
+    /// only when more than one group stands.
+    pub(super) page_set_options: Vec<String>,
 }
 
 /// One row of the submission create picker (line T7): a
@@ -1222,7 +1226,6 @@ mod canonical_pick_session_tests {
                     index_id: "idx-1".to_string(),
                     commit_id: None,
                 },
-                upload: None,
                 title: "索引".to_string(),
                 folder_id: String::new(),
                 scope: "dept".to_string(),
@@ -1231,6 +1234,8 @@ mod canonical_pick_session_tests {
                 note: String::new(),
                 supersedes: String::new(),
                 supersedes_options: Vec::new(),
+            page_set_language: String::new(),
+            page_set_options: Vec::new(),
             }),
             canonical_submission_pick: Some(CanonicalSubmissionPick::default()),
             ..Default::default()

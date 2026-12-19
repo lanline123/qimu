@@ -568,6 +568,10 @@ impl crate::store::Store {
         source_ref_ids: &[String],
         anchor: &PageRefAnchor,
     ) -> Result<CopyRefsOutcome, String> {
+        // Cache gate (line C): pasting INTO a frozen page
+        // group edits the cache; copying OUT of it is a
+        // read and stays open.
+        self.ensure_group_not_org_cache(&anchor.group_id)?;
         copy_refs(&mut self.conn, source_ref_ids, anchor).map_err(|e| e.to_string())
     }
 
@@ -576,6 +580,10 @@ impl crate::store::Store {
         source_ref_ids: &[String],
         anchor: &PageRefAnchor,
     ) -> Result<MoveRefsOutcome, String> {
+        self.ensure_group_not_org_cache(&anchor.group_id)?;
+        for reference_id in source_ref_ids {
+            self.ensure_reference_not_org_cache(reference_id)?;
+        }
         move_refs(&mut self.conn, source_ref_ids, anchor).map_err(|e| e.to_string())
     }
 
@@ -583,6 +591,9 @@ impl crate::store::Store {
         &mut self,
         reference_ids: &[String],
     ) -> Result<DeleteRefsOutcome, String> {
+        for reference_id in reference_ids {
+            self.ensure_reference_not_org_cache(reference_id)?;
+        }
         delete_refs(&mut self.conn, reference_ids).map_err(|e| e.to_string())
     }
 
@@ -591,6 +602,7 @@ impl crate::store::Store {
         group_id: &str,
         ordered_ref_ids: &[String],
     ) -> Result<ReorderRefsOutcome, String> {
+        self.ensure_group_not_org_cache(group_id)?;
         reorder_refs(&mut self.conn, group_id, ordered_ref_ids).map_err(|e| e.to_string())
     }
 }

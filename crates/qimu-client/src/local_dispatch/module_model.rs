@@ -62,6 +62,8 @@ pub(super) fn dispatch(
             ("DELETE", ["v1", "module-imports", pending_id]) => delete_module_imports_by_pending_id(local, pending_id),
             ("POST", ["v1", "modules", module_id, "versions"]) => post_modules_by_module_id_versions(local, body, module_id),
             ("POST", ["v1", "module-versions", version_id, "rename"]) => post_module_versions_by_version_id_rename(local, body, version_id),
+            ("POST", ["v1", "module-versions", version_id, "cache-draft"]) => post_module_versions_by_version_id_cache_draft(local, version_id),
+            ("GET", ["v1", "module-versions", version_id, "org-cache"]) => get_module_versions_by_version_id_org_cache(local, version_id),
             ("POST", ["v1", "module-versions", version_id, "formalize"]) => post_module_versions_by_version_id_formalize(local, body, version_id),
             ("DELETE", ["v1", "module-versions", version_id]) => delete_module_versions_by_version_id(local, version_id),
             ("POST", ["v1", "module-versions", version_id, "restore"]) => post_module_versions_by_version_id_restore(local, version_id),
@@ -179,6 +181,30 @@ fn post_module_versions_by_version_id_rename(local: &LocalStore, body: &Value, v
     let store = local.store.lock().unwrap();
     let version = store.rename_module_version(version_id, name)?;
     Ok(json!({ "version": version }))
+}
+
+/// Create the editable draft of a server-version cache
+/// (line C): same module, independent page entities, so
+/// the formalized draft submits as the next version of
+/// the same enterprise module. A version that is not
+/// cache refuses by name.
+fn post_module_versions_by_version_id_cache_draft(local: &LocalStore, version_id: &str) -> Result<Value, String> {
+    let mut store = local.store.lock().unwrap();
+    if store.get_module_version(version_id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
+    let version = store.create_draft_from_org_cache(version_id)?;
+    Ok(json!({ "version": version }))
+}
+
+/// The cache identity of one version (line C): the mark
+/// the #31 card badge and the edit entries read.
+fn get_module_versions_by_version_id_org_cache(local: &LocalStore, version_id: &str) -> Result<Value, String> {
+    let store = local.store.lock().unwrap();
+    if store.get_module_version(version_id)?.is_none() {
+        return Err(UNHANDLED.to_string());
+    }
+    Ok(json!({ "org_cache": store.org_cache_version(version_id)? }))
 }
 
 fn post_module_versions_by_version_id_formalize(local: &LocalStore, body: &Value, version_id: &str) -> Result<Value, String> {
@@ -986,7 +1012,13 @@ fn post_modules_by_module_id_versions_copy(local: &LocalStore, body: &Value, mod
             )
         }
     }
-    let version = if body["independent"].as_bool() == Some(true) {
+    // Cache source (line C): a shared-entity draft of a
+    // cache version could not be edited (the entity gate
+    // protects the cache), so the copy seat forks the
+    // pages — the draft it makes is the editable road.
+    let version = if body["independent"].as_bool() == Some(true)
+        || store.is_org_cache_version(source_id)?
+    {
         store.independent_version_copy(source_id, module_id)?
     } else { store.copy_module_version(source_id, module_id, VersionKind::Draft, None)? };
     Ok(json!({ "version": version }))

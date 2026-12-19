@@ -1,7 +1,11 @@
 //! Reviewed-landing follow for subscribed faces (line B3c,
 //! 2026-12-19; 我方新增 — no original counterpart): when an
 //! enterprise (organization-landed) module gains a new
-//! version through a review-approved landing, every face
+//! version through a review-approved landing — under the
+//! 2026-12-20 upload model, the new version a local
+//! modification upload adds to the module's chain, a
+//! composed single-language-group version included; the
+//! abolished upload intents never gated this — every face
 //! subscribed to that module — showroom presentations
 //! （演示） anchored on an index containing it, and products
 //! （产品） whose materials reference such an index or one of
