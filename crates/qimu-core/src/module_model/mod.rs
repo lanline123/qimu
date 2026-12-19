@@ -30,6 +30,7 @@ mod pending;
 mod index_read;
 mod formalize;
 mod trash;
+mod smart_confirm;
 mod backrefs;
 mod translation_links;
 mod store_impl;
@@ -47,6 +48,7 @@ pub use pending::*;
 pub use index_read::*;
 pub use formalize::*;
 pub use trash::*;
+pub use smart_confirm::*;
 pub use backrefs::*;
 pub use translation_links::*;
 

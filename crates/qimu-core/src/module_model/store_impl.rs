@@ -1263,6 +1263,52 @@ impl crate::store::Store {
         suspected_module_page_pairs(&self.conn).map_err(|e| e.to_string())
     }
 
+    /// Confirm one smart group (B/C line C): the human's
+    /// per-group confirmation builds standard references
+    /// through the existing page-merge path. Opening the
+    /// session and rejecting groups are in-memory only
+    /// (`SmartConfirmSession`), so nothing changes before
+    /// this is called. See `smart_confirm`.
+    pub fn confirm_smart_group(
+        &mut self,
+        session: &mut SmartConfirmSession,
+        group_id: &str,
+        author: &str,
+    ) -> Result<SmartConfirmOutcome, String> {
+        let order = self.base_lang_order();
+        session
+            .confirm(&mut self.conn, group_id, author, &order)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Confirm one smart group onto a member the human
+    /// picked as the standard page instead of the
+    /// recommended one. See `confirm_smart_group`.
+    pub fn confirm_smart_group_as(
+        &mut self,
+        session: &mut SmartConfirmSession,
+        group_id: &str,
+        standard_page_id: &str,
+        author: &str,
+    ) -> Result<SmartConfirmOutcome, String> {
+        let order = self.base_lang_order();
+        session
+            .confirm_as(&mut self.conn, group_id, standard_page_id, author, &order)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Undo one confirmed smart group through the existing
+    /// unmerge path (recorded references restored, later
+    /// repoints refuse the whole undo, standard-page edits
+    /// spared). See `SmartConfirmSession::undo`.
+    pub fn undo_smart_group(
+        &mut self,
+        session: &mut SmartConfirmSession,
+        group_id: &str,
+    ) -> Result<SmartConfirmUndoOutcome, String> {
+        session.undo(&mut self.conn, group_id).map_err(|e| e.to_string())
+    }
+
     pub fn create_module_index_branch(
         &self,
         index_id: &str,
