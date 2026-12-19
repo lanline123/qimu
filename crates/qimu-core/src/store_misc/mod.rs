@@ -8,6 +8,8 @@
 //! - `groups`: custom groups and department reachability.
 //! - `products`: products, product folders and materials.
 //! - `sharing`: shares, link shares, library and access checks.
+//! - `share_recipient_counts`: distinct share-recipient
+//!   counts per item and per canonical page (line C1b).
 //! - `profile`: profiles, company profile, settings and backup.
 //!
 //! Landing rule for new storage domains: give the domain its
@@ -18,7 +20,9 @@
 mod groups;
 mod products;
 mod profile;
+mod share_recipient_counts;
 mod sharing;
+pub use share_recipient_counts::{PageShareRecipientCount, ShareRecipientCounts};
 pub use products::{
     product_material_blob_path, product_material_blob_ref,
     product_material_display_path, product_material_is_file_kind,
