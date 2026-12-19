@@ -7,15 +7,19 @@
 //! The strategy model itself (the per-index policy record and
 //! its publish doors) is sibling line B2, and capturing the
 //! presented list is sibling line B2b; neither had landed when
-//! this line was cut, so this module is deliberately a seam:
+//! this line was cut, so this module is deliberately a seam.
+//! B2 has since landed: `install` creates the
+//! `module_index_publish_policy` table, and
+//! [`index_publish_strategy_tier`] reads the named tier from
+//! it. An index with no policy row — or a database predating
+//! B2, with no policy table at all — still reads the default
+//! tier, so stock indexes keep the standing behaviour byte
+//! for byte.
 //!
 //! - [`PublishStrategyTier`] mirrors B2's storage spellings
 //!   (`latest` / `reviewed` / `frozen`) under a distinct name,
-//!   so B2 landing later cannot collide with it; convergence
-//!   then renames one side. Until B2 lands there is no policy
-//!   table, [`index_publish_strategy_tier`] reads the default
-//!   tier, and every face keeps the standing behaviour byte
-//!   for byte.
+//!   so the two sides cannot collide; convergence then
+//!   renames one side.
 //! - The reviewed / frozen presented list is read through the
 //!   pin board (`module_index_pins`) — the list the last
 //!   publish freeze captured. When B2b's freeze list lands it
@@ -164,11 +168,12 @@ pub fn fixed_conversion_allowed(tier: PublishStrategyTier) -> bool {
     tier != PublishStrategyTier::Frozen
 }
 
-/// Read one index's publish strategy tier. The policy table
-/// is sibling line B2's; until it lands (or for an index
-/// that never named a tier) the default tier applies, so
-/// stock behaviour is untouched. The table-existence probe
-/// is what lets this seam land before the model.
+/// Read one index's publish strategy tier from sibling line
+/// B2's policy table. For an index that never named a tier
+/// (no policy row), or a database predating B2 (no policy
+/// table), the default tier applies, so stock behaviour is
+/// untouched. The table-existence probe is what keeps the
+/// pre-B2 database readable.
 pub fn index_publish_strategy_tier(
     conn: &Connection,
     index_id: &str,
@@ -286,41 +291,46 @@ mod tests {
     }
 
     #[test]
-    fn tier_reads_default_before_the_policy_table_lands() {
-        let conn = Connection::open_in_memory().unwrap();
+    fn tier_reads_default_without_a_policy_row_or_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        // No module_index_publish_policy table in this build:
-        // every index reads as the standing tier.
+        // B2's policy table has landed (`install` creates
+        // it), but an index that never named a tier has no
+        // policy row and reads as the standing tier.
+        let frozen = create_index(&mut conn, "Frozen").unwrap();
+        let reviewed = create_index(&mut conn, "Reviewed").unwrap();
+        let unlisted = create_index(&mut conn, "Unlisted").unwrap();
         assert_eq!(
-            index_publish_strategy_tier(&conn, "any-index").unwrap(),
+            index_publish_strategy_tier(&conn, &unlisted).unwrap(),
             PublishStrategyTier::Latest
         );
-        // Once B2's table exists the seam reads it, and an
-        // index with no row still defaults.
-        conn.execute(
-            "CREATE TABLE module_index_publish_policy(
-                index_id TEXT PRIMARY KEY,
-                strategy TEXT NOT NULL DEFAULT 'latest',
-                updated_ms INTEGER NOT NULL DEFAULT 0)",
-            [],
-        )
-        .unwrap();
+        // Named tiers read back from the table, and the
+        // neighbouring index with no row still defaults.
         conn.execute(
             "INSERT INTO module_index_publish_policy(index_id,strategy,updated_ms)
-             VALUES('idx-frozen','frozen',1),('idx-reviewed','reviewed',1)",
-            [],
+             VALUES(?1,'frozen',1),(?2,'reviewed',1)",
+            params![frozen, reviewed],
         )
         .unwrap();
         assert_eq!(
-            index_publish_strategy_tier(&conn, "idx-frozen").unwrap(),
+            index_publish_strategy_tier(&conn, &frozen).unwrap(),
             PublishStrategyTier::Frozen
         );
         assert_eq!(
-            index_publish_strategy_tier(&conn, "idx-reviewed").unwrap(),
+            index_publish_strategy_tier(&conn, &reviewed).unwrap(),
             PublishStrategyTier::Reviewed
         );
         assert_eq!(
-            index_publish_strategy_tier(&conn, "idx-unlisted").unwrap(),
+            index_publish_strategy_tier(&conn, &unlisted).unwrap(),
+            PublishStrategyTier::Latest
+        );
+        // A database predating B2 has no policy table at
+        // all: the probe reads the default tier instead of
+        // failing, even for an index that had named one.
+        conn.execute("DROP TABLE module_index_publish_policy", [])
+            .unwrap();
+        assert_eq!(
+            index_publish_strategy_tier(&conn, &frozen).unwrap(),
             PublishStrategyTier::Latest
         );
     }
