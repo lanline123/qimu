@@ -934,7 +934,7 @@ pub struct ProductFolderRec {
 pub struct ProductMaterialRec {
     pub id: String,
     pub product_id: String,
-    pub kind: String, // ppt | pdf | link | video | word | excel | model3d | intro
+    pub kind: String, // ppt | pdf | link | video | word | excel | model3d | intro | photo
     #[serde(default)]
     pub title: String,
     #[serde(default)]

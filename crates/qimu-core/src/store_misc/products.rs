@@ -18,9 +18,9 @@ use rusqlite::params;
 pub const PRODUCT_REF_MODULE_INDEX: &str = "module_index";
 pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
 
-/// File materials (video / PDF / Word / Excel / 3D) travel by
-/// blob, not by machine path (product snapshot line,
-/// 2026-12-15): the `path` column carries
+/// File materials (video / PDF / Word / Excel / 3D / photo)
+/// travel by blob, not by machine path (product snapshot
+/// line, 2026-12-15): the `path` column carries
 /// `blob:<sha256>:<file_name>` once the file's bytes
 /// stand in the content-addressed store — the same
 /// posture the cover image's `img:<hash>` already
@@ -31,7 +31,25 @@ pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
 /// keep their URL verbatim and intro materials their
 /// body; neither ever becomes a blob.
 pub fn product_material_is_file_kind(kind: &str) -> bool {
-    matches!(kind, "pdf" | "video" | "word" | "excel" | "model3d")
+    matches!(
+        kind,
+        "pdf" | "video" | "word" | "excel" | "model3d" | "photo"
+    )
+}
+
+/// A photo material's standard-card cover reference
+/// (line C, product photo album): one photo material
+/// is one row whose `path` carries the blob form, and
+/// its card cover is that same blob named in the
+/// cover image's `img:<hash>` form — the standard
+/// card's cover slot already paints that form, so a
+/// photo card needs no second thumbnail channel. The
+/// product's own cover stays the single 16:9
+/// `cover_ref`; photo materials never write it. None
+/// for the legacy filesystem-path form (its card
+/// keeps the glyph, its open still works).
+pub fn product_photo_cover_ref(path: &str) -> Option<String> {
+    product_material_blob_ref(path).map(|(hash, _)| format!("img:{hash}"))
 }
 
 /// Parse the blob form of a file material's path:

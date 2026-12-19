@@ -366,6 +366,7 @@ impl App {
                 mat_multi: Vec::new(),
                 mat_rects: std::collections::HashMap::new(),
                 intro_open: None,
+                photo_open: None,
                 intro_title_draft: String::new(),
                 intro_body_draft: String::new(),
                 file_path: String::new(),
@@ -1649,6 +1650,7 @@ impl App {
                 ("excel", "{n} Excel"),
                 ("model3d", "{n} 3D"),
                 ("link", "{n} 链接"),
+                ("photo", "{n} 照片"),
             ] {
                 let n = i(&kinds, key);
                 if n > 0 {
@@ -2151,6 +2153,15 @@ impl App {
                     }
                     Err(e) => self.msg = e,
                 }
+            }
+            "photo" => {
+                // Land the blob locally first (a
+                // server-held product's photo pulls
+                // through the material-file door), so
+                // the album viewer decodes it through
+                // the standing image-thumb channel.
+                let _ = self.pd_material_file(st, m);
+                st.photo_open = Some(s(m, "id"));
             }
             "intro" => {
                 st.intro_title_draft = s(m, "title");
@@ -2904,6 +2915,7 @@ impl App {
                                 ("excel", "Excel"),
                                 ("model3d", "3D"),
                                 ("link", "链接"),
+                                ("photo", "照片"),
                             ] {
                                 let n = materials
                                     .iter()
@@ -3385,6 +3397,7 @@ impl App {
                             "Excel",
                             "3D 模型",
                             "网址",
+                            "照片",
                         ],
                         st.mat_tab,
                     ) {
@@ -3402,7 +3415,8 @@ impl App {
                             4 => self.pd_add_file(ui, st, "word"),
                             5 => self.pd_add_file(ui, st, "excel"),
                             6 => self.pd_add_file(ui, st, "model3d"),
-                            _ => self.pd_add_link(ui, st),
+                            7 => self.pd_add_link(ui, st),
+                            _ => self.pd_add_photos(ui, st),
                         });
                 },
             );
@@ -3564,6 +3578,126 @@ impl App {
             );
             if dialog.should_close() {
                 st.intro_open = None;
+            }
+        }
+
+        // ---- photo album viewer (line C): the open
+        // photo large, prev / next walking the
+        // product's photo materials in wall order
+        // (the order the user sorted them into).
+        if let Some(mid) = st.photo_open.clone() {
+            let photos: Vec<Value> = materials
+                .iter()
+                .filter(|m| s(m, "kind") == "photo")
+                .cloned()
+                .collect();
+            match photos.iter().position(|m| s(m, "id") == mid) {
+                None => st.photo_open = None,
+                Some(idx) => {
+                    let cur = photos[idx].clone();
+                    let title = {
+                        let name = s(&cur, "title");
+                        if name.is_empty() {
+                            qimu_core::store_misc::product_material_display_path(
+                                &s(&cur, "path"),
+                            )
+                        } else {
+                            name
+                        }
+                    };
+                    let tex = qimu_core::store_misc::product_material_blob_ref(
+                        &s(&cur, "path"),
+                    )
+                    .and_then(|(hash, _)| self.product_image_thumb(&hash));
+                    let mut flip: Option<usize> = None;
+                    let mut open_external = false;
+                    let dialog = crate::modal_kit::show(
+                        ui.ctx(),
+                        crate::modal_kit::ModalSpec::new(
+                            egui::Id::new("product-photo-album"),
+                            &title,
+                            ChromeIcon::Thumbs,
+                        )
+                        .width(880.0),
+                        |ui| {
+                            if let Some(tex) = &tex {
+                                let avail = ui.available_width();
+                                let [tw, th] = tex.size();
+                                let scale = (avail / tw.max(1) as f32)
+                                    .min(560.0 / th.max(1) as f32)
+                                    .min(1.0);
+                                let size = egui::vec2(
+                                    tw as f32 * scale,
+                                    th as f32 * scale,
+                                );
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(avail, size.y),
+                                    egui::Sense::hover(),
+                                );
+                                let img_rect = egui::Rect::from_center_size(
+                                    rect.center(),
+                                    size,
+                                );
+                                ui.painter().image(
+                                    tex.id(),
+                                    img_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(tr("正在加载…"))
+                                        .size(13.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if btn_default(ui, tr("上一张")).clicked()
+                                    && photos.len() > 1
+                                {
+                                    flip = Some(
+                                        (idx + photos.len() - 1) % photos.len(),
+                                    );
+                                }
+                                ui.label(format!(
+                                    "{} / {}",
+                                    idx + 1,
+                                    photos.len()
+                                ));
+                                if btn_default(ui, tr("下一张")).clicked()
+                                    && photos.len() > 1
+                                {
+                                    flip = Some((idx + 1) % photos.len());
+                                }
+                                if btn_default(ui, tr("用系统程序打开")).clicked() {
+                                    open_external = true;
+                                }
+                            });
+                        },
+                    );
+                    if let Some(next) = flip {
+                        let target = photos[next].clone();
+                        let _ = self.pd_material_file(st, &target);
+                        st.photo_open = Some(s(&target, "id"));
+                    }
+                    if open_external {
+                        match self.pd_material_file(st, &cur) {
+                            Ok(path) => {
+                                if let Err(e) = spawn_open(&path) {
+                                    self.msg = format!("打开文件失败：{e}");
+                                }
+                            }
+                            Err(e) => self.msg = e,
+                        }
+                    }
+                    if dialog.should_close() {
+                        st.photo_open = None;
+                    }
+                }
             }
         }
         close
@@ -3933,6 +4067,7 @@ impl App {
             "excel" => (ChromeIcon::Doc, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "model3d" => (ChromeIcon::Content, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             "intro" => (ChromeIcon::Notes, s(m, "title"), s(m, "body")),
+            "photo" => (ChromeIcon::Thumbs, qimu_core::store_misc::product_material_display_path(&s(m, "path")), qimu_core::store_misc::product_material_display_path(&s(m, "path"))),
             _ => (ChromeIcon::Link, s(m, "url"), s(m, "url")),
         };
         let title = {
@@ -3950,7 +4085,16 @@ impl App {
         // The presented cover version + borrowed review
         // mark (the standing SR2-b read; under a switched
         // view the switch's presentation carries both).
-        let (cover_vid, mat_mark) = if kind == "ppt" {
+        let (cover_vid, mat_mark) = if kind == "photo" {
+            // The photo itself is the standard card's
+            // cover (img:<hash> form, line C); the
+            // product cover_ref is never touched.
+            (
+                qimu_core::store_misc::product_photo_cover_ref(&s(m, "path"))
+                    .unwrap_or_default(),
+                None,
+            )
+        } else if kind == "ppt" {
             match s(m, "ref_kind").as_str() {
                 "module_index" | "module_version" => {
                     if let Some(p) = &present {
@@ -3992,6 +4136,7 @@ impl App {
             "word" => tr("Word"),
             "excel" => tr("Excel"),
             "model3d" => tr("3D 模型"),
+            "photo" => tr("照片"),
             _ => tr("网址"),
         };
         let selected = selection_contains(&st.mat_selected, &st.mat_multi, &mid);
@@ -4361,7 +4506,21 @@ impl App {
         }
     }
 
-    fn pd_add_material(&mut self, st: &mut ProductDetailState, mut body: Value) {
+    fn pd_add_material(&mut self, st: &mut ProductDetailState, body: Value) {
+        self.pd_add_material_inner(st, body, false);
+    }
+
+    /// One material add; `quiet` suppresses the
+    /// per-add message / modal close / reload so a
+    /// batch (the photo album's multi-pick, line C)
+    /// reports and reloads once. Returns whether the
+    /// row landed.
+    fn pd_add_material_inner(
+        &mut self,
+        st: &mut ProductDetailState,
+        mut body: Value,
+        quiet: bool,
+    ) -> bool {
         let pid = st.product_id.clone();
         // File materials travel by blob (product
         // snapshot line): the picked file's bytes land
@@ -4380,12 +4539,16 @@ impl App {
                 let bytes = match std::fs::read(&path) {
                     Ok(b) if !b.is_empty() => b,
                     Ok(_) => {
-                        self.msg = "所选文件为空".into();
-                        return;
+                        if !quiet {
+                            self.msg = "所选文件为空".into();
+                        }
+                        return false;
                     }
                     Err(e) => {
-                        self.msg = format!("读取材料文件失败：{e}");
-                        return;
+                        if !quiet {
+                            self.msg = format!("读取材料文件失败：{e}");
+                        }
+                        return false;
                     }
                 };
                 let file_name = std::path::Path::new(&path)
@@ -4401,14 +4564,18 @@ impl App {
                                 )
                             }
                             Err(e) => {
-                                self.msg =
-                                    format!("保存材料文件失败：{e}");
-                                return;
+                                if !quiet {
+                                    self.msg =
+                                        format!("保存材料文件失败：{e}");
+                                }
+                                return false;
                             }
                         },
                         None => {
-                            self.msg = "本地库未打开，无法保存材料文件".into();
-                            return;
+                            if !quiet {
+                                self.msg = "本地库未打开，无法保存材料文件".into();
+                            }
+                            return false;
                         }
                     }
                 } else {
@@ -4427,25 +4594,105 @@ impl App {
                     ) {
                         Ok(v) => s(&v, "path"),
                         Err(e) => {
-                            self.msg = format!("上传材料文件失败：{e}");
-                            return;
+                            if !quiet {
+                                self.msg = format!("上传材料文件失败：{e}");
+                            }
+                            return false;
                         }
                     }
                 };
                 if blob_path.is_empty() {
-                    self.msg = "保存材料文件失败".into();
-                    return;
+                    if !quiet {
+                        self.msg = "保存材料文件失败".into();
+                    }
+                    return false;
                 }
                 body["path"] = json!(blob_path);
             }
         }
         match self.call_work("POST", &format!("/v1/products/{pid}/materials"), Some(body)) {
             Ok(_) => {
-                self.msg = "材料已添加".into();
+                if !quiet {
+                    self.msg = "材料已添加".into();
+                    st.add_mat_open = false;
+                    self.pd_reload_detail(st);
+                }
+                true
+            }
+            Err(e) => {
+                if !quiet {
+                    self.msg = format!("添加材料失败：{e}");
+                }
+                false
+            }
+        }
+    }
+
+    /// Add photo materials (line C, product photo
+    /// album): one multi-pick lands one material row
+    /// per photo, in pick order, each validated as a
+    /// decodable image before anything is stored (the
+    /// cover pick's discipline) and carried by blob
+    /// like every file material. The product's single
+    /// 16:9 cover is untouched. Rows then live on the
+    /// material wall as standard cards — selection,
+    /// drag reorder, seam, copy / cut / paste and
+    /// delete are the shared material seats, nothing
+    /// photo-specific is re-invented.
+    fn pd_add_photos(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) {
+        ui.label(
+            egui::RichText::new(tr("可一次选择多张照片，每张成为一个照片材料，在材料墙上排序、查看。"))
+                .size(12.0)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(8.0);
+        if q_primary_button(ui, tr("选择照片…（可多选）")).clicked() {
+            let Some(paths) = rfd::FileDialog::new()
+                .add_filter(tr("图片"), &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                .pick_files()
+            else {
+                return;
+            };
+            let mut added = 0usize;
+            let mut skipped = 0usize;
+            for path in &paths {
+                let valid = std::fs::read(path).ok().and_then(|bytes| {
+                    image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                });
+                match valid {
+                    Some((w, h)) if (w as u64) * (h as u64) <= 100_000_000 => {}
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                let title = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let body = json!({
+                    "kind": "photo",
+                    "path": path.display().to_string(),
+                    "title": title,
+                });
+                if self.pd_add_material_inner(st, body, true) {
+                    added += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if added > 0 {
                 st.add_mat_open = false;
                 self.pd_reload_detail(st);
             }
-            Err(e) => self.msg = format!("添加材料失败：{e}"),
+            self.msg = if skipped > 0 {
+                format!("已添加 {added} 张照片，{skipped} 张未能添加")
+            } else {
+                format!("已添加 {added} 张照片")
+            };
         }
     }
 
@@ -4909,6 +5156,10 @@ pub(super) struct ProductDetailState {
     /// The intro material open in its reading modal
     /// (material id), with edit drafts for the edit face.
     pub(super) intro_open: Option<String>,
+    /// The photo material open in the album viewer
+    /// (material id, line C); prev / next walk the
+    /// product's photo materials in wall order.
+    pub(super) photo_open: Option<String>,
     pub(super) intro_title_draft: String,
     pub(super) intro_body_draft: String,
     /// File-material add drafts (video / word / excel / model3d
