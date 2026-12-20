@@ -3578,18 +3578,25 @@ mod share_route_tests {
         let Json(showroom_export) = export_showroom(
             State(st.clone()), headers(&root), Path(item_id), request(),
         ).await.unwrap();
-        for (preview, export, tolerance) in [
-            (index_estimate, index_export, 0),
-            // Showroom estimates include a temporary manifest; another export
-            // gets a fresh ID/timestamp with similar compressed length.
-            (showroom_estimate, showroom_export, 128),
+        for (label, preview, export) in [
+            ("index", index_estimate, index_export),
+            ("showroom", showroom_estimate, showroom_export),
         ] {
             assert!(preview.get("data_base64").is_none());
             let bytes = b64d(export["data_base64"].as_str().unwrap()).unwrap();
             let original = preview["estimate"]["original_bytes"].as_u64().unwrap();
             let estimate = preview["estimate"]["estimated_bytes"].as_u64().unwrap();
-            assert_eq!(estimate, original);
-            assert!(estimate.abs_diff(bytes.len() as u64) <= tolerance);
+            assert_eq!(estimate, original, "{label}");
+            // Byte-exact, no tolerance: the estimate runs the same
+            // assembly + manifest embed as the export (fresh deck
+            // ID / timestamp / fingerprints, all fixed-length), and
+            // the package ZIP is stored uncompressed with DOS-epoch
+            // timestamps, so equal part lengths mean equal totals.
+            assert_eq!(
+                estimate,
+                bytes.len() as u64,
+                "{label}: estimate must measure the actual package"
+            );
             assert_eq!(preview["estimate"]["image_quality_degraded"], 0);
             assert_eq!(preview["image_quality_applied"], "150");
             assert_eq!(export["image_quality_applied"], "150");

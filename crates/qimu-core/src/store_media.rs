@@ -2499,7 +2499,7 @@ mod export_image_quality_tests {
         });
         let mut source = Vec::new();
         image::codecs::png::PngEncoder::new(&mut source)
-            .encode(pixels.as_raw(), 900, 900, image::ExtendedColorType::Rgba8)
+            .write_image(pixels.as_raw(), 900, 900, image::ExtendedColorType::Rgba8)
             .unwrap();
         let mut parts = std::collections::BTreeMap::new();
         parts.insert("ppt/media/photo.png".into(), source.clone());

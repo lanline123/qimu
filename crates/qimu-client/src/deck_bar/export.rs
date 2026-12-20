@@ -280,14 +280,23 @@ pub(crate) fn pdf_quality_notice(degraded: usize) -> String {
 
 impl App {
     pub(crate) fn begin_pptx_export(&mut self, target: PptxExportTarget) {
-        if let Some(open) = &mut self.pptx_export {
+        if self.pptx_export.is_some() {
             // 弹窗占用时新点击不静默吞（audit-2 低 10）：替换为
             // 新目标、作废旧预估并取消在飞预估，界面明示已切换。
-            if let Some(request_id) = open.estimate.cancel_pending() {
+            // 先取请求号并释放 pptx_export 的可变借用，再发取消
+            // 信号（cancel_pptx_estimate 同样要 &mut self），最后
+            // 改目标——顺序与语义不变，只拆借用（E0499）。
+            let request_id = self
+                .pptx_export
+                .as_mut()
+                .and_then(|open| open.estimate.cancel_pending());
+            if let Some(request_id) = request_id {
                 self.cancel_pptx_estimate(request_id);
             }
-            open.target = target;
-            open.estimate = PptxEstimateUi::default();
+            if let Some(open) = &mut self.pptx_export {
+                open.target = target;
+                open.estimate = PptxEstimateUi::default();
+            }
             self.msg = tr("导出弹窗已切换到新选择的对象，之前的预估已作废。").to_string();
             return;
         }

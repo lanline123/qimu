@@ -555,19 +555,26 @@ fn check_estimate_budget(package: &Package) -> Result<(), (StatusCode, Json<Valu
 
 /// Embed a manifest into an estimate's in-memory package so the
 /// measured size includes it exactly. `exported_page_fps` is
-/// filled with the source fingerprints as a same-length
-/// placeholder (both are 64-hex SHA-256): the estimate package
-/// is never delivered, and the real export refreshes the list
-/// from the replaced package before embedding for real.
+/// refreshed from the package itself — the same
+/// `refresh_exported_page_fps` the real-export tail runs after
+/// quality replacement (H2), here run before replacement: the
+/// values differ on replaced pages, but every fingerprint is a
+/// 64-hex SHA-256 either way, so the embedded manifest (two
+/// carriers: custom property + mirror part) is byte-length
+/// identical, and the stored-uncompressed ZIP makes the whole
+/// estimate byte-exact. Copying the bindings' source
+/// fingerprints instead (the old placeholder) broke that
+/// identity whenever a stored source fingerprint was not
+/// 64 chars — empty while pending recompute, or a short legacy
+/// spelling — undercounting by (64 - len) x pages x 2 carriers.
+/// Refreshing also fails the estimate on the same
+/// slide-count-vs-bindings mismatch that blocks the real
+/// export, instead of quoting a size for an unexportable deck.
 fn embed_estimate_manifest(
     package: &mut Package,
     manifest: &mut Manifest,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    manifest.exported_page_fps = manifest
-        .bindings
-        .iter()
-        .flat_map(|b| b.page_fps.iter().cloned())
-        .collect();
+    qimu_core::manifest::refresh_exported_page_fps(package, manifest).map_err(bad)?;
     qimu_core::manifest::embed_manifest_into_package(package, manifest).map_err(bad)
 }
 
