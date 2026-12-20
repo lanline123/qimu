@@ -3062,7 +3062,7 @@ pub(crate) async fn remove_library_entry(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// The export entries behind one showroom item, with the
+/// The decided export material behind one showroom item, with the
 /// source reference naming the anchor the deck is assembled
 /// from (lines SR1-a/SR1-c). A canon-anchored item exports
 /// the presentation its canonical pin board resolves through
@@ -3073,28 +3073,30 @@ pub(crate) async fn remove_library_entry(
 /// export: their arm was retired with the pin stack (line
 /// R6, ruling D6).
 
-pub(crate) fn showroom_export_entries(
+pub(crate) fn showroom_export_material(
     store: &Store,
     item: &ShowroomRec,
     language: Option<&str>,
 ) -> Result<
-    (Vec<qimu_core::module_model::ModuleIndexEntry>, SourceRef),
+    (qimu_core::frozen_manifest::ExportMaterial, SourceRef),
     (StatusCode, Json<Value>),
 > {
     let Some(canon_index_id) = &item.canon_index_id else {
         return Err(bad("该演示为旧版条目，已随旧锚退役，无法导出"));
     };
-    // No empty-entry sentinel for frozen decks
-    // (fix-forward 310cc53b A-D4): the frozen read itself
-    // returns the manifest entries, so `entries` is always
-    // the real snapshot resolved under the caller's lock.
-    // Assembly re-checks the strategy under its own lock
-    // (`strategy_export_material`): still frozen, the
-    // manifest material wins; unfrozen in between, these
-    // snapshot entries materialize instead of an empty set
-    // failing as "no exportable pages". An empty language
-    // means no requested language, exactly as on the local
-    // leg (C-D4) — never a literal "" lookup.
+    // Explicit material, decided in this lock
+    // (fix-forward 310cc53b A-D4): entry resolution
+    // and the frozen/entries decision — including
+    // capturing the frozen manifest material — all
+    // happen under the caller's one store lock, and
+    // assembly consumes the variant without
+    // re-checking the strategy under a second lock.
+    // A strategy flip between here and assembly
+    // therefore cannot swap resolved entries for
+    // the manifest or the reverse. An empty
+    // language means no requested language, exactly
+    // as on the local leg (C-D4) — never a literal
+    // "" lookup.
     let language = language.filter(|s| !s.is_empty());
     let entries = store
         .read_showroom_canon_entries(
@@ -3103,13 +3105,16 @@ pub(crate) fn showroom_export_entries(
             language,
         )
         .map_err(bad)?;
+    let material = store
+        .decide_export_material(canon_index_id, entries)
+        .map_err(bad)?;
     let source = SourceRef {
         index_id: canon_index_id.clone(),
         branch: "main".to_string(),
         commit_id: item.canon_commit_id.clone().unwrap_or_default(),
         tag: None,
     };
-    Ok((entries, source))
+    Ok((material, source))
 }
 
 /// Export a showroom item's deck at item level: live item + (source
@@ -3151,7 +3156,7 @@ async fn showroom_pptx_request(
         // Keep the permit in the worker, not the HTTP future, so a disconnected
         // requester can't leave an uncounted blocking job behind.
         let estimate_slot = estimate_slot;
-        let (entries, source) = {
+        let (material, source) = {
             let store = st.store.lock().unwrap();
             let item = store
                 .get_showroom(&id)
@@ -3160,20 +3165,20 @@ async fn showroom_pptx_request(
             if !store.showroom_item_access(&user, &item).map_err(bad)? {
                 return Err(not_found());
             }
-            showroom_export_entries(&store, &item, req.language.as_deref())?
+            showroom_export_material(&store, &item, req.language.as_deref())?
         };
         let kind = req.kind.as_deref().unwrap_or("personal");
         let include_notes = req.include_notes.unwrap_or(false);
         check_estimate_cancelled(&estimate_slot)?;
         if estimate_only {
             return estimate_export_canon(
-                &st, Some(&user), &entries, Some(source), kind, include_notes, image_quality,
+                &st, Some(&user), material, Some(source), kind, include_notes, image_quality,
             );
         }
         let (deck, manifest, page_count, degraded, safety) = build_export_canon(
             &st,
             Some(&user),
-            &entries,
+            material,
             Some(source),
             kind,
             include_notes,
@@ -3250,38 +3255,39 @@ pub(crate) async fn export_showroom_pdf(
         other => return Err(bad(format!("未知 PDF 版式：{other}"))),
     };
     let user = auth(&st, &headers)?;
-    let (entries, source, exporter, kind) = {
-        let store = st.store.lock().unwrap();
-        let item = store
-            .get_showroom(&id)
-            .map_err(bad)?
-            .ok_or_else(|| not_found())?;
-        if !store.showroom_item_access(&user, &item).map_err(bad)? {
-            return Err(not_found());
-        }
-        let exporter: Option<UserRec> = Some(user);
-        let (entries, source) = showroom_export_entries(&store, &item, req.language.as_deref())?;
-        let kind = req.kind.as_deref().unwrap_or("personal");
-        (entries, source, exporter, kind)
-    };
     // The notes form is pointless without the speaker scripts written
     // back into the deck's notes pages, so it implies include_notes.
     let include_notes = req.include_notes.unwrap_or(form == "notes");
-    let st_blk = st.clone();
-    let exporter_blk = exporter.clone();
-    let entries_blk = entries.clone();
-    let kind_blk = kind.to_string();
+    let kind = req.kind.clone().unwrap_or_else(|| "personal".to_string());
+    let language = req.language.clone();
+    let image_quality_raw = req.image_quality.clone();
     let pdf_form = form.clone();
     let page_opt = req.page;
-    let image_quality = parse_image_quality(req.image_quality.as_ref())?;
     let (pdf, page_count, degraded) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<u8>, i64, usize), (StatusCode, Json<Value>)> {
+            // Access, entry resolution, the frozen/entries
+            // decision and the frozen material capture all
+            // run under this one store lock, off the async
+            // thread (A-D4); assembly then consumes the
+            // decided variant without re-checking strategy.
+            let (material, source) = {
+                let store = st.store.lock().unwrap();
+                let item = store
+                    .get_showroom(&id)
+                    .map_err(bad)?
+                    .ok_or_else(|| not_found())?;
+                if !store.showroom_item_access(&user, &item).map_err(bad)? {
+                    return Err(not_found());
+                }
+                showroom_export_material(&store, &item, language.as_deref())?
+            };
+            let image_quality = parse_image_quality(image_quality_raw.as_ref())?;
             let (deck, _manifest, page_count, degraded, _safety) = build_export_canon(
-                &st_blk,
-                exporter_blk.as_ref(),
-                &entries_blk,
+                &st,
+                Some(&user),
+                material,
                 Some(source),
-                &kind_blk,
+                &kind,
                 include_notes,
                 image_quality,
             )?;

@@ -160,7 +160,7 @@ type CanonExportPackage = (Package, Manifest, i64, qimu_core::store_media::Media
 fn build_export_canon_package(
     st: &St,
     user: Option<&UserRec>,
-    entries: &[qimu_core::module_model::ModuleIndexEntry],
+    material: qimu_core::frozen_manifest::ExportMaterial,
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
@@ -169,11 +169,15 @@ fn build_export_canon_package(
 ) -> Result<CanonExportPackage, (StatusCode, Json<Value>)> {
     let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
         let store = st.store.lock().unwrap();
+        // The variant was decided under the lock that
+        // resolved the entries (A-D4): assembly
+        // materializes it as decided and never
+        // re-checks the publish strategy here, so a
+        // strategy flip since resolution cannot swap
+        // resolved entries for the frozen manifest
+        // (or the reverse).
         let (pkgs, bindings, binding_scripts) =
-            match source.as_ref() {
-                Some(anchor) => store.strategy_export_material(&anchor.index_id, entries),
-                None => store.canon_export_material(entries),
-            }.map_err(bad)?;
+            store.materialize_export_material(material).map_err(bad)?;
         if pkgs.is_empty() {
             return Err(bad("没有可导出的页面"));
         }
@@ -214,7 +218,7 @@ fn build_export_canon_package(
 pub(crate) fn build_export_canon(
     st: &St,
     user: Option<&UserRec>,
-    entries: &[qimu_core::module_model::ModuleIndexEntry],
+    material: qimu_core::frozen_manifest::ExportMaterial,
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
@@ -224,7 +228,7 @@ pub(crate) fn build_export_canon(
     (StatusCode, Json<Value>),
 > {
     let (mut package, mut manifest, count, plan) =
-        build_export_canon_package(st, user, entries, source, kind, include_notes, image_quality, false)?;
+        build_export_canon_package(st, user, material, source, kind, include_notes, image_quality, false)?;
     qimu_core::store_media::apply_media_derivative_plan(&mut package, &plan);
     qimu_core::manifest::refresh_exported_page_fps(&package, &mut manifest).map_err(bad)?;
     qimu_core::manifest::embed_manifest_into_package(&mut package, &manifest).map_err(bad)?;
@@ -242,14 +246,14 @@ pub(crate) fn build_export_canon(
 pub(crate) fn estimate_export_canon(
     st: &St,
     user: Option<&UserRec>,
-    entries: &[qimu_core::module_model::ModuleIndexEntry],
+    material: qimu_core::frozen_manifest::ExportMaterial,
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
     image_quality: qimu_core::store_media::ExportImageQuality,
 ) -> Api<Value> {
     let (mut package, mut manifest, _, plan) =
-        build_export_canon_package(st, user, entries, source, kind, include_notes, image_quality, true)?;
+        build_export_canon_package(st, user, material, source, kind, include_notes, image_quality, true)?;
     embed_estimate_manifest(&mut package, &mut manifest)?;
     finish_pptx_estimate(package, &plan, image_quality)
 }

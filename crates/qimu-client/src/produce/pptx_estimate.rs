@@ -137,6 +137,7 @@ pub(super) async fn run(
                 return Err(unavailable());
             }
             selection["image_quality"] = json!(quality);
+            scrub_empty_language(&mut selection);
             *knocked = true;
             let response = client
                 .call(
@@ -161,13 +162,17 @@ pub(super) async fn run(
                 return Err(unavailable());
             }
             *knocked = true;
+            let mut body = json!({ "image_quality": quality });
+            if let Some(language) = language.as_deref() {
+                insert_language(&mut body, language);
+            }
             let response = client
                 .call(
                     &snap.server,
                     snap.token.as_deref(),
                     "POST",
                     &format!("/v1/module-versions/{version_id}/export-estimate"),
-                    Some(json!({ "language": language, "image_quality": quality })),
+                    Some(body),
                 )
                 .await
                 .map_err(|error| estimate_server_error(error.into_string()))?;
@@ -271,14 +276,16 @@ async fn showroom(
         .to_string());
     }
     *knocked = true;
+    // Keep speaker notes in the preview, like the LAN PPTX export.
+    let mut body = json!({ "kind": "personal", "include_notes": true, "image_quality": quality });
+    insert_language(&mut body, snap.presentation_language(&id));
     let wire = client
         .call(
             &snap.server,
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{id}/export-estimate"),
-            // Keep speaker notes in the preview, like the LAN PPTX export.
-            Some(json!({ "language": snap.presentation_language(&id), "kind": "personal", "include_notes": true, "image_quality": quality })),
+            Some(body),
         )
         .await
         .map_err(|f| estimate_server_error(f.into_string()))?;

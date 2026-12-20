@@ -21,6 +21,28 @@ mod pptx_estimate;
 pub(crate) use pptx_estimate::PptxEstimateSource;
 pub(crate) use crate::local_store::ExportBytesOrigin;
 
+/// Empty language means no requested language (the
+/// local leg filters "" to None): the server legs
+/// omit the field entirely instead of sending
+/// `"language": ""`, so both legs resolve the
+/// same default language (fix-forward 310cc53b C-D4).
+pub(crate) fn insert_language(body: &mut Value, language: &str) {
+    if !language.is_empty() {
+        body["language"] = json!(language);
+    }
+}
+
+/// Same omission for a selection object built
+/// elsewhere: drop an empty-string language key
+/// before the object goes on the wire.
+pub(crate) fn scrub_empty_language(body: &mut Value) {
+    if body.get("language").and_then(Value::as_str) == Some("") {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("language");
+        }
+    }
+}
+
 /// One production job (the worker's orders). The variants are
 /// the sync producers, ported.
 pub(super) enum ProduceJob {
@@ -896,6 +918,7 @@ pub(super) async fn exec_produce(
                 json!({ "error": error })
             } else {
             selection["image_quality"] = json!(image_quality);
+            scrub_empty_language(&mut selection);
             knocked = true;
             match client.call(
                 &snap.server, snap.token.as_deref(), "POST",
@@ -924,10 +947,14 @@ pub(super) async fn exec_produce(
                 json!({ "error": tr("这个组织版本需要连接组织服务器才能按所选图片品质导出；连接后重试。").to_string() })
             } else {
                 knocked = true;
+                let mut body = json!({ "image_quality": image_quality });
+                if let Some(language) = language.as_deref() {
+                    insert_language(&mut body, language);
+                }
                 match client.call(
                     &snap.server, snap.token.as_deref(), "POST",
                     &format!("/v1/module-versions/{version_id}/export"),
-                    Some(json!({ "language": language, "image_quality": image_quality })),
+                    Some(body),
                 ).await {
                     Ok(v) => match require_applied_export_quality(&v, image_quality) {
                         Err(error) => json!({ "error": error }),
@@ -983,7 +1010,8 @@ pub(super) async fn exec_produce(
             form,
             page,
         } => {
-            let mut body = json!({ "language": snap.presentation_language(&item_id), "kind": "personal", "form": form });
+            let mut body = json!({ "kind": "personal", "form": form });
+            insert_language(&mut body, snap.presentation_language(&item_id));
             if let Some(p) = page {
                 body["page"] = json!(p);
             }
@@ -1620,13 +1648,15 @@ async fn deck_bytes(
                 .to_string()
         });
     }
+    let mut body = json!({ "kind": "personal", "include_notes": include_notes, "image_quality": image_quality });
+    insert_language(&mut body, snap.presentation_language(item_id));
     let v = client
         .call(
             &snap.server,
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "language": snap.presentation_language(item_id), "kind": "personal", "include_notes": include_notes, "image_quality": image_quality })),
+            Some(body),
         )
         .await
         .map_err(|f| f.into_string())?;
@@ -1670,13 +1700,15 @@ async fn deck_pdf(
             None => {}
         }
     }
+    let mut body = json!({ "kind": "personal", "form": "slides" });
+    insert_language(&mut body, snap.presentation_language(item_id));
     let v = client
         .call(
             &snap.server,
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export-pdf"),
-            Some(json!({ "language": snap.presentation_language(item_id), "kind": "personal", "form": "slides" })),
+            Some(body),
         )
         .await
         .map_err(|f| f.into_string())?;
@@ -1704,13 +1736,15 @@ async fn share_item_bytes(
     ) {
         return Ok(bytes);
     }
+    let mut body = json!({ "kind": "personal", "include_notes": true });
+    insert_language(&mut body, snap.presentation_language(item_id));
     let v = client
         .call(
             &snap.server,
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "language": snap.presentation_language(item_id), "kind": "personal", "include_notes": true })),
+            Some(body),
         )
         .await
         .map_err(|f| f.into_string())?;

@@ -1938,3 +1938,10 @@
 	这份演示需要连接组织服务器才能按所选图片品质导出；可改用原始品质，或连接后重试。	This presentation needs a connection to the organization server to export at the selected image quality; use original quality instead, or reconnect and try again.
 	服务端未确认图片品质档位，可能版本过旧，请更新服务端后重试；本次未保存文件。	The server did not confirm the image quality tier and may be too old; update the server and try again. No file was saved.
 	这份演示需要连接组织服务器才能预估所选图片品质的大小；仍可改用原始品质或连接后重试。	This presentation needs a connection to the organization server to estimate the size at the selected image quality; use original quality instead, or reconnect and try again.
+	已审核 · 已上架	Approved · Published
+	已审核 · 未上架	Approved · Not published
+	已审核 · 已下架	Approved · Taken down
+	已审核 · 已进回收站	Approved · In Trash
+	已审核 · 已删除	Approved · Deleted
+	尚未发布	Not published yet
+	当前分支还没有已保存的版本	This branch has no saved version yet

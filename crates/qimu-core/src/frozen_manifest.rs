@@ -363,6 +363,36 @@ pub(crate) fn clear_frozen_manifest(
     Ok(())
 }
 
+/// The material one export assembles from, decided
+/// explicitly instead of re-derived at assembly
+/// time (fix-forward 310cc53b A-D4). The decision
+/// is made once, under the same store lock that
+/// resolved the entries (`decide_export_material`):
+/// a frozen index carries its manifest material
+/// captured in that lock, so assembly never
+/// re-checks the strategy under a second lock —
+/// an index that turns frozen between entry
+/// resolution and assembly no longer swaps the
+/// resolved entries for the manifest, and one
+/// that unfreezes in between still exports the
+/// material that stood frozen at decision time.
+/// Every other tier carries the resolved entry
+/// snapshot, materialized through the standing
+/// funnel at assembly.
+pub enum ExportMaterial {
+    Frozen(ExportMaterialTuple),
+    Entries(Vec<crate::module_model::ModuleIndexEntry>),
+}
+
+/// (page packages, manifest bindings, per-entry
+/// speaker scripts) — the tuple both export
+/// funnels produce.
+pub type ExportMaterialTuple = (
+    Vec<crate::pptx::Package>,
+    Vec<crate::manifest::Binding>,
+    Vec<Vec<String>>,
+);
+
 impl Store {
     /// Put every distinct speaker-notes text of a
     /// presentation into the file store, so the manifest
@@ -609,22 +639,49 @@ impl Store {
         &self,
         index_id: &str,
         entries: &[crate::module_model::ModuleIndexEntry],
-    ) -> Result<
-        (
-            Vec<crate::pptx::Package>,
-            Vec<crate::manifest::Binding>,
-            Vec<Vec<String>>,
-        ),
-        String,
-    > {
+    ) -> Result<ExportMaterialTuple, String> {
+        let material = self.decide_export_material(index_id, entries.to_vec())?;
+        self.materialize_export_material(material)
+    }
+
+    /// Decide one export's material under the
+    /// caller's store lock — the same lock that
+    /// resolved `entries`. Frozen with a manifest:
+    /// the manifest material is captured here, in
+    /// this lock, and rides along in the variant.
+    /// Every other tier (and frozen with no
+    /// manifest): the entry snapshot stands.
+    /// Assembly consumes the variant as decided
+    /// and never re-checks the strategy, so no
+    /// strategy flip between resolution and
+    /// assembly can swap what gets exported.
+    pub fn decide_export_material(
+        &self,
+        index_id: &str,
+        entries: Vec<crate::module_model::ModuleIndexEntry>,
+    ) -> Result<ExportMaterial, String> {
         if self.get_module_index_publish_strategy(index_id)?
             == crate::module_model::PublishStrategy::Frozen
         {
             if let Some(material) = self.frozen_export_material(index_id)? {
-                return Ok(material);
+                return Ok(ExportMaterial::Frozen(material));
             }
         }
-        self.canon_export_material(entries)
+        Ok(ExportMaterial::Entries(entries))
+    }
+
+    /// Materialize a decided export: frozen
+    /// material as captured at decision time,
+    /// entry snapshots through the standing
+    /// funnel. No strategy is consulted here.
+    pub fn materialize_export_material(
+        &self,
+        material: ExportMaterial,
+    ) -> Result<ExportMaterialTuple, String> {
+        match material {
+            ExportMaterial::Frozen(material) => Ok(material),
+            ExportMaterial::Entries(entries) => self.canon_export_material(&entries),
+        }
     }
 
     /// True when this index stands fully frozen with a
