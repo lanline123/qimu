@@ -3263,8 +3263,9 @@ pub(crate) async fn export_showroom_pdf(
     let image_quality_raw = req.image_quality.clone();
     let pdf_form = form.clone();
     let page_opt = req.page;
-    let (pdf, page_count, degraded) = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<u8>, i64, usize), (StatusCode, Json<Value>)> {
+    let (pdf, page_count, degraded, image_quality_applied) =
+        tokio::task::spawn_blocking(
+            move || -> Result<(Vec<u8>, i64, usize, &'static str), (StatusCode, Json<Value>)> {
             // Access, entry resolution, the frozen/entries
             // decision and the frozen material capture all
             // run under this one store lock, off the async
@@ -3297,7 +3298,11 @@ pub(crate) async fn export_showroom_pdf(
                 }
             }
             let pdf = deck_to_pdf(&deck, &pdf_form, page_opt).map_err(bad)?;
-            Ok((pdf, page_count, degraded))
+            // The tier actually applied to the source deck,
+            // resolved in here (after the access check) and
+            // carried out for the response below.
+            let image_quality_applied = image_quality_key(image_quality)?;
+            Ok((pdf, page_count, degraded, image_quality_applied))
         },
     )
     .await
@@ -3313,7 +3318,7 @@ pub(crate) async fn export_showroom_pdf(
         // counts previously-compressed images in the source
         // deck, not a PDF-side measurement.
         "image_quality_degraded": degraded,
-        "image_quality_applied": image_quality_key(image_quality)?,
+        "image_quality_applied": image_quality_applied,
         "pdf_raster_dpi": 200,
         "image_quality_note": "图片品质档作用于渲染前的 PPTX 图片；PDF 为约 200 dpi 光栅渲染，档位不改变 PDF 本身的渲染分辨率",
         "data_base64": b64e(&pdf),
