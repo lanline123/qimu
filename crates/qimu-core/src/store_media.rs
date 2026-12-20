@@ -645,7 +645,7 @@ pub fn compress_image_bytes_detailed(
             .into_rgba8();
         let mut bytes = Vec::new();
         image::codecs::png::PngEncoder::new(&mut bytes)
-            .encode(
+            .write_image(
                 rgba.as_raw(),
                 rgba.width(),
                 rgba.height(),
@@ -1578,8 +1578,10 @@ impl Store {
             let Some((_tier_s, recorded_quality)) = lineage else {
                 continue;
             };
-            let need_w = (use_.display_width as i128 * ppi as i128).div_ceil(914_400) as i64;
-            let need_h = (use_.display_height as i128 * ppi as i128).div_ceil(914_400) as i64;
+            let need_w = ((use_.display_width as i128 * ppi as i128).max(0) + 914_399) / 914_400;
+            let need_w = need_w as i64;
+            let need_h = ((use_.display_height as i128 * ppi as i128).max(0) + 914_399) / 914_400;
+            let need_h = need_h as i64;
             let pixels_short = use_.display_width > 0
                 && use_.display_height > 0
                 && (use_.width < need_w || use_.height < need_h);
@@ -1785,7 +1787,10 @@ impl Store {
         if !plan.pending.is_empty() {
             // A read-only connection must not register derivatives:
             // generation still happens in memory for this export.
-            let readonly = self.conn.is_readonly(None).unwrap_or(false);
+            let readonly = self
+                .conn
+                .is_readonly(rusqlite::DatabaseName::Main)
+                .unwrap_or(false);
             plan.cache = Some(ExportMediaCache {
                 db: self.root.join("qimu.db"),
                 blob: self.blob(),
@@ -3073,14 +3078,14 @@ impl Store {
     ) -> SResult<MediaPermanentImpact> {
         let tier = MediaTier::parse_explained(tier_s)?;
         let mut rejections: Vec<MediaPermanentRejection> = Vec::new();
-        let mut reject = |code: &str, message: String| {
+        fn reject(rejections: &mut Vec<MediaPermanentRejection>, code: &str, message: String) {
             if !rejections.iter().any(|r| r.code == code) {
                 rejections.push(MediaPermanentRejection {
                     code: code.to_string(),
                     message,
                 });
             }
-        };
+        }
         let mut warnings = vec![MEDIA_CLASSIFIER_FALSE_POSITIVE_WARNING.to_string()];
         if options.forced() {
             warnings.push(
@@ -3091,7 +3096,7 @@ impl Store {
         self.scan_media()?;
         let aggregate = self.media_aggregate(media_hash)?;
         let Some((format, orig_bytes, _, _)) = aggregate else {
-            reject("not_found", "未找到该图片（不在任何页面内容中）。".into());
+            reject(&mut rejections, "not_found", "未找到该图片（不在任何页面内容中）。".into());
             return Ok(MediaPermanentImpact {
                 confirmation: String::new(),
                 page_ids: Vec::new(),
@@ -3104,22 +3109,22 @@ impl Store {
             });
         };
         if self.blob().describe() != "local" {
-            reject("not_local", "永久压缩仅适用于本地库。".into());
+            reject(&mut rejections, "not_local", "永久压缩仅适用于本地库。".into());
         }
         if format == "png" {
-            reject(
+            reject(&mut rejections, 
                 "png_not_permanent",
                 "永久压缩不处理 PNG。PNG 可按 150/220 PPI 缩放为 PNG（保留透明），请用压缩副本或压原件。"
                     .into(),
             );
         } else if format != "jpeg" {
-            reject(
+            reject(&mut rejections, 
                 "unsupported_format",
                 format!("永久压缩只处理 JPEG 原图，格式 {format} 不可永久压缩。"),
             );
         }
         if format == "jpeg" && self.media_is_lossy_output(media_hash)? {
-            reject(
+            reject(&mut rejections, 
                 "already_lossy",
                 "这张图片已被有损压缩（含旧 96/自定义档），为避免再次损失画质不能永久压缩。".into(),
             );
@@ -3128,14 +3133,14 @@ impl Store {
             if let Ok(bytes) = self.media_part_bytes(media_hash) {
                 let classification = classify_media_image_detailed(&bytes, &format);
                 if classification.reason == MediaImageRejectReason::MetadataProtected {
-                    reject(
+                    reject(&mut rejections, 
                         "metadata_protected",
                         classification.reason.message().to_string(),
                     );
                 } else if classification.kind != MediaImageKind::Photographic
                     && !options.forced()
                 {
-                    reject(
+                    reject(&mut rejections, 
                         classification.reason.code(),
                         format!(
                             "{}。如确认这是照片，可二次确认后强制永久压缩。",
@@ -3146,13 +3151,13 @@ impl Store {
             }
         }
         if !self.media_derivatives(media_hash)?.is_empty() {
-            reject(
+            reject(&mut rejections, 
                 "derivative_registered",
                 "压缩副本仍引用原图，请先删除该图的压缩副本再进行永久压缩。".into(),
             );
         }
         if !self.blob().exists(media_hash)? {
-            reject(
+            reject(&mut rejections, 
                 "not_independent_object",
                 "该原图不是独立存储资源，无法安全估算可释放空间。".into(),
             );
@@ -3168,7 +3173,7 @@ impl Store {
         ) {
             Ok(plan) => Some(plan),
             Err(err) => {
-                reject("plan_failed", err);
+                reject(&mut rejections, "plan_failed", err);
                 None
             }
         };
@@ -3197,20 +3202,20 @@ impl Store {
                     )
                     .map_err(db_err)?;
                 if refs != 1 {
-                    reject(
+                    reject(&mut rejections, 
                         "shared_reference",
                         "部分页面被多处共享引用。原图将保留，无法永久压缩。".into(),
                     );
                 }
                 if revisions > 0 {
-                    reject(
+                    reject(&mut rejections, 
                         "has_history",
                         "部分页面已有历史修订（看过页面历史也会建基线修订）。原图将保留，无法永久压缩。"
                             .into(),
                     );
                 }
                 if bad_ref {
-                    reject(
+                    reject(&mut rejections, 
                         "formal_or_trash_reference",
                         "部分页面属于正式版、回收站或粘贴正式标记。原图将保留，无法永久压缩。"
                             .into(),
@@ -3223,7 +3228,7 @@ impl Store {
                     if pkg.parts.iter().any(|(name, bytes)| {
                         !name.starts_with("ppt/media/") && sha256_hex(bytes) == media_hash
                     }) {
-                        reject(
+                        reject(&mut rejections, 
                             "non_media_use",
                             "原图同时用作了非图片资源，暂时无法永久压缩。".into(),
                         );
@@ -3244,7 +3249,7 @@ impl Store {
                             reason,
                             MediaPreserveReason::Classification(_)
                         ) {
-                            reject(reason.code(), reason.message().to_string());
+                            reject(&mut rejections, reason.code(), reason.message().to_string());
                         }
                     }
                     compressed_bytes = plan
@@ -3275,9 +3280,9 @@ impl Store {
                 }
                 Err(err) => {
                     if err.contains("裁剪或组合") {
-                        reject("complex_placement", err);
+                        reject(&mut rejections, "complex_placement", err);
                     } else if !err.contains("已被有损压缩") {
-                        reject("plan_failed", err);
+                        reject(&mut rejections, "plan_failed", err);
                     }
                 }
             }
@@ -3304,11 +3309,11 @@ impl Store {
                     }
                     Err(err) => {
                         if err.contains("仍引用原图") {
-                            reject("root_still_referenced", err);
+                            reject(&mut rejections, "root_still_referenced", err);
                         } else if err.contains("不会减少") {
-                            reject("net_saving_zero", err);
+                            reject(&mut rejections, "net_saving_zero", err);
                         } else {
-                            reject("execution_precheck", err);
+                            reject(&mut rejections, "execution_precheck", err);
                         }
                         confirmation.clear();
                     }
