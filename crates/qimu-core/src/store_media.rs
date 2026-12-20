@@ -3715,6 +3715,142 @@ mod compression_safety_tests {
     }
 
     #[test]
+    fn grayscale_screenshot_and_chart_are_not_photographic() {
+        // The grayscale channel must not become a blanket pass for
+        // black-and-white graphics: a screenshot and a bar chart are
+        // exactly flat almost everywhere, with steps only at text/bar
+        // edges and few occupied tones, unlike the continuous-tone
+        // photo above.
+        let encode = |pixels: image::RgbImage| {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 94)
+                .encode(pixels.as_raw(), 800, 600, ExtendedColorType::Rgb8)
+                .unwrap();
+            bytes
+        };
+        let screenshot = encode(image::RgbImage::from_fn(800, 600, |x, y| {
+            let mut g = if y < 56 {
+                60
+            } else if x < 180 {
+                215
+            } else {
+                242
+            };
+            if (24..300).contains(&x) && (20..36).contains(&y) {
+                g = 235;
+            }
+            if y >= 90
+                && (y - 90) % 52 < 14
+                && (24..150 - ((y - 90) / 52 % 3) * 22).contains(&x)
+            {
+                g = 90;
+            }
+            if (212..768).contains(&x) && (92..584).contains(&y) && (y - 92) % 82 < 64 {
+                g = 255;
+                let row = (y - 92) / 82;
+                let within = (y - 92) % 82;
+                if (14..28).contains(&within) && (232..412 + row * 37 % 220).contains(&x) {
+                    g = 40;
+                }
+                if (38..48).contains(&within) && (232..700 - row % 3 * 90).contains(&x) {
+                    g = 130;
+                }
+            }
+            image::Rgb([g, g, g])
+        }));
+        const BAR: [u32; 10] = [210, 300, 170, 260, 340, 230, 320, 280, 360, 250];
+        let chart = encode(image::RgbImage::from_fn(800, 600, |x, y| {
+            let mut g = 255u8;
+            if y < 64 {
+                g = 70;
+            }
+            if (36..300).contains(&x) && (22..38).contains(&y) {
+                g = 240;
+            }
+            if (56..760).contains(&x) && (140..=500).contains(&y) && (y - 140) % 60 == 0 {
+                g = 205;
+            }
+            if x >= 70 {
+                let column = (x - 70) / 68;
+                if column < 10
+                    && (x - 70) % 68 < 42
+                    && (500 - BAR[column as usize]..500).contains(&y)
+                {
+                    g = 90 + (column % 3) as u8 * 55;
+                }
+                if column < 10 && (4..38).contains(&((x - 70) % 68)) && (516..528).contains(&y) {
+                    g = 60;
+                }
+            }
+            if (56..59).contains(&x) && (110..500).contains(&y) {
+                g = 30;
+            }
+            if (56..760).contains(&x) && (500..503).contains(&y) {
+                g = 30;
+            }
+            image::Rgb([g, g, g])
+        }));
+        for (label, bytes) in [
+            ("grayscale screenshot", screenshot),
+            ("grayscale chart", chart),
+        ] {
+            assert_eq!(
+                classify_media_image(&bytes, "jpeg"),
+                MediaImageKind::GraphicOrUncertain,
+                "misclassified {label}"
+            );
+            let out =
+                compress_image_bytes(&bytes, "jpeg", INCH, INCH, MediaTier::Ppi150).unwrap();
+            assert!(!out.changed, "changed {label}");
+            assert_eq!(out.bytes, bytes, "rewrote {label}");
+        }
+    }
+
+    #[test]
+    fn qr_finder_pair_on_grayscale_photo_still_vetoed() {
+        // Smooth tonal bands must not trip the QR veto (the photo
+        // above), but printed finder modules on the same grayscale
+        // background still must: two concentric-square finders with
+        // quiet zones, module 6px, over the continuous-tone fixture.
+        let pixels = image::RgbImage::from_fn(800, 600, |x, y| {
+            let (xf, yf) = (x as f64, y as f64);
+            let v = 124.0
+                + 51.0 * (xf * 0.086 + yf * 0.015).sin()
+                + 33.0 * (yf * 0.10 - xf * 0.039).sin()
+                + 22.0 * (xf * 0.13 - yf * 0.097).sin();
+            let mut g = v.clamp(0.0, 255.0) as u8;
+            for (cx, cy) in [(140i32, 140i32), (660, 140)] {
+                let d = (x as i32 - cx).abs().max((y as i32 - cy).abs());
+                if d < 27 {
+                    g = 240;
+                }
+                if d < 21 {
+                    g = 30;
+                }
+                if d < 15 {
+                    g = 240;
+                }
+                if d < 9 {
+                    g = 30;
+                }
+            }
+            image::Rgb([g, g, g])
+        });
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 96)
+            .encode(pixels.as_raw(), 800, 600, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(
+            classify_media_image(&bytes, "jpeg"),
+            MediaImageKind::GraphicOrUncertain,
+            "finder pair on a grayscale photo must stay protected"
+        );
+        let out = compress_image_bytes(&bytes, "jpeg", INCH, INCH, MediaTier::Ppi150).unwrap();
+        assert!(!out.changed);
+        assert_eq!(out.bytes, bytes);
+    }
+
+    #[test]
     fn metadata_segments_protect_even_when_forced() {
         let source = photo_like_jpeg(900, 900);
         let segment = |marker: u8, payload: &[u8]| {

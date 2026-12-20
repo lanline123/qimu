@@ -266,7 +266,15 @@ pub(super) fn inspect_media_image(
 /// Every tile must contribute some continuous-tone texture; large blank areas,
 /// isolated accents and low-palette or very harsh imagery are ambiguous.
 /// Grayscale photos are judged on tone/texture alone — absence of color
-/// is not by itself a rejection.
+/// is not by itself a rejection. A smooth black-and-white photo may have
+/// almost no per-pixel step of 4+ (the `gentle` band the color path
+/// demands), so it gets its own evidence channel below: small graduated
+/// steps (1..=44, with a real share at 3..=44) in nearly every tile,
+/// almost no exactly-flat samples and almost no sharp edges, over a
+/// broad tone distribution. A grayscale screenshot or chart is the
+/// opposite shape — exactly flat almost everywhere, steps only at
+/// text/bar edges, few occupied tones — and a plain gradient ramp has
+/// no graduated steps at all, so neither passes that channel.
 fn looks_photographic(image: &image::RgbImage) -> bool {
     const TILES: u32 = 4;
     const SAMPLES: u32 = 24;
@@ -275,10 +283,14 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
     let mut gentle = 0u32;
     let mut flat = 0u32;
     let mut sharp = 0u32;
+    let mut exact_flat = 0u32;
+    let mut soft_steps = 0u32;
+    let mut graduated_steps = 0u32;
     let mut tones = [0u32; 64];
     let mut colors = [0u32; 4096];
     let mut promising_tiles = 0u32;
     let mut textured_tiles = 0u32;
+    let mut soft_tiles = 0u32;
     let (w, h) = image.dimensions();
     if w < 2 || h < 2 {
         return false;
@@ -288,6 +300,7 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
             let mut tile_total = 0u32;
             let mut tile_color = 0u32;
             let mut tile_texture = 0u32;
+            let mut tile_soft = 0u32;
             for sy in 0..SAMPLES {
                 let y = (tile_y * SAMPLES + sy) * (h - 2) / (TILES * SAMPLES);
                 for sx in 0..SAMPLES {
@@ -302,8 +315,12 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
                     tile_total += 1;
                     tile_color += u32::from(chromatic);
                     tile_texture += u32::from(textured);
+                    tile_soft += u32::from((1..=44).contains(&local));
                     flat += u32::from(local < 4);
                     sharp += u32::from(local > 52);
+                    exact_flat += u32::from(local == 0);
+                    soft_steps += u32::from((1..=44).contains(&local));
+                    graduated_steps += u32::from((3..=44).contains(&local));
                     tones[usize::from(luma(p) >> 2)] += 1;
                     let color_bin =
                         ((r as usize >> 4) << 8) | ((g as usize >> 4) << 4) | (b as usize >> 4);
@@ -317,6 +334,7 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
                 tile_color * 100 >= tile_total * 20 && tile_texture * 100 >= tile_total * 22,
             );
             textured_tiles += u32::from(tile_texture * 100 >= tile_total * 22);
+            soft_tiles += u32::from(tile_soft * 100 >= tile_total * 70);
         }
     }
     let tone_bins = tones.iter().filter(|&&n| n >= 12).count();
@@ -334,7 +352,25 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
     // flat + sharp + tone-poor and still fails texture_ok; the QR veto
     // runs after this either way.
     let grayscale_ok = colorful * 100 <= total * 2 && textured_tiles >= 13;
-    texture_ok && (color_ok || grayscale_ok)
+    // Smooth grayscale path: a black-and-white photo whose per-pixel
+    // steps mostly sit below the `gentle` band (soft focus, smooth
+    // tonal areas) fails texture_ok on flat/gentle share alone, which
+    // would reject it for lacking the color path's texture rather
+    // than for looking like a graphic. Judge it instead on graduated
+    // luminance: soft steps in nearly every tile, a real share of
+    // steps at 3..=44 (a plain gradient ramp has almost none),
+    // almost no exactly-flat samples (a screenshot/chart is mostly
+    // exactly flat, with steps only at edges), almost no sharp
+    // edges, and broad tone occupancy. All five must hold together;
+    // no single one is loosened for color images.
+    let grayscale_continuous = colorful * 100 <= total * 2
+        && soft_tiles >= 13
+        && soft_steps * 100 >= total * 70
+        && exact_flat * 100 <= total * 15
+        && sharp * 100 <= total * 5
+        && graduated_steps * 100 >= total * 15
+        && tone_bins >= 23;
+    (texture_ok && (color_ok || grayscale_ok)) || grayscale_continuous
 }
 
 fn distance(a: &Rgb<u8>, b: &Rgb<u8>) -> u8 {
@@ -392,6 +428,9 @@ fn contains_qr_like_finders(image: &image::RgbImage) -> bool {
                     continue;
                 };
                 let span = (span + vertical_span) / 2;
+                if !finder_has_module_evidence(image, x, center_y, span, candidate_is_light) {
+                    continue;
+                }
                 let module = (span / 7).max(1);
                 let mut duplicate = false;
                 for prev in &finders {
@@ -482,4 +521,79 @@ fn cross_check_finder(
         return None;
     }
     Some(((y * 2 + down[0] - up[0]) / 2, vertical))
+}
+
+/// A finder pattern is printed modules, not a smooth tonal band. The
+/// run-ratio test above is deliberately loose (perspective, JPEG), so
+/// a smooth photographic gradient — a black-and-white photo's broad
+/// light/dark bands crossing a threshold — can produce 1:1:3:1:1-like
+/// runs hundreds of pixels wide and pair up into a false QR veto.
+/// Require the module structure itself at the candidate's own scale:
+/// along both axes through the center, the center module and the
+/// outer ring must both stand off the inner ring by a real contrast
+/// step in the expected direction, and the center module's interior
+/// must be comparatively flat. Printed modules satisfy this at any
+/// size (the step is the module contrast; the interior is one ink),
+/// including low-contrast and blurred codes. A smooth band does not:
+/// its "center" is barely different from its "ring", and its interior
+/// keeps grading across the whole span. Directions whose ring/outer
+/// samples fall outside the image are skipped (a code cropped at the
+/// frame edge), but at least two directions must check out.
+fn finder_has_module_evidence(
+    image: &image::RgbImage,
+    center_x: u32,
+    center_y: u32,
+    span: u32,
+    center_is_light: bool,
+) -> bool {
+    let at = |dx: i64, dy: i64| -> Option<i32> {
+        let x = u32::try_from(i64::from(center_x) + dx).ok()?;
+        let y = u32::try_from(i64::from(center_y) + dy).ok()?;
+        if x >= image.width() || y >= image.height() {
+            return None;
+        }
+        Some(i32::from(luma(image.get_pixel(x, y))))
+    };
+    let Some(center) = at(0, 0) else {
+        return false;
+    };
+    // Module centers sit at 2/7 and 3/7 of the span from the center
+    // (inner ring, outer ring); round so small modules land on their
+    // centers rather than on a boundary.
+    let ring_offset = i64::from((2 * span + 3) / 7);
+    let outer_offset = i64::from((3 * span + 3) / 7);
+    let sign: i32 = if center_is_light { 1 } else { -1 };
+    let mut checked = 0u32;
+    for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+        let (Some(ring), Some(outer)) = (
+            at(dx * ring_offset, dy * ring_offset),
+            at(dx * outer_offset, dy * outer_offset),
+        ) else {
+            continue;
+        };
+        checked += 1;
+        if sign * (center - ring) < 24 || sign * (outer - ring) < 24 {
+            return false;
+        }
+    }
+    if checked < 2 {
+        return false;
+    }
+    // Interior flatness across the center module (half-width one
+    // module, safely inside its 1.5-module half-extent), sampled
+    // along both axes. 40 leaves room for JPEG ringing, sensor noise
+    // and blur; a grading band varies by far more across its span.
+    let half = i64::from((span + 3) / 7);
+    let step = i64::from((span / 56).max(1));
+    let mut low = center;
+    let mut high = center;
+    let mut offset = -half;
+    while offset <= half {
+        for value in [at(offset, 0), at(0, offset)].into_iter().flatten() {
+            low = low.min(value);
+            high = high.max(value);
+        }
+        offset += step;
+    }
+    high - low <= 40
 }
