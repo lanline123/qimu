@@ -126,7 +126,7 @@ fn valid_qr_codes_and_colored_technical_graphics_survive_lossy_presets() {
             MediaImageKind::GraphicOrUncertain,
             "misclassified {label}"
         );
-        for tier in [MediaTier::Ppi96, MediaTier::Ppi150, MediaTier::Ppi220] {
+        for tier in [MediaTier::Ppi150, MediaTier::Ppi220] {
             let output = compress_image_bytes(&input, "jpeg", INCH, INCH, tier).unwrap();
             assert!(!output.changed, "changed {label} at {tier:?}");
             assert_eq!(output.bytes, input, "rewrote {label}");
@@ -174,7 +174,7 @@ fn qr_overlay_remains_intact_even_when_background_is_photographic() {
         MediaImageKind::GraphicOrUncertain,
         "a photo background must not hide an overlaid QR code"
     );
-    let result = compress_image_bytes(&source, "jpeg", INCH, INCH, MediaTier::Ppi96).unwrap();
+    let result = compress_image_bytes(&source, "jpeg", INCH, INCH, MediaTier::Ppi150).unwrap();
     assert!(!result.changed);
     assert_eq!(result.bytes, source);
 }
@@ -229,28 +229,63 @@ fn risky_original_and_previous_cache_cannot_bypass_protection() {
         conn.execute(
             "INSERT INTO media_derivatives
              (orig_hash,tier,derived_hash,format,quality,orig_bytes,derived_bytes,width,height,created_ms)
-             VALUES (?1,'96',?2,'jpeg',75,?3,?4,100,100,1)",
+             VALUES (?1,'150',?2,'jpeg',80,?3,?4,100,100,1)",
             rusqlite::params![source_hash, smaller_hash, source.len() as i64, smaller.len() as i64],
         )
         .unwrap();
     }
     let plan = store
-        .media_derivative_plan(std::slice::from_ref(&pkg), ExportImageQuality::Ppi96)
+        .media_derivative_plan(std::slice::from_ref(&pkg), ExportImageQuality::Ppi150)
         .unwrap();
     assert_eq!(apply_media_derivative_plan(&mut pkg, &plan), 0);
     assert_eq!(pkg.parts[PATH], source);
-    match store.compress_media_derivative(&source_hash, "96") {
+    match store.compress_media_derivative(&source_hash, "150") {
         Ok(None) => {}
         result => panic!("protected screenshot should be skipped, got {result:?}"),
     }
-    assert!(store.media_permanent_impact(&source_hash, "96").is_err());
-    if let Ok(result) = store.compress_media_original(&source_hash, "96", "test") {
-        assert_eq!(result.pages_migrated, 0);
-    }
+    let impact = store.media_permanent_impact(&source_hash, "150").unwrap();
+    assert!(!impact.eligible);
+    assert!(!impact.rejections.is_empty());
+    let result = store
+        .compress_media_original(&source_hash, "150", "test")
+        .unwrap();
+    assert_eq!(result.pages_migrated, 0);
+    assert!(!result.changed, "noop must be distinguishable");
+    assert!(result.noop_reason.is_some());
     assert_eq!(
         store.get_module_page_content(&page.id).unwrap().unwrap(),
         bytes
     );
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_force_bypasses_classification_but_not_format() {
+    use qimu_core::store_media::{
+        classify_media_image_detailed, compress_image_bytes_with_options,
+        MediaCompressOptions, MediaImageRejectReason,
+    };
+    let chart = chart_image();
+    assert_eq!(
+        classify_media_image_detailed(&chart, "jpeg").kind,
+        MediaImageKind::GraphicOrUncertain
+    );
+    let automatic = compress_image_bytes(&chart, "jpeg", INCH, INCH, MediaTier::Ppi150).unwrap();
+    assert!(!automatic.changed);
+    let forced = compress_image_bytes_with_options(
+        &chart,
+        "jpeg",
+        INCH,
+        INCH,
+        MediaTier::Ppi150,
+        MediaCompressOptions::MANUAL_FORCE,
+    )
+    .unwrap();
+    assert!(forced.changed);
+    assert_eq!(forced.format, "jpeg");
+    assert_ne!(
+        classify_media_image_detailed(&chart, "jpeg").reason,
+        MediaImageRejectReason::Photographic
+    );
 }

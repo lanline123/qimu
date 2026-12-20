@@ -34,6 +34,33 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// The one `--image-quality` parser for every CLI door (local
+/// and server faces): only original / 150 / 220 survive the
+/// 2026-12-20 ruling; 96 and custom:<ppi> are refused with the
+/// same human sentence the server answers, never mapped.
+pub fn parse_image_quality_arg(raw: &str) -> Result<ExportImageQuality, String> {
+    match raw {
+        "original" => Ok(ExportImageQuality::Original),
+        "150" => Ok(ExportImageQuality::Ppi150),
+        "220" => Ok(ExportImageQuality::Ppi220),
+        other => Err(format!(
+            "图片品质只能选原始、150 或 220；「{}」已取消或不受支持，请改选后重试",
+            other.chars().take(32).collect::<String>()
+        )),
+    }
+}
+
+/// Wire/manifest spelling of a tier; a retired variant reaching
+/// here is a loud refusal, not a silent mapping.
+pub fn image_quality_key(quality: ExportImageQuality) -> Result<&'static str, String> {
+    match quality {
+        ExportImageQuality::Original => Ok("original"),
+        ExportImageQuality::Ppi150 => Ok("150"),
+        ExportImageQuality::Ppi220 => Ok("220"),
+        _ => Err("图片品质只能选原始、150 或 220；已取消的档位不能导出".to_string()),
+    }
+}
+
 // ---------------- 输出 ----------------
 
 /// 本地面的输出口径：缺省人类可读，`--json` 时输出 JSON。
@@ -679,8 +706,8 @@ pub enum ExportCmd {
         /// 把逐页讲稿写进备注页（跳转 DeckCraft 的导出必带）。
         #[arg(long)]
         notes: bool,
-        /// 图片品质：original、220、150、96，或自定义 custom:<ppi>（72–600）。
-        #[arg(long, default_value = "original")]
+        /// 图片品质：original（原始）、150 或 220。
+        #[arg(long, default_value = "original", value_parser = parse_image_quality_arg)]
         image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
@@ -708,8 +735,8 @@ pub enum ExportCmd {
         kind: Option<String>,
         #[arg(long)]
         notes: bool,
-        /// 图片品质：original、220、150、96，或自定义 custom:<ppi>（72–600）。
-        #[arg(long, default_value = "original")]
+        /// 图片品质：original（原始）、150 或 220。
+        #[arg(long, default_value = "original", value_parser = parse_image_quality_arg)]
         image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
@@ -1058,18 +1085,25 @@ fn assemble_deck(
             ));
         }
     }
-    let deck = assembled.to_bytes()?;
-    let manifest = Manifest {
+    // Quality replacement already happened above; the manifest
+    // is refreshed from the replaced package and embedded last,
+    // so its fingerprints describe the delivered file (H2) and
+    // the ledger's manifest_json records the tier with it.
+    let mut manifest = Manifest {
         deck_id: qimu_core::auth::new_id("deck"),
         kind: kind.to_string(),
         source,
         exported_ms: qimu_core::auth::now_ms(),
+        image_quality: image_quality_key(image_quality)?.to_string(),
+        exported_page_fps: Vec::new(),
         bindings,
     };
+    qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest)?;
+    qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest)?;
     // The managed-file manifest rides inside the product (line
     // ZD rebuilt the family on the canonical model): `deck
     // check` / `deck apply` read it back from the file itself.
-    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
+    let deck = assembled.to_bytes()?;
     Ok((deck, manifest, page_count))
 }
 
@@ -1944,6 +1978,8 @@ fn finish_export_maybe_pdf(
                 &json!({
                     "ok": true, "file": dest, "bytes": pdf.len(),
                     "page_count": page_count, "format": "pdf", "form": form,
+                    "image_quality_applied": manifest.image_quality,
+                    "image_quality_note": "图片品质档作用于渲染前的 PPTX 图片；PDF 为约 200 dpi 光栅渲染，档位不改变 PDF 本身的渲染分辨率",
                 }),
                 format!("已导出 PDF {page_count} 页（{} 字节）到 {dest}", pdf.len()),
             );
@@ -2003,6 +2039,7 @@ fn finish_export(
             "page_count": page_count,
             "deck_id": manifest.deck_id,
             "export_id": rec.id,
+            "image_quality_applied": manifest.image_quality,
         }),
         format!("已导出 {page_count} 页（{} 字节）到 {dest}", deck.len()),
     );

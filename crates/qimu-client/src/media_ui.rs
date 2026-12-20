@@ -19,25 +19,29 @@
 use super::*;
 use qimu_core::store_media::MediaTier;
 
-/// ppi 档位（与 PowerPoint 对齐，用户已有心智模型；设计稿
-/// §6）：内部键、segctl 显示名。JPEG 质量由核心按档绑定
-/// （220→q85 / 150→q80 / 96→q75），本页不另设质量档。
-pub(super) const MEDIA_TIERS: [(&str, &str); 3] = [
+/// ppi 档位：只剩 220 / 150 两档压缩档（加原图共三档口径，
+/// 裁定 2026-12-20 第 8 项：不允许自定义、取消 96 档）。
+/// JPEG 质量由核心按档绑定（220→q85 / 150→q80），本页不另设
+/// 质量档。历史登记里的 96 / custom 档只在状态列如实标注
+/// 「旧档位」，不再是可选档。
+pub(super) const MEDIA_TIERS: [(&str, &str); 2] = [
     ("220", "220 高清"),
     ("150", "150 标准"),
-    ("96", "96 小文件"),
 ];
 
-/// Cache keys remain internal; show the numeric target in the table and
-/// distinguish a custom target from a preset with the same PPI.
 fn media_tier_label(key: &str) -> String {
-    match MediaTier::parse(key) {
-        Some(MediaTier::Custom(ppi)) => craft_i18n::fmt(
-            tr("自定义 {ppi} PPI"),
-            &[("ppi", &ppi.get().to_string())],
-        ),
-        Some(tier) => format!("{} PPI", tier.ppi()),
-        None => key.to_string(),
+    match key {
+        "220" => "220 PPI".to_string(),
+        "150" => "150 PPI".to_string(),
+        // 历史登记（96 / custom:<ppi>）：如实显示并标注旧档位，
+        // 不提供选择入口。
+        other => match MediaTier::parse(other) {
+            Some(tier) => craft_i18n::fmt(
+                tr("{ppi} PPI（旧档位）"),
+                &[("ppi", &tier.ppi().to_string())],
+            ),
+            None => other.to_string(),
+        },
     }
 }
 
@@ -266,6 +270,21 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 
 pub(super) struct MediaImpactUi {
     permanent_confirmation: Option<String>,
+    /// 预检全量字段（core 扩展，见 REPORT 对接点 A-1）：原大小、
+    /// 预计压缩后大小、预计节省、全部拒绝原因、安全识别闸是否
+    /// 拒绝及其原因、是否真会改变。确认前全部展示，不再出现
+    /// 「预览说行、确认后才拒」（audit-1 M1）。
+    pub(super) original_bytes: i64,
+    pub(super) compressed_bytes: Option<i64>,
+    pub(super) estimated_saving_bytes: i64,
+    pub(super) rejection_reasons: Vec<String>,
+    /// Core precheck warnings (classifier false-positive note,
+    /// forced-permanent warning): shown pre-confirm, never a
+    /// rejection and never blocks confirmation by themselves.
+    pub(super) warnings: Vec<String>,
+    pub(super) safety_gate_rejected: bool,
+    pub(super) safety_reason: Option<String>,
+    pub(super) will_change: bool,
     pub(super) page_ids: Vec<String>,
     /// 受影响版本总数（草稿 + 正式，核心两侧均为去重后
     /// 的版本行数）。
@@ -347,11 +366,16 @@ fn core_media_compress_derivative(
     local: &std::sync::Arc<local_store::LocalStore>,
     hash: &str,
     tier: &str,
+    force_safety_override: bool,
 ) -> Result<Option<MediaOutcomeUi>, String> {
     let store = local.store.lock().unwrap();
-    // A protected image or one that cannot benefit stays unchanged.
-    let rec = store
-        .compress_media_derivative(hash, tier)?;
+    // 手动选图可强制越过安全识别闸（二次确认后 force=true）；
+    // 自动路永不传 force。core 对接点 A-2。
+    let rec = store.compress_media_derivative_with_options(
+        hash,
+        tier,
+        media_compress_options(force_safety_override),
+    )?;
     Ok(rec.map(|rec| MediaOutcomeUi {
         result_hash: rec.derived_hash,
         format: rec.format,
@@ -375,25 +399,98 @@ fn core_media_delete_derivative(
     Ok(())
 }
 
+/// B-side force flag -> A core gate mode (single caliber: the
+/// core `*_with_options` seat; automatic paths never force).
+fn media_compress_options(
+    force_safety_override: bool,
+) -> qimu_core::store_media::MediaCompressOptions {
+    if force_safety_override {
+        qimu_core::store_media::MediaCompressOptions::MANUAL_FORCE
+    } else {
+        qimu_core::store_media::MediaCompressOptions::AUTOMATIC
+    }
+}
+
+/// Classification verdicts a manual force may bypass. Metadata
+/// protection, lineage, crop/group and format rejections are
+/// hard rejections and never appear here.
+fn is_safety_gate_code(code: &str) -> bool {
+    matches!(
+        code,
+        "graphic_or_uncertain"
+            | "qr_like"
+            | "too_small"
+            | "extreme_aspect"
+            | "too_many_pixels"
+            | "too_large_bytes"
+            | "decode_failed"
+    )
+}
+
 fn core_media_original_impact(
     local: &std::sync::Arc<local_store::LocalStore>,
     hash: &str,
     tier: &str,
     permanent: bool,
+    force_safety_override: bool,
 ) -> Result<MediaImpactUi, String> {
     let store = local.store.lock().unwrap();
+    let options = media_compress_options(force_safety_override);
     if permanent {
-        let info = store.media_permanent_impact(hash, tier)?;
+        let info = store.media_permanent_impact_with_options(hash, tier, options)?;
+        // Split core's full rejection set: classification verdicts
+        // the user may force past go to the safety seat; every
+        // other rejection is hard and blocks confirmation.
+        let mut rejection_reasons = Vec::new();
+        let mut safety_reason = None;
+        for rejection in &info.rejections {
+            if is_safety_gate_code(&rejection.code) {
+                safety_reason = Some(rejection.message.clone());
+            } else {
+                rejection_reasons.push(rejection.message.clone());
+            }
+        }
         return Ok(MediaImpactUi {
-            permanent_confirmation: Some(info.confirmation),
+            permanent_confirmation: (!info.confirmation.is_empty())
+                .then_some(info.confirmation),
+            original_bytes: info.orig_bytes,
+            compressed_bytes: info.compressed_bytes,
+            estimated_saving_bytes: i64::try_from(info.estimated_net_saving_bytes)
+                .unwrap_or(i64::MAX),
+            rejection_reasons,
+            warnings: info.warnings,
+            safety_gate_rejected: safety_reason.is_some(),
+            safety_reason,
+            will_change: info.eligible,
             versions: info.page_ids.len() as i64,
             published_versions: 0,
             page_ids: info.page_ids,
         });
     }
-    let v = store.media_original_impact(hash, tier)?;
+    let v = store.media_original_impact_with_options(hash, tier, options)?;
+    let safety_gate_rejected = v
+        .noop_reason
+        .as_deref()
+        .is_some_and(is_safety_gate_code);
+    let mut rejection_reasons = Vec::new();
+    if !v.will_change && !safety_gate_rejected {
+        if let Some(message) = &v.noop_message {
+            rejection_reasons.push(message.clone());
+        }
+    }
     Ok(MediaImpactUi {
         permanent_confirmation: None,
+        original_bytes: v.orig_bytes,
+        compressed_bytes: v.compressed_bytes,
+        estimated_saving_bytes: v
+            .compressed_bytes
+            .map(|compressed| (v.orig_bytes - compressed).max(0))
+            .unwrap_or(0),
+        rejection_reasons,
+        warnings: v.warnings,
+        safety_gate_rejected,
+        safety_reason: safety_gate_rejected.then(|| v.noop_message.clone()).flatten(),
+        will_change: v.will_change,
         page_ids: v.pages.into_iter().map(|page| page.page_id).collect(),
         versions: v.draft_versions + v.published_versions,
         published_versions: v.published_versions,
@@ -405,10 +502,22 @@ fn core_media_compress_original(
     hash: &str,
     tier: &str,
     permanent_confirmation: Option<&str>,
+    force_safety_override: bool,
 ) -> Result<Option<MediaOutcomeUi>, String> {
     let store = local.store.lock().unwrap();
+    let options = media_compress_options(force_safety_override);
     if let Some(confirmation) = permanent_confirmation {
-        let o = store.compress_media_permanent(hash, tier, &local.owner.display_name, confirmation)?;
+        let o = store.compress_media_permanent_with_options(
+            hash,
+            tier,
+            &local.owner.display_name,
+            confirmation,
+            options,
+        )?;
+        if o.pages_migrated == 0 {
+            // noop 不计成功（原样保留）。
+            return Ok(None);
+        }
         return Ok(Some(MediaOutcomeUi {
             result_hash: String::new(),
             format: String::new(),
@@ -419,8 +528,14 @@ fn core_media_compress_original(
             created_ms: 0,
         }));
     }
-    let o = store.compress_media_original(hash, tier, &local.owner.display_name)?;
-    if o.pages_migrated == 0 {
+    let o = store.compress_media_original_with_options(
+        hash,
+        tier,
+        &local.owner.display_name,
+        options,
+    )?;
+    if !o.changed || o.pages_migrated == 0 {
+        // noop 不计成功汇总（audit-2 中 7）。
         return Ok(None);
     }
     // MediaOriginalOutcome 只有新图哈希与迁移计数，没有
@@ -452,38 +567,41 @@ pub(super) struct MediaCompressDialog {
     pub(super) targets: Vec<String>,
     /// 对话框内档位（以本页 segctl 的当前档初始化）。
     tier: usize,
-    custom_ppi: String,
     /// 语义：false = 压衍生（默认），true = 压原件。
     pub(super) original: bool,
     permanent: bool,
+    /// 手动强制越过安全识别闸（仅手动选图路；自动导出永不
+    /// 强制）。force_ack 是第二道确认：明示可能压糊文字/线条。
+    force_safety_override: bool,
+    force_ack: bool,
 }
 
 impl MediaCompressDialog {
-    const CUSTOM_INDEX: usize = MEDIA_TIERS.len();
-
     fn effective_tier(&self) -> Option<MediaTier> {
-        if self.tier == Self::CUSTOM_INDEX {
-            return crate::widgets::parse_custom_ppi(&self.custom_ppi).map(MediaTier::Custom);
-        }
         MediaTier::parse(MEDIA_TIERS.get(self.tier)?.0)
+    }
+
+    fn force_ready(&self) -> bool {
+        !self.force_safety_override || self.force_ack
     }
 }
 
 #[cfg(test)]
 #[test]
-fn desktop_custom_ppi_compression_only_uses_a_valid_exact_tier() {
+fn media_tiers_are_only_220_and_150_and_force_needs_ack() {
+    assert_eq!(MEDIA_TIERS.len(), 2);
     let mut dlg = MediaCompressDialog {
         targets: Vec::new(),
         tier: 1,
-        custom_ppi: "700".to_string(),
         original: false,
         permanent: false,
+        force_safety_override: true,
+        force_ack: false,
     };
     assert_eq!(dlg.effective_tier().unwrap().cache_key(), "150");
-    dlg.tier = MediaCompressDialog::CUSTOM_INDEX;
-    assert!(dlg.effective_tier().is_none());
-    dlg.custom_ppi = "150".to_string();
-    assert_eq!(dlg.effective_tier().unwrap().cache_key(), "custom:150");
+    assert!(!dlg.force_ready());
+    dlg.force_ack = true;
+    assert!(dlg.force_ready());
 }
 
 /// 压原件的受影响范围确认（对话框二次确认）：先逐图查影
@@ -499,6 +617,11 @@ pub(super) struct MediaImpactDialog {
     pub(super) items: Vec<(String, MediaImpactUi)>,
     /// 查失败的逐图原因（这些图不进入执行集）。
     pub(super) failed: Vec<(String, String)>,
+    /// 安全识别闸拒绝时的强制二次确认：勾选后按 force 重新
+    /// 预检（永久确认令牌须绑定 force 口径），明示可能压糊
+    /// 文字/线条、永久路不可恢复。
+    force_ack: bool,
+    force_safety_override: bool,
 }
 
 /// 一次批量作业（压缩衍生 / 压缩原件 / 删除衍生）的进度。
@@ -826,7 +949,7 @@ impl App {
                         let failed_n = job.failed.len();
                         let summary = match job.kind {
                             MediaJobKind::Derivative => craft_i18n::fmt(
-                                tr("压缩副本：已处理 {ok} 张，原样保留 {unchanged} 张，失败 {failed} 张"),
+                                tr("压缩副本：已处理 {ok} 张，原样保留 {unchanged} 张（不计成功），失败 {failed} 张"),
                                 &[
                                     ("ok", job.ok.to_string().as_str()),
                                     ("unchanged", job.unchanged.to_string().as_str()),
@@ -834,7 +957,7 @@ impl App {
                                 ],
                             ),
                             MediaJobKind::Original => craft_i18n::fmt(
-                                tr("原件压缩：已替换 {ok} 张，原样保留 {unchanged} 张，失败 {failed} 张"),
+                                tr("原件压缩：已替换 {ok} 张，原样保留未替换 {unchanged} 张（不计成功），失败 {failed} 张"),
                                 &[
                                     ("ok", job.ok.to_string().as_str()),
                                     ("unchanged", job.unchanged.to_string().as_str()),
@@ -910,6 +1033,7 @@ impl App {
     fn media_start_job(
         &mut self, kind: MediaJobKind, tier: String, targets: Vec<String>,
         permanent_confirmation: Option<String>,
+        force_safety_override: bool,
     ) {
         let Some(local) = self.local.clone() else {
             return;
@@ -930,14 +1054,14 @@ impl App {
             for hash in targets {
                 match kind {
                     MediaJobKind::Derivative => {
-                        let r = core_media_compress_derivative(&local, &hash, &tier);
+                        let r = core_media_compress_derivative(&local, &hash, &tier, force_safety_override);
                         let _ = tx.send(MediaEvent::ItemDone(gen, hash, r));
                     }
                     MediaJobKind::Original | MediaJobKind::Permanent => {
                         let r = if kind == MediaJobKind::Permanent && permanent_confirmation.is_none() {
                             Err("缺少永久压缩确认，未替换原图。".to_string())
                         } else {
-                            core_media_compress_original(&local, &hash, &tier, permanent_confirmation.as_deref())
+                            core_media_compress_original(&local, &hash, &tier, permanent_confirmation.as_deref(), force_safety_override)
                         };
                         let _ = tx.send(MediaEvent::ItemDone(gen, hash, r));
                     }
@@ -1304,10 +1428,11 @@ impl App {
                     if primary.clicked() {
                         self.media.dialog = Some(MediaCompressDialog {
                             targets: compress_targets.clone(),
-                            tier: self.media.tier,
-                            custom_ppi: crate::widgets::DEFAULT_CUSTOM_PPI_TEXT.to_string(),
+                            tier: self.media.tier.min(MEDIA_TIERS.len() - 1),
                             original: false,
                             permanent: false,
+                            force_safety_override: false,
+                            force_ack: false,
                         });
                     }
                 });
@@ -1824,8 +1949,7 @@ impl App {
                 ("size", media_fmt_bytes(total_bytes).as_str()),
             ],
         );
-        let mut tier_labels: Vec<&str> = MEDIA_TIERS.iter().map(|t| t.1).collect();
-        tier_labels.push("自定义 PPI");
+        let tier_labels: Vec<&str> = MEDIA_TIERS.iter().map(|t| t.1).collect();
         let mut submit = false;
         let dialog = super::modal_kit::show(
             ctx,
@@ -1842,9 +1966,7 @@ impl App {
                 if let Some(sel) = segmented(ui, &tier_labels, dlg.tier) {
                     dlg.tier = sel;
                 }
-                if dlg.tier == MediaCompressDialog::CUSTOM_INDEX {
-                    crate::widgets::custom_ppi_editor(ui, &mut dlg.custom_ppi);
-                }
+                ui.label(tr("只保留 220 / 150 两档压缩档；安全识别为截图、图纸、图表、二维码等的图片默认保持原样。"));
                 ui.add_space(14.0);
                 super::modal_kit::section_label(ui, tr("压缩方式"));
                 ui.add_space(6.0);
@@ -1879,6 +2001,27 @@ impl App {
                         dlg.permanent = true;
                     }
                 }
+                ui.add_space(14.0);
+                super::modal_kit::section_label(ui, tr("安全识别"));
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut dlg.force_safety_override,
+                    tr("强制压缩被安全识别保留的图片（手动选图专用）"),
+                );
+                if dlg.force_safety_override {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "安全识别是启发式判断，可能误判：被保留的图可能是截图、图纸、图表或二维码，强制压缩可能压糊文字和线条。压原件/永久压缩还会在下一步逐图展示拒绝原因并再次确认。",
+                        ))
+                        .color(palette_color(CHIP_ORANGE_FG)),
+                    );
+                    ui.checkbox(
+                        &mut dlg.force_ack,
+                        tr("我了解风险，仍要强制压缩"),
+                    );
+                } else {
+                    dlg.force_ack = false;
+                }
                 let primary_label = if dlg.original {
                     tr("核查受影响范围")
                 } else {
@@ -1887,7 +2030,7 @@ impl App {
                 if super::modal_kit::footer(
                     ui,
                     primary_label,
-                    !dlg.targets.is_empty() && dlg.effective_tier().is_some(),
+                    !dlg.targets.is_empty() && dlg.effective_tier().is_some() && dlg.force_ready(),
                 ) {
                     submit = true;
                 }
@@ -1905,6 +2048,8 @@ impl App {
                     loading: true,
                     items: Vec::new(),
                     failed: Vec::new(),
+                    force_ack: dlg.force_ack,
+                    force_safety_override: dlg.force_safety_override,
                 });
                 if let Some(local) = self.local.clone() {
                     let gen = self.media.gen;
@@ -1912,11 +2057,12 @@ impl App {
                     let targets = dlg.targets.clone();
                     let tier_for_impact = tier_key.clone();
                     let permanent = dlg.permanent;
+                    let force = dlg.force_safety_override;
                     std::thread::spawn(move || {
                         let results: Vec<(String, Result<MediaImpactUi, String>)> = targets
                             .into_iter()
                             .map(|h| {
-                                let r = core_media_original_impact(&local, &h, &tier_for_impact, permanent);
+                                let r = core_media_original_impact(&local, &h, &tier_for_impact, permanent, force);
                                 (h, r)
                             })
                             .collect();
@@ -1931,20 +2077,37 @@ impl App {
                         .collect();
                 }
             } else {
-                self.media_start_job(MediaJobKind::Derivative, tier_key, dlg.targets.clone(), None);
+                self.media_start_job(MediaJobKind::Derivative, tier_key, dlg.targets.clone(), None, dlg.force_safety_override);
             }
         } else if !dialog.should_close() {
             self.media.dialog = Some(dlg);
         }
     }
 
-    /// 压原件二次确认：明示影响范围、逐页恢复与空间变化，
-    /// 核查未回来或全部核查失败时确认按钮禁用。
+    /// 压原件 / 永久压缩确认：确认前展示预检全部结果——原大小
+    /// →预计压缩后、预计节省、全部拒绝原因、安全识别原因与
+    /// 启发式误判提示；被识别闸拒时给强制二次确认（勾选后按
+    /// force 重新预检，永久确认令牌随之重发）。硬拒绝（非识别
+    /// 闸）或预计不省空间时确认禁用，不再确认后才拒。
     fn media_impact_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(dlg) = self.media.impact.take() else {
+        let Some(mut dlg) = self.media.impact.take() else {
             return;
         };
         let mut confirm = false;
+        let force_ack_before = dlg.force_ack;
+        // 预检汇总（确认按钮门与展示共用同一口径）。
+        let hard_rejected = dlg.items.iter().any(|(_, item)| {
+            !item.rejection_reasons.is_empty() && !item.safety_gate_rejected
+        });
+        let safety_rejected = dlg.items.iter().any(|(_, item)| item.safety_gate_rejected);
+        let any_will_change = dlg.items.iter().any(|(_, item)| item.will_change);
+        let confirm_ready = !dlg.loading
+            && !dlg.items.is_empty()
+            && !hard_rejected
+            && any_will_change
+            && (!safety_rejected || dlg.force_safety_override)
+            && (!dlg.permanent
+                || dlg.items.first().is_some_and(|(_, item)| item.permanent_confirmation.is_some()));
         let dialog = super::modal_kit::show(
             ctx,
             super::modal_kit::ModalSpec::new(
@@ -1967,74 +2130,113 @@ impl App {
                                 .color(palette_color(TEXT_WEAK)),
                         );
                     });
-                } else if dlg.permanent {
-                    if let Some((_, item)) = dlg.items.first() {
-                        ui.label(craft_i18n::fmt(
-                            tr("将永久替换 {pages} 个草稿页面中的原图，本次不会生成可恢复旧图的页面历史。"),
-                            &[("pages", item.page_ids.len().to_string().as_str())],
-                        ));
-                        ui.label(tr("如果还有冻结演示、历史或其他有效引用保留原图，或者预计不能减少占用，将拒绝此次压缩。空间不会立即释放。"));
+                } else {
+                    // 逐图预检：大小变化、节省、全部拒绝原因。
+                    for (hash, item) in &dlg.items {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(craft_i18n::fmt(
+                                tr("图片 {hash}：{original} → {compressed}，预计节省 {saving}"),
+                                &[
+                                    ("hash", media_short_hash(hash).as_str()),
+                                    ("original", media_fmt_bytes(item.original_bytes).as_str()),
+                                    (
+                                        "compressed",
+                                        item.compressed_bytes
+                                            .map(media_fmt_bytes)
+                                            .unwrap_or_else(|| tr("无法预计").to_string())
+                                            .as_str(),
+                                    ),
+                                    ("saving", media_fmt_bytes(item.estimated_saving_bytes).as_str()),
+                                ],
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(palette_color(TEXT_MAIN)),
+                        );
+                        if !item.will_change {
+                            ui.label(tr("这张图预计不会变小，执行将原样保留（不计成功）。"));
+                        }
+                        for reason in &item.rejection_reasons {
+                            ui.label(
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("拒绝原因：{reason}"),
+                                    &[("reason", reason.as_str())],
+                                ))
+                                .size(12.5)
+                                .color(palette_color(ROSE)),
+                            );
+                        }
+                        if let Some(reason) = &item.safety_reason {
+                            ui.label(craft_i18n::fmt(
+                                tr("安全识别：{reason}"),
+                                &[("reason", reason.as_str())],
+                            ));
+                        }
+                        for warning in &item.warnings {
+                            ui.label(
+                                egui::RichText::new(warning.as_str())
+                                    .size(12.5)
+                                    .color(palette_color(CHIP_ORANGE_FG)),
+                            );
+                        }
                     }
                     for (_, reason) in &dlg.failed {
-                        ui.label(reason);
+                        ui.label(
+                            egui::RichText::new(craft_i18n::fmt(
+                                tr("预检失败：{reason}"),
+                                &[("reason", reason.as_str())],
+                            ))
+                            .color(palette_color(ROSE)),
+                        );
                     }
-                } else {
-                    let mut pages = std::collections::HashSet::new();
-                    let (mut versions, mut published) = (0i64, 0i64);
-                    for (_, v) in &dlg.items {
-                        pages.extend(v.page_ids.iter());
-                        versions += v.versions;
-                        published += v.published_versions;
-                    }
-                    ui.label(
-                        egui::RichText::new(craft_i18n::fmt(
-                            tr("将对 {n} 张图片执行替换当前原图，而不是仅生成副本。"),
-                            &[("n", dlg.items.len().to_string().as_str())],
-                        ))
-                        .size(12.5)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
-                    );
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(craft_i18n::fmt(
+                    ui.label(tr("安全识别是启发式判断，可能误判：被判为照片的图也可能含文字/线条，被保留的图也可能其实是照片。"));
+                    if dlg.permanent {
+                        if let Some((_, item)) = dlg.items.first() {
+                            ui.label(craft_i18n::fmt(
+                                tr("将永久替换 {pages} 个草稿页面中的原图，本次不会生成可恢复旧图的页面历史，不可恢复。"),
+                                &[("pages", item.page_ids.len().to_string().as_str())],
+                            ));
+                        }
+                        ui.label(tr("如果还有冻结演示、历史或其他有效引用保留原图，或者预计不能减少占用，将拒绝此次压缩。空间不会立即释放，预计节省在清理宽限期后才兑现。"));
+                    } else {
+                        let mut pages = std::collections::HashSet::new();
+                        let (mut versions, mut published) = (0i64, 0i64);
+                        for (_, v) in &dlg.items {
+                            pages.extend(v.page_ids.iter());
+                            versions += v.versions;
+                            published += v.published_versions;
+                        }
+                        ui.label(craft_i18n::fmt(
                             tr("影响范围：{pages} 个共享页面。按图片合计，最多涉及 {versions} 个版本，其中正式版最多 {published} 个。仍引用该共享页的版本可能随之更新；冻结快照不变。"),
                             &[
                                 ("pages", pages.len().to_string().as_str()),
                                 ("versions", versions.to_string().as_str()),
                                 ("published", published.to_string().as_str()),
                             ],
-                        ))
-                        .size(12.5)
-                        .line_height(Some(12.5 * 1.45))
-                        .color(palette_color(TEXT_MAIN)),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "可以在页面版本历史中逐页恢复，但没有一次撤销整批的操作。历史、冻结演示或其他引用保留的原图不会释放空间；本次操作也可能增加本地占用。",
-                        ))
-                        .size(12.5)
-                        .line_height(Some(12.5 * 1.45))
-                        .strong()
-                        .color(palette_color(CHIP_ORANGE_FG)),
-                    );
-                    if !dlg.failed.is_empty() {
+                        ));
+                        ui.label(tr("可以在页面版本历史中逐页恢复，但没有一次撤销整批的操作。历史、冻结演示或其他引用保留的原图不会释放空间；本次操作也可能增加本地占用。"));
+                    }
+                    if safety_rejected && !dlg.force_safety_override {
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new(craft_i18n::fmt(
-                                tr("另有 {n} 张图无法核查影响范围，已排除在本次之外。"),
-                                &[("n", dlg.failed.len().to_string().as_str())],
+                            egui::RichText::new(tr(
+                                "上述图片被安全识别闸保留。如确认这是照片、可以有损压缩，可强制执行；强制可能压糊文字和线条，永久压缩下不可恢复。",
                             ))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
+                            .strong()
+                            .color(palette_color(CHIP_ORANGE_FG)),
+                        );
+                        ui.checkbox(
+                            &mut dlg.force_ack,
+                            tr("我了解可能压糊文字/线条且不可恢复，仍要强制压缩"),
                         );
                     }
                 }
                 if super::modal_kit::footer(
                     ui,
                     if dlg.permanent { tr("确认永久替换，不保留旧图修订") } else { tr("替换当前原图，保留历史") },
-                    !dlg.loading && !dlg.items.is_empty(),
+                    confirm_ready,
                 ) {
                     confirm = true;
                 }
@@ -2048,8 +2250,40 @@ impl App {
             } else {
                 (MediaJobKind::Original, None)
             };
-            self.media_start_job(kind, tier_key, targets, confirmation);
+            self.media_start_job(kind, tier_key, targets, confirmation, dlg.force_safety_override);
         } else if !dialog.should_close() {
+            if dlg.force_ack && !force_ack_before && !dlg.force_safety_override {
+                // 强制二次确认：按 force 重新预检，拿到绑定 force
+                // 口径的新确认令牌与新预计大小后再允许确认。
+                dlg.force_safety_override = true;
+                dlg.loading = true;
+                dlg.items.clear();
+                dlg.failed.clear();
+                if let Some(local) = self.local.clone() {
+                    let gen = self.media.gen;
+                    let tx = self.media.tx.clone();
+                    let targets = dlg.targets.clone();
+                    let tier_key = dlg.tier.cache_key().into_owned();
+                    let permanent = dlg.permanent;
+                    std::thread::spawn(move || {
+                        let results: Vec<(String, Result<MediaImpactUi, String>)> = targets
+                            .into_iter()
+                            .map(|h| {
+                                let r = core_media_original_impact(&local, &h, &tier_key, permanent, true);
+                                (h, r)
+                            })
+                            .collect();
+                        let _ = tx.send(MediaEvent::ImpactDone(gen, results));
+                    });
+                } else {
+                    dlg.loading = false;
+                    dlg.failed = dlg
+                        .targets
+                        .iter()
+                        .map(|h| (h.clone(), tr("当前没有打开的本地库").to_string()))
+                        .collect();
+                }
+            }
             self.media.impact = Some(dlg);
         }
     }

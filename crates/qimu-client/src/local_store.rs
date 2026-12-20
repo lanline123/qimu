@@ -67,6 +67,33 @@ fn folders_payload(store: &Store) -> Vec<Value> {
         .collect()
 }
 
+/// Where captured PPTX bytes came from, for image-quality
+/// routing. Organization/server bytes must never be planned
+/// against this library's lineage or derivative registry:
+/// showroom decks route to the server quality leg, and
+/// captured canonical bytes use a no-register plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportBytesOrigin {
+    Local,
+    Organization,
+}
+
+/// The only export tiers (user ruling 2026-12-20): original,
+/// 220 PPI and 150 PPI. A persisted or wire 96/custom value is
+/// rejected explicitly, never silently mapped to a nearby tier.
+#[allow(unreachable_patterns)]
+pub(crate) fn ensure_export_quality_allowed(
+    quality: qimu_core::store_media::ExportImageQuality,
+) -> Result<(), String> {
+    use qimu_core::store_media::ExportImageQuality::*;
+    match quality {
+        Original | Ppi220 | Ppi150 => Ok(()),
+        _ => Err(
+            qimu_core::store_media::IMAGE_QUALITY_REJECTED_MESSAGE.to_string(),
+        ),
+    }
+}
+
 /// The in-process local library: one core Store, its seeded machine
 /// owner and the default group local content belongs to.
 pub struct LocalStore {
@@ -1304,6 +1331,18 @@ impl LocalStore {
         reader.read().ok()
     }
 
+    /// Whether this library may register export derivatives.
+    /// A read-only database file (read-only media / a library
+    /// opened without write access) forces every quality plan
+    /// to reuse-or-encode without registering: a true export
+    /// must never open a second read-write connection behind a
+    /// read-only store's back.
+    pub fn export_registration_allowed(&self) -> bool {
+        std::fs::metadata(self.root.join("qimu.db"))
+            .map(|meta| !meta.permissions().readonly())
+            .unwrap_or(false)
+    }
+
     /// Assemble one showroom item's deck from this library:
     /// a canon-anchored item assembles from its canonical
     /// anchor — the pin board's resolved entries, each
@@ -1335,7 +1374,7 @@ impl LocalStore {
         include_notes: bool,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
         self.assemble_showroom_deck_inner(item_id, include_notes, None, false)
-            .map(|result| result.map(|(bytes, pages, _, _)| (bytes, pages)))
+            .map(|result| result.map(|(bytes, pages, _, _, _, _, _)| (bytes, pages)))
     }
 
     pub fn assemble_showroom_deck_with_quality(
@@ -1343,23 +1382,65 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
         image_quality: qimu_core::store_media::ExportImageQuality,
-    ) -> Option<Result<(Vec<u8>, i64, usize), String>> {
+    ) -> Option<Result<(Vec<u8>, i64, usize, Vec<(String, usize)>), String>> {
+        if let Err(error) = ensure_export_quality_allowed(image_quality) {
+            return Some(Err(error));
+        }
         self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), false)
-            .map(|result| result.map(|(bytes, pages, degraded, _)| (bytes, pages, degraded)))
+            .map(|result| {
+                result.map(|(bytes, pages, degraded, _, _, _, safety)| {
+                    (bytes, pages, degraded, safety)
+                })
+            })
     }
 
-    /// Run the same read/assembly pipeline against a single snapshot, without
-    /// creating the export manifest or registering compressed images.
+    /// Run the same read/assembly pipeline against a single snapshot,
+    /// manifest included, without registering compressed images or
+    /// writing a file or ledger row.
     pub fn estimate_showroom_deck(
         &self,
         item_id: &str,
         include_notes: bool,
         image_quality: qimu_core::store_media::ExportImageQuality,
     ) -> Option<Result<qimu_core::store_media::PptxSizeEstimate, String>> {
+        self.estimate_showroom_deck_with_bytes(item_id, include_notes, image_quality)
+            .map(|result| result.map(|(estimate, _, _, _)| estimate))
+    }
+
+    /// The estimate plus the exact final deck bytes it measured and
+    /// the library change stamp of the snapshot, so an immediately
+    /// following export of the unchanged item can reuse the encoded
+    /// bytes instead of encoding every image a second time.
+    pub fn estimate_showroom_deck_with_bytes(
+        &self,
+        item_id: &str,
+        include_notes: bool,
+        image_quality: qimu_core::store_media::ExportImageQuality,
+    ) -> Option<
+        Result<
+            (
+                qimu_core::store_media::PptxSizeEstimate,
+                Vec<u8>,
+                i64,
+                (u64, i64),
+            ),
+            String,
+        >,
+    > {
+        if let Err(error) = ensure_export_quality_allowed(image_quality) {
+            return Some(Err(error));
+        }
         self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), true)
-            .map(|result| result.and_then(|(_, _, _, estimate)| {
-                estimate.ok_or_else(|| tr("未能估算导出大小").to_string())
-            }))
+            .map(|result| {
+                result.and_then(|(_, pages, _, estimate, bytes, stamp, _)| {
+                    match (estimate, bytes, stamp) {
+                        (Some(estimate), Some(bytes), Some(stamp)) => {
+                            Ok((estimate, bytes, pages, stamp))
+                        }
+                        _ => Err(tr("未能估算导出大小").to_string()),
+                    }
+                })
+            })
     }
 
     fn assemble_showroom_deck_inner(
@@ -1368,7 +1449,20 @@ impl LocalStore {
         include_notes: bool,
         image_quality: Option<qimu_core::store_media::ExportImageQuality>,
         estimate_only: bool,
-    ) -> Option<Result<(Vec<u8>, i64, usize, Option<qimu_core::store_media::PptxSizeEstimate>), String>> {
+    ) -> Option<
+        Result<
+            (
+                Vec<u8>,
+                i64,
+                usize,
+                Option<qimu_core::store_media::PptxSizeEstimate>,
+                Option<Vec<u8>>,
+                Option<(u64, i64)>,
+                Vec<(String, usize)>,
+            ),
+            String,
+        >,
+    > {
         let store = self.lock_timed("assemble_showroom_deck");
         let item = match store.get_showroom(item_id) {
             Ok(Some(it)) => it,
@@ -1408,10 +1502,48 @@ impl LocalStore {
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
+            // Organization bytes (org-cache versions behind a
+            // locally held index) take the server quality leg,
+            // exactly like a remote index: planning them here
+            // would read this library's lineage (missing the
+            // server's already-compressed images, so they could
+            // be compressed a second time) and register
+            // organization derivatives into the local library.
+            // Returning None is the caller's server-leg signal.
+            // Original stays local: it is byte-preserving and
+            // scans nothing.
+            let org_bytes = bindings.iter().any(|binding| {
+                store
+                    .is_org_cache_version(&binding.version_id)
+                    .unwrap_or(false)
+            });
+            if org_bytes
+                && matches!(image_quality, Some(quality)
+                    if quality != qimu_core::store_media::ExportImageQuality::Original)
+            {
+                return Ok(None);
+            }
             let derivative_plan = match image_quality {
-                Some(quality) if estimate_only => store.media_derivative_plan_for_estimate(&pkgs, quality)?,
-                Some(quality) => store.media_derivative_plan(&pkgs, quality)?,
+                // No tier chosen (PDF/share assembly) or
+                // organization bytes at Original: no local
+                // lineage is consulted at all.
                 None => qimu_core::store_media::MediaDerivativePlan::default(),
+                Some(_) if org_bytes => {
+                    qimu_core::store_media::MediaDerivativePlan::default()
+                }
+                // Original: core counts degraded from the
+                // package's own image hashes against lineage
+                // rows only; nothing is encoded or registered.
+                Some(quality) if estimate_only => {
+                    store.media_derivative_plan_for_estimate(&pkgs, quality)?
+                }
+                Some(quality) if !self.export_registration_allowed() => store
+                    .media_derivative_plan_with_options(
+                        &pkgs,
+                        quality,
+                        qimu_core::store_media::MediaPlanOptions { write_back: false },
+                    )?,
+                Some(quality) => store.media_derivative_plan(&pkgs, quality)?,
             };
             // Personal binding (§3.14), kind "personal" with
             // the library owner as the exporter (the server
@@ -1420,18 +1552,20 @@ impl LocalStore {
             // and raised at the standing point below, after
             // assembly, exactly as the locked form raised it.
             let values = personal_values(&store, &self.owner);
-            Ok((
+            Ok(Some((
                 pkgs,
                 bindings,
                 binding_scripts,
                 item.canon_commit_id.clone().unwrap_or_default(),
                 derivative_plan,
                 values,
-            ))
+                store.change_stamp(),
+            )))
         })();
-        let (pkgs, bindings, binding_scripts, source_commit_id, derivative_plan, values) =
+        let (pkgs, bindings, binding_scripts, source_commit_id, derivative_plan, values, stamp) =
             match snapshot {
-                Ok(s) => s,
+                Ok(Some(s)) => s,
+                Ok(None) => return None,
                 Err(e) => return Some(Err(e)),
             };
         drop(store);
@@ -1477,15 +1611,23 @@ impl LocalStore {
                     missing.join("、")
                 ));
             }
-            if estimate_only {
-                let estimate = qimu_core::store_media::estimate_pptx_size(&mut assembled, &derivative_plan)?;
-                return Ok((Vec::new(), page_count, estimate.image_quality_degraded, Some(estimate)));
-            }
-            let deck = assembled.to_bytes()?;
             // The managed-file manifest rides inside the deck
             // (line ZD rebuilt the family on the canonical
             // model), anchored at the item's source index/commit.
-            let manifest = Manifest {
+            // It is embedded before measuring an estimate too:
+            // the estimate is the size of the file the export
+            // would actually write, manifest included (wall
+            // batches sum these per-item estimates). The
+            // manifest records the applied tier, and its
+            // exported fingerprints are refreshed after quality
+            // replacement, notes and personalization, so the
+            // delivered file never reads as user-modified.
+            let quality_key = match image_quality {
+                Some(qimu_core::store_media::ExportImageQuality::Ppi150) => "150",
+                Some(qimu_core::store_media::ExportImageQuality::Ppi220) => "220",
+                _ => "original",
+            };
+            let mut manifest = Manifest {
                 deck_id: qimu_core::auth::new_id("deck"),
                 kind: "personal".to_string(),
                 source: Some(SourceRef {
@@ -1495,10 +1637,84 @@ impl LocalStore {
                     tag: None,
                 }),
                 exported_ms: qimu_core::auth::now_ms(),
+                image_quality: quality_key.to_string(),
+                exported_page_fps: Vec::new(),
                 bindings,
             };
-            let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
-            Ok((deck, page_count, derivative_plan.degraded_images(), None))
+            if estimate_only
+                && !matches!(
+                    image_quality,
+                    Some(qimu_core::store_media::ExportImageQuality::Original)
+                )
+            {
+                // Original size: the same deck exported at
+                // Original, manifest and all.
+                let mut original_manifest = manifest.clone();
+                original_manifest.image_quality = "original".to_string();
+                qimu_core::manifest::refresh_exported_page_fps(
+                    &assembled,
+                    &mut original_manifest,
+                )?;
+                let mut original_package = assembled.clone();
+                qimu_core::manifest::embed_manifest_into_package(
+                    &mut original_package,
+                    &original_manifest,
+                )?;
+                let original_bytes = original_package.to_bytes()?.len() as u64;
+                drop(original_package);
+                qimu_core::store_media::apply_media_derivative_plan(
+                    &mut assembled,
+                    &derivative_plan,
+                );
+                qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest)?;
+                qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest)?;
+                let deck = assembled.to_bytes()?;
+                qimu_core::pptx::check_exportable(&deck)?;
+                let estimate = qimu_core::store_media::PptxSizeEstimate {
+                    original_bytes,
+                    estimated_bytes: deck.len() as u64,
+                    image_quality_degraded: derivative_plan.degraded_images(),
+                    safety_kept_reasons: derivative_plan.safety_kept_reasons(),
+                };
+                return Ok((
+                    Vec::new(),
+                    page_count,
+                    estimate.image_quality_degraded,
+                    Some(estimate),
+                    Some(deck),
+                    Some(stamp),
+                    derivative_plan.safety_kept_reasons(),
+                ));
+            }
+            qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest)?;
+            qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest)?;
+            let deck = assembled.to_bytes()?;
+            if estimate_only {
+                let estimate = qimu_core::store_media::PptxSizeEstimate {
+                    original_bytes: deck.len() as u64,
+                    estimated_bytes: deck.len() as u64,
+                    image_quality_degraded: derivative_plan.degraded_images(),
+                    safety_kept_reasons: derivative_plan.safety_kept_reasons(),
+                };
+                return Ok((
+                    Vec::new(),
+                    page_count,
+                    estimate.image_quality_degraded,
+                    Some(estimate),
+                    Some(deck),
+                    Some(stamp),
+                    derivative_plan.safety_kept_reasons(),
+                ));
+            }
+            Ok((
+                deck,
+                page_count,
+                derivative_plan.degraded_images(),
+                None,
+                None,
+                Some(stamp),
+                derivative_plan.safety_kept_reasons(),
+            ))
         };
         let out = run();
         if !estimate_only {
@@ -1617,15 +1833,45 @@ impl LocalStore {
     }
 
     /// Apply export quality to the exact assembled page set. The Original
-    /// choice is byte-preserving; the export can cache reusable derivatives
-    /// but never writes back changes to page content or its references.
+    /// choice is byte-preserving and scans nothing; the export can cache
+    /// reusable derivatives but never writes back changes to page content
+    /// or its references.
     pub fn prepare_export_pptx(
         &self,
         bytes: Vec<u8>,
         quality: qimu_core::store_media::ExportImageQuality,
-    ) -> Result<(Vec<u8>, usize), String> {
-        let (prepared, degraded) = self.render_export_pptx_quality(&bytes, quality, false)?;
-        Ok((prepared.unwrap_or(bytes), degraded))
+    ) -> Result<(Vec<u8>, usize, Vec<(String, usize)>), String> {
+        self.prepare_export_pptx_with_origin(bytes, quality, ExportBytesOrigin::Local)
+    }
+
+    /// The same preparation with byte provenance. Organization bytes
+    /// are encoded/reused through a no-register plan only, and their
+    /// degraded count is reported as unknown (0): this library's
+    /// lineage says nothing about the server's images, so claiming a
+    /// count from it would be a fabrication. Callers with a server
+    /// quality leg (showroom, remote index, product material) route
+    /// there instead and never reach this seat.
+    pub fn prepare_export_pptx_with_origin(
+        &self,
+        bytes: Vec<u8>,
+        quality: qimu_core::store_media::ExportImageQuality,
+        origin: ExportBytesOrigin,
+    ) -> Result<(Vec<u8>, usize, Vec<(String, usize)>), String> {
+        ensure_export_quality_allowed(quality)?;
+        if quality == qimu_core::store_media::ExportImageQuality::Original {
+            return Ok((bytes, 0, Vec::new()));
+        }
+        let no_register = origin == ExportBytesOrigin::Organization;
+        let (prepared, degraded, safety) =
+            self.render_export_pptx_quality(&bytes, quality, no_register)?;
+        Ok((
+            prepared.unwrap_or(bytes),
+            if no_register { 0 } else { degraded },
+            // Organization bytes: this library's lineage cannot
+            // judge what the server kept, so report no safety rows
+            // rather than fabricating a count (same as degraded).
+            if no_register { Vec::new() } else { safety },
+        ))
     }
 
     pub fn estimate_export_pptx(
@@ -1633,36 +1879,100 @@ impl LocalStore {
         bytes: &[u8],
         quality: qimu_core::store_media::ExportImageQuality,
     ) -> Result<qimu_core::store_media::PptxSizeEstimate, String> {
-        let mut package = qimu_core::pptx::Package::load(bytes)?;
-        let plan = self.lock_timed("estimate_export_pptx")
-            .media_derivative_plan_for_estimate(std::slice::from_ref(&package), quality)?;
-        qimu_core::store_media::estimate_pptx_size(&mut package, &plan)
+        self.estimate_export_pptx_with_bytes(bytes, quality, ExportBytesOrigin::Local)
+            .map(|(estimate, _)| estimate)
     }
 
-    /// Keep the optional rewritten payload for a product's final merge; in
-    /// dry-run mode the derivative planner cannot write to disk or the DB.
+    /// The estimate plus the exact final bytes it measured, for
+    /// reuse by an immediately following export of the same
+    /// captured snapshot at the same tier. Read-only: the plan
+    /// never registers, and its budget covers the classification
+    /// decode of cache hits as well as pending encodes.
+    pub fn estimate_export_pptx_with_bytes(
+        &self,
+        bytes: &[u8],
+        quality: qimu_core::store_media::ExportImageQuality,
+        origin: ExportBytesOrigin,
+    ) -> Result<(qimu_core::store_media::PptxSizeEstimate, Vec<u8>), String> {
+        ensure_export_quality_allowed(quality)?;
+        if quality == qimu_core::store_media::ExportImageQuality::Original {
+            let estimate = qimu_core::store_media::PptxSizeEstimate {
+                original_bytes: bytes.len() as u64,
+                estimated_bytes: bytes.len() as u64,
+                image_quality_degraded: 0,
+                safety_kept_reasons: Vec::new(),
+            };
+            return Ok((estimate, bytes.to_vec()));
+        }
+        let mut package = qimu_core::pptx::Package::load(bytes)?;
+        let plan = self
+            .lock_timed("estimate_export_pptx")
+            .media_derivative_plan_for_estimate(std::slice::from_ref(&package), quality)?;
+        let degraded = if origin == ExportBytesOrigin::Organization {
+            0
+        } else {
+            plan.degraded_images()
+        };
+        let swapped =
+            qimu_core::store_media::apply_media_derivative_plan(&mut package, &plan);
+        let final_bytes = if swapped == 0 {
+            bytes.to_vec()
+        } else {
+            let prepared = package.to_bytes()?;
+            qimu_core::pptx::check_exportable(&prepared)?;
+            prepared
+        };
+        let estimate = qimu_core::store_media::PptxSizeEstimate {
+            original_bytes: bytes.len() as u64,
+            estimated_bytes: final_bytes.len() as u64,
+            image_quality_degraded: degraded,
+            safety_kept_reasons: if origin == ExportBytesOrigin::Organization {
+                Vec::new()
+            } else {
+                plan.safety_kept_reasons()
+            },
+        };
+        Ok((estimate, final_bytes))
+    }
+
+    /// Keep the optional rewritten payload for a merge; in
+    /// no-register mode the derivative planner cannot write to
+    /// disk or the DB (estimates, organization bytes, and
+    /// read-only libraries all ride it).
     pub fn render_export_pptx_quality(
         &self,
         bytes: &[u8],
         quality: qimu_core::store_media::ExportImageQuality,
-        estimate_only: bool,
-    ) -> Result<(Option<Vec<u8>>, usize), String> {
+        no_register: bool,
+    ) -> Result<(Option<Vec<u8>>, usize, Vec<(String, usize)>), String> {
         use qimu_core::store_media::apply_media_derivative_plan;
+        ensure_export_quality_allowed(quality)?;
+        if quality == qimu_core::store_media::ExportImageQuality::Original {
+            return Ok((None, 0, Vec::new()));
+        }
         let mut package = qimu_core::pptx::Package::load(bytes)?;
         let plan = {
             let store = self.lock_timed("prepare_export_pptx");
-            if estimate_only {
-                store.media_derivative_plan_for_estimate(std::slice::from_ref(&package), quality)?
+            if no_register || !self.export_registration_allowed() {
+                store.media_derivative_plan_with_options(
+                    std::slice::from_ref(&package),
+                    quality,
+                    qimu_core::store_media::MediaPlanOptions { write_back: false },
+                )?
             } else {
                 store.media_derivative_plan(std::slice::from_ref(&package), quality)?
             }
         };
         if apply_media_derivative_plan(&mut package, &plan) == 0 {
-            return Ok((None, plan.degraded_images()));
+            return Ok((None, plan.degraded_images(), plan.safety_kept_reasons()));
         }
         let prepared = package.to_bytes()?;
         qimu_core::pptx::check_exportable(&prepared)?;
-        Ok((Some(prepared), plan.degraded_images()))
+        Ok((
+            Some(prepared),
+            plan.degraded_images(),
+            plan.safety_kept_reasons(),
+        ))
     }
 
     /// One lightweight assembly as deck bytes (line ZC):

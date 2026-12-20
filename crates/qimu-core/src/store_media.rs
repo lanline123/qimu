@@ -57,38 +57,20 @@ use std::sync::Arc;
 
 // ---------------- tiers & records ----------------
 
-/// A validated custom target density.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CustomPpi(u16);
-
-impl CustomPpi {
-    pub const MIN: u16 = 72;
-    pub const MAX: u16 = 600;
-
-    pub const fn new(ppi: u16) -> Option<Self> {
-        if ppi >= Self::MIN && ppi <= Self::MAX { Some(Self(ppi)) } else { None }
-    }
-
-    pub const fn get(self) -> u16 { self.0 }
-
-    fn parse(value: &str) -> Option<Self> {
-        let digits = value.strip_prefix("custom:")?;
-        if !(2..=3).contains(&digits.len()) || digits.starts_with('0')
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        Self::new(digits.parse().ok()?)
-    }
-}
+/// Human-readable rejection for every retired or unknown quality value.
+/// Upper layers show this verbatim; do not reword per surface.
+pub const IMAGE_QUALITY_REJECTED_MESSAGE: &str =
+    "图片品质只能选原图、150 PPI 或 220 PPI；96 PPI 和自定义 PPI 已取消，请重新选择。";
 
 /// Target PPI paired with bounded JPEG encoder quality. Never upscales.
+/// User ruling 2026-12-20: only 150/220 exist. The retired 96 and
+/// custom:<ppi> values are rejected at parse time everywhere; legacy
+/// database rows carrying them are still recognised as lossy lineage
+/// (see `legacy_tier_ppi`) but their derivatives are never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaTier {
     Ppi220,
     Ppi150,
-    Ppi96,
-    Custom(CustomPpi),
 }
 
 impl MediaTier {
@@ -96,18 +78,19 @@ impl MediaTier {
         match s {
             "220" => Some(Self::Ppi220),
             "150" => Some(Self::Ppi150),
-            "96" => Some(Self::Ppi96),
-            _ => CustomPpi::parse(s).map(Self::Custom),
+            _ => None,
         }
     }
 
-    /// Existing preset keys and custom keys remain distinct.
+    /// Parse with the one shared human-readable error.
+    pub fn parse_explained(s: &str) -> Result<Self, String> {
+        Self::parse(s).ok_or_else(|| IMAGE_QUALITY_REJECTED_MESSAGE.to_string())
+    }
+
     pub fn cache_key(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Ppi220 => "220".into(),
             Self::Ppi150 => "150".into(),
-            Self::Ppi96 => "96".into(),
-            Self::Custom(ppi) => format!("custom:{}", ppi.get()).into(),
         }
     }
 
@@ -115,8 +98,6 @@ impl MediaTier {
         match self {
             Self::Ppi220 => 220,
             Self::Ppi150 => 150,
-            Self::Ppi96 => 96,
-            Self::Custom(ppi) => i64::from(ppi.get()),
         }
     }
 
@@ -124,15 +105,23 @@ impl MediaTier {
         match self {
             Self::Ppi220 => 85,
             Self::Ppi150 => 80,
-            Self::Ppi96 => 75,
-            Self::Custom(ppi) => match ppi.get() {
-                ..=96 => 75,
-                n @ 97..=150 => 75 + ((n - 96) * 5 / 54) as u8,
-                n @ 151..=220 => 80 + ((n - 150) * 5 / 70) as u8,
-                _ => 85,
-            },
         }
     }
+}
+
+/// PPI recorded by a legacy tier string (`96`, `custom:<ppi>`), for
+/// lineage/degraded accounting only. Never a selectable tier again.
+pub fn legacy_tier_ppi(tier: &str) -> Option<i64> {
+    if let Some(rest) = tier.strip_prefix("custom:") {
+        return rest.parse::<i64>().ok().filter(|ppi| *ppi > 0);
+    }
+    tier.parse::<i64>().ok().filter(|ppi| *ppi > 0)
+}
+
+/// True for derivative-cache rows minted under retired tiers. Such rows
+/// are never reused and are first in line for cache pruning.
+pub fn is_legacy_media_tier(tier: &str) -> bool {
+    MediaTier::parse(tier).is_none()
 }
 
 /// The default preserves the rendered source bytes.
@@ -142,22 +131,14 @@ pub enum ExportImageQuality {
     Original,
     Ppi220,
     Ppi150,
-    Ppi96,
-    Custom(CustomPpi),
 }
 
 impl ExportImageQuality {
-    pub fn custom(ppi: u16) -> Option<Self> {
-        CustomPpi::new(ppi).map(Self::Custom)
-    }
-
     pub fn tier(self) -> Option<MediaTier> {
         match self {
             Self::Original => None,
             Self::Ppi220 => Some(MediaTier::Ppi220),
             Self::Ppi150 => Some(MediaTier::Ppi150),
-            Self::Ppi96 => Some(MediaTier::Ppi96),
-            Self::Custom(ppi) => Some(MediaTier::Custom(ppi)),
         }
     }
 }
@@ -166,16 +147,11 @@ impl std::str::FromStr for ExportImageQuality {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == "original" { return Ok(Self::Original); }
-        match MediaTier::parse(s) {
-            Some(MediaTier::Ppi220) => Ok(Self::Ppi220),
-            Some(MediaTier::Ppi150) => Ok(Self::Ppi150),
-            Some(MediaTier::Ppi96) => Ok(Self::Ppi96),
-            Some(MediaTier::Custom(ppi)) => Ok(Self::Custom(ppi)),
-            None => Err(format!(
-                "expected original, 220, 150, 96, or custom:<ppi> ({}–{})",
-                CustomPpi::MIN, CustomPpi::MAX,
-            )),
+        match s {
+            "original" => Ok(Self::Original),
+            "220" => Ok(Self::Ppi220),
+            "150" => Ok(Self::Ppi150),
+            _ => Err(IMAGE_QUALITY_REJECTED_MESSAGE.to_string()),
         }
     }
 }
@@ -192,6 +168,39 @@ impl<'de> Deserialize<'de> for ExportImageQuality {
         String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
     }
 }
+
+/// How the photographic safety gate is applied. Automatic paths
+/// (export) stay conservative; a manual operation the user explicitly
+/// picked may force past the *classification* verdict after a second
+/// confirmation. Force never bypasses metadata/CMYK protection,
+/// lossy lineage, crop/group protection, animated/high-bit-depth PNG,
+/// or the never-larger rule, and a forced PNG stays PNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaGateMode {
+    #[default]
+    Automatic,
+    ManualForce,
+}
+
+/// Options threaded through derivative / original / permanent lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaCompressOptions {
+    pub gate: MediaGateMode,
+}
+
+impl MediaCompressOptions {
+    pub const AUTOMATIC: Self = Self { gate: MediaGateMode::Automatic };
+    pub const MANUAL_FORCE: Self = Self { gate: MediaGateMode::ManualForce };
+
+    pub fn forced(self) -> bool {
+        self.gate == MediaGateMode::ManualForce
+    }
+}
+
+/// Shared false-positive warning data for forced / permanent paths.
+/// The classifier is a heuristic, not a promise.
+pub const MEDIA_CLASSIFIER_FALSE_POSITIVE_WARNING: &str =
+    "图片安全识别是启发式判断，可能误判：带文字、水印、字幕的照片、彩色信息图、游戏截图、地图或条码图可能被当作照片压缩而变糊；旋转或裁切的二维码也可能漏检。";
 
 /// One registered derivative (DESIGN §2): the compressed
 /// sibling of an original image, at one tier. The original is
@@ -263,7 +272,7 @@ pub struct MediaItem {
     /// "is this worth compressing" signal. 0 when either
     /// side is unknown.
     pub redundancy: f64,
-    pub compressible: bool, // JPEG only; preserve PNG pixels
+    pub compressible: bool, // JPEG photos and PNG (scaled as PNG)
     pub derivatives: Vec<MediaDerivativeRec>,
     /// Set when this image content was itself produced by an
     /// original-line compression.
@@ -434,19 +443,28 @@ pub(crate) fn target_dims(
 
 #[path = "store_media_image_kind.rs"]
 mod image_kind;
-pub use image_kind::{classify_media_image, MediaImageKind};
+pub use image_kind::{
+    classify_media_image, classify_media_image_detailed, MediaImageClassification,
+    MediaImageKind, MediaImageRejectReason,
+};
 
 fn derivative_satisfies(bytes: &[u8], format: &str, width: i64, height: i64) -> bool {
     image_dimensions(bytes, format).is_some_and(|(w, h)| w >= width && h >= height)
 }
 
-/// The JPEG encoder does not carry camera rotation or color profiles
-/// forward. Preserve such JPEGs, even if a legacy cache entry exists.
+/// Metadata the JPEG re-encode would silently drop or misrender.
+/// Closed list, one口径 for every line (derivative / original /
+/// permanent / export, forced or not):
+///   * ICC profile (APP2), XMP (APP1), MPF extension (APP2),
+///   * any EXIF (APP1) — rotation, camera, GPS, thumbnail alike,
+///   * Adobe APP14 (CMYK/YCCK transform) and 4-component SOF
+///     (CMYK/YCCK colour space — re-encoding as RGB shifts colour),
+///   * JFIF (APP0) with non-default density or a thumbnail,
+///   * comment segments (COM).
+/// A plain JFIF header at 1x1 density with no thumbnail is the one
+/// header the encoder reproduces faithfully, so it does not protect.
 fn jpeg_requires_metadata(input: &[u8]) -> bool {
-    use image::ImageDecoder;
-    // APP1 (EXIF/XMP) and APP2 (ICC). Only walk header segments;
-    // do not scan or parse the entropy-coded image data.
-    let mut at = 2;
+    let mut at = 2usize;
     while input.get(at) == Some(&0xff) {
         at += 1;
         while input.get(at) == Some(&0xff) {
@@ -454,6 +472,10 @@ fn jpeg_requires_metadata(input: &[u8]) -> bool {
         }
         let Some(&marker) = input.get(at) else { break };
         at += 1;
+        // Standalone markers carry no length.
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
         if marker == 0xda || marker == 0xd9 {
             break;
         }
@@ -463,28 +485,93 @@ fn jpeg_requires_metadata(input: &[u8]) -> bool {
             break;
         }
         let Some(segment) = input.get(at + 2..at + size) else { break };
-        if (marker == 0xe2 && segment.starts_with(b"ICC_PROFILE\0"))
-            || (marker == 0xe1 && segment.starts_with(b"http://ns.adobe.com/xap/1.0/\0"))
-        {
-            return true;
-        }
-        if marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
-            let Ok(mut decoder) = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(input))
-            else {
-                return true;
-            };
-            if !matches!(decoder.orientation(), Ok(image::metadata::Orientation::NoTransforms)) {
+        match marker {
+            // APP0 JFIF: protect density/thumbnail the encoder drops.
+            0xe0 if segment.starts_with(b"JFIF\0") => {
+                // units(1) xdensity(2) ydensity(2) thumb w/h(2)
+                if segment.len() >= 12
+                    && (segment[7] != 0
+                        || segment[8..10] != [0, 1]
+                        || segment[10..12] != [0, 1]
+                        || segment.get(12).copied().unwrap_or(0) != 0
+                        || segment.get(13).copied().unwrap_or(0) != 0)
+                {
+                    return true;
+                }
+            }
+            // APP1 EXIF or XMP, APP2 ICC or MPF, APP14 Adobe, COM.
+            0xe1 if segment.starts_with(b"Exif\0\0")
+                || segment.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                || segment.starts_with(b"http://ns.adobe.com/xmp/extension/\0") =>
+            {
                 return true;
             }
+            0xe2 if segment.starts_with(b"ICC_PROFILE\0")
+                || segment.starts_with(b"MP Extension\0") =>
+            {
+                return true;
+            }
+            0xee if segment.starts_with(b"Adobe") => return true,
+            0xfe => return true,
+            // SOF0..SOF15 except DHT/JPG/DAC: 4 components = CMYK/YCCK.
+            0xc0..=0xcf if marker != 0xc4 && marker != 0xc8 && marker != 0xcc => {
+                if segment.get(5).copied().unwrap_or(3) >= 4 {
+                    return true;
+                }
+            }
+            _ => {}
         }
         at += size;
     }
     false
 }
 
-/// Only downscale JPEG photos. Keep every PNG byte-for-byte: opacity and
-/// dimensions do not distinguish a photo from a screenshot, QR code or
-/// technical drawing. This also preserves alpha, color depth and APNG frames.
+/// Why the engine kept an image byte-for-byte. `code` is stable for
+/// counting/UI; `message` is the shared human wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPreserveReason {
+    AlreadyAtTarget,
+    EncodedNotSmaller,
+    ComplexPlacement,
+    AlreadyLossy,
+    Classification(MediaImageRejectReason),
+}
+
+impl MediaPreserveReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::AlreadyAtTarget => "already_at_target",
+            Self::EncodedNotSmaller => "encoded_not_smaller",
+            Self::ComplexPlacement => "complex_placement",
+            Self::AlreadyLossy => "already_lossy",
+            Self::Classification(reason) => reason.code(),
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::AlreadyAtTarget => "图片已达到该档位尺寸，无需压缩",
+            Self::EncodedNotSmaller => "压缩后不比原图小，已保留原图",
+            Self::ComplexPlacement => "图片涉及裁剪或组合缩放，保留原图",
+            Self::AlreadyLossy => "图片已被有损压缩，为避免再次损失画质保留现状",
+            Self::Classification(reason) => reason.message(),
+        }
+    }
+}
+
+/// Engine result plus the preservation reason when unchanged.
+#[derive(Debug, Clone)]
+pub struct MediaCompressResult {
+    pub image: CompressedImage,
+    pub preserved: Option<MediaPreserveReason>,
+}
+
+/// Compress one image at `tier` against its display size.
+/// JPEG photos downscale + re-encode; PNG downscales as PNG with
+/// transparency preserved and is never converted to JPEG (forced
+/// included). Original-tier handling lives in the callers: this
+/// engine is only invoked for 150/220, and an already-fitting image
+/// of either format returns byte-for-byte.
 pub fn compress_image_bytes(
     input: &[u8],
     format: &str,
@@ -492,25 +579,100 @@ pub fn compress_image_bytes(
     disp_h_emu: i64,
     tier: MediaTier,
 ) -> Result<CompressedImage, String> {
+    Ok(compress_image_bytes_detailed(
+        input,
+        format,
+        disp_w_emu,
+        disp_h_emu,
+        tier,
+        MediaCompressOptions::AUTOMATIC,
+    )?
+    .image)
+}
+
+pub fn compress_image_bytes_with_options(
+    input: &[u8],
+    format: &str,
+    disp_w_emu: i64,
+    disp_h_emu: i64,
+    tier: MediaTier,
+    options: MediaCompressOptions,
+) -> Result<CompressedImage, String> {
+    Ok(compress_image_bytes_detailed(input, format, disp_w_emu, disp_h_emu, tier, options)?.image)
+}
+
+pub fn compress_image_bytes_detailed(
+    input: &[u8],
+    format: &str,
+    disp_w_emu: i64,
+    disp_h_emu: i64,
+    tier: MediaTier,
+    options: MediaCompressOptions,
+) -> Result<MediaCompressResult, String> {
+    use image::ImageEncoder;
     if format != "png" && format != "jpeg" {
         return Err(format!("格式 {format} 不在可压缩范围内"));
     }
     let (w, h) = image_dimensions(input, format).ok_or_else(|| "无法读取图片尺寸".to_string())?;
-    let unchanged = || CompressedImage {
-        bytes: input.to_vec(),
-        format: format.to_string(),
-        quality: 0,
-        width: w,
-        height: h,
-        changed: false,
+    let unchanged = |reason: MediaPreserveReason| MediaCompressResult {
+        image: CompressedImage {
+            bytes: input.to_vec(),
+            format: format.to_string(),
+            quality: 0,
+            width: w,
+            height: h,
+            changed: false,
+        },
+        preserved: Some(reason),
     };
     let (tw, th) = target_dims(w, h, disp_w_emu, disp_h_emu, tier.ppi());
-    // Re-encoding an already fitting image just buys generation loss.
-    if format == "png" || (tw, th) == (w, h) {
-        return Ok(unchanged());
+    // Re-encoding an already fitting image just buys generation loss
+    // (JPEG) or a pointless resample (PNG).
+    if (tw, th) == (w, h) {
+        return Ok(unchanged(MediaPreserveReason::AlreadyAtTarget));
     }
-    let (_, Some(img)) = image_kind::inspect_media_image(input, format) else {
-        return Ok(unchanged());
+    if format == "png" {
+        let (classification, _) = image_kind::inspect_media_image(input, format, false);
+        if classification.kind != MediaImageKind::LosslessScalable {
+            return Ok(unchanged(MediaPreserveReason::Classification(
+                classification.reason,
+            )));
+        }
+        let decoded = image::load_from_memory_with_format(input, image::ImageFormat::Png)
+            .map_err(|e| format!("PNG 解码失败：{e}"))?;
+        let rgba = decoded
+            .resize_exact(tw as u32, th as u32, image::imageops::FilterType::Lanczos3)
+            .into_rgba8();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .encode(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("PNG 编码失败：{e}"))?;
+        if bytes.len() >= input.len() {
+            return Ok(unchanged(MediaPreserveReason::EncodedNotSmaller));
+        }
+        return Ok(MediaCompressResult {
+            image: CompressedImage {
+                bytes,
+                format: "png".to_string(),
+                quality: 0,
+                width: tw,
+                height: th,
+                changed: true,
+            },
+            preserved: None,
+        });
+    }
+    let (classification, decoded) =
+        image_kind::inspect_media_image(input, format, options.forced());
+    let Some(img) = decoded else {
+        return Ok(unchanged(MediaPreserveReason::Classification(
+            classification.reason,
+        )));
     };
     let rgb = img
         .resize_exact(tw as u32, th as u32, image::imageops::FilterType::Lanczos3)
@@ -525,15 +687,18 @@ pub fn compress_image_bytes(
         )
         .map_err(|e| format!("JPEG 编码失败：{e}"))?;
     if bytes.len() >= input.len() {
-        return Ok(unchanged());
+        return Ok(unchanged(MediaPreserveReason::EncodedNotSmaller));
     }
-    Ok(CompressedImage {
-        bytes,
-        format: "jpeg".to_string(),
-        quality: i64::from(tier.jpeg_quality()),
-        width: tw,
-        height: th,
-        changed: true,
+    Ok(MediaCompressResult {
+        image: CompressedImage {
+            bytes,
+            format: "jpeg".to_string(),
+            quality: i64::from(tier.jpeg_quality()),
+            width: tw,
+            height: th,
+            changed: true,
+        },
+        preserved: None,
     })
 }
 
@@ -633,6 +798,30 @@ fn walk_pics(
 /// pictures all live there by OOXML convention, while
 /// docProps thumbnails and embedded OLE objects do not and
 /// are not the inventory's business.
+/// Parts that can place an image: slides, layouts, masters (their
+/// background fills and master-carried pictures count at the same
+///口径 as slide placements), notes slides/masters, charts, SmartArt
+/// diagrams and drawings. A placement found in any of these counts
+/// toward the image's maximum display size and crop/group protection;
+/// a blip with no extent above it (background fill, chart/diagram
+/// fill) counts at full slide size rather than being invisible.
+fn is_placement_part(name: &str) -> bool {
+    name.ends_with(".xml")
+        && [
+            "ppt/slides/",
+            "ppt/slideLayouts/",
+            "ppt/slideMasters/",
+            "ppt/notesSlides/",
+            "ppt/notesMasters/",
+            "ppt/charts/",
+            "ppt/diagrams/",
+            "ppt/drawings/",
+            "ppt/theme/",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 fn package_media(pkg: &Package) -> Vec<MediaPart> {
     let default_disp = crate::pptx::slide_size(pkg);
     let mut disp: HashMap<String, (i64, i64)> = HashMap::new();
@@ -643,12 +832,11 @@ fn package_media(pkg: &Package) -> Vec<MediaPart> {
     xml_parts.extend(
         pkg.parts
             .keys()
-            .filter(|k| {
-                (k.starts_with("ppt/slideLayouts/") || k.starts_with("ppt/slideMasters/"))
-                    && k.ends_with(".xml")
-            })
+            .filter(|k| is_placement_part(k))
             .cloned(),
     );
+    xml_parts.sort();
+    xml_parts.dedup();
     for part in &xml_parts {
         let Ok(xml) = pkg.get_text(part) else {
             continue;
@@ -1105,7 +1293,7 @@ impl Store {
                     } else {
                         0.0
                     };
-                    let compressible = format == "jpeg";
+                    let compressible = format == "jpeg" || format == "png";
                     let ref_entities = entity_refs.get(&hash).copied().unwrap_or(0);
                     MediaItem {
                         derivatives: derivs.remove(&hash).unwrap_or_default(),
@@ -1200,23 +1388,39 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Compress one image into a registered derivative at `tier`. Reuse a
-    /// same-tier record only if its bytes still exist and cover the current
-    /// display size. CAS bytes are written before the registry row.
+    /// Compress one image into a registered derivative at `tier`.
     pub fn compress_media_derivative(
         &self,
         orig_hash: &str,
         tier_s: &str,
     ) -> SResult<Option<MediaDerivativeRec>> {
-        let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
+        self.compress_media_derivative_with_options(
+            orig_hash,
+            tier_s,
+            MediaCompressOptions::AUTOMATIC,
+        )
+    }
+
+    /// Manual derivative line. Reuse a same-tier record only when it
+    /// is the same format, at least the tier's JPEG quality (PNG:
+    /// quality 0), covers the current display size, is smaller than
+    /// the original, and its bytes still hash to the registration.
+    /// Legacy 96/custom rows are never reused (their tier no longer
+    /// parses) and never satisfy a 150/220 request. With
+    /// `ManualForce`, a JPEG the classifier kept is encoded anyway;
+    /// PNG scales as PNG either way.
+    pub fn compress_media_derivative_with_options(
+        &self,
+        orig_hash: &str,
+        tier_s: &str,
+        options: MediaCompressOptions,
+    ) -> SResult<Option<MediaDerivativeRec>> {
+        let tier = MediaTier::parse_explained(tier_s)?;
         self.scan_media()?;
-        let (format, _bytes, disp_w, disp_h) = self
+        let (format, orig_bytes, disp_w, disp_h) = self
             .media_aggregate(orig_hash)?
             .ok_or_else(|| "未找到该图片（不在任何页面内容中）".to_string())?;
-        if format == "png" {
-            return Ok(None);
-        }
-        if format != "jpeg" {
+        if format != "jpeg" && format != "png" {
             return Err(format!("格式 {format} 不可压缩"));
         }
         let bytes = self.media_part_bytes(orig_hash)?;
@@ -1226,10 +1430,16 @@ impl Store {
         if (need_w, need_h) == (w, h) {
             return Ok(None);
         }
-        if self.media_is_lossy_output(orig_hash)? {
+        if format == "jpeg" && self.media_is_lossy_output(orig_hash)? {
             return Err(
                 "这张图片已被有损压缩。为避免再次损失画质，请从历史修订恢复原图后再压缩。".into(),
             );
+        }
+        if format == "jpeg"
+            && !options.forced()
+            && classify_media_image(&bytes, &format) != MediaImageKind::Photographic
+        {
+            return Ok(None);
         }
         let tier_key = tier.cache_key();
         if let Some(rec) = self
@@ -1237,20 +1447,26 @@ impl Store {
             .into_iter()
             .find(|d| d.tier == tier_key.as_ref())
         {
+            let quality_ok = if format == "jpeg" {
+                rec.quality >= i64::from(tier.jpeg_quality())
+            } else {
+                rec.quality == 0
+            };
             if rec.format == format
-                && self
-                    .file_get(&rec.derived_hash)
-                    .ok()
-                    .is_some_and(|cached| {
-                        derivative_satisfies(&cached, &format, need_w, need_h)
-                            && sha256_hex(&cached) == rec.derived_hash
-                    })
+                && quality_ok
+                && rec.derived_bytes < orig_bytes
+                && rec.width >= need_w
+                && rec.height >= need_h
+                && self.file_get(&rec.derived_hash).ok().is_some_and(|cached| {
+                    (cached.len() as i64) < orig_bytes
+                        && derivative_satisfies(&cached, &format, need_w, need_h)
+                        && sha256_hex(&cached) == rec.derived_hash
+                })
             {
-                return Ok((classify_media_image(&bytes, &format) == MediaImageKind::Photographic)
-                    .then_some(rec));
+                return Ok(Some(rec));
             }
         }
-        let out = compress_image_bytes(&bytes, &format, disp_w, disp_h, tier)?;
+        let out = compress_image_bytes_with_options(&bytes, &format, disp_w, disp_h, tier, options)?;
         if !out.changed {
             return Ok(None);
         }
@@ -1290,6 +1506,21 @@ impl Store {
         Ok(Some(rec))
     }
 
+    /// Prune the derivative cache under `policy`: legacy-tier rows
+    /// first, then TTL-expired, then oldest (LRU by registration
+    /// time) until the total registered derived bytes fit the quota.
+    /// Deleting a registration releases its `orig_hash` GC root and
+    /// orphans the derived bytes for the ordinary grace-period sweep;
+    /// no page content is touched. This is the core seat for the
+    /// server cache policy — the server line decides when to call it
+    /// (and may pass a tighter policy than the conservative default).
+    pub fn prune_media_derivative_cache(
+        &self,
+        policy: MediaCachePolicy,
+    ) -> SResult<MediaCachePruneReport> {
+        prune_derivative_cache_conn(&self.conn, policy, now_ms(), None)
+    }
+
     /// Remove one registration — the derivative line's whole
     /// rollback (DESIGN §5 乙案）: exports stop substituting
     /// the derivative immediately. Unreferenced bytes may be
@@ -1308,40 +1539,55 @@ impl Store {
 
     // ---------------- export consumption ----------------
 
-    /// Count distinct JPEGs known to be lossy Qimu outputs, only when the
-    /// selected preset is higher than their recorded tier (Original always
-    /// reports these). The selected page's current snapshot remains the
-    /// source of truth; this check never swaps in a historical page.
+    /// Degraded = a JPEG in the export whose known lossy lineage
+    /// (this library's registry, including legacy 96/custom rows)
+    /// falls short of what this export asks for: either its actual
+    /// pixels are below the largest placement's need at the selected
+    /// tier, or its recorded JPEG quality is below the tier quality.
+    /// Original tier reports the same shortfall against 220/85 as the
+    /// reference, but only ever looks up lineage for hashes actually
+    /// present in the packages — never a full lineage scan.
     fn count_export_degraded_images(
         &self,
-        pkgs: &[Package],
+        usage: &HashMap<String, ExportImageUsage>,
         quality: ExportImageQuality,
     ) -> SResult<usize> {
-        let cutoff = quality.tier().map_or(i64::MAX, |tier| tier.ppi());
-        let mut lineage = self.conn.prepare(
-            "SELECT DISTINCT hash FROM (
-                SELECT new_hash AS hash, tier FROM media_inplace_log WHERE quality>0
-                UNION ALL SELECT derived_hash AS hash, tier FROM media_derivatives WHERE quality>0
-             ) WHERE CASE WHEN substr(tier,1,7)='custom:' THEN CAST(substr(tier,8) AS INTEGER)
-                          ELSE CAST(tier AS INTEGER) END < ?1",
-        ).map_err(db_err)?;
-        let mut targets = lineage.query_map([cutoff], |r| r.get::<_, String>(0))
-            .map_err(db_err)?.collect::<Result<HashSet<_>, _>>().map_err(db_err)?;
-        if targets.is_empty() {
-            return Ok(0);
-        }
-        let initial = targets.len();
-        for pkg in pkgs {
-            for (part, bytes) in &pkg.parts {
-                if part.starts_with("ppt/media/") && ext_format(part) == "jpeg" {
-                    targets.remove(&sha256_hex(bytes));
-                    if targets.is_empty() {
-                        return Ok(initial);
-                    }
-                }
+        let (ppi, min_quality) = match quality.tier() {
+            Some(tier) => (tier.ppi(), i64::from(tier.jpeg_quality())),
+            None => (220, 85),
+        };
+        let mut degraded = 0usize;
+        for (hash, use_) in usage {
+            if use_.format != "jpeg" {
+                continue;
+            }
+            let lineage: Option<(String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT tier, quality FROM (
+                        SELECT tier, quality FROM media_inplace_log
+                         WHERE new_hash=?1 AND quality>0
+                        UNION ALL
+                        SELECT tier, quality FROM media_derivatives
+                         WHERE derived_hash=?1 AND quality>0
+                     ) ORDER BY quality ASC LIMIT 1",
+                    params![hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            let Some((_tier_s, recorded_quality)) = lineage else {
+                continue;
+            };
+            let need_w = (use_.display_width as i128 * ppi as i128).div_ceil(914_400) as i64;
+            let need_h = (use_.display_height as i128 * ppi as i128).div_ceil(914_400) as i64;
+            let pixels_short = use_.display_width > 0
+                && use_.display_height > 0
+                && (use_.width < need_w || use_.height < need_h);
+            if pixels_short || recorded_quality < min_quality {
+                degraded += 1;
             }
         }
-        Ok(initial - targets.len())
+        Ok(degraded)
     }
 
     /// Prepare the same export snapshot, but mark its writeback as disabled.
@@ -1352,21 +1598,33 @@ impl Store {
         quality: ExportImageQuality,
     ) -> SResult<MediaDerivativePlan> {
         check_pptx_estimate_budget(pkgs, quality.tier().is_some())?;
-        let mut plan = self.media_derivative_plan(pkgs, quality)?;
-        if let Some(cache) = &mut plan.cache {
-            cache.write_back = false;
-        }
-        Ok(plan)
+        self.media_derivative_plan_with_options(
+            pkgs,
+            quality,
+            MediaPlanOptions { write_back: false },
+        )
     }
 
-    // Resolve geometry, cache hits, and lineage while the store is available.
-    // A missing cache entry is not a failed export: safe JPEGs are encoded
-    // later, outside the Store lock. Originals and complex placements are
-    // passed through byte for byte.
     pub fn media_derivative_plan(
         &self,
         pkgs: &[Package],
         quality: ExportImageQuality,
+    ) -> SResult<MediaDerivativePlan> {
+        self.media_derivative_plan_with_options(pkgs, quality, MediaPlanOptions::default())
+    }
+
+    // Resolve geometry, cache hits, lineage and classification while
+    // the store is available. A missing cache entry is not a failed
+    // export: safe images are encoded later, outside the Store lock.
+    // Originals, complex placements and classifier-kept JPEGs pass
+    // through byte for byte and are counted by reason. A read-only
+    // Store (or write_back=false) plans generation in memory only and
+    // never registers a derivative.
+    pub fn media_derivative_plan_with_options(
+        &self,
+        pkgs: &[Package],
+        quality: ExportImageQuality,
+        options: MediaPlanOptions,
     ) -> SResult<MediaDerivativePlan> {
         let mut plan = MediaDerivativePlan::default();
         let has_registry: bool = self
@@ -1380,96 +1638,313 @@ impl Store {
         if !has_registry {
             return Ok(plan);
         }
-        plan.degraded = self.count_export_degraded_images(pkgs, quality)?;
-        let Some(tier) = quality.tier() else {
-            return Ok(plan);
-        };
-        let mut query = self.conn.prepare(
-            "SELECT derived_hash FROM media_derivatives WHERE orig_hash=?1 AND tier=?2 AND format='jpeg'",
-        ).map_err(db_err)?;
+        // Collect usage first: degraded accounting and the plan share
+        // one geometry pass over the packages.
         let mut needed: HashMap<String, ExportImageUsage> = HashMap::new();
         for pkg in pkgs {
             let protected = protected_media(pkg);
             for part in package_media(pkg) {
-                if part.format != "jpeg" || part.width <= 0 || part.height <= 0 {
+                if (part.format != "jpeg" && part.format != "png")
+                    || part.width <= 0
+                    || part.height <= 0
+                {
                     continue;
                 }
-                let usage = needed.entry(part.hash).or_insert_with(|| ExportImageUsage {
-                    source_bytes: part.bytes,
-                    width: part.width,
-                    height: part.height,
-                    ..ExportImageUsage::default()
+                let usage = needed.entry(part.hash.clone()).or_insert_with(|| {
+                    ExportImageUsage {
+                        format: part.format.clone(),
+                        source_bytes: part.bytes,
+                        width: part.width,
+                        height: part.height,
+                        source: pkg
+                            .parts
+                            .get(&part.part_name)
+                            .cloned()
+                            .unwrap_or_default(),
+                        ..ExportImageUsage::default()
+                    }
                 });
                 usage.display_width = usage.display_width.max(part.disp_w_emu);
                 usage.display_height = usage.display_height.max(part.disp_h_emu);
-                // Content and metadata checks run once per source after this Store lock.
-                usage.preserve |= protected.as_ref().is_none_or(|set| set.contains(&part.part_name))
-                    || part.disp_w_emu <= 0 || part.disp_h_emu <= 0;
+                usage.preserve |= protected
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&part.part_name))
+                    || part.disp_w_emu <= 0
+                    || part.disp_h_emu <= 0;
             }
         }
+        plan.degraded = self.count_export_degraded_images(&needed, quality)?;
+        let Some(tier) = quality.tier() else {
+            return Ok(plan);
+        };
         let tier_key = tier.cache_key();
+        let mut preserved: HashMap<&'static str, MediaPreservedCount> = HashMap::new();
+        let mut note_preserved = |reason: MediaPreserveReason| {
+            let entry = preserved.entry(reason.code()).or_insert_with(|| {
+                MediaPreservedCount {
+                    code: reason.code().to_string(),
+                    message: reason.message().to_string(),
+                    count: 0,
+                }
+            });
+            entry.count += 1;
+        };
         for (hash, usage) in needed {
             let (required_w, required_h) = target_dims(
-                usage.width, usage.height, usage.display_width, usage.display_height, tier.ppi(),
+                usage.width,
+                usage.height,
+                usage.display_width,
+                usage.display_height,
+                tier.ppi(),
             );
-            if usage.preserve || (required_w, required_h) == (usage.width, usage.height)
-                || self.media_is_lossy_output(&hash)?
-            {
+            if (required_w, required_h) == (usage.width, usage.height) {
+                note_preserved(MediaPreserveReason::AlreadyAtTarget);
                 continue;
             }
-            let derived: Result<String, _> =
-                query.query_row(params![hash, tier_key.as_ref()], |r| r.get(0));
-            // Hold the observed cache row for a compare-and-swap at writeback:
-            // an export that started earlier must not clobber a concurrent
-            // manual replacement or resurrect a cache row deleted in settings.
-            let observed = match derived {
-                Ok(derived) => Some(derived),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(err) => return Err(db_err(err)),
+            if usage.preserve {
+                note_preserved(MediaPreserveReason::ComplexPlacement);
+                continue;
+            }
+            if usage.format == "jpeg" && self.media_is_lossy_output(&hash)? {
+                // Already lossy (any tier incl. legacy 96/custom):
+                // never re-encode, never reuse a second-generation row.
+                note_preserved(MediaPreserveReason::AlreadyLossy);
+                continue;
+            }
+            // Classification gate (cached by content hash). PNG is
+            // lossless-scalable unless animated/high-bit-depth.
+            let classification = classify_media_image_detailed(&usage.source, &usage.format);
+            let eligible = if usage.format == "png" {
+                classification.kind == MediaImageKind::LosslessScalable
+            } else {
+                classification.kind == MediaImageKind::Photographic
             };
-            if let Some(bytes) = observed.as_ref().and_then(|key| {
-                self.file_get(key).ok().filter(|bytes| {
+            if !eligible {
+                note_preserved(MediaPreserveReason::Classification(classification.reason));
+                continue;
+            }
+            // Cache reuse: same tier only (legacy rows never match),
+            // same format, JPEG quality at least the tier's, covers
+            // the required geometry, smaller than the original, and
+            // bytes still hash to the registration.
+            let row: Option<(String, String, i64, i64, i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT derived_hash, format, quality, derived_bytes, width, height \
+                     FROM media_derivatives WHERE orig_hash=?1 AND tier=?2",
+                    params![hash, tier_key.as_ref()],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .ok();
+            let observed = row.as_ref().map(|r| r.0.clone());
+            let quality_ok = row.as_ref().is_some_and(|r| {
+                if usage.format == "jpeg" {
+                    r.2 >= i64::from(tier.jpeg_quality())
+                } else {
+                    r.2 == 0
+                }
+            });
+            let hit = row.as_ref().and_then(|r| {
+                if r.1 != usage.format || !quality_ok || r.3 >= usage.source_bytes {
+                    return None;
+                }
+                self.file_get(&r.0).ok().filter(|bytes| {
                     (bytes.len() as i64) < usage.source_bytes
-                        && sha256_hex(bytes) == *key
-                        && media_format("", bytes) == "jpeg"
-                        && derivative_satisfies(bytes, "jpeg", required_w, required_h)
+                        && sha256_hex(bytes) == r.0
+                        && media_format("", bytes) == usage.format
+                        && derivative_satisfies(bytes, &usage.format, required_w, required_h)
                 })
-            }) {
+            });
+            if let Some(bytes) = hit {
                 plan.entries.insert(hash, bytes);
             } else {
-                plan.pending.insert(hash, ExportEncode {
-                    display_width: usage.display_width,
-                    display_height: usage.display_height,
-                    observed,
-                });
+                plan.pending.insert(
+                    hash,
+                    ExportEncode {
+                        format: usage.format.clone(),
+                        display_width: usage.display_width,
+                        display_height: usage.display_height,
+                        required_w,
+                        required_h,
+                        observed,
+                    },
+                );
             }
         }
+        plan.preserved = preserved.into_values().collect();
+        plan.preserved.sort_by(|a, b| a.code.cmp(&b.code));
         if !plan.pending.is_empty() {
+            // A read-only connection must not register derivatives:
+            // generation still happens in memory for this export.
+            let readonly = self.conn.is_readonly(None).unwrap_or(false);
             plan.cache = Some(ExportMediaCache {
                 db: self.root.join("qimu.db"),
                 blob: self.blob(),
                 tier,
-                write_back: true,
+                write_back: options.write_back && !readonly,
             });
         }
         Ok(plan)
     }
 }
 
+/// Plan-level switches. `write_back=false` is the estimate /
+/// read-only seat: generate in memory, register nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaPlanOptions {
+    pub write_back: bool,
+}
+
+impl Default for MediaPlanOptions {
+    fn default() -> Self {
+        Self { write_back: true }
+    }
+}
+
+/// One preserved-reason bucket of an export plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaPreservedCount {
+    pub code: String,
+    pub message: String,
+    pub count: usize,
+}
+
+/// Server derivative-cache policy (core seat). The default total is
+/// deliberately conservative; the server line may tighten it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaCachePolicy {
+    pub max_total_bytes: u64,
+    pub ttl_ms: i64,
+}
+
+impl Default for MediaCachePolicy {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: 256 * 1024 * 1024,
+            ttl_ms: 90 * 24 * 60 * 60 * 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MediaCachePruneReport {
+    pub removed: usize,
+    pub removed_legacy: usize,
+    pub removed_expired: usize,
+    pub removed_lru: usize,
+    pub freed_registered_bytes: u64,
+    pub remaining_registered_bytes: u64,
+}
+
+/// Shared prune implementation for the Store seat and the export
+/// writeback path. `protect` spares one (orig_hash, tier) row — the
+/// one just written — from LRU eviction.
+fn prune_derivative_cache_conn(
+    conn: &rusqlite::Connection,
+    policy: MediaCachePolicy,
+    now: i64,
+    protect: Option<(&str, &str)>,
+) -> SResult<MediaCachePruneReport> {
+    let mut report = MediaCachePruneReport::default();
+    let mut rows: Vec<(String, String, i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT orig_hash, tier, derived_bytes, created_ms \
+                 FROM media_derivatives ORDER BY created_ms ASC",
+            )
+            .map_err(db_err)?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(db_err)?;
+        for row in mapped {
+            rows.push(row.map_err(db_err)?);
+        }
+    }
+    let mut total: u64 = rows.iter().map(|r| r.2.max(0) as u64).sum();
+    // Order: legacy tiers, then expired, then oldest-first LRU.
+    let mut ordered: Vec<(u8, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let class = if is_legacy_media_tier(&r.1) {
+                0
+            } else if policy.ttl_ms > 0 && now - r.3 > policy.ttl_ms {
+                1
+            } else {
+                2
+            };
+            (class, i)
+        })
+        .collect();
+    ordered.sort_by_key(|(class, i)| (*class, rows[*i].3));
+    for (class, i) in ordered {
+        let (orig, tier, bytes, created) = &rows[i];
+        let expired = policy.ttl_ms > 0 && now - created > policy.ttl_ms;
+        let must_go = class == 0 || expired || total > policy.max_total_bytes;
+        if !must_go {
+            continue;
+        }
+        if protect.is_some_and(|(o, t)| o == orig && t == tier) && class == 2 {
+            continue;
+        }
+        let n = conn
+            .execute(
+                "DELETE FROM media_derivatives WHERE orig_hash=?1 AND tier=?2",
+                params![orig, tier],
+            )
+            .map_err(db_err)?;
+        if n > 0 {
+            report.removed += 1;
+            match class {
+                0 => report.removed_legacy += 1,
+                1 => report.removed_expired += 1,
+                _ => report.removed_lru += 1,
+            }
+            let freed = (*bytes).max(0) as u64;
+            report.freed_registered_bytes += freed;
+            total = total.saturating_sub(freed);
+        }
+    }
+    report.remaining_registered_bytes = total;
+    Ok(report)
+}
+
 #[derive(Default)]
 struct ExportImageUsage {
+    format: String,
     source_bytes: i64,
     width: i64,
     height: i64,
     display_width: i64,
     display_height: i64,
     preserve: bool,
+    source: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
 struct ExportEncode {
+    format: String,
     display_width: i64,
     display_height: i64,
+    required_w: i64,
+    required_h: i64,
     observed: Option<String>,
 }
 
@@ -1485,44 +1960,49 @@ impl ExportMediaCache {
     /// Best effort; a full disk/read-only cache never prevents returning a
     /// complete deck. Open a dedicated short-lived connection, with no
     /// migrations or startup sweeps. The main Store lock is not held.
+    /// Overwrite discipline (the registry key is (orig_hash, tier) and
+    /// carries no geometry): a new registration replaces the observed
+    /// row only when it is at least as large in both axes — a small
+    /// placement export must not shrink a manual large derivative —
+    /// or when the observed row is below this tier's JPEG quality.
+    /// After writing, the conservative cache policy prunes legacy /
+    /// expired / LRU rows (sparing the row just written).
     fn remember(&self, orig_hash: &str, orig_bytes: usize, pending: &ExportEncode, out: &CompressedImage) -> SResult<()> {
         let conn = rusqlite::Connection::open_with_flags(
             &self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         ).map_err(db_err)?;
         conn.busy_timeout(std::time::Duration::from_millis(250)).map_err(db_err)?;
         let tier_key = self.tier.cache_key();
-        // Custom requests must not grow an export cache indefinitely.
-        // Manual derivative registrations are not evicted or restricted.
-        let cap = if matches!(self.tier, MediaTier::Custom(_)) { 8 } else { 0 };
-        if cap > 0 && pending.observed.is_none() && conn.query_row(
-            "SELECT COUNT(*) >= ?2 FROM media_derivatives WHERE orig_hash=?1 AND tier GLOB 'custom:*'",
-            params![orig_hash, cap],
-            |row| row.get::<_, bool>(0),
-        ).map_err(db_err)? {
-            return Ok(());
-        }
         let derived_hash = sha256_hex(&out.bytes);
         crate::store_files::ensure_blob(self.blob.as_ref(), &derived_hash, &out.bytes)?;
         let args = params![
             orig_hash, tier_key.as_ref(), derived_hash, out.format, out.quality,
             orig_bytes as i64, out.bytes.len() as i64, out.width, out.height, now_ms(),
-            pending.observed, cap,
+            pending.observed,
         ];
         conn.execute(
             "INSERT INTO media_derivatives(orig_hash,tier,derived_hash,format,quality,orig_bytes,derived_bytes,width,height,created_ms)
              SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
              WHERE (?11 IS NULL OR EXISTS (SELECT 1 FROM media_derivatives
                  WHERE orig_hash=?1 AND tier=?2 AND derived_hash=?11))
-               AND (?12=0 OR ?11 IS NOT NULL OR
-                   (SELECT COUNT(*) FROM media_derivatives WHERE orig_hash=?1 AND tier GLOB 'custom:*')<?12)
              ON CONFLICT(orig_hash,tier) DO UPDATE SET
                  derived_hash=excluded.derived_hash, format=excluded.format,
                  quality=excluded.quality, orig_bytes=excluded.orig_bytes,
                  derived_bytes=excluded.derived_bytes, width=excluded.width,
                  height=excluded.height, created_ms=excluded.created_ms
-             WHERE media_derivatives.derived_hash=?11",
+             WHERE media_derivatives.derived_hash=?11
+               AND ((excluded.width>=media_derivatives.width
+                     AND excluded.height>=media_derivatives.height)
+                    OR media_derivatives.quality<excluded.quality
+                    OR media_derivatives.format<>excluded.format)",
             args,
         ).map_err(db_err)?;
+        let _ = prune_derivative_cache_conn(
+            &conn,
+            MediaCachePolicy::default(),
+            now_ms(),
+            Some((orig_hash, tier_key.as_ref())),
+        );
         Ok(())
     }
 }
@@ -1546,8 +2026,7 @@ fn protected_media(pkg: &Package) -> Option<HashSet<String>> {
     }
     let mut out = HashSet::new();
     for (part, bytes) in &pkg.parts {
-        if part.ends_with(".xml") && (part.starts_with("ppt/slides/")
-            || part.starts_with("ppt/slideLayouts/") || part.starts_with("ppt/slideMasters/")) {
+        if is_placement_part(part) {
             let xml = std::str::from_utf8(bytes).ok()?;
             let root = parse_xml(xml, part).ok()?;
             walk(&root, false, &rels_map(pkg, part), &mut out);
@@ -1556,19 +2035,47 @@ fn protected_media(pkg: &Package) -> Option<HashSet<String>> {
     Some(out)
 }
 
-/// How to substitute JPEGs for one export, without changing page contents.
+/// How to substitute images for one export, without changing page
+/// contents. JPEG entries are photographic-gated; PNG entries are
+/// scaled PNG. `preserved` counts, by reason, the distinct images
+/// kept byte-for-byte at this tier.
 #[derive(Clone, Default)]
 pub struct MediaDerivativePlan {
     entries: HashMap<String, Vec<u8>>,
     pending: HashMap<String, ExportEncode>,
     cache: Option<ExportMediaCache>,
     degraded: usize,
+    preserved: Vec<MediaPreservedCount>,
 }
 
 impl MediaDerivativePlan {
-    /// Distinct images whose current bytes are already at a lower known quality.
+    /// Distinct images whose current bytes fall short of the
+    /// requested tier (pixels or recorded JPEG quality).
     pub fn degraded_images(&self) -> usize {
         self.degraded
+    }
+
+    /// Distinct images kept byte-for-byte, counted by reason.
+    pub fn preserved_counts(&self) -> &[MediaPreservedCount] {
+        &self.preserved
+    }
+
+    /// Safety-kept report rows (reason message -> image count)
+    /// for estimate / export-completion notices: every preserved
+    /// bucket except `already_at_target`, which is not a safety
+    /// verdict — the image simply already fits the tier.
+    pub fn safety_kept_reasons(&self) -> Vec<(String, usize)> {
+        self.preserved
+            .iter()
+            .filter(|c| c.code != "already_at_target" && c.count > 0)
+            .map(|c| (c.message.clone(), c.count))
+            .collect()
+    }
+
+    /// Whether applying this plan may register new derivatives.
+    /// False for estimates and read-only stores.
+    pub fn cache_write_back(&self) -> bool {
+        self.cache.as_ref().is_some_and(|cache| cache.write_back)
     }
 }
 
@@ -1588,28 +2095,31 @@ fn apply_media_derivative_plan_inner(
         return 0;
     }
     let mut generated = HashMap::<String, Option<Vec<u8>>>::new();
-    let mut photo_sources = HashMap::<String, bool>::new();
     let mut swapped = 0;
     for (name, bytes) in pkg.parts.iter_mut() {
-        if !name.starts_with("ppt/media/") || ext_format(name) != "jpeg" {
+        if !name.starts_with("ppt/media/") {
+            continue;
+        }
+        let format = ext_format(name);
+        if format != "jpeg" && format != "png" {
             continue;
         }
         let hash = sha256_hex(bytes);
         if let Some(replacement) = plan.entries.get(&hash) {
-            // Old derivative rows predate the photo gate. Classify immutable
-            // source bytes outside the Store lock even when reusing a hit.
-            let eligible = photo_sources.entry(hash.clone()).or_insert_with(|| {
-                classify_media_image(bytes, "jpeg") == MediaImageKind::Photographic
-            });
-            if *eligible {
+            // The plan already classified the source (cached by hash)
+            // and validated format/quality/geometry/size.
+            if media_format(name, replacement) == format {
                 bytes.clone_from(replacement);
                 swapped += 1;
             }
         } else if let (Some(cache), Some(job)) = (&plan.cache, plan.pending.get(&hash)) {
+            if job.format != format {
+                continue;
+            }
             let replacement = generated.entry(hash.clone()).or_insert_with(|| {
                 let result = compress_image_bytes(
-                    bytes, "jpeg", job.display_width, job.display_height, cache.tier,
-                ).ok().filter(|out| out.changed)?;
+                    bytes, &job.format, job.display_width, job.display_height, cache.tier,
+                ).ok().filter(|out| out.changed && out.format == job.format)?;
                 if allow_writeback && cache.write_back {
                     let _ = cache.remember(&hash, bytes.len(), job, &result);
                 }
@@ -1632,6 +2142,12 @@ pub struct PptxSizeEstimate {
     pub original_bytes: u64,
     pub estimated_bytes: u64,
     pub image_quality_degraded: usize,
+    /// Images kept byte-for-byte by the safety gate, counted by
+    /// reason message (from `MediaDerivativePlan::preserved_counts`).
+    /// `serde(default)` so an older server's estimate (without the
+    /// field) still parses on a newer client.
+    #[serde(default)]
+    pub safety_kept_reasons: Vec<(String, usize)>,
 }
 
 fn check_pptx_estimate_budget(pkgs: &[Package], may_encode: bool) -> SResult<()> {
@@ -1654,8 +2170,10 @@ fn check_pptx_estimate_budget(pkgs: &[Package], may_encode: bool) -> SResult<()>
             if count > MAX_PARTS || part_bytes > MAX_PART_BYTES {
                 return Err(too_large());
             }
-            if may_encode && name.starts_with("ppt/media/") && ext_format(name) == "jpeg" {
-                if let Some((w, h)) = image_dimensions(bytes, "jpeg") {
+            if may_encode && name.starts_with("ppt/media/")
+                && (ext_format(name) == "jpeg" || ext_format(name) == "png")
+            {
+                if let Some((w, h)) = image_dimensions(bytes, &ext_format(name)) {
                     let pixels = w.saturating_mul(h);
                     if pixels > MAX_IMAGE_PIXELS {
                         return Err(too_large());
@@ -1695,6 +2213,7 @@ pub fn estimate_pptx_size(
         original_bytes,
         estimated_bytes: final_deck.len() as u64,
         image_quality_degraded: plan.degraded_images(),
+        safety_kept_reasons: plan.safety_kept_reasons(),
     })
 }
 
@@ -1748,9 +2267,11 @@ mod export_image_quality_tests {
         let hash = store.file_put(result).unwrap();
         store.conn.execute(
             "INSERT INTO media_derivatives
-                (orig_hash,tier,derived_hash,format,orig_bytes,derived_bytes,width,height,created_ms)
-             VALUES(?1,?2,?3,'jpeg',?4,?5,0,0,?6)",
-            params![sha256_hex(original), tier, hash, original.len() as i64, result.len() as i64, created],
+                (orig_hash,tier,derived_hash,format,quality,orig_bytes,derived_bytes,width,height,created_ms)
+             VALUES(?1,?2,?3,'jpeg',85,?4,?5,?6,?7,?8)",
+            params![sha256_hex(original), tier, hash, original.len() as i64, result.len() as i64,
+                    image_dimensions(result, "jpeg").map_or(0, |d| d.0),
+                    image_dimensions(result, "jpeg").map_or(0, |d| d.1), created],
         ).unwrap();
         hash
     }
@@ -1772,14 +2293,14 @@ mod export_image_quality_tests {
         let source = photo_like_jpeg(900, 900);
         let hash = sha256_hex(&source);
         let small = package(&source, 914_400);
-        let readonly = store.media_derivative_plan_for_estimate(std::slice::from_ref(&small), Ppi96).unwrap();
+        let readonly = store.media_derivative_plan_for_estimate(std::slice::from_ref(&small), Ppi150).unwrap();
         let mut dry_run = small.clone();
         assert_eq!(apply_media_derivative_plan(&mut dry_run, &readonly), 1);
         let compressed = &dry_run.parts["ppt/media/photo.jpg"];
         assert!(compressed.len() < source.len());
         assert!(store.media_derivatives(&hash).unwrap().is_empty());
         assert!(store.file_get(&sha256_hex(compressed)).is_err());
-        let real = store.media_derivative_plan(std::slice::from_ref(&small), Ppi96).unwrap();
+        let real = store.media_derivative_plan(std::slice::from_ref(&small), Ppi150).unwrap();
         let mut export = small.clone();
         assert_eq!(apply_media_derivative_plan(&mut export, &real), 1);
         assert_eq!(export.parts["ppt/media/photo.jpg"], *compressed);
@@ -1814,7 +2335,8 @@ mod export_image_quality_tests {
         assert_eq!(ExportImageQuality::default(), Original);
         assert_eq!(resolve(Original, just_small), source);
         assert_eq!(resolve(Ppi220, just_small), high);
-        assert_eq!(resolve(Ppi96, just_small), low);
+        // Legacy 96 row is never reused for a 150 request.
+        assert_ne!(resolve(Ppi150, just_small), low);
         let standard = resolve(Ppi150, just_small);
         assert_eq!(image_dimensions(&standard, "jpeg"), Some((150, 150)));
         assert_eq!(resolve(Ppi150, just_small), standard);
@@ -1864,10 +2386,11 @@ mod export_image_quality_tests {
             .encode(pixels.as_raw(), 800, 600, image::ExtendedColorType::Rgb8)
             .unwrap();
         assert_eq!(classify_media_image(&source, "jpeg"), MediaImageKind::GraphicOrUncertain);
-        register(&store, &source, "96", &photo_like_jpeg(128, 128), 1);
+        register(&store, &source, "150", &photo_like_jpeg(160, 160), 1);
         let mut export = package(&source, 914_400);
-        let plan = store.media_derivative_plan(std::slice::from_ref(&export), ExportImageQuality::Ppi96).unwrap();
-        assert_eq!(plan.entries.len(), 1, "must exercise the cache hit");
+        let plan = store.media_derivative_plan(std::slice::from_ref(&export), ExportImageQuality::Ppi150).unwrap();
+        assert_eq!(plan.entries.len(), 0, "classifier-kept source must not reuse cache");
+        assert!(plan.preserved_counts().iter().any(|c| c.count == 1));
         assert_eq!(apply_media_derivative_plan(&mut export, &plan), 0);
         assert_eq!(export.parts["ppt/media/photo.jpg"], source);
         drop(store);
@@ -1882,12 +2405,12 @@ mod export_image_quality_tests {
         let profile = b"ICC_PROFILE\0\x01\x01test";
         let length = ((profile.len() + 2) as u16).to_be_bytes();
         source.splice(2..2, [0xff, 0xe2].into_iter().chain(length).chain(profile.iter().copied()));
-        let encoded = compress_image_bytes(&source, "jpeg", 914_400, 914_400, MediaTier::Ppi96).unwrap();
+        let encoded = compress_image_bytes(&source, "jpeg", 914_400, 914_400, MediaTier::Ppi150).unwrap();
         assert!(!encoded.changed);
         assert_eq!(encoded.bytes, source);
-        register(&store, &source, "96", &photo_like_jpeg(100, 100), 1);
+        register(&store, &source, "150", &photo_like_jpeg(160, 160), 1);
         let mut export = package(&source, 914_400);
-        let plan = store.media_derivative_plan(std::slice::from_ref(&export), ExportImageQuality::Ppi96).unwrap();
+        let plan = store.media_derivative_plan(std::slice::from_ref(&export), ExportImageQuality::Ppi150).unwrap();
         assert_eq!(apply_media_derivative_plan(&mut export, &plan), 0);
         assert_eq!(export.parts["ppt/media/photo.jpg"], source);
         drop(store);
@@ -1908,7 +2431,7 @@ mod export_image_quality_tests {
         // An old, dimensionally adequate second-generation variant must not be reused.
         register(&store, &source, "220", &photo_like_jpeg(250, 250), 2);
         let pkg = package(&source, 914_400);
-        for (quality, expected) in [(Original, 1), (Ppi220, 1), (Ppi150, 1), (Ppi96, 0)] {
+        for (quality, expected) in [(Original, 1), (Ppi220, 1), (Ppi150, 1)] {
             let plan = store.media_derivative_plan(&[pkg.clone(), pkg.clone()], quality).unwrap();
             let mut export = pkg.clone();
             assert_eq!(plan.degraded_images(), expected);
@@ -1920,53 +2443,27 @@ mod export_image_quality_tests {
     }
 
     #[test]
-    fn custom_export_tier_is_validated_and_warns_only_for_lower_lineage() {
-        let custom = |ppi| ExportImageQuality::custom(ppi).unwrap();
-        for ppi in [72, 150, 600] {
-            let key = format!("custom:{ppi}");
-            let tier = custom(ppi).tier().unwrap();
-            assert_eq!(tier.ppi(), i64::from(ppi));
-            assert_eq!(tier.cache_key(), key);
-            assert_eq!(MediaTier::parse(&key), Some(tier));
-            let value = serde_json::json!(key);
-            assert_eq!(serde_json::to_value(custom(ppi)).unwrap(), value);
-            assert_eq!(serde_json::from_value::<ExportImageQuality>(value).unwrap(), custom(ppi));
+    fn retired_96_and_custom_tiers_are_rejected_with_human_message() {
+        for invalid in ["96", "custom:72", "custom:150", "custom:600", "180", "latest", ""] {
+            assert!(MediaTier::parse(invalid).is_none(), "{invalid}");
+            assert_eq!(
+                MediaTier::parse_explained(invalid).unwrap_err(),
+                IMAGE_QUALITY_REJECTED_MESSAGE
+            );
+            let err = serde_json::from_value::<ExportImageQuality>(
+                serde_json::json!(invalid),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("96 PPI 和自定义 PPI 已取消"), "{err}");
         }
-        for invalid in ["custom:71", "custom:601", "custom:072", "custom:+96", "custom:72 ", "custom:1.5", "custom:", "180"] {
-            assert!(MediaTier::parse(invalid).is_none());
-            assert!(serde_json::from_value::<ExportImageQuality>(serde_json::json!(invalid)).is_err());
-        }
-        assert!(serde_json::from_value::<ExportImageQuality>(serde_json::json!(180)).is_err());
-        assert_ne!(MediaTier::Ppi150.cache_key(), custom(150).tier().unwrap().cache_key());
-
-        let root = std::env::temp_dir().join(crate::auth::new_id("custom-export-image-quality"));
-        let store = Store::open(&root).unwrap();
-        let source = photo_like_jpeg(900, 900);
-        let original = package(&source, 914_400);
-        let mut export = original.clone();
-        let plan = store.media_derivative_plan(std::slice::from_ref(&original), custom(180)).unwrap();
-        assert_eq!(apply_media_derivative_plan(&mut export, &plan), 1);
-        let derived = &export.parts["ppt/media/photo.jpg"];
-        assert_eq!(image_dimensions(derived, "jpeg"), Some((180, 180)));
-        assert!(store.media_derivatives(&sha256_hex(&source)).unwrap().iter().any(|d| {
-            d.tier == "custom:180" && store.file_get(&d.derived_hash).unwrap() == *derived
-        }));
-        assert_eq!(original.parts["ppt/media/photo.jpg"], source);
-        for (quality, expected) in [
-            (custom(179), 0), (custom(180), 0), (custom(181), 1), (ExportImageQuality::Original, 1),
-        ] {
-            let plan = store.media_derivative_plan(std::slice::from_ref(&export), quality).unwrap();
-            assert_eq!(plan.degraded_images(), expected);
-            let mut copy = export.clone();
-            assert_eq!(apply_media_derivative_plan(&mut copy, &plan), 0);
-            assert_eq!(copy.parts, export.parts);
-        }
-        let mut oversized_placement = package(&source, 2 * 914_400);
-        let plan = store.media_derivative_plan(std::slice::from_ref(&oversized_placement), custom(600)).unwrap();
-        assert_eq!(apply_media_derivative_plan(&mut oversized_placement, &plan), 0);
-        assert_eq!(oversized_placement.parts["ppt/media/photo.jpg"], source);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(serde_json::from_value::<ExportImageQuality>(serde_json::json!(150)).is_err());
+        // Legacy lineage still parses for accounting.
+        assert_eq!(legacy_tier_ppi("96"), Some(96));
+        assert_eq!(legacy_tier_ppi("custom:180"), Some(180));
+        assert!(is_legacy_media_tier("96"));
+        assert!(is_legacy_media_tier("custom:150"));
+        assert!(!is_legacy_media_tier("150"));
     }
 
     #[test]
@@ -1975,13 +2472,147 @@ mod export_image_quality_tests {
             ("original", ExportImageQuality::Original),
             ("220", ExportImageQuality::Ppi220),
             ("150", ExportImageQuality::Ppi150),
-            ("96", ExportImageQuality::Ppi96),
         ] {
             let wire = serde_json::json!(value);
             assert_eq!(serde_json::to_value(quality).unwrap(), wire);
             assert_eq!(serde_json::from_value::<ExportImageQuality>(wire).unwrap(), quality);
         }
-        assert!(serde_json::from_value::<ExportImageQuality>(serde_json::json!("latest")).is_err());
+    }
+
+    #[test]
+    fn png_export_scales_as_png_and_preserves_alpha() {
+        use image::ImageEncoder;
+        let root = std::env::temp_dir().join(crate::auth::new_id("export-png-scale"));
+        let store = Store::open(&root).unwrap();
+        let pixels = image::RgbaImage::from_fn(900, 900, |x, y| {
+            image::Rgba([
+                (x % 251) as u8,
+                (y % 241) as u8,
+                ((x + y) % 239) as u8,
+                if x < 450 { 0 } else { 200 },
+            ])
+        });
+        let mut source = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut source)
+            .encode(pixels.as_raw(), 900, 900, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut parts = std::collections::BTreeMap::new();
+        parts.insert("ppt/media/photo.png".into(), source.clone());
+        parts.insert("ppt/slideLayouts/layout.xml".into(), br#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:pic><p:blipFill><a:blip r:embed="rId1"/></p:blipFill><p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr></p:pic></p:sldLayout>"#.to_vec());
+        parts.insert(
+            "ppt/slideLayouts/_rels/layout.xml.rels".into(),
+            rels_xml(&[("rId1".into(), "image".into(), "../media/photo.png".into(), false)])
+                .into_bytes(),
+        );
+        let pkg = Package { parts };
+        // Original: byte-for-byte.
+        let plan = store
+            .media_derivative_plan(std::slice::from_ref(&pkg), ExportImageQuality::Original)
+            .unwrap();
+        let mut export = pkg.clone();
+        assert_eq!(apply_media_derivative_plan(&mut export, &plan), 0);
+        assert_eq!(export.parts["ppt/media/photo.png"], source);
+        // 150: scaled PNG, alpha intact, registered as png/quality 0.
+        let plan = store
+            .media_derivative_plan(std::slice::from_ref(&pkg), ExportImageQuality::Ppi150)
+            .unwrap();
+        let mut export = pkg.clone();
+        assert_eq!(apply_media_derivative_plan(&mut export, &plan), 1);
+        let out = &export.parts["ppt/media/photo.png"];
+        assert_eq!(media_format("photo.png", out), "png");
+        assert_eq!(image_dimensions(out, "png"), Some((150, 150)));
+        let decoded = image::load_from_memory_with_format(out, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.get_pixel(10, 75)[3], 0);
+        assert_eq!(decoded.get_pixel(140, 75)[3], 200);
+        let rows = store.media_derivatives(&sha256_hex(&source)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].format, "png");
+        assert_eq!(rows[0].quality, 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn readonly_store_plan_generates_without_registering() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("readonly-plan"));
+        let store = Store::open(&root).unwrap();
+        let source = photo_like_jpeg(900, 900);
+        let pkg = package(&source, 914_400);
+        let reader = Store::open_readonly(&root).unwrap();
+        let plan = reader
+            .media_derivative_plan(std::slice::from_ref(&pkg), ExportImageQuality::Ppi150)
+            .unwrap();
+        assert!(!plan.cache_write_back());
+        let mut export = pkg.clone();
+        assert_eq!(apply_media_derivative_plan(&mut export, &plan), 1);
+        assert!(store
+            .media_derivatives(&sha256_hex(&source))
+            .unwrap()
+            .is_empty());
+        drop(reader);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_prune_removes_legacy_expired_and_lru_over_quota() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("cache-prune"));
+        let store = Store::open(&root).unwrap();
+        let now = now_ms();
+        for (orig, tier, bytes, created) in [
+            ("a", "96", 100i64, now),
+            ("b", "custom:180", 100, now),
+            ("c", "150", 100, now - 100 * 24 * 60 * 60 * 1000),
+            ("d", "150", 500, now - 2000),
+            ("e", "220", 500, now - 1000),
+        ] {
+            store.conn.execute(
+                "INSERT INTO media_derivatives(orig_hash,tier,derived_hash,format,quality,orig_bytes,derived_bytes,width,height,created_ms) VALUES(?1,?2,?1,'jpeg',80,1000,?3,10,10,?4)",
+                params![orig, tier, bytes, created],
+            ).unwrap();
+        }
+        let report = store
+            .prune_media_derivative_cache(MediaCachePolicy {
+                max_total_bytes: 600,
+                ttl_ms: 90 * 24 * 60 * 60 * 1000,
+            })
+            .unwrap();
+        assert_eq!(report.removed_legacy, 2);
+        assert_eq!(report.removed_expired, 1);
+        assert_eq!(report.removed_lru, 1);
+        assert_eq!(report.remaining_registered_bytes, 500);
+        let left: Vec<String> = store
+            .conn
+            .prepare("SELECT orig_hash FROM media_derivatives")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(left, vec!["e".to_string()]);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn notes_placement_counts_toward_display_size() {
+        let source = photo_like_jpeg(900, 900);
+        let mut pkg = package(&source, 914_400);
+        // Same image placed large on a notes slide: max display grows.
+        pkg.parts.insert(
+            "ppt/notesSlides/notesSlide1.xml".into(),
+            br#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:pic><p:blipFill><a:blip r:embed="rId1"/></p:blipFill><p:spPr><a:xfrm><a:ext cx="2743200" cy="2743200"/></a:xfrm></p:spPr></p:pic></p:notes>"#.to_vec(),
+        );
+        pkg.parts.insert(
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels".into(),
+            rels_xml(&[("rId1".into(), "image".into(), "../media/photo.jpg".into(), false)])
+                .into_bytes(),
+        );
+        let media = package_media(&pkg);
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].disp_w_emu, 2_743_200);
     }
 }
 
@@ -2015,6 +2646,14 @@ pub struct MediaOriginalImpact {
     /// plainly so the confirmation dialog can say so.
     pub published_versions: i64,
     pub pages: Vec<MediaOriginalPageImpact>,
+    /// Dry-run engine verdict: false means execution would be a
+    /// no-op and must not be counted as a success.
+    pub will_change: bool,
+    pub noop_reason: Option<String>,
+    pub noop_message: Option<String>,
+    pub orig_bytes: i64,
+    pub compressed_bytes: Option<i64>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2039,13 +2678,41 @@ pub struct MediaOriginalOutcome {
     /// compressed image.
     pub pages_migrated: i64,
     pub pages_skipped_noop: i64,
+    /// False = nothing changed (already at target, classifier-kept,
+    /// or encoded not smaller). Callers must not count it as success.
+    pub changed: bool,
+    pub noop_reason: Option<String>,
+    pub noop_message: Option<String>,
 }
 
-/// Preview of a deliberately non-restorable edit. No bytes have been reclaimed.
+/// One permanent-compression precheck rejection. The precheck
+/// collects every applicable reason; execution re-runs it and must
+/// not surface a rejection the precheck could have known (only a
+/// concurrent change between preview and execution may add one,
+/// and then the whole transaction rolls back).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaPermanentRejection {
+    pub code: String,
+    pub message: String,
+}
+
+/// Preview of a deliberately non-restorable edit. No bytes have been
+/// reclaimed. `eligible=false` carries the full rejection set in
+/// `rejections` instead of an error, so the dialog can show every
+/// reason at once with the size figures.
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaPermanentImpact {
+    /// Empty unless `eligible`.
     pub confirmation: String,
     pub page_ids: Vec<String>,
+    pub eligible: bool,
+    pub orig_bytes: i64,
+    pub compressed_bytes: Option<i64>,
+    /// Predicted net saving after GC (dry-run transaction, rolled
+    /// back). 0 when ineligible or when nothing would be reclaimed.
+    pub estimated_net_saving_bytes: u64,
+    pub rejections: Vec<MediaPermanentRejection>,
+    pub warnings: Vec<String>,
 }
 
 /// Disk savings are prospective; only the ordinary grace-period sweep can reclaim them.
@@ -2072,10 +2739,21 @@ struct CanonPagePlan {
 }
 
 struct CanonOriginalPlan {
+    format: String,
     orig_bytes: i64,
     pages: Vec<CanonPagePlan>,
     engine: Option<CompressedImage>,
+    preserved: Option<MediaPreserveReason>,
     new_media_hash: String,
+}
+
+/// How far `plan_original` goes: preview only, dry-run engine
+/// (impact/precheck, no page packages written), or full page build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginalPlanMode {
+    Preview,
+    Engine,
+    Pages,
 }
 
 impl Store {
@@ -2126,8 +2804,10 @@ impl Store {
         &self,
         media_hash: &str,
         tier: MediaTier,
-        build: bool,
+        mode: OriginalPlanMode,
+        options: MediaCompressOptions,
     ) -> SResult<CanonOriginalPlan> {
+        let build = mode != OriginalPlanMode::Preview;
         self.scan_media()?;
         let (format, orig_bytes, disp_w, disp_h) = self
             .media_aggregate(media_hash)?
@@ -2189,7 +2869,7 @@ impl Store {
             p.draft_version_ids = draft;
             p.formal_version_ids = formal;
         }
-        let (engine, new_media_hash) = if build {
+        let (engine, new_media_hash, preserved) = if build {
             let bytes = self.media_part_bytes(media_hash)?;
             if format == "jpeg" && self.media_is_lossy_output(media_hash)? {
                 return Err(
@@ -2197,11 +2877,12 @@ impl Store {
                         .into(),
                 );
             }
-            let out = compress_image_bytes(&bytes, &format, disp_w, disp_h, tier)?;
-            let hash = sha256_hex(&out.bytes);
-            (Some(out), hash)
+            let result =
+                compress_image_bytes_detailed(&bytes, &format, disp_w, disp_h, tier, options)?;
+            let hash = sha256_hex(&result.image.bytes);
+            (Some(result.image), hash, result.preserved)
         } else {
-            (None, String::new())
+            (None, String::new(), None)
         };
         if build {
             let out = engine.as_ref().expect("engine built with build=true");
@@ -2217,6 +2898,11 @@ impl Store {
                 if protected.iter().any(|name| pkg.parts.get(name)
                     .is_some_and(|data| sha256_hex(data) == media_hash)) {
                     return Err("原图涉及裁剪或组合缩放，已保护原图。可选择导出时压缩。".into());
+                }
+                if mode == OriginalPlanMode::Engine {
+                    // Dry run: protection verified above; do not
+                    // build or store replacement packages.
+                    continue;
                 }
                 if swap_media_parts(&mut pkg, media_hash, &out.bytes, &out.format)? == 0 {
                     p.noop = true;
@@ -2249,36 +2935,41 @@ impl Store {
             }
         }
         Ok(CanonOriginalPlan {
+            format,
             orig_bytes,
             pages,
             engine,
+            preserved,
             new_media_hash,
         })
     }
 
-    fn ensure_photographic_original(&self, media_hash: &str) -> SResult<()> {
-        let (format, _, _, _) = self
-            .media_aggregate(media_hash)?
-            .ok_or_else(|| "未找到原图。".to_string())?;
-        if format == "jpeg"
-            && classify_media_image(&self.media_part_bytes(media_hash)?, &format)
-                == MediaImageKind::Photographic
-        {
-            return Ok(());
-        }
-        Err("仅压缩可高置信识别为照片的 JPEG；截图、图纸或类型不确定的原图将保留。".into())
-    }
-
-    /// The pre-compression impact report (see
-    /// `MediaOriginalImpact`). Read-only.
     pub fn media_original_impact(
         &self,
         media_hash: &str,
         tier_s: &str,
     ) -> SResult<MediaOriginalImpact> {
-        let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
-        let plan = self.plan_original(media_hash, tier, false)?;
-        self.ensure_photographic_original(media_hash)?;
+        self.media_original_impact_with_options(
+            media_hash,
+            tier_s,
+            MediaCompressOptions::AUTOMATIC,
+        )
+    }
+
+    /// Pre-compression impact with a dry-run engine verdict.
+    /// A classifier-kept or already-fitting image reports
+    /// `will_change=false` with the reason instead of an error, so
+    /// the dialog can say so and execution no-ops are distinguishable
+    /// from successes. PNG scales as PNG; JPEG force bypasses only
+    /// the classification verdict.
+    pub fn media_original_impact_with_options(
+        &self,
+        media_hash: &str,
+        tier_s: &str,
+        options: MediaCompressOptions,
+    ) -> SResult<MediaOriginalImpact> {
+        let tier = MediaTier::parse_explained(tier_s)?;
+        let plan = self.plan_original(media_hash, tier, OriginalPlanMode::Engine, options)?;
         let mut draft_ids: HashSet<&str> = HashSet::new();
         let mut published_ids: HashSet<&str> = HashSet::new();
         let mut page_impacts = Vec::new();
@@ -2296,6 +2987,12 @@ impl Store {
                 published_versions: p.formal_version_ids.len() as i64,
             });
         }
+        let engine = plan.engine.as_ref();
+        let will_change = engine.is_some_and(|out| out.changed);
+        let mut warnings = Vec::new();
+        if options.forced() {
+            warnings.push(MEDIA_CLASSIFIER_FALSE_POSITIVE_WARNING.to_string());
+        }
         Ok(MediaOriginalImpact {
             media_hash: media_hash.to_string(),
             tier: tier.cache_key().into_owned(),
@@ -2303,57 +3000,47 @@ impl Store {
             draft_versions: draft_ids.len() as i64,
             published_versions: published_ids.len() as i64,
             pages: page_impacts,
+            will_change,
+            noop_reason: plan.preserved.map(|r| r.code().to_string()),
+            noop_message: plan.preserved.map(|r| r.message().to_string()),
+            orig_bytes: plan.orig_bytes,
+            compressed_bytes: engine
+                .filter(|out| out.changed)
+                .map(|out| out.bytes.len() as i64),
+            warnings,
         })
     }
 
-    /// Only untouched, unshared live draft pages are eligible. Reading the
-    /// page history creates a baseline, which also makes this mode ineligible.
-    /// Nothing past, published, referenced by another page usage, or in trash
-    /// is deliberately rewritten or dropped.
+    /// Confirmation token binding the preview snapshot, tier, gate
+    /// mode and predicted output. Any concurrent page/content change
+    /// invalidates it.
     fn permanent_media_confirmation(
         &self,
         media_hash: &str,
         tier: MediaTier,
         plan: &CanonOriginalPlan,
+        options: MediaCompressOptions,
     ) -> SResult<String> {
-        if self.blob().describe() != "local" {
-            return Err("永久压缩仅适用于本地库。".into());
-        }
-        for page in &plan.pages {
-            let eligible: bool = self
-                .conn
-                .query_row(
-                    "SELECT (
-                    SELECT COUNT(*) FROM module_page_references WHERE page_id=?1
-                 ) = 1 AND EXISTS (
-                    SELECT 1 FROM module_page_references r
-                    JOIN module_page_groups g ON g.id=r.group_id
-                    JOIN module_language_contents lc ON lc.id=g.language_content_id
-                    JOIN module_versions v ON v.id=lc.version_id
-                    WHERE r.page_id=?1 AND v.kind='draft'
-                    AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id)
-                    AND NOT EXISTS (SELECT 1 FROM module_trash t WHERE t.module_id=v.module_id)
-                    AND NOT EXISTS (SELECT 1 FROM module_pasted_formals f WHERE f.version_id=v.id)
-                 ) AND NOT EXISTS (
-                    SELECT 1 FROM module_page_revisions WHERE page_id=?1
-                 )",
-                    [&page.page_id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            if !eligible {
-                return Err(
-                    "部分页面已有历史、正式版、回收站或共享引用。原图将保留，无法永久压缩。".into(),
-                );
-            }
-        }
         let snapshot: Vec<_> = plan
             .pages
             .iter()
             .map(|p| (&p.page_id, &p.content_hash, &p.draft_version_ids))
             .collect();
-        let bytes = serde_json::to_vec(&(media_hash, tier.cache_key(), snapshot))
-            .map_err(|e| e.to_string())?;
+        let compressed = plan
+            .engine
+            .as_ref()
+            .filter(|out| out.changed)
+            .map(|out| out.bytes.len());
+        let bytes = serde_json::to_vec(&(
+            media_hash,
+            tier.cache_key(),
+            options.forced(),
+            snapshot,
+            &plan.new_media_hash,
+            plan.orig_bytes,
+            compressed,
+        ))
+        .map_err(|e| e.to_string())?;
         Ok(sha256_hex(&bytes))
     }
 
@@ -2362,30 +3049,284 @@ impl Store {
         media_hash: &str,
         tier_s: &str,
     ) -> SResult<MediaPermanentImpact> {
-        let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
-        let plan = self.plan_original(media_hash, tier, false)?;
-        let (format, _, _, _) = self
-            .media_aggregate(media_hash)?
-            .ok_or_else(|| "未找到原图。".to_string())?;
-        if format != "jpeg" || self.media_is_lossy_output(media_hash)? {
-            return Err("永久压缩只处理尚未经过有损压缩的 JPEG 原图。".into());
+        self.media_permanent_impact_with_options(
+            media_hash,
+            tier_s,
+            MediaCompressOptions::AUTOMATIC,
+        )
+    }
+
+    /// Full permanent-compression precheck. Collects every rejection
+    /// that execution could hit — references/history/formal/trash,
+    /// derivative registrations, frozen/share/export/other roots
+    /// (via a rolled-back dry-run transaction), crop/group
+    /// protection, metadata, classification, already-at-size,
+    /// encoded-not-smaller, net-saving-zero — and reports original
+    /// size, compressed size and predicted net saving. PNG is never
+    /// permanently compressed. Force bypasses only classification,
+    /// with the false-positive warning in `warnings`.
+    pub fn media_permanent_impact_with_options(
+        &self,
+        media_hash: &str,
+        tier_s: &str,
+        options: MediaCompressOptions,
+    ) -> SResult<MediaPermanentImpact> {
+        let tier = MediaTier::parse_explained(tier_s)?;
+        let mut rejections: Vec<MediaPermanentRejection> = Vec::new();
+        let mut reject = |code: &str, message: String| {
+            if !rejections.iter().any(|r| r.code == code) {
+                rejections.push(MediaPermanentRejection {
+                    code: code.to_string(),
+                    message,
+                });
+            }
+        };
+        let mut warnings = vec![MEDIA_CLASSIFIER_FALSE_POSITIVE_WARNING.to_string()];
+        if options.forced() {
+            warnings.push(
+                "已强制跳过图片安全识别：即使这张图其实是截图、图纸或带文字图片，也会永久替换且不可恢复。"
+                    .to_string(),
+            );
         }
-        self.ensure_photographic_original(media_hash)?;
+        self.scan_media()?;
+        let aggregate = self.media_aggregate(media_hash)?;
+        let Some((format, orig_bytes, _, _)) = aggregate else {
+            reject("not_found", "未找到该图片（不在任何页面内容中）。".into());
+            return Ok(MediaPermanentImpact {
+                confirmation: String::new(),
+                page_ids: Vec::new(),
+                eligible: false,
+                orig_bytes: 0,
+                compressed_bytes: None,
+                estimated_net_saving_bytes: 0,
+                rejections,
+                warnings,
+            });
+        };
+        if self.blob().describe() != "local" {
+            reject("not_local", "永久压缩仅适用于本地库。".into());
+        }
+        if format == "png" {
+            reject(
+                "png_not_permanent",
+                "永久压缩不处理 PNG。PNG 可按 150/220 PPI 缩放为 PNG（保留透明），请用压缩副本或压原件。"
+                    .into(),
+            );
+        } else if format != "jpeg" {
+            reject(
+                "unsupported_format",
+                format!("永久压缩只处理 JPEG 原图，格式 {format} 不可永久压缩。"),
+            );
+        }
+        if format == "jpeg" && self.media_is_lossy_output(media_hash)? {
+            reject(
+                "already_lossy",
+                "这张图片已被有损压缩（含旧 96/自定义档），为避免再次损失画质不能永久压缩。".into(),
+            );
+        }
+        if format == "jpeg" {
+            if let Ok(bytes) = self.media_part_bytes(media_hash) {
+                let classification = classify_media_image_detailed(&bytes, &format);
+                if classification.reason == MediaImageRejectReason::MetadataProtected {
+                    reject(
+                        "metadata_protected",
+                        classification.reason.message().to_string(),
+                    );
+                } else if classification.kind != MediaImageKind::Photographic
+                    && !options.forced()
+                {
+                    reject(
+                        classification.reason.code(),
+                        format!(
+                            "{}。如确认这是照片，可二次确认后强制永久压缩。",
+                            classification.reason.message()
+                        ),
+                    );
+                }
+            }
+        }
         if !self.media_derivatives(media_hash)?.is_empty() {
-            return Err("压缩副本仍引用原图，请先删除该图的压缩副本再进行永久压缩。".into());
+            reject(
+                "derivative_registered",
+                "压缩副本仍引用原图，请先删除该图的压缩副本再进行永久压缩。".into(),
+            );
         }
         if !self.blob().exists(media_hash)? {
-            return Err("该原图不是独立存储资源，无法安全估算可释放空间。".into());
+            reject(
+                "not_independent_object",
+                "该原图不是独立存储资源，无法安全估算可释放空间。".into(),
+            );
+        }
+        // Page-level eligibility, detailed per cause. Reading page
+        // history creates a baseline revision, which itself makes a
+        // page ineligible — stated in the history message.
+        let preview = match self.plan_original(
+            media_hash,
+            tier,
+            OriginalPlanMode::Preview,
+            options,
+        ) {
+            Ok(plan) => Some(plan),
+            Err(err) => {
+                reject("plan_failed", err);
+                None
+            }
+        };
+        let mut page_ids: Vec<String> = Vec::new();
+        if let Some(plan) = &preview {
+            page_ids = plan.pages.iter().map(|p| p.page_id.clone()).collect();
+            for page in &plan.pages {
+                let (refs, revisions, bad_ref): (i64, i64, bool) = self
+                    .conn
+                    .query_row(
+                        "SELECT
+                           (SELECT COUNT(*) FROM module_page_references WHERE page_id=?1),
+                           (SELECT COUNT(*) FROM module_page_revisions WHERE page_id=?1),
+                           EXISTS(
+                             SELECT 1 FROM module_page_references r
+                             JOIN module_page_groups g ON g.id=r.group_id
+                             JOIN module_language_contents lc ON lc.id=g.language_content_id
+                             JOIN module_versions v ON v.id=lc.version_id
+                             WHERE r.page_id=?1 AND (v.kind<>'draft'
+                               OR EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id)
+                               OR EXISTS (SELECT 1 FROM module_trash t WHERE t.module_id=v.module_id)
+                               OR EXISTS (SELECT 1 FROM module_pasted_formals f WHERE f.version_id=v.id))
+                           )",
+                        params![page.page_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(db_err)?;
+                if refs != 1 {
+                    reject(
+                        "shared_reference",
+                        "部分页面被多处共享引用。原图将保留，无法永久压缩。".into(),
+                    );
+                }
+                if revisions > 0 {
+                    reject(
+                        "has_history",
+                        "部分页面已有历史修订（看过页面历史也会建基线修订）。原图将保留，无法永久压缩。"
+                            .into(),
+                    );
+                }
+                if bad_ref {
+                    reject(
+                        "formal_or_trash_reference",
+                        "部分页面属于正式版、回收站或粘贴正式标记。原图将保留，无法永久压缩。"
+                            .into(),
+                    );
+                }
+                if let Ok(pkg) = self
+                    .file_get(&page.content_hash)
+                    .and_then(|bytes| Package::load(&bytes))
+                {
+                    if pkg.parts.iter().any(|(name, bytes)| {
+                        !name.starts_with("ppt/media/") && sha256_hex(bytes) == media_hash
+                    }) {
+                        reject(
+                            "non_media_use",
+                            "原图同时用作了非图片资源，暂时无法永久压缩。".into(),
+                        );
+                    }
+                }
+            }
+        }
+        // Dry-run engine: crop/group, already-at-size, not-smaller.
+        let mut compressed_bytes: Option<i64> = None;
+        let mut engine_plan: Option<CanonOriginalPlan> = None;
+        if format == "jpeg" {
+            match self.plan_original(media_hash, tier, OriginalPlanMode::Engine, options) {
+                Ok(plan) => {
+                    if let Some(reason) = plan.preserved {
+                        // Classification/metadata already reported
+                        // above with fuller wording.
+                        if !matches!(
+                            reason,
+                            MediaPreserveReason::Classification(_)
+                        ) {
+                            reject(reason.code(), reason.message().to_string());
+                        }
+                    }
+                    compressed_bytes = plan
+                        .engine
+                        .as_ref()
+                        .filter(|out| out.changed)
+                        .map(|out| out.bytes.len() as i64);
+                    // Audit PK: an earlier identical compression left
+                    // a row; execution upserts it (keep_source=0)
+                    // instead of colliding, so this is a warning.
+                    if plan.engine.as_ref().is_some_and(|out| out.changed) {
+                        let exists: bool = self
+                            .conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM media_inplace_log \
+                                 WHERE orig_hash=?1 AND new_hash=?2)",
+                                params![media_hash, plan.new_media_hash],
+                                |r| r.get(0),
+                            )
+                            .map_err(db_err)?;
+                        if exists {
+                            warnings.push(
+                                "此前已压出过相同结果，审计记录将更新为不保留原图。".to_string(),
+                            );
+                        }
+                    }
+                    engine_plan = Some(plan);
+                }
+                Err(err) => {
+                    if err.contains("裁剪或组合") {
+                        reject("complex_placement", err);
+                    } else if !err.contains("已被有损压缩") {
+                        reject("plan_failed", err);
+                    }
+                }
+            }
+        }
+        let mut estimated_net_saving_bytes = 0u64;
+        let mut confirmation = String::new();
+        if rejections.is_empty() {
+            if let Some(plan) = &engine_plan {
+                confirmation =
+                    self.permanent_media_confirmation(media_hash, tier, plan, options)?;
+                // Exact root/net accounting: run the real mutation
+                // in a transaction and roll it back.
+                match self.compress_media_permanent_inner(
+                    media_hash,
+                    tier,
+                    "",
+                    &confirmation,
+                    options,
+                    false,
+                ) {
+                    Ok(outcome) => {
+                        estimated_net_saving_bytes =
+                            outcome.estimated_net_bytes_after_gc;
+                    }
+                    Err(err) => {
+                        if err.contains("仍引用原图") {
+                            reject("root_still_referenced", err);
+                        } else if err.contains("不会减少") {
+                            reject("net_saving_zero", err);
+                        } else {
+                            reject("execution_precheck", err);
+                        }
+                        confirmation.clear();
+                    }
+                }
+            }
         }
         Ok(MediaPermanentImpact {
-            confirmation: self.permanent_media_confirmation(media_hash, tier, &plan)?,
-            page_ids: plan.pages.into_iter().map(|p| p.page_id).collect(),
+            eligible: rejections.is_empty(),
+            confirmation,
+            page_ids,
+            orig_bytes,
+            compressed_bytes,
+            estimated_net_saving_bytes,
+            rejections,
+            warnings,
         })
     }
 
-    /// Requires a freshly confirmed preview. This method never removes blobs
-    /// or existing revisions. A failed eligibility/mark check rolls back the
-    /// page changes and audit entry; generated CAS bytes are normal orphans.
     pub fn compress_media_permanent(
         &self,
         media_hash: &str,
@@ -2393,147 +3334,210 @@ impl Store {
         author: &str,
         confirmation: &str,
     ) -> SResult<MediaPermanentOutcome> {
-        let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        let preview = self.plan_original(media_hash, tier, false)?;
-        if confirmation != self.permanent_media_confirmation(media_hash, tier, &preview)? {
+        self.compress_media_permanent_with_options(
+            media_hash,
+            tier_s,
+            author,
+            confirmation,
+            MediaCompressOptions::AUTOMATIC,
+        )
+    }
+
+    /// Requires a freshly confirmed preview. Re-runs the full
+    /// precheck first: a rejection the preview could have known is
+    /// reported here identically, never discovered mid-mutation.
+    /// This method never removes blobs or existing revisions; a
+    /// failed check rolls back page changes and the audit entry.
+    pub fn compress_media_permanent_with_options(
+        &self,
+        media_hash: &str,
+        tier_s: &str,
+        author: &str,
+        confirmation: &str,
+        options: MediaCompressOptions,
+    ) -> SResult<MediaPermanentOutcome> {
+        let tier = MediaTier::parse_explained(tier_s)?;
+        let impact = self.media_permanent_impact_with_options(media_hash, tier_s, options)?;
+        if !impact.eligible {
+            return Err(impact
+                .rejections
+                .iter()
+                .map(|r| r.message.clone())
+                .collect::<Vec<_>>()
+                .join("；"));
+        }
+        if confirmation != impact.confirmation {
             return Err("页面已变化，请重新核查并确认永久压缩。".into());
         }
-        let backend = self.blob();
-        let before = self.referenced_file_hashes()?;
-        if !before.contains(media_hash) || !backend.exists(media_hash)? {
-            return Err("未找到可独立释放的原图资源。".into());
-        }
-        for page in &preview.pages {
-            let pkg = Package::load(&self.file_get(&page.content_hash)?)?;
-            if pkg.parts.iter().any(|(name, bytes)| {
-                !name.starts_with("ppt/media/") && sha256_hex(bytes) == media_hash
-            }) {
-                return Err("原图同时用作了非图片资源，暂时无法永久压缩。".into());
+        self.compress_media_permanent_inner(media_hash, tier, author, confirmation, options, true)
+    }
+
+    fn compress_media_permanent_inner(
+        &self,
+        media_hash: &str,
+        tier: MediaTier,
+        author: &str,
+        confirmation: &str,
+        options: MediaCompressOptions,
+        commit: bool,
+    ) -> SResult<MediaPermanentOutcome> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let result = (|| -> SResult<MediaPermanentOutcome> {
+            let backend = self.blob();
+            let before = self.referenced_file_hashes()?;
+            if !before.contains(media_hash) || !backend.exists(media_hash)? {
+                return Err("未找到可独立释放的原图资源。".into());
+            }
+            let plan = self.plan_original(
+                media_hash,
+                tier,
+                OriginalPlanMode::Pages,
+                options,
+            )?;
+            if confirmation
+                != self.permanent_media_confirmation(media_hash, tier, &plan, options)?
+            {
+                return Err("页面已变化，请重新核查并确认永久压缩。".into());
+            }
+            for page in &plan.pages {
+                let pkg = Package::load(&self.file_get(&page.content_hash)?)?;
+                if pkg.parts.iter().any(|(name, bytes)| {
+                    !name.starts_with("ppt/media/") && sha256_hex(bytes) == media_hash
+                }) {
+                    return Err("原图同时用作了非图片资源，暂时无法永久压缩。".into());
+                }
+            }
+            let engine = plan
+                .engine
+                .as_ref()
+                .ok_or_else(|| "缺少压缩结果".to_string())?;
+            if !engine.changed || plan.pages.iter().any(|p| p.noop) {
+                return Err("无法替换全部原图引用，本次不做任何修改。".into());
+            }
+            for p in &plan.pages {
+                crate::module_model::update_page(
+                    &tx,
+                    &p.page_id,
+                    &p.new_hash,
+                    &p.title,
+                    &p.description,
+                )
+                .map_err(db_err)?;
+                crate::module_model::set_page_content_full(
+                    &tx,
+                    &p.page_id,
+                    &p.new_hash,
+                    &p.new_fingerprint,
+                    &p.new_text_fp,
+                    &p.new_loose_fp,
+                )
+                .map_err(db_err)?;
+                // The precondition proved there is no existing revision, so this
+                // is the first current ledger row, not a history purge.
+                crate::module_model::record_page_revision_after_edit(
+                    &tx,
+                    &p.page_id,
+                    "media_compress_permanent",
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute(
+                "INSERT INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes,
+                 new_bytes, created_ms, author, keep_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)
+                 ON CONFLICT(orig_hash, new_hash) DO UPDATE SET
+                   tier=excluded.tier, quality=excluded.quality,
+                   orig_bytes=excluded.orig_bytes, new_bytes=excluded.new_bytes,
+                   created_ms=excluded.created_ms, author=excluded.author,
+                   keep_source=0",
+                params![
+                    media_hash,
+                    plan.new_media_hash,
+                    tier.cache_key().as_ref(),
+                    engine.quality,
+                    plan.orig_bytes,
+                    engine.bytes.len() as i64,
+                    now_ms(),
+                    author
+                ],
+            )
+            .map_err(db_err)?;
+            let after = self.referenced_file_hashes()?;
+            if after.contains(media_hash) {
+                return Err(
+                    "冻结演示、历史、分享、导出或其他资源仍引用原图。原图和页面未替换，暂时无法释放空间。"
+                        .into(),
+                );
+            }
+            // Count only actual reclaimed *physical* objects, after comparing
+            // shared objects by hash, including PPTX skeletons. Do not claim
+            // that the prospective saving has already happened.
+            let bytes = |roots: &HashSet<String>, other: &HashSet<String>| {
+                roots.difference(other).try_fold(0u64, |sum, hash| {
+                    backend
+                        .get(hash)
+                        .map(|data| sum.saturating_add(data.len() as u64))
+                })
+            };
+            let removed = bytes(&before, &after)?;
+            let added = bytes(&after, &before)?;
+            let estimated_net_bytes_after_gc = removed.saturating_sub(added);
+            if estimated_net_bytes_after_gc == 0 {
+                return Err("压缩后预计不会减少本地占用，未替换原图。".into());
+            }
+            if commit {
+                self.reset_file_gc_candidates(before.difference(&after))?;
+            }
+            Ok(MediaPermanentOutcome {
+                pages_migrated: plan.pages.len(),
+                estimated_net_bytes_after_gc,
+            })
+        })();
+        match result {
+            Ok(outcome) => {
+                if commit {
+                    tx.commit().map_err(db_err)?;
+                } else {
+                    tx.rollback().map_err(db_err)?;
+                }
+                Ok(outcome)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
             }
         }
-        let plan = self.plan_original(media_hash, tier, true)?;
-        let engine = plan
-            .engine
-            .as_ref()
-            .ok_or_else(|| "缺少压缩结果".to_string())?;
-        if !engine.changed || plan.pages.iter().any(|p| p.noop) {
-            return Err("无法替换全部原图引用，本次不做任何修改。".into());
-        }
-        for p in &plan.pages {
-            crate::module_model::update_page(
-                &tx,
-                &p.page_id,
-                &p.new_hash,
-                &p.title,
-                &p.description,
-            )
-            .map_err(db_err)?;
-            crate::module_model::set_page_content_full(
-                &tx,
-                &p.page_id,
-                &p.new_hash,
-                &p.new_fingerprint,
-                &p.new_text_fp,
-                &p.new_loose_fp,
-            )
-            .map_err(db_err)?;
-            // The precondition proved there is no existing revision, so this
-            // is the first current ledger row, not a history purge.
-            crate::module_model::record_page_revision_after_edit(
-                &tx,
-                &p.page_id,
-                "media_compress_permanent",
-            )
-            .map_err(db_err)?;
-        }
-        tx.execute(
-            "INSERT INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes,
-             new_bytes, created_ms, author, keep_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)",
-            params![
-                media_hash,
-                plan.new_media_hash,
-                tier.cache_key().as_ref(),
-                engine.quality,
-                plan.orig_bytes,
-                engine.bytes.len() as i64,
-                now_ms(),
-                author
-            ],
-        )
-        .map_err(db_err)?;
-        let after = self.referenced_file_hashes()?;
-        if after.contains(media_hash) {
-            return Err(
-                "冻结演示、历史或其他资源仍引用原图。原图和页面未替换，暂时无法释放空间。".into(),
-            );
-        }
-        // Count only actual reclaimed *physical* objects, after comparing
-        // shared objects by hash, including PPTX skeletons. Do not claim
-        // that the prospective saving has already happened.
-        let bytes = |roots: &HashSet<String>, other: &HashSet<String>| {
-            roots.difference(other).try_fold(0u64, |sum, hash| {
-                backend
-                    .get(hash)
-                    .map(|data| sum.saturating_add(data.len() as u64))
-            })
-        };
-        let removed = bytes(&before, &after)?;
-        let added = bytes(&after, &before)?;
-        let estimated_net_bytes_after_gc = removed.saturating_sub(added);
-        if estimated_net_bytes_after_gc == 0 {
-            return Err("压缩后预计不会减少本地占用，未替换原图。".into());
-        }
-        self.reset_file_gc_candidates(before.difference(&after))?;
-        tx.commit().map_err(db_err)?;
-        Ok(MediaPermanentOutcome {
-            pages_migrated: plan.pages.len(),
-            estimated_net_bytes_after_gc,
-        })
     }
 
     /// Compress one image IN PLACE (nothing calls this by default).
-    /// The canonical
-    /// semantics, exactly as executed:
-    ///
-    ///   * Every page entity whose content package carries
-    ///     the image gets a new content package with the
-    ///     compressed image swapped in, landed through the
-    ///     canonical content-edit chain: the entity row
-    ///     (`module_pages`) and its content record
-    ///     (`module_page_contents`) move together in ONE
-    ///     transaction, and all three fingerprints are
-    ///     recomputed from the very bytes stored (design V2
-    ///     §1.3) — never a stale fingerprint left behind.
-    ///   * The entity's ID never changes and no reference is
-    ///     touched. A page is one global shared object, so
-    ///     every referencing version — draft and formal
-    ///     alike — presents the compressed content
-    ///     afterwards; there is no per-version copy to
-    ///     rewrite, seed or spare. That is the honest price
-    ///     of the shared-entity model, and
-    ///     `media_original_impact` states the formal count
-    ///     plainly so the confirmation can say it before
-    ///     the user commits.
-    ///   * CAS writes (the new content packages) happen
-    ///     before the transaction and are content-addressed,
-    ///     so a rolled-back operation leaves only
-    ///     unreferenced bytes, never a dangling reference.
-    ///     A page revision retains the old content package for
-    ///     per-page recovery; this is not a disk reclamation operation.
-    ///     The audit row (`media_inplace_log`) lands in the same
-    ///     transaction. The blob GC protects packages (and their
-    ///     resources) while referenced by revision history or
-    ///     a fully frozen snapshot.
+    /// Page entity IDs and references never change; every referencing
+    /// version presents the compressed image afterwards. A page
+    /// revision retains the old content package for per-page
+    /// recovery. A no-op outcome carries `changed=false` and the
+    /// reason — it is not a success.
     pub fn compress_media_original(
         &self,
         media_hash: &str,
         tier_s: &str,
         author: &str,
     ) -> SResult<MediaOriginalOutcome> {
-        let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
-        let plan = self.plan_original(media_hash, tier, true)?;
-        let engine = plan.engine.as_ref().expect("engine built with build=true");
+        self.compress_media_original_with_options(
+            media_hash,
+            tier_s,
+            author,
+            MediaCompressOptions::AUTOMATIC,
+        )
+    }
+
+    pub fn compress_media_original_with_options(
+        &self,
+        media_hash: &str,
+        tier_s: &str,
+        author: &str,
+        options: MediaCompressOptions,
+    ) -> SResult<MediaOriginalOutcome> {
+        let tier = MediaTier::parse_explained(tier_s)?;
+        let plan = self.plan_original(media_hash, tier, OriginalPlanMode::Pages, options)?;
+        let engine = plan.engine.as_ref().expect("engine built in Pages mode");
         let active: Vec<&CanonPagePlan> = plan.pages.iter().filter(|p| !p.noop).collect();
         let mut outcome = MediaOriginalOutcome {
             media_hash: media_hash.to_string(),
@@ -2541,6 +3545,9 @@ impl Store {
             tier: tier.cache_key().into_owned(),
             pages_migrated: 0,
             pages_skipped_noop: (plan.pages.len() - active.len()) as i64,
+            changed: false,
+            noop_reason: plan.preserved.map(|r| r.code().to_string()),
+            noop_message: plan.preserved.map(|r| r.message().to_string()),
         };
         if active.is_empty() {
             return Ok(outcome);
@@ -2556,12 +3563,6 @@ impl Store {
                 params![p.page_id,p.content_hash,p.title,p.description], |r| r.get(0)
             ).map_err(db_err)?;
             if !current { return Err("页面已变化，请重新扫描后再压缩。".into()); }
-            // Revision ledger (line B1): the pre-compression
-            // state enters the page's history before the
-            // compressed content replaces it in place, so
-            // the compression is restorable per page. No
-            // draft or version is born (the standing media
-            // ruling); only the ledger row is.
             crate::module_model::ensure_page_revision_baseline(&tx, &p.page_id)
                 .map_err(db_err)?;
             crate::module_model::update_page(
@@ -2604,6 +3605,9 @@ impl Store {
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         outcome.pages_migrated = active.len() as i64;
+        outcome.changed = true;
+        outcome.noop_reason = None;
+        outcome.noop_message = None;
         Ok(outcome)
     }
 }
@@ -2616,20 +3620,49 @@ mod compression_safety_tests {
     const INCH: i64 = 914_400;
 
     #[test]
-    fn opaque_line_art_and_alpha_png_are_byte_identical() {
+    fn png_scales_as_png_and_animated_or_high_bit_depth_stays_identical() {
         for color in [ExtendedColorType::Rgb8, ExtendedColorType::Rgba8] {
             let mut bytes = Vec::new();
             let channels = usize::from(color.channel_count());
+            // Noisy enough that the scaled PNG is genuinely smaller.
             let pixels: Vec<u8> = (0..1024 * 1024 * channels)
-                .map(|i| if i / channels % 7 == 0 { 0 } else { 255 })
+                .map(|i| ((i * 2654435761usize) >> 13) as u8)
                 .collect();
             image::codecs::png::PngEncoder::new(&mut bytes)
                 .write_image(&pixels, 1024, 1024, color)
                 .unwrap();
-            let out = compress_image_bytes(&bytes, "png", INCH, INCH, MediaTier::Ppi96).unwrap();
+            let out = compress_image_bytes(&bytes, "png", INCH, INCH, MediaTier::Ppi150).unwrap();
+            assert!(out.changed);
+            assert_eq!(out.format, "png");
+            assert_eq!((out.width, out.height), (150, 150));
+            assert!(out.bytes.len() < bytes.len());
+            // Forced PNG is still PNG, never JPEG.
+            let forced = compress_image_bytes_with_options(
+                &bytes,
+                "png",
+                INCH,
+                INCH,
+                MediaTier::Ppi220,
+                MediaCompressOptions::MANUAL_FORCE,
+            )
+            .unwrap();
+            assert_eq!(forced.format, "png");
+            // Animated (acTL before IDAT) and 16-bit headers protect.
+            let mut animated = bytes.clone();
+            let actl: [u8; 20] = [
+                0, 0, 0, 8, b'a', b'c', b'T', b'L', 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            animated.splice(33..33, actl);
+            let out = compress_image_bytes(&animated, "png", INCH, INCH, MediaTier::Ppi150)
+                .unwrap();
             assert!(!out.changed);
-            assert_eq!((out.width, out.height), (1024, 1024));
-            assert_eq!(out.bytes, bytes);
+            assert_eq!(out.bytes, animated);
+            let mut deep = bytes.clone();
+            deep[24] = 16;
+            let out =
+                compress_image_bytes(&deep, "png", INCH, INCH, MediaTier::Ppi150).unwrap();
+            assert!(!out.changed);
+            assert_eq!(out.bytes, deep);
         }
     }
 
@@ -2637,20 +3670,79 @@ mod compression_safety_tests {
     fn jpeg_cache_needs_enough_pixels_for_larger_placement() {
         let bytes = photo_like_jpeg(600, 400);
         let small =
-            compress_image_bytes(&bytes, "jpeg", 3 * INCH / 2, INCH, MediaTier::Ppi96).unwrap();
+            compress_image_bytes(&bytes, "jpeg", 3 * INCH / 2, INCH, MediaTier::Ppi150).unwrap();
         assert!(small.changed);
-        assert_eq!((small.width, small.height), (144, 96));
-        assert!(derivative_satisfies(&small.bytes, "jpeg", 144, 96));
-        assert!(!derivative_satisfies(&small.bytes, "jpeg", 288, 192));
-        assert!(!derivative_satisfies(b"missing/corrupt", "jpeg", 144, 96));
+        assert_eq!((small.width, small.height), (225, 150));
+        assert!(derivative_satisfies(&small.bytes, "jpeg", 225, 150));
+        assert!(!derivative_satisfies(&small.bytes, "jpeg", 450, 300));
+        assert!(!derivative_satisfies(b"missing/corrupt", "jpeg", 225, 150));
         let large =
-            compress_image_bytes(&bytes, "jpeg", 3 * INCH, 2 * INCH, MediaTier::Ppi96).unwrap();
+            compress_image_bytes(&bytes, "jpeg", 3 * INCH, 2 * INCH, MediaTier::Ppi150).unwrap();
         assert!(large.changed);
-        assert!(derivative_satisfies(&large.bytes, "jpeg", 288, 192));
+        assert!(derivative_satisfies(&large.bytes, "jpeg", 450, 300));
         let no_gain =
-            compress_image_bytes(&bytes, "jpeg", 20 * INCH, 20 * INCH, MediaTier::Ppi96).unwrap();
+            compress_image_bytes(&bytes, "jpeg", 20 * INCH, 20 * INCH, MediaTier::Ppi150).unwrap();
         assert!(!no_gain.changed);
         assert_eq!(no_gain.bytes, bytes);
+    }
+
+    #[test]
+    fn grayscale_photo_is_not_rejected_for_lacking_color() {
+        let pixels = image::RgbImage::from_fn(800, 600, |x, y| {
+            let (x, y) = (x as f64, y as f64);
+            let v = 124.0
+                + 51.0 * (x * 0.086 + y * 0.015).sin()
+                + 33.0 * (y * 0.10 - x * 0.039).sin()
+                + 22.0 * (x * 0.13 - y * 0.097).sin();
+            let g = v.clamp(0.0, 255.0) as u8;
+            image::Rgb([g, g, g])
+        });
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 96)
+            .encode(pixels.as_raw(), 800, 600, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(
+            classify_media_image(&bytes, "jpeg"),
+            MediaImageKind::Photographic
+        );
+        let out = compress_image_bytes(&bytes, "jpeg", INCH, INCH, MediaTier::Ppi150).unwrap();
+        assert!(out.changed);
+    }
+
+    #[test]
+    fn metadata_segments_protect_even_when_forced() {
+        let source = photo_like_jpeg(900, 900);
+        let segment = |marker: u8, payload: &[u8]| {
+            let mut seg = vec![0xff, marker];
+            seg.extend(((payload.len() + 2) as u16).to_be_bytes());
+            seg.extend(payload);
+            seg
+        };
+        let cases: Vec<Vec<u8>> = vec![
+            segment(0xee, b"Adobe\x00d\x00\x00\x00\x00\x00\x01"), // APP14 CMYK
+            segment(0xe1, b"Exif\0\0MM\0*\0\0\0\x08\0\0"),          // any EXIF
+            segment(0xfe, b"a comment"),                              // COM
+            segment(0xe0, b"JFIF\0\x01\x01\x01\x00\x48\x00\x48\0\0"), // JFIF density
+        ];
+        for seg in cases {
+            let mut bytes = source.clone();
+            bytes.splice(2..2, seg);
+            assert_eq!(
+                classify_media_image_detailed(&bytes, "jpeg").reason,
+                MediaImageRejectReason::MetadataProtected
+            );
+            let out = compress_image_bytes_with_options(
+                &bytes,
+                "jpeg",
+                INCH,
+                INCH,
+                MediaTier::Ppi150,
+                MediaCompressOptions::MANUAL_FORCE,
+            )
+            .unwrap();
+            assert!(!out.changed);
+            assert_eq!(out.bytes, bytes);
+        }
     }
 
     #[test]
@@ -2668,7 +3760,7 @@ mod compression_safety_tests {
         let store = Store::open(&root).unwrap();
         store.conn.execute(
             "INSERT INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes, new_bytes, created_ms)
-             VALUES ('source','lossy','150',80,100,50,1), ('png','lossless','150',0,100,50,2)",
+             VALUES ('source','lossy','96',75,100,50,1), ('png','lossless','150',0,100,50,2), ('x','custom-lossy','custom:180',82,100,50,3)",
             [],
         ).unwrap();
         store.conn.execute(
@@ -2679,6 +3771,7 @@ mod compression_safety_tests {
         ).unwrap();
         assert!(store.media_is_lossy_output("lossy").unwrap());
         assert!(store.media_is_lossy_output("derivative").unwrap());
+        assert!(store.media_is_lossy_output("custom-lossy").unwrap());
         assert!(!store.media_is_lossy_output("source").unwrap());
         assert!(!store.media_is_lossy_output("lossless").unwrap());
         drop(store);

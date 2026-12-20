@@ -46,6 +46,10 @@ pub struct Binding {
     pub page_fps: Vec<String>,
 }
 
+fn default_image_quality() -> String {
+    "original".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub deck_id: String,
@@ -53,7 +57,67 @@ pub struct Manifest {
     pub kind: String,
     pub source: Option<SourceRef>,
     pub exported_ms: i64,
+    /// Image quality tier applied to THIS exported file:
+    /// "original" | "150" | "220" (user ruling 2026-12-20: the
+    /// 96 PPI and custom-PPI tiers are retired). Manifests written
+    /// before this field existed read back as "original".
+    #[serde(default = "default_image_quality")]
+    pub image_quality: String,
+    /// Per-page fingerprints of the pages as they actually stand
+    /// in the exported package, in deck order, flat across
+    /// bindings (binding page counts give the ranges). Quality
+    /// replacement changes media bytes, so these differ from the
+    /// bindings' source `page_fps` on compressed pages: the
+    /// bindings keep describing the source resolution (so
+    /// `diff_bindings` against the current resolution stays
+    /// zero after a 150/220 export), while this list describes
+    /// the file itself (so the local-modification check in
+    /// `apply_manifest_update` does not mistake our own
+    /// compression for a user edit). Empty on old manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_page_fps: Vec<String>,
     pub bindings: Vec<Binding>,
+}
+
+/// Recompute `manifest.exported_page_fps` from the package as it
+/// stands NOW. Every export leg must call this AFTER image-quality
+/// replacement (and after notes/personalization) and BEFORE
+/// embedding the manifest, so the embedded fingerprints describe
+/// the delivered file, not the source pages. Fails loudly when
+/// the package's slide count does not match the bindings' total
+/// page count — a manifest that cannot describe its file must
+/// not ship silently.
+pub fn refresh_exported_page_fps(pkg: &Package, manifest: &mut Manifest) -> Result<(), String> {
+    let fps: Vec<String> = crate::pptx::slides(pkg)?
+        .iter()
+        .map(|slide| slide.fingerprint.clone())
+        .collect();
+    let bound: usize = manifest.bindings.iter().map(|b| b.page_fps.len()).sum();
+    if fps.len() != bound {
+        return Err(format!(
+            "导出清单页数与文件不一致（清单 {bound} 页，文件 {} 页），已拦截导出",
+            fps.len()
+        ));
+    }
+    manifest.exported_page_fps = fps;
+    Ok(())
+}
+
+/// The flat fingerprint list the file itself should carry: the
+/// exported list when it is present and length-consistent with
+/// the bindings, otherwise the bindings' source fingerprints
+/// (old manifests, original-quality exports).
+fn expected_file_fps(manifest: &Manifest) -> Vec<String> {
+    let bound: usize = manifest.bindings.iter().map(|b| b.page_fps.len()).sum();
+    if manifest.exported_page_fps.len() == bound && bound > 0 {
+        manifest.exported_page_fps.clone()
+    } else {
+        manifest
+            .bindings
+            .iter()
+            .flat_map(|b| b.page_fps.iter().cloned())
+            .collect()
+    }
 }
 
 const CUSTOM_PART: &str = "docProps/custom.xml";
@@ -511,17 +575,26 @@ pub fn apply_manifest_update(
         range: Vec<Package>,
         intact: bool,
     }
+    // The file's own pages are compared against the EXPORTED
+    // fingerprints when the manifest carries them: a 150/220
+    // export's compressed pages are intact, not locally
+    // modified, even though they differ from the source
+    // bindings' fingerprints.
+    let expected_fps = expected_file_fps(old);
     let mut segs: Vec<Seg> = Vec::with_capacity(old.bindings.len());
     let mut pos = 0usize;
+    let mut bound_offset = 0usize;
     for b in &old.bindings {
         let n = b.page_fps.len();
+        let want = &expected_fps[bound_offset..bound_offset + n];
+        bound_offset += n;
         let mut free: Vec<Package> = Vec::new();
         let mut start = pos;
-        if n > 0 && pos < cur_fps.len() && cur_fps[pos] != b.page_fps[0] {
+        if n > 0 && pos < cur_fps.len() && cur_fps[pos] != want[0] {
             // Skip unmanaged slides inserted before this binding:
             // scan forward for the binding's first page.
             let mut scan = pos;
-            while scan < cur_fps.len() && cur_fps[scan] != b.page_fps[0] {
+            while scan < cur_fps.len() && cur_fps[scan] != want[0] {
                 scan += 1;
             }
             if scan < cur_fps.len() {
@@ -537,7 +610,7 @@ pub fn apply_manifest_update(
         };
         let intact = range.len() == n
             && (0..n).all(|k| {
-                cur_fps.get(start + k).map(|f| f.as_str()) == Some(b.page_fps[k].as_str())
+                cur_fps.get(start + k).map(|f| f.as_str()) == Some(want[k].as_str())
             });
         segs.push(Seg { free, range, intact });
         pos = end;
@@ -671,8 +744,21 @@ pub fn apply_manifest_update(
 
     let mut result_manifest = old.clone();
     result_manifest.bindings = result_bindings;
-    report.manifest = result_manifest.clone();
+    // The synced file is a new artifact: pages that came from
+    // the current resolution are source-quality, so the old
+    // export's tier no longer describes the whole file. The
+    // exported fingerprints are recomputed from the assembled
+    // package when the bindings cover every slide; with
+    // unmanaged slides present they are cleared rather than
+    // left describing a file that no longer exists.
+    if !report.updated.is_empty() || !report.inserted.is_empty() {
+        result_manifest.image_quality = default_image_quality();
+    }
     let assembled = crate::assemble::assemble(&out)?;
+    if refresh_exported_page_fps(&assembled, &mut result_manifest).is_err() {
+        result_manifest.exported_page_fps.clear();
+    }
+    report.manifest = result_manifest.clone();
     let bytes = embed_manifest(&assembled.to_bytes()?, &result_manifest)?;
     Ok((bytes, report))
 }
@@ -695,6 +781,8 @@ mod tests {
         Manifest {
             deck_id: deck_id.into(),
             kind: "personal".into(),
+            image_quality: "original".into(),
+            exported_page_fps: Vec::new(),
             source: Some(SourceRef {
                 index_id: "idx_1".into(),
                 branch: "main".into(),
@@ -904,4 +992,67 @@ mod tests {
         assert_eq!(recheck.len(), 1);
         assert_eq!(recheck[0].kind, BindingDiffKind::Changed);
     }
+    #[test]
+    fn quality_export_manifest_diffs_zero_and_file_is_intact() {
+        // H2 regression: a 150-tier export replaces media bytes,
+        // so the file's page fingerprints move away from the
+        // source bindings. The manifest must (a) record the
+        // tier, (b) keep source fingerprints in the bindings so
+        // diffing against the current resolution is zero, and
+        // (c) carry the exported fingerprints so the file is
+        // recognised as intact, not locally modified.
+        let Some((s, f)) = case2_singles() else {
+            eprintln!("{}", crate::test_fixtures::skip_msg("Case2 deck"));
+            return;
+        };
+        // Simulate quality replacement: the exported package's
+        // pages are different packages (stand-ins for recompressed
+        // media) than the source pages the binding names.
+        let source = vec![binding("mod_a", "ver_a1", "1.0.0", &[&f[0], &f[1]])];
+        let mut m = manifest("deck_q150", source.clone());
+        m.image_quality = "150".into();
+        let assembled = crate::assemble::assemble(&[s[2].clone(), s[3].clone()]).unwrap();
+        refresh_exported_page_fps(&assembled, &mut m).unwrap();
+        assert_eq!(m.exported_page_fps, vec![f[2].clone(), f[3].clone()]);
+        let file = embed_manifest(&assembled.to_bytes().unwrap(), &m).unwrap();
+        let carried = read_manifest(&file).expect("manifest round-trips");
+        assert_eq!(carried.image_quality, "150");
+        // (b) resolution diff is zero: bindings still name source.
+        assert!(diff_bindings(&carried.bindings, &source).is_empty());
+        // (c) apply against the same resolution: no conflict,
+        // no update — the compressed pages are intact.
+        let new = manifest("deck_q150", source.clone());
+        let (_out, report) = apply_manifest_update(
+            &file,
+            &carried,
+            &new,
+            &[vec![s[0].clone(), s[1].clone()]],
+        )
+        .unwrap();
+        assert!(report.conflicts.is_empty(), "conflicts: {:?}", report.conflicts);
+        assert!(report.updated.is_empty());
+    }
+
+    #[test]
+    fn old_manifest_without_quality_fields_reads_as_original() {
+        let json = r#"{"deck_id":"deck_old","kind":"personal","source":null,"exported_ms":1,"bindings":[]}"#;
+        let m: Manifest = serde_json::from_str(json).unwrap();
+        assert_eq!(m.image_quality, "original");
+        assert!(m.exported_page_fps.is_empty());
+    }
+
+    #[test]
+    fn refresh_exported_page_fps_rejects_page_count_mismatch() {
+        let Some((s, f)) = case2_singles() else {
+            eprintln!("{}", crate::test_fixtures::skip_msg("Case2 deck"));
+            return;
+        };
+        let mut m = manifest(
+            "deck_mismatch",
+            vec![binding("mod_a", "ver_a1", "1.0.0", &[&f[0], &f[1]])],
+        );
+        let assembled = crate::assemble::assemble(&[s[0].clone()]).unwrap();
+        assert!(refresh_exported_page_fps(&assembled, &mut m).is_err());
+    }
+
 }

@@ -422,6 +422,11 @@ pub(crate) async fn clear_module_index_pins_v2(
 pub(crate) struct ModuleIndexExportReq {
     #[serde(default)]
     snapshot: Option<Value>,
+    /// Tier the landed file was exported at; recorded into the
+    /// ledger snapshot so the record names its own quality.
+    /// Untyped: `parse_image_quality` owns the refusal shape.
+    #[serde(default)]
+    image_quality: Option<Value>,
     kind: String,
     #[serde(default)]
     file_name: String,
@@ -464,12 +469,27 @@ pub(crate) async fn record_module_index_export_v2(
     // only read — a read-only exporter must not be told the
     // export failed to reach the ledger.
     module_index_for_access(&st, &user, &index_id, "read")?;
+    // The ledger always records the tier: the explicit field
+    // wins, then a tier already inside the snapshot (the export
+    // response carries it there), then original for old clients.
+    // A retired tier in either place is refused with the shared
+    // human error instead of being written into the ledger.
+    let snapshot_quality = req
+        .snapshot
+        .as_ref()
+        .and_then(|v| v.get("image_quality"));
+    let quality = parse_image_quality(req.image_quality.as_ref().or(snapshot_quality))?;
+    let quality_key = image_quality_key(quality)?;
+    let mut snapshot = match req.snapshot.clone() {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(_) => return Err(bad("导出快照结构无效，未记录")),
+        None => json!({}),
+    };
+    snapshot["image_quality"] = json!(quality_key);
     let mut store = st.store.lock().unwrap();
-    let row = match req.snapshot.as_ref().filter(|v| v.is_object()) {
-        Some(snapshot) => store.record_index_export_snapshot(
-            &index_id, &req.kind, &req.file_name, req.byte_count, snapshot),
-        None => store.record_module_index_export(&index_id, &req.kind, &req.file_name, req.byte_count),
-    }.map_err(bad)?;
+    let row = store.record_index_export_snapshot(
+        &index_id, &req.kind, &req.file_name, req.byte_count, &snapshot,
+    ).map_err(bad)?;
     Ok(Json(json!({ "export": row })))
 }
 
@@ -510,7 +530,7 @@ pub(crate) struct ModuleIndexExportDeckReq {
     #[serde(default)]
     language: Option<String>,
     #[serde(default)]
-    image_quality: qimu_core::store_media::ExportImageQuality,
+    image_quality: Option<Value>,
 }
 
 pub(crate) async fn export_module_index_h(
@@ -540,10 +560,13 @@ async fn module_index_pptx_request(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let req = body.map(|Json(req)| req).unwrap_or_default();
-    let estimate_slot = reserve_pptx_estimate(estimate_only)?;
-    tokio::task::spawn_blocking(move || {
-        let _estimate_slot = estimate_slot;
-        let (pkgs, binding_scripts, derivative_plan, snapshot) = {
+    let image_quality = parse_image_quality(req.image_quality.as_ref())?;
+    let estimate_slot = reserve_pptx_estimate(estimate_only, &user.id)?;
+    let estimate_cancel = estimate_slot.as_ref().map(|g| g.cancel.clone());
+    let _cancel_on_drop = estimate_cancel.clone().map(EstimateCancelOnDrop);
+    let handle = tokio::task::spawn_blocking(move || {
+        let estimate_slot = estimate_slot;
+        let (pkgs, binding_scripts, bindings, source, derivative_plan, snapshot) = {
             let store = st.store.lock().unwrap();
             let index = store
                 .get_module_index(&index_id)
@@ -559,7 +582,7 @@ async fn module_index_pptx_request(
             // snapshot for the export ledger. A bare {} keeps the
             // legacy share leg (standing material export).
             let named_selection = req.pins || req.commit_id.is_some() || req.branch.is_some();
-            let (pkgs, binding_scripts, snapshot) = if named_selection {
+            let (pkgs, binding_scripts, bindings, source, snapshot) = if named_selection {
                 let requested = req.language.as_deref().filter(|s| !s.is_empty());
                 let branch = req.branch.as_deref().unwrap_or("main");
                 let commit_id = if req.pins {
@@ -598,10 +621,21 @@ async fn module_index_pptx_request(
                 })).collect();
                 let snapshot = json!({
                     "branch": if req.pins || req.commit_id.is_some() { commit.branch.as_str() } else { branch },
-                    "commit_id": commit_id,
+                    "commit_id": commit_id.clone(),
                     "entries": rows,
+                    "image_quality": image_quality_key(image_quality)?,
                 });
-                (pkgs, scripts, snapshot)
+                let source = SourceRef {
+                    index_id: index_id.clone(),
+                    branch: if req.pins || req.commit_id.is_some() {
+                        commit.branch.clone()
+                    } else {
+                        branch.to_string()
+                    },
+                    commit_id: commit_id.clone(),
+                    tag: None,
+                };
+                (pkgs, scripts, bindings, Some(source), snapshot)
             } else {
                 let material = qimu_core::store::ProductMaterialRec {
                     id: String::new(),
@@ -617,27 +651,35 @@ async fn module_index_pptx_request(
                     sort: 0,
                     created_ms: 0,
                 };
-                let Some((pkgs, _bindings, binding_scripts)) =
+                let Some((pkgs, bindings, binding_scripts)) =
                     store.product_material_export(&material, req.language.as_deref()).map_err(bad)?
                 else {
                     return Err(bad("该索引不是 canonical 引用"));
                 };
-                (pkgs, binding_scripts, json!({ "branch": "", "commit_id": "", "entries": [] }))
+                let snapshot = json!({
+                    "branch": "",
+                    "commit_id": "",
+                    "entries": [],
+                    "image_quality": image_quality_key(image_quality)?,
+                });
+                (pkgs, binding_scripts, bindings, None, snapshot)
             };
             if pkgs.is_empty() {
                 return Err(bad("没有可导出的页面"));
             }
-            let derivative_plan = export_image_plan(&store, &pkgs, req.image_quality, estimate_only)?;
-            (pkgs, binding_scripts, derivative_plan, snapshot)
+            let derivative_plan = export_image_plan(&store, &pkgs, image_quality, estimate_only)?;
+            (pkgs, binding_scripts, bindings, source, derivative_plan, snapshot)
         };
-        let Json(mut response) = finish_material_deck(pkgs, binding_scripts, derivative_plan, estimate_only, req.image_quality)?;
+        check_estimate_cancelled(&estimate_slot)?;
+        let Json(mut response) = finish_material_deck(
+            pkgs, bindings, source, binding_scripts, derivative_plan, estimate_only, image_quality,
+        )?;
         if !estimate_only {
             response["snapshot"] = snapshot;
         }
         Ok(Json(response))
-    })
-    .await
-    .map_err(|e| bad(e.to_string()))?
+    });
+    await_export_worker(estimate_only, estimate_cancel, handle).await?
 }
 
 /// Index duplicate body (tail line C): `folder_id` absent

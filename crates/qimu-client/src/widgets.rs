@@ -835,59 +835,6 @@ pub(super) fn segmented(
     changed
 }
 
-/// Starting value when a user switches a quality picker to Custom.
-pub(crate) const DEFAULT_CUSTOM_PPI_TEXT: &str = "150";
-
-/// The field accepts an integer, rather than rounding or clamping a typed value.
-pub(crate) fn parse_custom_ppi(text: &str) -> Option<qimu_core::store_media::CustomPpi> {
-    let text = text.trim();
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    qimu_core::store_media::CustomPpi::new(text.parse().ok()?)
-}
-
-/// Shared field for custom PPI. The caller keeps action buttons disabled while
-/// the visible entry is invalid.
-pub(crate) fn custom_ppi_editor(ui: &mut egui::Ui, text: &mut String) {
-    use qimu_core::store_media::CustomPpi;
-
-    ui.horizontal(|ui| {
-        let label = ui.label("PPI");
-        ui.add(egui::TextEdit::singleline(text).desired_width(68.0))
-            .labelled_by(label.id);
-    });
-    let hint = craft_i18n::fmt(
-        tr("请输入 {min} 到 {max} 之间的整数。"),
-        &[
-            ("min", &CustomPpi::MIN.to_string()),
-            ("max", &CustomPpi::MAX.to_string()),
-        ],
-    );
-    ui.label(egui::RichText::new(hint).small().color(palette_color(
-        if parse_custom_ppi(text).is_some() {
-            TEXT_WEAK
-        } else {
-            ROSE
-        },
-    )));
-}
-
-#[cfg(test)]
-mod custom_ppi_tests {
-    use super::parse_custom_ppi;
-
-    #[test]
-    fn desktop_custom_ppi_accepts_only_bounded_integer_input() {
-        assert_eq!(parse_custom_ppi("72").map(|ppi| ppi.get()), Some(72));
-        assert_eq!(parse_custom_ppi(" 257 ").map(|ppi| ppi.get()), Some(257));
-        assert_eq!(parse_custom_ppi("600").map(|ppi| ppi.get()), Some(600));
-        for invalid in ["", "71", "601", "100000000000", "72.5", "+200", "-200", "2e2", "150 PPI"] {
-            assert!(parse_custom_ppi(invalid).is_none(), "{invalid:?}");
-        }
-    }
-}
-
 /// Badge (A7): the semantic tone table — one place decides what
 /// ok / warn / bad / info / pin look like (chip geometry underneath).
 #[derive(Clone, Copy, PartialEq)]

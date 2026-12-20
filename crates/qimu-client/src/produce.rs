@@ -19,6 +19,7 @@ use qimu_core::store_media::{ExportImageQuality, PptxSizeEstimate};
 
 mod pptx_estimate;
 pub(crate) use pptx_estimate::PptxEstimateSource;
+pub(crate) use crate::local_store::ExportBytesOrigin;
 
 /// One production job (the worker's orders). The variants are
 /// the sync producers, ported.
@@ -26,7 +27,6 @@ pub(super) enum ProduceJob {
     /// deck_pptx_bytes: local assembly, else the server
     /// export (the batch deck step + the share Item road).
     DeckPptx { item_id: String, image_quality: ExportImageQuality },
-    ProductPptx { product_id: String, image_quality: ExportImageQuality },
     /// deck_pdf_bytes: local assembly + in-process render,
     /// else the server export-pdf (slides form; a local
     /// TextLoss is a per-item error string, the batch
@@ -35,8 +35,29 @@ pub(super) enum ProduceJob {
     /// Apply image quality to a canonical module, index, or assembly
     /// snapshot off the UI thread, then land through the PPTX save gate.
     RemoteIndexPptx { id: String, selection: Value, image_quality: ExportImageQuality },
-    CanonicalPptx { bytes: std::sync::Arc<Vec<u8>>, image_quality: ExportImageQuality },
-    PptxEstimate { source: PptxEstimateSource, image_quality: ExportImageQuality },
+    /// One organization module version through the server
+    /// quality leg (the version is not local-held, or its
+    /// bytes are organization bytes).
+    RemoteVersionPptx {
+        version_id: String,
+        language: Option<String>,
+        image_quality: ExportImageQuality,
+    },
+    CanonicalPptx {
+        bytes: std::sync::Arc<Vec<u8>>,
+        image_quality: ExportImageQuality,
+        /// Provenance of the captured bytes: organization bytes
+        /// never register derivatives into the local library.
+        origin: ExportBytesOrigin,
+    },
+    PptxEstimate {
+        source: PptxEstimateSource,
+        image_quality: ExportImageQuality,
+        /// Cancellation generation captured at submit; closing
+        /// the dialog or changing tier bumps it (see
+        /// `App::cancel_pptx_estimate`).
+        cancel_token: u64,
+    },
     /// export_showroom_pdf's server arm alone.
     ShowroomPdfServer {
         item_id: String,
@@ -168,6 +189,130 @@ pub(super) enum ExtDoor {
     DeckCraft,
 }
 
+/// Estimate cancellation generation. The dialog captures the
+/// current token when it submits an estimate and bumps the
+/// generation when it closes or the tier changes, so a queued
+/// or between-legs estimate stops instead of occupying the
+/// produce queue behind the export that follows it. A single
+/// blocking encode already running cannot be interrupted from
+/// here; its result is discarded and never cached.
+static PPTX_ESTIMATE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn pptx_estimate_cancelled(token: u64) -> bool {
+    PPTX_ESTIMATE_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != token
+}
+
+pub(super) const PPTX_ESTIMATE_CANCELLED: &str = "预估已取消";
+
+/// One estimated final deck held for the immediately following
+/// export. The key is the target snapshot plus tier: captured
+/// bytes identity for canonical targets (the source Arc is
+/// held, so its address cannot be recycled under a live key),
+/// item plus library change stamp for local showroom decks.
+/// Any content change moves the stamp or the captured bytes
+/// and the entry simply misses.
+pub(super) enum EstimateCacheKey {
+    Canonical {
+        source: std::sync::Arc<Vec<u8>>,
+        quality: ExportImageQuality,
+    },
+    Showroom {
+        item_id: String,
+        quality: ExportImageQuality,
+        stamp: (u64, i64),
+    },
+}
+
+pub(super) struct CachedEstimateDeck {
+    pub(super) key: EstimateCacheKey,
+    pub(super) bytes: Vec<u8>,
+    pub(super) pages: i64,
+    pub(super) degraded: usize,
+    pub(super) safety_kept_reasons: Vec<(String, usize)>,
+    stored: std::time::Instant,
+}
+
+impl CachedEstimateDeck {
+    pub(super) fn new(
+        key: EstimateCacheKey,
+        bytes: Vec<u8>,
+        pages: i64,
+        degraded: usize,
+        safety_kept_reasons: Vec<(String, usize)>,
+    ) -> Self {
+        Self {
+            key,
+            bytes,
+            pages,
+            degraded,
+            safety_kept_reasons,
+            stored: std::time::Instant::now(),
+        }
+    }
+}
+
+/// At most one estimate's worth of decks (a wall batch stores
+/// one entry per local item), capped so a huge estimate cannot
+/// pin unbounded memory while the dialog sits open.
+static PPTX_ESTIMATE_CACHE: std::sync::Mutex<Vec<CachedEstimateDeck>> =
+    std::sync::Mutex::new(Vec::new());
+const PPTX_ESTIMATE_CACHE_CAP_BYTES: usize = 256 * 1024 * 1024;
+const PPTX_ESTIMATE_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+pub(super) fn store_estimate_cache(entries: Vec<CachedEstimateDeck>) {
+    let total: usize = entries.iter().map(|entry| entry.bytes.len()).sum();
+    let mut cache = PPTX_ESTIMATE_CACHE.lock().unwrap();
+    *cache = if total <= PPTX_ESTIMATE_CACHE_CAP_BYTES {
+        entries
+    } else {
+        Vec::new()
+    };
+}
+
+pub(super) fn clear_estimate_cache() {
+    PPTX_ESTIMATE_CACHE.lock().unwrap().clear();
+}
+
+fn take_estimate_cache(
+    matches: impl Fn(&EstimateCacheKey) -> bool,
+) -> Option<CachedEstimateDeck> {
+    let mut cache = PPTX_ESTIMATE_CACHE.lock().unwrap();
+    let position = cache.iter().position(|entry| {
+        entry.stored.elapsed() <= PPTX_ESTIMATE_CACHE_TTL && matches(&entry.key)
+    })?;
+    Some(cache.remove(position))
+}
+
+fn take_cached_canonical(
+    source: &std::sync::Arc<Vec<u8>>,
+    quality: ExportImageQuality,
+) -> Option<CachedEstimateDeck> {
+    take_estimate_cache(|key| match key {
+        EstimateCacheKey::Canonical {
+            source: cached,
+            quality: cached_quality,
+        } => *cached_quality == quality && std::sync::Arc::ptr_eq(cached, source),
+        EstimateCacheKey::Showroom { .. } => false,
+    })
+}
+
+fn take_cached_showroom(
+    item_id: &str,
+    quality: ExportImageQuality,
+    stamp: (u64, i64),
+) -> Option<CachedEstimateDeck> {
+    take_estimate_cache(|key| match key {
+        EstimateCacheKey::Showroom {
+            item_id: cached_id,
+            quality: cached_quality,
+            stamp: cached_stamp,
+        } => cached_id == item_id && *cached_quality == quality && *cached_stamp == stamp,
+        EstimateCacheKey::Canonical { .. } => false,
+    })
+}
+
 /// A render verdict inside a production report.
 fn render_report(deck: &[u8], form: &str, page: Option<usize>, text_layer: bool) -> Value {
     match local_render::export_pdf(deck, form, page, text_layer) {
@@ -209,6 +354,22 @@ impl App {
             }
             SubmitResult::Refused(f) | SubmitResult::Gated(f) => Err(f),
         }
+    }
+
+    /// The cancellation token a new estimate submission
+    /// captures. The export dialog reads it at submit time.
+    pub(crate) fn pptx_estimate_cancel_token(&self) -> u64 {
+        PPTX_ESTIMATE_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cancel any outstanding estimate: the dialog calls this
+    /// when it closes and when the tier changes. Queued and
+    /// between-legs estimates stop; a blocking encode already
+    /// running finishes into the void (result discarded, cache
+    /// cleared) instead of feeding a later export.
+    pub(crate) fn cancel_pptx_estimate(&mut self, _request_id: u64) {
+        PPTX_ESTIMATE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        clear_estimate_cache();
     }
 
     /// Whether a single-object export production is
@@ -281,16 +442,32 @@ impl App {
                     self.msg = format!("导出失败：{e}");
                     return;
                 }
-                let ledger = ledger.or_else(|| {
-                    let id = report["exported_index"].as_str()?;
-                    Some((id.to_string(), report["snapshot"].clone()))
-                });
+                let ledger = ledger
+                    .or_else(|| {
+                        let id = report["exported_index"].as_str()?;
+                        Some((id.to_string(), report["snapshot"].clone()))
+                    })
+                    .map(|(id, mut snapshot)| {
+                        // The ledger records the tier and the
+                        // degraded image count beside the version
+                        // snapshot, so a saved file's quality is
+                        // readable from its export record.
+                        if let Some(object) = snapshot.as_object_mut() {
+                            if let Some(quality) = report.get("image_quality") {
+                                object.insert("image_quality".into(), quality.clone());
+                            }
+                            object.insert(
+                                "image_quality_degraded".into(),
+                                json!(image_quality_degraded(&report)),
+                            );
+                        }
+                        (id, snapshot)
+                    });
                 if self.save_canon_pptx_with_ledger(&bytes, &title, ledger) {
-                    let notice = if report["product_image_quality_limited"].as_bool().unwrap_or(false) {
-                        tr("。部分图片此前已压缩，沿用现有品质，未放大。").to_string()
-                    } else {
-                        crate::deck_bar::image_quality_notice(image_quality_degraded(&report))
-                    };
+                    let notice = crate::deck_bar::image_quality_notice_full(
+                        image_quality_degraded(&report),
+                        &safety_kept_reasons(&report),
+                    );
                     self.msg.push_str(&notice);
                 }
             }
@@ -308,7 +485,10 @@ impl App {
                     .save_file()
                 {
                     self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => "已保存".into(),
+                        Ok(()) => format!(
+                            "已保存{}",
+                            crate::deck_bar::pdf_quality_notice(image_quality_degraded(&report))
+                        ),
                         Err(e) => format!("保存失败：{e}"),
                     };
                 }
@@ -350,7 +530,12 @@ impl App {
                     }
                     (None, None) => Err(tr("服务端未返回导出数据").to_string()),
                 };
-                self.finish_batch_step(label, result, image_quality_degraded(&report) > 0);
+                self.finish_batch_step(
+                    label,
+                    result,
+                    image_quality_degraded(&report),
+                    safety_kept_reasons(&report),
+                );
             }
             ProduceCtx::ShareLink { state } => {
                 self.finish_share_link(*state, &report);
@@ -469,9 +654,15 @@ impl App {
                                 }
                             }
                             if text_layer {
-                                "已保存".into()
+                                format!(
+                                    "已保存{}",
+                                    crate::deck_bar::pdf_quality_notice(0)
+                                )
                             } else {
-                                "已保存（纯图片版：文字不可搜索、复制）".into()
+                                format!(
+                                    "已保存（纯图片版：文字不可搜索、复制）{}",
+                                    crate::deck_bar::pdf_quality_notice(0)
+                                )
                             }
                         }
                         Err(e) => format!("保存 PDF 失败：{e}"),
@@ -521,7 +712,8 @@ impl App {
         &mut self,
         label: String,
         result: Result<(), String>,
-        degraded: bool,
+        degraded_images: usize,
+        safety_kept_reasons: Vec<(String, usize)>,
     ) {
         let (done, total, finished) = {
             let Some(batch) = self.export_batch.as_mut() else {
@@ -530,8 +722,21 @@ impl App {
             batch.done += 1;
             if let Err(e) = result {
                 batch.failed.push((label, e));
-            } else if degraded {
-                batch.degraded_files += 1;
+            } else {
+                // Degraded is counted in images everywhere
+                // (single, estimate, batch).
+                batch.degraded_images += degraded_images;
+                for (reason, count) in safety_kept_reasons {
+                    if let Some(row) = batch
+                        .safety_kept_reasons
+                        .iter_mut()
+                        .find(|(existing, _)| *existing == reason)
+                    {
+                        row.1 += count;
+                    } else {
+                        batch.safety_kept_reasons.push((reason, count));
+                    }
+                }
             }
             (batch.done, batch.total, batch.queue.is_empty())
         };
@@ -566,12 +771,10 @@ impl App {
                     ],
                 )
             };
-            if batch.degraded_files > 0 {
-                self.msg.push_str(&craft_i18n::fmt(
-                    tr("。其中 {n} 个文件沿用了此前压缩的图片，未放大。"),
-                    &[("n", &batch.degraded_files.to_string())],
-                ));
-            }
+            self.msg.push_str(&crate::deck_bar::image_quality_notice_full(
+                batch.degraded_images,
+                &batch.safety_kept_reasons,
+            ));
         } else {
             self.msg = craft_i18n::fmt(
                 tr("正在导出 {done}/{total}"),
@@ -664,60 +867,112 @@ pub(super) async fn exec_produce(
         }
         ProduceJob::DeckPptx { item_id, image_quality } => {
             match deck_bytes(&client, &snap, &item_id, true, image_quality, &mut knocked).await {
-                Ok((bytes, pages, degraded)) => {
-                    json!({ "bytes_b64": b64e(&bytes), "page_count": pages, "image_quality_degraded": degraded })
+                Ok((bytes, pages, degraded, safety)) => {
+                    json!({ "bytes_b64": b64e(&bytes), "page_count": pages, "image_quality_degraded": degraded, "safety_kept_reasons": safety })
                 }
-                Err(e) => json!({ "error": e }),
-            }
-        }
-        ProduceJob::ProductPptx { product_id, image_quality } => {
-            match product_deck_bytes(&client, &snap, &product_id, Some(image_quality), &mut knocked).await {
-                Ok((bytes, degraded)) => json!({ "bytes_b64": b64e(&bytes), "product_image_quality_limited": degraded }),
                 Err(e) => json!({ "error": e }),
             }
         }
         ProduceJob::DeckPdf { item_id } => {
             match deck_pdf(&client, &snap, &item_id, &mut knocked).await {
-                Ok(bytes) => json!({ "bytes_b64": b64e(&bytes) }),
+                Ok((bytes, degraded)) => json!({
+                    "bytes_b64": b64e(&bytes),
+                    "image_quality_degraded": degraded,
+                }),
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::PptxEstimate { source, image_quality } => {
-            match pptx_estimate::run(&client, &snap, source, image_quality, &mut knocked).await {
+        ProduceJob::PptxEstimate { source, image_quality, cancel_token } => {
+            match pptx_estimate::run(&client, &snap, source, image_quality, cancel_token, &mut knocked).await {
                 Ok(estimate) => json!({ "estimate": estimate }),
                 Err(e) => json!({ "error": e }),
             }
         }
         ProduceJob::RemoteIndexPptx { id, mut selection, image_quality } => {
+            if let Err(error) = crate::local_store::ensure_export_quality_allowed(image_quality) {
+                json!({ "error": error })
+            } else {
             selection["image_quality"] = json!(image_quality);
             knocked = true;
             match client.call(
                 &snap.server, snap.token.as_deref(), "POST",
                 &format!("/v1/module-indexes/{id}/export"), Some(selection),
             ).await {
-                Ok(v) => match require_custom_export_quality(&v, image_quality) {
+                Ok(v) => match require_applied_export_quality(&v, image_quality) {
                     Err(error) => json!({ "error": error }),
                     Ok(()) if v["snapshot"].is_object() && v["data_base64"].is_string() => json!({
                         "bytes_b64": v["data_base64"],
                         "snapshot": v["snapshot"],
                         "exported_index": id,
+                        "image_quality": image_quality,
                         "image_quality_degraded": image_quality_degraded(&v),
+                        "safety_kept_reasons": safety_kept_reasons(&v),
                     }),
                     Ok(()) => json!({ "error": "服务端未返回索引版本快照或文件内容" }),
                 },
                 Err(error) => json!({ "error": error.into_string() }),
             }
+            }
         }
-        ProduceJob::CanonicalPptx { bytes, image_quality } => {
-            let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.as_ref().clone());
-            let prepared = match &snap.local {
-                Some(local) => local.prepare_export_pptx(bytes, image_quality),
-                None if image_quality == ExportImageQuality::Original => Ok((bytes, 0)),
-                None => Err(tr("本地库未打开").to_string()),
-            };
-            match prepared {
-                Ok((bytes, degraded)) => json!({ "bytes_b64": b64e(&bytes), "image_quality_degraded": degraded }),
-                Err(e) => json!({ "error": e }),
+        ProduceJob::RemoteVersionPptx { version_id, language, image_quality } => {
+            if let Err(error) = crate::local_store::ensure_export_quality_allowed(image_quality) {
+                json!({ "error": error })
+            } else if snap.server.is_empty() || !snap.may_knock {
+                json!({ "error": tr("这个组织版本需要连接组织服务器才能按所选图片品质导出；连接后重试。").to_string() })
+            } else {
+                knocked = true;
+                match client.call(
+                    &snap.server, snap.token.as_deref(), "POST",
+                    &format!("/v1/module-versions/{version_id}/export"),
+                    Some(json!({ "language": language, "image_quality": image_quality })),
+                ).await {
+                    Ok(v) => match require_applied_export_quality(&v, image_quality) {
+                        Err(error) => json!({ "error": error }),
+                        Ok(()) => match v.get("data_base64").and_then(|x| x.as_str()) {
+                            Some(data) => json!({
+                                "bytes_b64": data,
+                                "image_quality": image_quality,
+                                "image_quality_degraded": image_quality_degraded(&v),
+                                "safety_kept_reasons": safety_kept_reasons(&v),
+                            }),
+                            None => json!({ "error": tr("服务端未返回导出数据").to_string() }),
+                        },
+                    },
+                    Err(error) => json!({ "error": error.into_string() }),
+                }
+            }
+        }
+        ProduceJob::CanonicalPptx { bytes, image_quality, origin } => {
+            if let Err(error) = crate::local_store::ensure_export_quality_allowed(image_quality) {
+                json!({ "error": error })
+            } else if let Some(cached) = take_cached_canonical(&bytes, image_quality) {
+                json!({
+                    "bytes_b64": b64e(&cached.bytes),
+                    "image_quality": image_quality,
+                    "image_quality_degraded": cached.degraded,
+                    "safety_kept_reasons": cached.safety_kept_reasons,
+                })
+            } else {
+                let bytes = std::sync::Arc::try_unwrap(bytes)
+                    .unwrap_or_else(|shared| shared.as_ref().clone());
+                let prepared = match &snap.local {
+                    Some(local) => {
+                        local.prepare_export_pptx_with_origin(bytes, image_quality, origin)
+                    }
+                    None if image_quality == ExportImageQuality::Original => {
+                        Ok((bytes, 0, Vec::new()))
+                    }
+                    None => Err(tr("本地库未打开").to_string()),
+                };
+                match prepared {
+                    Ok((bytes, degraded, safety)) => json!({
+                        "bytes_b64": b64e(&bytes),
+                        "image_quality": image_quality,
+                        "image_quality_degraded": degraded,
+                        "safety_kept_reasons": safety,
+                    }),
+                    Err(e) => json!({ "error": e }),
+                }
             }
         }
         ProduceJob::ShowroomPdfServer {
@@ -742,7 +997,10 @@ pub(super) async fn exec_produce(
             match r {
                 Ok(v) => match v.get("data_base64").and_then(|x| x.as_str()) {
                     Some(data) => match b64d(data) {
-                        Ok(bytes) => json!({ "bytes_b64": b64e(&bytes) }),
+                        Ok(bytes) => json!({
+                            "bytes_b64": b64e(&bytes),
+                            "image_quality_degraded": image_quality_degraded(&v),
+                        }),
                         Err(_) => json!({ "nodata": true }),
                     },
                     None => json!({ "nodata": true }),
@@ -1220,37 +1478,102 @@ async fn canon_land(
     }))
 }
 
-/// deck_pptx_bytes' port: the LocalStore assembly first
-/// (its failure only logs, exactly like the sync seat), the
-/// server export as the fallback.
+/// Safety-kept rows from a produce/server report
+/// (`safety_kept_reasons: [[message, count], ...]`); absent on
+/// older servers / PDF legs, which reads as no rows.
+fn safety_kept_reasons(report: &Value) -> Vec<(String, usize)> {
+    report["safety_kept_reasons"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let pair = row.as_array()?;
+                    Some((
+                        pair.first()?.as_str()?.to_string(),
+                        usize::try_from(pair.get(1)?.as_u64()?).ok()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn image_quality_degraded(report: &Value) -> usize {
     report["image_quality_degraded"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
 }
 
-// Legacy servers may ignore unknown request fields and return an ordinary
-// deck. Require the amended response before saving a custom-quality export.
-fn require_custom_export_quality(
+// Legacy servers may ignore unknown request fields and return an
+// ordinary deck. A non-original tier must be confirmed in the
+// response (`image_quality_applied`); without the confirmation the
+// file is not saved, rather than silently saving original quality
+// under a compressed tier's name. Original accepts a missing
+// confirmation (old servers) but never a contradicting one.
+pub(super) fn require_applied_export_quality(
     report: &Value,
     requested: ExportImageQuality,
 ) -> Result<(), String> {
-    if matches!(requested, ExportImageQuality::Custom(_))
-        && report.get("image_quality_applied") != Some(&json!(requested))
-    {
-        return Err(tr("服务端未确认自定义 PPI，请更新服务端后重试。").to_string());
+    match report.get("image_quality_applied") {
+        Some(applied) if *applied == json!(requested) => Ok(()),
+        None if requested == ExportImageQuality::Original => Ok(()),
+        _ => Err(tr(
+            "服务端未确认图片品质档位，可能版本过旧，请更新服务端后重试；本次未保存文件。",
+        )
+        .to_string()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn desktop_custom_ppi_requires_matching_server_acknowledgement() {
-    let requested = ExportImageQuality::custom(257).unwrap();
-    assert!(require_custom_export_quality(&json!({ "image_quality_applied": "custom:257" }), requested).is_ok());
-    assert!(require_custom_export_quality(&json!({ "image_quality_applied": "custom:258" }), requested).is_err());
-    assert!(require_custom_export_quality(&json!({}), requested).is_err());
-    assert!(require_custom_export_quality(&json!({}), ExportImageQuality::Ppi150).is_ok());
+fn server_export_must_confirm_the_applied_quality_tier() {
+    assert!(require_applied_export_quality(
+        &json!({ "image_quality_applied": "150" }),
+        ExportImageQuality::Ppi150
+    )
+    .is_ok());
+    assert!(require_applied_export_quality(
+        &json!({ "image_quality_applied": "220" }),
+        ExportImageQuality::Ppi150
+    )
+    .is_err());
+    assert!(require_applied_export_quality(&json!({}), ExportImageQuality::Ppi150).is_err());
+    assert!(require_applied_export_quality(&json!({}), ExportImageQuality::Original).is_ok());
+    assert!(require_applied_export_quality(
+        &json!({ "image_quality_applied": "150" }),
+        ExportImageQuality::Original
+    )
+    .is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn estimate_cache_key_binds_snapshot_and_tier() {
+    let source = std::sync::Arc::new(vec![1u8, 2, 3]);
+    store_estimate_cache(vec![CachedEstimateDeck::new(
+        EstimateCacheKey::Canonical {
+            source: std::sync::Arc::clone(&source),
+            quality: ExportImageQuality::Ppi150,
+        },
+        vec![9u8],
+        1,
+        2,
+        Vec::new(),
+    )]);
+    // A different tier misses and leaves the entry in place.
+    assert!(take_cached_canonical(&source, ExportImageQuality::Ppi220).is_none());
+    // A different captured snapshot (new allocation) misses.
+    let other = std::sync::Arc::new(vec![1u8, 2, 3]);
+    assert!(take_cached_canonical(&other, ExportImageQuality::Ppi150).is_none());
+    let hit = take_cached_canonical(&source, ExportImageQuality::Ppi150).unwrap();
+    assert_eq!(hit.bytes, vec![9u8]);
+    assert_eq!(hit.degraded, 2);
+    // Consumed: a second export encodes afresh.
+    assert!(take_cached_canonical(&source, ExportImageQuality::Ppi150).is_none());
+    clear_estimate_cache();
+}
+
+/// deck_pptx_bytes' port: the LocalStore assembly first
+/// (its failure only logs, exactly like the sync seat), the
+/// server export as the fallback.
 async fn deck_bytes(
     client: &RemoteClient,
     snap: &RouteSnap,
@@ -1258,7 +1581,22 @@ async fn deck_bytes(
     include_notes: bool,
     image_quality: ExportImageQuality,
     knocked: &mut bool,
-) -> Result<(Vec<u8>, i64, usize), String> {
+) -> Result<(Vec<u8>, i64, usize, Vec<(String, usize)>), String> {
+    crate::local_store::ensure_export_quality_allowed(image_quality)?;
+    // An immediately preceding estimate of this unchanged item
+    // at this tier already encoded the final deck.
+    if include_notes {
+        if let Some(stamp) = snap.local.as_ref().and_then(|local| local.change_stamp()) {
+            if let Some(cached) = take_cached_showroom(item_id, image_quality, stamp) {
+                return Ok((
+                    cached.bytes,
+                    cached.pages,
+                    cached.degraded,
+                    cached.safety_kept_reasons,
+                ));
+            }
+        }
+    }
     if let Some(local) = &snap.local {
         match local.assemble_showroom_deck_with_quality(item_id, include_notes, image_quality) {
             Some(Ok(pair)) => return Ok(pair),
@@ -1267,6 +1605,17 @@ async fn deck_bytes(
             }
             None => {}
         }
+    }
+    // Organization decks (and decks this library does not hold)
+    // take the server quality leg; without a server there is no
+    // honest local substitute for a non-original tier.
+    if snap.server.is_empty() || !snap.may_knock {
+        return Err(if image_quality == ExportImageQuality::Original {
+            tr("这份演示不在本地库中，需要连接组织服务器才能导出；连接后重试。").to_string()
+        } else {
+            tr("这份演示需要连接组织服务器才能按所选图片品质导出；可改用原始品质，或连接后重试。")
+                .to_string()
+        });
     }
     let v = client
         .call(
@@ -1279,13 +1628,18 @@ async fn deck_bytes(
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
-    require_custom_export_quality(&v, image_quality)?;
+    require_applied_export_quality(&v, image_quality)?;
     let data = v
         .get("data_base64")
         .and_then(|x| x.as_str())
         .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
     let bytes = b64d(data)?;
-    Ok((bytes, i(&v, "page_count"), image_quality_degraded(&v)))
+    Ok((
+        bytes,
+        i(&v, "page_count"),
+        image_quality_degraded(&v),
+        safety_kept_reasons(&v),
+    ))
 }
 
 /// deck_pdf_bytes' port (the batch discipline: a local
@@ -1295,12 +1649,12 @@ async fn deck_pdf(
     snap: &RouteSnap,
     item_id: &str,
     knocked: &mut bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, usize), String> {
     if let Some(local) = &snap.local {
         match local.assemble_showroom_deck(item_id, false) {
             Some(Ok((deck, _))) => {
                 return match local_render::export_pdf(&deck, "slides", None, true) {
-                    Ok(bytes) => Ok(bytes),
+                    Ok(bytes) => Ok((bytes, 0)),
                     Err(local_render::PdfFail::TextLoss { count, sample }) => {
                         Err(text_loss_error(count, &sample))
                     }
@@ -1328,7 +1682,7 @@ async fn deck_pdf(
         .get("data_base64")
         .and_then(|x| x.as_str())
         .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-    b64d(data)
+    Ok((b64d(data)?, image_quality_degraded(&v)))
 }
 
 /// share_link_bytes' port (Item subjects): the LocalStore
@@ -1436,19 +1790,15 @@ async fn share_canonical_material_bytes(
     material_id: &str,
     ref_kind: &str,
     ref_id: &str,
-    image_quality: Option<ExportImageQuality>,
     knocked: &mut bool,
-) -> Result<(Vec<u8>, usize), String> {
+) -> Result<Vec<u8>, String> {
     if let Some((bytes, _)) = local_first(
         snap.local.as_ref().and_then(|local| {
             local.assemble_product_material_deck(ref_kind, ref_id)
         }),
         "本地组装 canonical 材料失败，回退服务端导出",
     ) {
-        if let (Some(quality), Some(local)) = (image_quality, &snap.local) {
-            return local.prepare_export_pptx(bytes, quality);
-        }
-        return Ok((bytes, 0));
+        return Ok(bytes);
     }
     let v = client
         .call(
@@ -1456,15 +1806,12 @@ async fn share_canonical_material_bytes(
             snap.token.as_deref(),
             "POST",
             &format!("/v1/products/{product_id}/materials/{material_id}/export"),
-            Some(json!({ "image_quality": image_quality.unwrap_or_default() })),
+            Some(json!({})),
         )
         .await
         .map_err(|f| f.into_string())?;
     *knocked = true;
-    if let Some(quality) = image_quality {
-        require_custom_export_quality(&v, quality)?;
-    }
-    Ok((server_export_bytes(&v, "服务端导出未返回文件内容")?, image_quality_degraded(&v)))
+    server_export_bytes(&v, "服务端导出未返回文件内容")
 }
 
 /// A canonical index's deck bytes (line SR3-d): the
@@ -1501,15 +1848,18 @@ async fn share_module_index_bytes_w(
     server_export_bytes(&v, "服务端导出未返回文件内容")
 }
 
-/// Assemble only the existing PPT material forms. Product files and links
-/// remain share/visit materials, not slide pages.
+/// Assemble a product's existing PPT materials for sharing.
+/// This is the share family's standing acquisition, not an
+/// export: the one-click product aggregate export (and its
+/// estimate) was withdrawn by user ruling 2026-12-20, and
+/// per-material export keeps its own existing seats. Product
+/// files and links remain share/visit materials, not pages.
 async fn product_deck_bytes(
     client: &RemoteClient,
     snap: &RouteSnap,
     product_id: &str,
-    image_quality: Option<ExportImageQuality>,
     knocked: &mut bool,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<Vec<u8>, String> {
     let path = format!("/v1/products/{product_id}");
     let (k, r) = exec_work_once(client, snap, "GET", &path, None).await;
     *knocked |= k;
@@ -1517,12 +1867,11 @@ async fn product_deck_bytes(
     let materials =
         detail["materials"].as_array().cloned().unwrap_or_default();
     let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
-    let mut degraded = false;
     for m in &materials {
         if s(m, "kind") != "ppt" {
             continue;
         }
-        let (bytes, degraded_material_images) = match s(m, "ref_kind").as_str() {
+        let bytes = match s(m, "ref_kind").as_str() {
             // Canonical materials (line SR2-b):
             // their pages enter the product deck
             // from the canonical export snapshot —
@@ -1536,20 +1885,15 @@ async fn product_deck_bytes(
                     &s(m, "id"),
                     &s(m, "ref_kind"),
                     &s(m, "ref_id"),
-                    image_quality,
                     knocked,
                 )
                 .await?
             }
             _ => continue,
         };
-        degraded |= degraded_material_images > 0;
         singles.extend(material_singles(&bytes)?);
     }
-    if image_quality.is_some() && singles.is_empty() {
-        return Err(tr("产品暂无可导出的 PPT 材料，请先添加演示或索引").to_string());
-    }
-    Ok((finish_product_deck(&singles)?, degraded))
+    finish_product_deck(&singles)
 }
 
 /// The share family's acquisition, ported subject by
@@ -1623,7 +1967,7 @@ async fn acquire_subject_unchecked(
             Ok((bytes, title.clone()))
         }
         ShareSubject::Product { title, product_id, .. } => {
-            let (bytes, _) = product_deck_bytes(client, snap, product_id, None, knocked).await?;
+            let bytes = product_deck_bytes(client, snap, product_id, knocked).await?;
             Ok((bytes, title.clone()))
         }
         ShareSubject::ModuleVersion {

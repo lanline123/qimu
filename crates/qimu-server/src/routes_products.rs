@@ -285,18 +285,18 @@ async fn product_material_pptx_request(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string);
-    let image_quality: qimu_core::store_media::ExportImageQuality = body.as_ref()
-        .and_then(|Json(v)| v.get("image_quality"))
-        .map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(e.to_string())))
-        .transpose()?
-        .unwrap_or_default();
-    let estimate_slot = reserve_pptx_estimate(estimate_only)?;
-    tokio::task::spawn_blocking(move || {
-        let _estimate_slot = estimate_slot;
-        let (pkgs, binding_scripts, derivative_plan) = {
+    let image_quality = parse_image_quality(
+        body.as_ref().and_then(|Json(v)| v.get("image_quality")),
+    )?;
+    let estimate_slot = reserve_pptx_estimate(estimate_only, &user.id)?;
+    let estimate_cancel = estimate_slot.as_ref().map(|g| g.cancel.clone());
+    let _cancel_on_drop = estimate_cancel.clone().map(EstimateCancelOnDrop);
+    let handle = tokio::task::spawn_blocking(move || {
+        let estimate_slot = estimate_slot;
+        let (pkgs, bindings, binding_scripts, derivative_plan) = {
             let store = st.store.lock().unwrap();
             let m = product_material_for_access(&store, &user, &id, &mid)?;
-            let Some((pkgs, _bindings, binding_scripts)) =
+            let Some((pkgs, bindings, binding_scripts)) =
                 store
                     .product_material_export(&m, language.as_deref())
                     .map_err(bad)?
@@ -307,12 +307,14 @@ async fn product_material_pptx_request(
                 return Err(bad("没有可导出的页面"));
             }
             let derivative_plan = export_image_plan(&store, &pkgs, image_quality, estimate_only)?;
-            (pkgs, binding_scripts, derivative_plan)
+            (pkgs, bindings, binding_scripts, derivative_plan)
         };
-        finish_material_deck(pkgs, binding_scripts, derivative_plan, estimate_only, image_quality)
-    })
-    .await
-    .map_err(|e| bad(e.to_string()))?
+        check_estimate_cancelled(&estimate_slot)?;
+        finish_material_deck(
+            pkgs, bindings, None, binding_scripts, derivative_plan, estimate_only, image_quality,
+        )
+    });
+    await_export_worker(estimate_only, estimate_cancel, handle).await?
 }
 
 #[derive(Deserialize)]

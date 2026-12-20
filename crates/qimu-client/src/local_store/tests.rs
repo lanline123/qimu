@@ -1209,20 +1209,26 @@ fn desktop_pptx_quality_applies_to_the_assembled_deck_without_editing_pages() {
     let (bytes, _) = local.assemble_product_material_deck("module_version", &version)
         .unwrap().unwrap();
     let original_image_hash = local.store.lock().unwrap().file_put(&jpeg).unwrap();
-    let quality = ExportImageQuality::custom(137).unwrap();
-    let estimate = local.estimate_export_pptx(&bytes, quality).unwrap();
+    let quality = ExportImageQuality::Ppi150;
+    let (estimate, estimated_deck) = local
+        .estimate_export_pptx_with_bytes(&bytes, quality, ExportBytesOrigin::Local)
+        .unwrap();
     assert!(estimate.estimated_bytes < estimate.original_bytes);
+    // The held final deck is exactly the measured file, ready
+    // for an immediately following export to reuse.
+    assert_eq!(estimate.estimated_bytes, estimated_deck.len() as u64);
+    assert_eq!(estimate.original_bytes, bytes.len() as u64);
     assert!(local.store.lock().unwrap().media_derivatives(&original_image_hash).unwrap().is_empty());
-    let (original, degraded) = local.prepare_export_pptx(bytes.clone(), ExportImageQuality::Original).unwrap();
+    let (original, degraded, _) = local.prepare_export_pptx(bytes.clone(), ExportImageQuality::Original).unwrap();
     assert_eq!(original, bytes);
     assert_eq!(degraded, 0);
 
-    let (compressed, degraded) = local.prepare_export_pptx(bytes, quality).unwrap();
+    let (compressed, degraded, _) = local.prepare_export_pptx(bytes, quality).unwrap();
     assert_eq!(degraded, 0);
     assert_eq!(estimate.estimated_bytes, compressed.len() as u64);
     let exported = Package::load(&compressed).unwrap();
     assert!(exported.parts.iter().any(|(path, data)| {
-        path.starts_with("ppt/media/") && image_dimensions(data, "jpeg") == Some((137, 137))
+        path.starts_with("ppt/media/") && image_dimensions(data, "jpeg") == Some((150, 150))
     }));
     assert!(exported.parts.iter().any(|(path, data)| {
         path.contains("notesSlide") && String::from_utf8_lossy(data).contains("notes from canonical page")
@@ -1230,4 +1236,111 @@ fn desktop_pptx_quality_applies_to_the_assembled_deck_without_editing_pages() {
     let (current, _) = local.assemble_product_material_deck("module_version", &version)
         .unwrap().unwrap();
     assert!(Package::load(&current).unwrap().parts.values().any(|data| data == &jpeg));
+}
+
+#[test]
+fn legacy_96_and_custom_tiers_are_rejected_not_mapped() {
+    use qimu_core::store_media::ExportImageQuality;
+    // Whichever layer owns the rejection (core wire parsing or
+    // the client gate), a legacy tier never becomes a nearby
+    // supported tier silently.
+    for wire in ["96", "custom:137", "custom:150"] {
+        match wire.parse::<ExportImageQuality>() {
+            Ok(quality) => {
+                assert!(
+                    ensure_export_quality_allowed(quality).is_err(),
+                    "{wire} must be rejected explicitly"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    for quality in [
+        ExportImageQuality::Original,
+        ExportImageQuality::Ppi220,
+        ExportImageQuality::Ppi150,
+    ] {
+        assert!(ensure_export_quality_allowed(quality).is_ok());
+    }
+}
+
+#[test]
+fn showroom_estimate_includes_the_manifest_it_would_write() {
+    use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+    use qimu_core::semver::Increment;
+    use qimu_core::store_media::ExportImageQuality;
+
+    let dir = TestDir::new();
+    let local = LocalStore::open(&dir.0).unwrap();
+    let (item_id, index_id) = {
+        let mut store = local.store.lock().unwrap();
+        let module = store.create_module_record("模块乙", "").unwrap();
+        let draft = store
+            .create_module_version(&module.id, VersionKind::Draft, None)
+            .unwrap();
+        store
+            .append_module_page_content_with_notes(
+                &draft.id,
+                "zh",
+                &page_package("EST-MANIFEST"),
+                "fp-est",
+                "EST-MANIFEST",
+                "",
+                "",
+            )
+            .unwrap();
+        let formal = store
+            .formalize_module_version(&draft.id, Increment::Patch)
+            .unwrap();
+        let index = store
+            .create_module_index_in_group("预估索引", "g1", "")
+            .unwrap();
+        let entry = ModuleIndexEntry {
+            version_id: formal.id.clone(),
+            language: "zh".to_string(),
+            policy_json: "{\"mode\":\"fixed\"}".to_string(),
+            entry_json: serde_json::json!({
+                "entry_id": "e-est",
+                "module_id": module.id,
+                "version_id": formal.id,
+            })
+            .to_string(),
+        };
+        let commit = store
+            .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+            .unwrap();
+        store.set_module_index_pins(&index.id, &commit).unwrap();
+        let item = store
+            .insert_showroom_canonical(
+                "预估演示",
+                "",
+                &index.id,
+                &commit,
+                "tester",
+                "live",
+                None,
+                "org_public",
+            )
+            .unwrap();
+        (item.id, index.id)
+    };
+    let (estimate, deck, pages, _stamp) = local
+        .estimate_showroom_deck_with_bytes(&item_id, true, ExportImageQuality::Original)
+        .expect("local item")
+        .unwrap();
+    assert_eq!(pages, 1);
+    assert_eq!(estimate.original_bytes, deck.len() as u64);
+    assert_eq!(estimate.estimated_bytes, deck.len() as u64);
+    assert_eq!(estimate.image_quality_degraded, 0);
+    let package = Package::load(&deck).unwrap();
+    assert!(
+        package.parts.contains_key("qimu/manifest.json"),
+        "the estimated deck carries the export manifest"
+    );
+    // And it is larger than the manifest-free material deck.
+    let (material, _) = local
+        .assemble_product_material_deck("module_index", &index_id)
+        .unwrap()
+        .unwrap();
+    assert!(deck.len() > material.len());
 }

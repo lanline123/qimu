@@ -61,7 +61,10 @@ pub(super) struct ExportBatch {
     pub(super) queue: std::collections::VecDeque<(WallExportItem, std::path::PathBuf)>,
     pub(super) total: usize,
     pub(super) done: usize,
-    pub(super) degraded_files: usize,
+    /// degraded 图片总张数（全站统一按张计，不再按文件数）。
+    pub(super) degraded_images: usize,
+    /// 安全识别保留（原因文案 -> 张数），批量汇总同口径报告。
+    pub(super) safety_kept_reasons: Vec<(String, usize)>,
     pub(super) failed: Vec<(String, String)>,
 }
 

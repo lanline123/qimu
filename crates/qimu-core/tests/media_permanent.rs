@@ -65,18 +65,23 @@ fn permanent_mode_keeps_no_old_revision_and_leaves_reclamation_to_gc() {
     let before = store.list_module_pages(&draft, "zh").unwrap()[0]
         .content_hash
         .clone();
-    let preview = store.media_permanent_impact(&hash, "96").unwrap();
+    let preview = store.media_permanent_impact(&hash, "150").unwrap();
+    assert!(preview.eligible, "{:?}", preview.rejections);
     assert_eq!(preview.page_ids, vec![page_id.clone()]);
+    assert!(preview.orig_bytes > 0);
+    assert!(preview.compressed_bytes.is_some_and(|n| n < preview.orig_bytes));
+    assert!(preview.estimated_net_saving_bytes > 0);
+    assert!(!preview.warnings.is_empty());
     // Simulate a previously orphaned blob that became live again before
     // the next sweep. A new release must not inherit that expired age.
     store
         .set_setting("file_gc_candidates_v1", &format!(r#"{{"{hash}":1}}"#))
         .unwrap();
     assert!(store
-        .compress_media_permanent(&hash, "96", "test", "incorrect")
+        .compress_media_permanent(&hash, "150", "test", "incorrect")
         .is_err());
     let outcome = store
-        .compress_media_permanent(&hash, "96", "test", &preview.confirmation)
+        .compress_media_permanent(&hash, "150", "test", &preview.confirmation)
         .unwrap();
     assert_eq!(outcome.pages_migrated, 1);
     assert!(outcome.estimated_net_bytes_after_gc > 0);
@@ -100,13 +105,13 @@ fn permanent_mode_protects_preexisting_revision_and_derivative_roots() {
     let before = store.list_module_pages(&draft, "zh").unwrap()[0]
         .content_hash
         .clone();
-    let preview = store.media_permanent_impact(&hash, "96").unwrap();
+    let preview = store.media_permanent_impact(&hash, "150").unwrap();
     assert!(store
-        .compress_media_derivative(&hash, "96")
+        .compress_media_derivative(&hash, "150")
         .unwrap()
         .is_some());
     let error = store
-        .compress_media_permanent(&hash, "96", "test", &preview.confirmation)
+        .compress_media_permanent(&hash, "150", "test", &preview.confirmation)
         .unwrap_err();
     assert!(error.contains("仍引用原图"), "{error}");
     assert_eq!(
@@ -115,7 +120,9 @@ fn permanent_mode_protects_preexisting_revision_and_derivative_roots() {
     );
     assert!(store.referenced_file_hashes().unwrap().contains(&hash));
     assert_eq!(store.list_module_page_revisions(&page_id).unwrap().len(), 1);
-    assert!(store.media_permanent_impact(&hash, "96").is_err());
+    let impact = store.media_permanent_impact(&hash, "150").unwrap();
+    assert!(!impact.eligible);
+    assert!(impact.rejections.iter().any(|r| r.code == "derivative_registered"));
 }
 
 #[test]
@@ -136,9 +143,14 @@ fn permanent_mode_keeps_frozen_snapshot_package_and_live_page_unchanged() {
     ).unwrap();
     drop(conn);
 
-    let preview = store.media_permanent_impact(&hash, "96").unwrap();
+    let preview = store.media_permanent_impact(&hash, "150").unwrap();
+    assert!(!preview.eligible, "frozen root must be caught in precheck");
+    assert!(preview
+        .rejections
+        .iter()
+        .any(|r| r.code == "root_still_referenced"));
     let error = store
-        .compress_media_permanent(&hash, "96", "test", &preview.confirmation)
+        .compress_media_permanent(&hash, "150", "test", &preview.confirmation)
         .unwrap_err();
     assert!(error.contains("仍引用原图"), "{error}");
     assert_eq!(
@@ -169,4 +181,17 @@ fn readonly_pre_migration_media_audit_still_pins_original_bytes() {
     let refs = reader.referenced_file_hashes().unwrap();
     assert!(refs.contains(&orig));
     assert!(refs.contains(&dst));
+}
+
+#[test]
+fn permanent_precheck_rejects_retired_tiers_and_png() {
+    let (store, _draft, _page_id, hash) = fixture("media-permanent-tiers");
+    for tier in ["96", "custom:150"] {
+        let err = store.media_permanent_impact(&hash, tier).unwrap_err();
+        assert!(err.contains("96 PPI 和自定义 PPI 已取消"), "{err}");
+        assert!(store
+            .compress_media_permanent(&hash, tier, "test", "x")
+            .unwrap_err()
+            .contains("已取消"));
+    }
 }

@@ -1394,15 +1394,13 @@ impl App {
         // longer queue a second full production (and a
         // second save dialog) behind the first.
         let (single_pdf, single_pptx) = self.single_export_in_flight();
-        let product_export = match &share_target {
-            Some(crate::share_dialogs::ShareSubject::Product { title, product_id, .. })
-                if !product_id.is_empty() => Some((product_id.clone(), title.clone())),
-            _ => None,
-        };
-        let product_export_live = product_export.is_some()
-            && self.export_batch.is_none()
-            && !single_pdf
-            && !single_pptx;
+        // 产品选中不启用一键聚合导出（裁定 2026-12-20 第 4 项）：
+        // 导出按钮保留，但只对演示/墙面/canonical 座位启用，
+        // 文案不承诺产品导出；产品预估入口随之撤下。
+        let product_selected = matches!(
+            &share_target,
+            Some(crate::share_dialogs::ShareSubject::Product { .. })
+        );
 
         // The canonical seats (line WC) gate on the same
         // flight discipline as every other export context.
@@ -1464,12 +1462,12 @@ impl App {
             }
         }
         if ChromeIcons
-            .tool(ui, ChromeIcon::Export, pptx_label, (export_enabled || product_export_live) && self.pptx_export.is_none(), false, true)
+            // 弹窗占用时仍可点：begin_pptx_export 替换目标并明示，
+            // 不静默吞点击（产品选中时按钮不启用，见上）。
+            .tool(ui, ChromeIcon::Export, pptx_label, export_enabled && !product_selected, false, true)
             .clicked()
         {
-            if let Some((id, title)) = product_export {
-                self.begin_pptx_export(PptxExportTarget::Product { id, title });
-            } else if self.export_canon_seat(
+            if self.export_canon_seat(
                 "pptx",
                 &canon_light,
                 &canon_unit_export,
@@ -2410,6 +2408,60 @@ impl App {
         // Only the index seat owns a ledger. A cover or page selection may
         // take precedence even when a background index is still selected.
         let mut ledger = None;
+        // Byte provenance for image-quality routing: any org-cache
+        // version behind the captured bytes makes the whole deck
+        // organization bytes (no-register plan, no local lineage
+        // verdict). The index seat resolves its versions from the
+        // ledger snapshot below.
+        let seat_version_ids: Vec<&str> = if let Some((version_id, _)) = light {
+            vec![version_id.as_str()]
+        } else if let Some((version_id, _)) = unit {
+            vec![version_id.as_str()]
+        } else if let Some((version_id, _, _)) = unit_refs {
+            vec![version_id.as_str()]
+        } else if let Some((version_id, _)) = trash {
+            vec![version_id.as_str()]
+        } else {
+            wall.iter().map(|(_, version_id, _, _)| version_id.as_str()).collect()
+        };
+        // A single organization version exports through the
+        // server quality leg (its lineage and derivative registry
+        // live there); captured-byte seats below are for local
+        // bytes, page subsets and multi-version decks.
+        if kind == "pptx" && unit_refs.is_none() && seat_version_ids.len() == 1 {
+            let version_id = seat_version_ids[0];
+            let org = self
+                .local
+                .as_ref()
+                .is_some_and(|local| local.is_org_cache_version(version_id));
+            if org {
+                let stem = if let Some((_, stem)) = light {
+                    stem.clone()
+                } else if let Some((_, stem)) = unit {
+                    stem.clone()
+                } else if let Some((_, stem)) = trash {
+                    stem.clone()
+                } else {
+                    wall[0].2.clone()
+                };
+                let lang = self.pref_lang();
+                self.begin_pptx_export(PptxExportTarget::RemoteVersion {
+                    version_id: version_id.to_string(),
+                    stem,
+                    language: (!lang.is_empty()).then_some(lang),
+                });
+                return true;
+            }
+        }
+        let mut origin = if seat_version_ids.iter().any(|version_id| {
+            self.local
+                .as_ref()
+                .is_some_and(|local| local.is_org_cache_version(version_id))
+        }) {
+            crate::produce::ExportBytesOrigin::Organization
+        } else {
+            crate::produce::ExportBytesOrigin::Local
+        };
         let job: Option<Result<(Vec<u8>, String), String>> =
             if let Some((version_id, stem)) = light {
                 Some(
@@ -2506,7 +2558,32 @@ impl App {
                 if kind == "pdf" {
                     self.export_canon_bytes_pdf(bytes, &stem, ledger);
                 } else {
-                    self.begin_pptx_export(PptxExportTarget::Canonical { bytes: bytes.into(), stem, ledger });
+                    // Index seat: the snapshot rows name every
+                    // resolved version; an org-cache row anywhere
+                    // makes the captured deck organization bytes.
+                    if index.is_some() {
+                        if let Some((_, snapshot)) = &ledger {
+                            let org = snapshot["entries"]
+                                .as_array()
+                                .map(|rows| {
+                                    rows.iter().any(|row| {
+                                        self.local.as_ref().is_some_and(|local| {
+                                            local.is_org_cache_version(s(row, "version_id").as_str())
+                                        })
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if org {
+                                origin = crate::produce::ExportBytesOrigin::Organization;
+                            }
+                        }
+                    }
+                    self.begin_pptx_export(PptxExportTarget::Canonical {
+                        bytes: bytes.into(),
+                        stem,
+                        ledger,
+                        origin,
+                    });
                 }
             }
             Err(e) => {

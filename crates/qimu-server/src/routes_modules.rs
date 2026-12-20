@@ -563,6 +563,114 @@ pub(crate) async fn get_module_version_v2(
     Ok(Json(json!({ "module": module, "version": version, "languages": languages })))
 }
 
+/// Server-side quality leg for one organization module version
+/// (image-quality ruling 2026-12-20): non-index organization
+/// entries (module / version) must not be assembled on the
+/// client against the LOCAL derivative registry — the bytes,
+/// lineage and cache all live here. The client sends only the
+/// version id, language and tier; the response is the same
+/// shape as the index/product material legs (`data_base64`,
+/// `page_count`, `manifest`, `image_quality_degraded`,
+/// `image_quality_applied`), and the estimate twin answers
+/// `{estimate, image_quality_applied}` read-only.
+pub(crate) async fn export_module_version_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Api<Value> {
+    module_version_pptx_request(st, headers, version_id, body, false).await
+}
+
+pub(crate) async fn estimate_module_version_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Api<Value> {
+    module_version_pptx_request(st, headers, version_id, body, true).await
+}
+
+async fn module_version_pptx_request(
+    st: St,
+    headers: HeaderMap,
+    version_id: String,
+    body: Option<Json<Value>>,
+    estimate_only: bool,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let language = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
+    let image_quality = parse_image_quality(
+        body.as_ref().and_then(|Json(v)| v.get("image_quality")),
+    )?;
+    let estimate_slot = reserve_pptx_estimate(estimate_only, &user.id)?;
+    let estimate_cancel = estimate_slot.as_ref().map(|g| g.cancel.clone());
+    let _cancel_on_drop = estimate_cancel.clone().map(EstimateCancelOnDrop);
+    let handle = tokio::task::spawn_blocking(move || {
+        let estimate_slot = estimate_slot;
+        let (pkgs, bindings, binding_scripts, derivative_plan) = {
+            let version = {
+                let store = st.store.lock().unwrap();
+                store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+            };
+            let (_module, work) = module_consumption_gate(&st, &user, &version.module_id)?;
+            let language = if work {
+                language
+            } else {
+                // Derived-only callers may export exactly the
+                // presented version/language the publication
+                // grant names — never a fallback language the
+                // grant does not cover.
+                let vis = st.store.lock().unwrap().derived_module_vis(&user).map_err(bad)?;
+                let Some(presented) = vis.canon_languages.get(&version_id) else {
+                    return Err(forbidden());
+                };
+                match language {
+                    Some(requested) if presented.contains(&requested) => Some(requested),
+                    Some(_) => return Err(forbidden()),
+                    None => presented.iter().min().cloned(),
+                }
+            };
+            let store = st.store.lock().unwrap();
+            let material = qimu_core::store::ProductMaterialRec {
+                id: String::new(),
+                product_id: String::new(),
+                kind: "ppt".to_string(),
+                title: String::new(),
+                ref_kind: "module_version".to_string(),
+                ref_id: version_id.clone(),
+                path: String::new(),
+                url: String::new(),
+                body: String::new(),
+                folder_id: String::new(),
+                sort: 0,
+                created_ms: 0,
+            };
+            let Some((pkgs, bindings, binding_scripts)) =
+                store.product_material_export(&material, language.as_deref()).map_err(bad)?
+            else {
+                return Err(bad("该版本不是 canonical 引用"));
+            };
+            if pkgs.is_empty() {
+                return Err(bad("没有可导出的页面"));
+            }
+            let derivative_plan = export_image_plan(&store, &pkgs, image_quality, estimate_only)?;
+            (pkgs, bindings, binding_scripts, derivative_plan)
+        };
+        check_estimate_cancelled(&estimate_slot)?;
+        finish_material_deck(
+            pkgs, bindings, None, binding_scripts, derivative_plan, estimate_only, image_quality,
+        )
+    });
+    await_export_worker(estimate_only, estimate_cancel, handle).await?
+}
+
 pub(crate) async fn list_module_languages_v2(
     State(st): State<St>,
     headers: HeaderMap,

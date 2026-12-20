@@ -3068,11 +3068,14 @@ async fn showroom_pptx_request(
     estimate_only: bool,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let estimate_slot = reserve_pptx_estimate(estimate_only)?;
-    tokio::task::spawn_blocking(move || {
+    let image_quality = parse_image_quality(req.image_quality.as_ref())?;
+    let estimate_slot = reserve_pptx_estimate(estimate_only, &user.id)?;
+    let estimate_cancel = estimate_slot.as_ref().map(|g| g.cancel.clone());
+    let _cancel_on_drop = estimate_cancel.clone().map(EstimateCancelOnDrop);
+    let handle = tokio::task::spawn_blocking(move || {
         // Keep the permit in the worker, not the HTTP future, so a disconnected
         // requester can't leave an uncounted blocking job behind.
-        let _estimate_slot = estimate_slot;
+        let estimate_slot = estimate_slot;
         let (entries, source) = {
             let store = st.store.lock().unwrap();
             let item = store
@@ -3086,30 +3089,31 @@ async fn showroom_pptx_request(
         };
         let kind = req.kind.as_deref().unwrap_or("personal");
         let include_notes = req.include_notes.unwrap_or(false);
+        check_estimate_cancelled(&estimate_slot)?;
         if estimate_only {
             return estimate_export_canon(
-                &st, Some(&user), &entries, Some(source), kind, include_notes, req.image_quality,
+                &st, Some(&user), &entries, Some(source), kind, include_notes, image_quality,
             );
         }
-        let (deck, manifest, page_count, degraded) = build_export_canon(
+        let (deck, manifest, page_count, degraded, safety) = build_export_canon(
             &st,
             Some(&user),
             &entries,
             Some(source),
             kind,
             include_notes,
-            req.image_quality,
+            image_quality,
         )?;
         Ok(Json(json!({
             "page_count": page_count,
             "manifest": manifest,
             "image_quality_degraded": degraded,
-            "image_quality_applied": req.image_quality,
+            "safety_kept_reasons": safety,
+            "image_quality_applied": image_quality_key(image_quality)?,
             "data_base64": b64e(&deck),
         })))
-    })
-    .await
-    .map_err(|e| bad(e.to_string()))?
+    });
+    await_export_worker(estimate_only, estimate_cancel, handle).await?
 }
 
 /// Convert an assembled deck PPTX to PDF in-process (qimu-render's
@@ -3148,7 +3152,7 @@ pub(crate) struct PdfExportReq {
     page: Option<usize>,
     include_notes: Option<bool>,
     #[serde(default)]
-    image_quality: qimu_core::store_media::ExportImageQuality,
+    image_quality: Option<Value>,
 }
 
 /// Export a showroom item's deck as PDF (Q21): the same access funnel
@@ -3193,10 +3197,10 @@ pub(crate) async fn export_showroom_pdf(
     let kind_blk = kind.to_string();
     let pdf_form = form.clone();
     let page_opt = req.page;
-    let image_quality = req.image_quality;
+    let image_quality = parse_image_quality(req.image_quality.as_ref())?;
     let (pdf, page_count, degraded) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<u8>, i64, usize), (StatusCode, Json<Value>)> {
-            let (deck, _manifest, page_count, degraded) = build_export_canon(
+            let (deck, _manifest, page_count, degraded, _safety) = build_export_canon(
                 &st_blk,
                 exporter_blk.as_ref(),
                 &entries_blk,
@@ -3219,8 +3223,17 @@ pub(crate) async fn export_showroom_pdf(
     Ok(Json(json!({
         "page_count": if req.page.is_some() { 1 } else { page_count },
         "form": form,
+        // Honest PDF quality semantics: the tier is applied to
+        // the source PPTX images before rendering; the PDF
+        // itself is rasterised slide artwork at the renderer's
+        // default ~200 dpi, so a 220 tier cannot make the PDF
+        // sharper than that raster, and `image_quality_degraded`
+        // counts previously-compressed images in the source
+        // deck, not a PDF-side measurement.
         "image_quality_degraded": degraded,
-        "image_quality_applied": image_quality,
+        "image_quality_applied": image_quality_key(image_quality)?,
+        "pdf_raster_dpi": 200,
+        "image_quality_note": "图片品质档作用于渲染前的 PPTX 图片；PDF 为约 200 dpi 光栅渲染，档位不改变 PDF 本身的渲染分辨率",
         "data_base64": b64e(&pdf),
     })))
 }
@@ -3537,12 +3550,11 @@ mod share_route_tests {
 
     #[tokio::test]
     async fn pptx_estimates_obey_export_access_and_measure_the_actual_package() {
-        use qimu_core::store_media::ExportImageQuality;
         let (st, _, root, _, carol, _, index_id, item_id) = fixture("pptx-estimate");
         let request = || Json(ExportReq {
             kind: Some("company".to_string()),
             include_notes: Some(true),
-            image_quality: ExportImageQuality::Ppi150,
+            image_quality: Some(json!("150")),
         });
         assert!(
             crate::routes_module_indexes::estimate_module_index_h(
@@ -3579,6 +3591,9 @@ mod share_route_tests {
             assert_eq!(estimate, original);
             assert!(estimate.abs_diff(bytes.len() as u64) <= tolerance);
             assert_eq!(preview["estimate"]["image_quality_degraded"], 0);
+            assert_eq!(preview["image_quality_applied"], "150");
+            assert_eq!(export["image_quality_applied"], "150");
+            assert_eq!(export["manifest"]["image_quality"], "150");
         }
         let dir = st.data_dir.clone();
         drop(st);

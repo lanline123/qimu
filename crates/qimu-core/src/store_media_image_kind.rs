@@ -1,67 +1,272 @@
-//! Local JPEG compression safety gate. This is not semantic OCR or a promise
-//! that every graphic will be recognized. An uncertain source is kept intact.
+//! Local image compression safety gate. This is not semantic OCR or a
+//! promise that every graphic will be recognized. An uncertain source
+//! is kept intact on automatic paths; manual paths may force past the
+//! classification verdict (never past metadata protection).
+//!
+//! JPEG photos are the only lossy-encode candidates. PNG is scaled
+//! losslessly (still PNG, alpha preserved) by the engine and never
+//! converted to JPEG, forced or not.
 
-use crate::store_media::{image_dimensions, jpeg_requires_metadata};
+use crate::store_media::{image_dimensions, jpeg_requires_metadata, sha256_hex};
 use image::{DynamicImage, Rgb};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Why this image is or is not eligible for lossy compression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaImageKind {
-    /// A JPEG with broadly distributed color and continuous-tone texture.
+    /// A JPEG with broadly distributed color (or grayscale continuous
+    /// tone) and photographic texture.
     Photographic,
-    /// A graphic, a grayscale JPEG, or a JPEG we could not classify safely.
+    /// A graphic, or a JPEG we could not classify safely.
     GraphicOrUncertain,
-    /// A non-JPEG image, or a JPEG with orientation/profile metadata to retain.
+    /// A non-JPEG/non-PNG image, or a JPEG with metadata to retain
+    /// (ICC/XMP/EXIF/APP14-CMYK/JFIF density/comments).
     ProtectedFormat,
+    /// PNG: scaled as PNG with transparency preserved, never JPEG.
+    LosslessScalable,
+}
+
+/// Machine-readable classification outcome for counts and UI copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaImageRejectReason {
+    Photographic,
+    PngLosslessScale,
+    GraphicOrUncertain,
+    QrLike,
+    TooSmall,
+    ExtremeAspect,
+    TooManyPixels,
+    TooLargeBytes,
+    MetadataProtected,
+    DecodeFailed,
+    UnsupportedFormat,
+    AnimatedPng,
+    HighBitDepthPng,
+}
+
+impl MediaImageRejectReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Photographic => "photographic",
+            Self::PngLosslessScale => "png_lossless_scale",
+            Self::GraphicOrUncertain => "graphic_or_uncertain",
+            Self::QrLike => "qr_like",
+            Self::TooSmall => "too_small",
+            Self::ExtremeAspect => "extreme_aspect",
+            Self::TooManyPixels => "too_many_pixels",
+            Self::TooLargeBytes => "too_large_bytes",
+            Self::MetadataProtected => "metadata_protected",
+            Self::DecodeFailed => "decode_failed",
+            Self::UnsupportedFormat => "unsupported_format",
+            Self::AnimatedPng => "animated_png",
+            Self::HighBitDepthPng => "high_bit_depth_png",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Photographic => "可高置信识别为照片",
+            Self::PngLosslessScale => "PNG 按显示尺寸缩放，仍为 PNG 并保留透明",
+            Self::GraphicOrUncertain => "无法高置信识别为照片（可能是截图、图纸、图表或平坦图片），自动保留原图",
+            Self::QrLike => "疑似含二维码定位图案，自动保留原图",
+            Self::TooSmall => "图片短边太小，自动保留原图",
+            Self::ExtremeAspect => "图片长宽比极端（全景或横幅），自动保留原图",
+            Self::TooManyPixels => "图片像素过多，自动保留原图",
+            Self::TooLargeBytes => "图片文件过大，自动保留原图",
+            Self::MetadataProtected => "图片带色彩配置、拍摄信息或 CMYK 等元数据，为防偏色和信息丢失保留原图",
+            Self::DecodeFailed => "图片无法解码，保留原图",
+            Self::UnsupportedFormat => "该格式不压缩，保留原图",
+            Self::AnimatedPng => "动图 PNG 保留原图，避免丢失帧",
+            Self::HighBitDepthPng => "高位深 PNG 保留原图，避免降位深",
+        }
+    }
+}
+
+/// Classification plus its reason: the data behind preserved-count
+/// reporting. Counts are by `reason.code()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaImageClassification {
+    pub kind: MediaImageKind,
+    pub reason: MediaImageRejectReason,
+}
+
+impl MediaImageClassification {
+    pub fn photographic(self) -> bool {
+        self.kind == MediaImageKind::Photographic
+    }
+}
+
+/// Decode ceilings. Classification downsamples above
+/// `CLASSIFY_DOWNSAMPLE_PIXELS` instead of refusing modern camera
+/// photos outright; the hard caps only bound decode memory.
+pub(super) const CLASSIFY_DOWNSAMPLE_PIXELS: i64 = 24_000_000;
+pub(super) const MAX_DECODE_PIXELS: i64 = 120_000_000;
+pub(super) const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
+// Classification is a pure function of the immutable source bytes, so
+// cache it by content hash: repeated exports of a large deck must not
+// re-decode every cache-hit source. Bounded; cleared wholesale when
+// full (conclusions are cheap to recompute, correctness unaffected).
+static CLASSIFY_CACHE: Mutex<Option<HashMap<String, MediaImageClassification>>> =
+    Mutex::new(None);
+const CLASSIFY_CACHE_CAP: usize = 4096;
+
+fn cached_classification(hash: &str) -> Option<MediaImageClassification> {
+    CLASSIFY_CACHE
+        .lock()
+        .ok()?
+        .as_ref()
+        .and_then(|map| map.get(hash).copied())
+}
+
+fn remember_classification(hash: String, value: MediaImageClassification) {
+    if let Ok(mut guard) = CLASSIFY_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= CLASSIFY_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(hash, value);
+    }
 }
 
 /// Classify only the original image bytes, never an existing derivative.
-/// Non-JPEG formats (including PNG, vector and animated formats) are preserved
-/// byte-for-byte, irrespective of their content.
 pub fn classify_media_image(bytes: &[u8], format: &str) -> MediaImageKind {
-    inspect_media_image(bytes, format).0
+    classify_media_image_detailed(bytes, format).kind
 }
 
-/// Keep the successful decode for downscaling. JPEGs beyond this bound (or
-/// outside ordinary image proportions) are left alone rather than decoded.
+/// Detailed classification, cached by the source content hash
+/// (`orig_hash` in the registry is the same SHA-256).
+pub fn classify_media_image_detailed(
+    bytes: &[u8],
+    format: &str,
+) -> MediaImageClassification {
+    let hash = format!("{format}:{}", sha256_hex(bytes));
+    if let Some(hit) = cached_classification(&hash) {
+        return hit;
+    }
+    let value = inspect_media_image(bytes, format, false).0;
+    remember_classification(hash, value);
+    value
+}
+
+/// PNG header facts the engine needs: (animated, bit_depth).
+pub(super) fn png_header_facts(bytes: &[u8]) -> (bool, u8) {
+    let bit_depth = bytes.get(24).copied().unwrap_or(8);
+    // Walk chunks looking for acTL (APNG) before IDAT.
+    let mut at = 8usize;
+    let mut animated = false;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3],
+        ]) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        if kind == b"acTL" {
+            animated = true;
+            break;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            break;
+        }
+        at = match at.checked_add(12 + len) {
+            Some(next) if next > at => next,
+            _ => break,
+        };
+    }
+    (animated, bit_depth)
+}
+
+/// Keep the successful decode for downscaling. With `force`, the
+/// classification verdict (graphic/QR/grayscale/aspect/size) is
+/// bypassed for a manual operation, but metadata protection and the
+/// decode ceilings still apply.
 pub(super) fn inspect_media_image(
     bytes: &[u8],
     format: &str,
-) -> (MediaImageKind, Option<DynamicImage>) {
+    force: bool,
+) -> (MediaImageClassification, Option<DynamicImage>) {
     use MediaImageKind::*;
+    use MediaImageRejectReason as R;
+    let verdict = |kind, reason| (MediaImageClassification { kind, reason }, None);
+    if format == "png" {
+        let (animated, bit_depth) = png_header_facts(bytes);
+        if animated {
+            return verdict(ProtectedFormat, R::AnimatedPng);
+        }
+        if bit_depth > 8 {
+            return verdict(ProtectedFormat, R::HighBitDepthPng);
+        }
+        return verdict(LosslessScalable, R::PngLosslessScale);
+    }
     if format != "jpeg" {
-        return (ProtectedFormat, None);
+        return verdict(ProtectedFormat, R::UnsupportedFormat);
     }
     let Some((w, h)) = image_dimensions(bytes, format) else {
-        return (GraphicOrUncertain, None);
+        return verdict(GraphicOrUncertain, R::DecodeFailed);
     };
-    if w.min(h) < 128
-        || w.max(h) > 6 * w.min(h)
-        || w * h > 24_000_000
-        || bytes.len() > 32 * 1024 * 1024
-    {
-        return (GraphicOrUncertain, None);
+    if w.saturating_mul(h) > MAX_DECODE_PIXELS {
+        return verdict(GraphicOrUncertain, R::TooManyPixels);
+    }
+    if bytes.len() > MAX_DECODE_BYTES {
+        return verdict(GraphicOrUncertain, R::TooLargeBytes);
     }
     if jpeg_requires_metadata(bytes) {
-        return (ProtectedFormat, None);
+        return verdict(ProtectedFormat, R::MetadataProtected);
     }
-    let Ok(decoded) = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg) else {
-        return (GraphicOrUncertain, None);
+    if !force {
+        if w.min(h) < 128 {
+            return verdict(GraphicOrUncertain, R::TooSmall);
+        }
+        if w.max(h) > 6 * w.min(h) {
+            return verdict(GraphicOrUncertain, R::ExtremeAspect);
+        }
+    }
+    let Ok(decoded) = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+    else {
+        return verdict(GraphicOrUncertain, R::DecodeFailed);
     };
-    if decoded
-        .as_rgb8()
-        .is_some_and(|rgb| looks_photographic(rgb) && !contains_qr_like_finders(rgb))
-    {
-        (Photographic, Some(decoded))
-    } else {
-        (GraphicOrUncertain, None)
+    if force {
+        return (
+            MediaImageClassification { kind: Photographic, reason: R::Photographic },
+            Some(decoded),
+        );
     }
+    // Above 24MP, classify a downsampled copy: statistics and the QR
+    // veto run on the thumbnail, the full decode is kept for encoding.
+    let classify_img;
+    let rgb_ref;
+    if w.saturating_mul(h) > CLASSIFY_DOWNSAMPLE_PIXELS {
+        let scale = (CLASSIFY_DOWNSAMPLE_PIXELS as f64 / (w * h) as f64).sqrt();
+        let tw = ((w as f64 * scale) as u32).max(128);
+        let th = ((h as f64 * scale) as u32).max(128);
+        classify_img = decoded
+            .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+            .into_rgb8();
+        rgb_ref = &classify_img;
+    } else {
+        match decoded.as_rgb8() {
+            Some(rgb) => rgb_ref = rgb,
+            None => return verdict(GraphicOrUncertain, R::DecodeFailed),
+        }
+    }
+    if !looks_photographic(rgb_ref) {
+        return verdict(GraphicOrUncertain, R::GraphicOrUncertain);
+    }
+    if contains_qr_like_finders(rgb_ref) {
+        return verdict(GraphicOrUncertain, R::QrLike);
+    }
+    (
+        MediaImageClassification { kind: Photographic, reason: R::Photographic },
+        Some(decoded),
+    )
 }
 
 /// Sample evenly, but compare real neighboring pixels: resizing a thumbnail
 /// first would turn sharp QR modules and text into artificial smooth gradients.
-/// Every tile must contribute some continuous-tone color; large blank areas,
-/// isolated color accents and low-palette or very harsh imagery are ambiguous.
+/// Every tile must contribute some continuous-tone texture; large blank areas,
+/// isolated accents and low-palette or very harsh imagery are ambiguous.
+/// Grayscale photos are judged on tone/texture alone — absence of color
+/// is not by itself a rejection.
 fn looks_photographic(image: &image::RgbImage) -> bool {
     const TILES: u32 = 4;
     const SAMPLES: u32 = 24;
@@ -73,7 +278,11 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
     let mut tones = [0u32; 64];
     let mut colors = [0u32; 4096];
     let mut promising_tiles = 0u32;
+    let mut textured_tiles = 0u32;
     let (w, h) = image.dimensions();
+    if w < 2 || h < 2 {
+        return false;
+    }
     for tile_y in 0..TILES {
         for tile_x in 0..TILES {
             let mut tile_total = 0u32;
@@ -107,18 +316,25 @@ fn looks_photographic(image: &image::RgbImage) -> bool {
             promising_tiles += u32::from(
                 tile_color * 100 >= tile_total * 20 && tile_texture * 100 >= tile_total * 22,
             );
+            textured_tiles += u32::from(tile_texture * 100 >= tile_total * 22);
         }
     }
-    // Multiple samples per bin keep ordinary JPEG ringing on a graphic from
-    // masquerading as a real palette. Tolerate a few calm/photo-background
-    // tiles only when the rest of the source contains ample photo evidence.
-    colorful * 100 >= total * 36
-        && gentle * 100 >= total * 36
+    let tone_bins = tones.iter().filter(|&&n| n >= 12).count();
+    let color_bins = colors.iter().filter(|&&n| n >= 12).count();
+    let texture_ok = gentle * 100 >= total * 36
         && flat * 100 <= total * 56
         && sharp * 100 <= total * 13
+        && tone_bins >= 23;
+    // Color path: the original conservative bar.
+    let color_ok = colorful * 100 >= total * 36
         && promising_tiles >= 13
-        && tones.iter().filter(|&&n| n >= 12).count() >= 23
-        && colors.iter().filter(|&&n| n >= 12).count() >= 42
+        && color_bins >= 42;
+    // Grayscale path: essentially no chroma anywhere, but continuous
+    // tone and texture in nearly every tile. A grayscale chart/QR is
+    // flat + sharp + tone-poor and still fails texture_ok; the QR veto
+    // runs after this either way.
+    let grayscale_ok = colorful * 100 <= total * 2 && textured_tiles >= 13;
+    texture_ok && (color_ok || grayscale_ok)
 }
 
 fn distance(a: &Rgb<u8>, b: &Rgb<u8>) -> u8 {

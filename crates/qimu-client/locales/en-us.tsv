@@ -827,12 +827,9 @@
 	原始品质	Original quality
 	高清 220 PPI	High quality · 220 PPI
 	标准 150 PPI	Standard · 150 PPI
-	小文件 96 PPI	Smaller file · 96 PPI
-	自定义 PPI	Custom PPI
 	自定义 {ppi} PPI	Custom {ppi} PPI
 	请输入 {min} 到 {max} 之间的整数。	Enter a whole number from {min} to {max}.
 	目标分辨率：{quality}	Compression target: {quality}
-	服务端未确认自定义 PPI，请更新服务端后重试。	The server did not confirm custom PPI. Update the server and try again.
 	开始压缩	Start Compression
 	压缩原件 · 确认	Compress Originals · Confirm
 	正在核查受影响范围…	Checking the impact scope…
@@ -843,7 +840,6 @@
 	替换原件并压缩	Replace Originals and Compress
 	220 高清	220 HD
 	150 标准	150 Standard
-	96 小文件	96 Small file
 	查看本机库内全部图片的体积、引用与压缩状态，逐图选择压衍生（供导出使用，原件不变）或压原件。	See every image in the local library with its size, references and compression state, and choose per image between a derivative (for export use, original unchanged) and compressing the original.
 	打开媒体压缩	Open Media Compression
 	在独立页中管理，不离开本机库。	Managed on its own page, without leaving the local library.
@@ -1894,7 +1890,51 @@
 	预估导出大小	Estimate file size
 	正在计算大小…	Estimating size…
 	预计约 {size}（原始品质约 {original}）	About {size} (original quality: about {original})
-	部分图片已压缩，导出时沿用现有画质。	Some images were previously compressed and will keep their current quality.
 	未能估算导出大小	Could not estimate file size
 	文件过大或项目过多，无法预估；仍可直接导出。	Too large to estimate. You can still export.
-	部分产品演示材料不在本地，无法预估合并后的大小；仍可直接导出。	Some product presentations are not in the local library. You can export without a combined estimate.
+	{ppi} PPI（旧档位）	{ppi} PPI (legacy preset)
+	仅适用于没有历史或共享引用的本地草稿。不会保留当前原图的恢复记录；空间由之后的清理回收。	Only for a local draft with no history or shared references. No recovery record of the current original is kept; space is reclaimed by later cleanup.
+	压缩副本：已处理 {ok} 张，原样保留 {unchanged} 张（不计成功），失败 {failed} 张	Compressed copies: {ok} processed, {unchanged} kept as-is (not counted as success), {failed} failed
+	原件压缩：已替换 {ok} 张，原样保留未替换 {unchanged} 张（不计成功），失败 {failed} 张	Original compression: {ok} replaced, {unchanged} kept unreplaced (not counted as success), {failed} failed
+	只保留 220 / 150 两档压缩档；安全识别为截图、图纸、图表、二维码等的图片默认保持原样。	Only the 220 / 150 PPI presets remain. Images recognized as screenshots, drawings, charts or QR codes are kept as-is by default.
+	图片 {hash}：{original} → {compressed}，预计节省 {saving}	Image {hash}: {original} → {compressed}, estimated saving {saving}
+	如果还有冻结演示、历史或其他有效引用保留原图，或者预计不能减少占用，将拒绝此次压缩。空间不会立即释放，预计节省在清理宽限期后才兑现。	If a frozen presentation, history or another live reference still holds the original, or no saving is expected, this compression will be refused. Space is not freed immediately; the estimated saving lands after the cleanup grace period.
+	安全识别	Safety recognition
+	安全识别是启发式判断，可能误判：被判为照片的图也可能含文字/线条，被保留的图也可能其实是照片。	Safety recognition is a heuristic and can be wrong: an image judged a photo may contain text or line art, and a kept image may actually be a photo.
+	安全识别：{reason}	Safety recognition: {reason}
+	将永久替换 {pages} 个草稿页面中的原图，本次不会生成可恢复旧图的页面历史，不可恢复。	The original in {pages} draft page(s) will be permanently replaced. No page history to recover the old image will be created. This cannot be undone.
+	强制压缩被安全识别保留的图片（手动选图专用）	Force-compress images kept by safety recognition (manual selection only)
+	我了解可能压糊文字/线条且不可恢复，仍要强制压缩	I understand text/line art may blur and this cannot be undone; force compression anyway
+	我了解风险，仍要强制压缩	I understand the risk; force compression anyway
+	拒绝原因：{reason}	Refusal reason: {reason}
+	无法预计	cannot estimate
+	未执行永久压缩，原图未替换。	Permanent compression was not performed; the original was not replaced.
+	正在永久压缩	Permanently compressing
+	永久压缩 · 二次确认	Permanent compression · Confirm again
+	永久压缩完成。预计清理宽限期后可净减少 {size}，现在尚未释放空间。	Permanent compression done. About {size} should be reclaimed after the cleanup grace period; no space has been freed yet.
+	永久压缩（单张）	Permanent compression (single image)
+	确认永久替换，不保留旧图修订	Permanently replace, keep no old-image revision
+	这张图预计不会变小，执行将原样保留（不计成功）。	This image is not expected to shrink; it will be kept as-is (not counted as success).
+	预检失败：{reason}	Precheck failed: {reason}
+	安全识别是启发式判断，可能误判：被保留的图可能是截图、图纸、图表或二维码，强制压缩可能压糊文字和线条。压原件/永久压缩还会在下一步逐图展示拒绝原因并再次确认。	Safety recognition is a heuristic and can be wrong: a kept image may be a screenshot, drawing, chart or QR code, and forcing compression may blur text and line art. Original/permanent compression will show each refusal reason and ask again in the next step.
+	上述图片被安全识别闸保留。如确认这是照片、可以有损压缩，可强制执行；强制可能压糊文字和线条，永久压缩下不可恢复。	The image(s) above were kept by the safety-recognition gate. If you are sure this is a photo that can take lossy compression, you may force it; forcing may blur text and line art, and under permanent compression it cannot be undone.
+	PDF 按原图渲染，不套用图片品质档位。	PDF renders at original quality; no image-quality preset is applied.
+	{reason} {n} 张	{reason}: {n}
+	、	, 
+	。PDF 按原图渲染，不套用图片品质档位。	. PDF renders at original quality; no image-quality preset is applied.
+	。另有 {total} 张图片因安全识别保持原样（{detail}）。	. Another {total} image(s) were kept as-is by safety recognition ({detail}).
+	优先复用合格的压缩副本，否则按需生成；无法安全压缩的图片保持不变，完成后会报告保留张数与原因。	Eligible compressed copies are reused first, otherwise generated on demand. Images that cannot be compressed safely stay unchanged; the kept count and reasons are reported when done.
+	其中 {n} 张图片此前已压缩，导出时沿用现有画质，未放大。	{n} image(s) were previously compressed and keep their current quality, without upscaling.
+	导出	Export
+	导出弹窗已切换到新选择的对象，之前的预估已作废。	The export dialog switched to the newly selected item; the previous estimate was discarded.
+	当前选择：{quality}	Current choice: {quality}
+	服务端版本较旧，不支持体积预估；仍可直接导出，或更新服务端后重试。	The server is too old to support size estimates. You can still export, or update the server and retry.
+	预估请求太频繁，请稍后再试；仍可直接导出。	Too many estimate requests; try again shortly. You can still export.
+	上次的导出档位（96 PPI / 自定义）已取消，本次已回落为原始品质；请选择 220 或 150 PPI，或保持原始品质。	Your previous export preset (96 PPI / custom) has been retired, so this export fell back to original quality. Choose 220 or 150 PPI, or keep original quality.
+	内容已变化，请重新预估。	The content has changed; please estimate again.
+	服务端版本过旧，不支持导出大小预估；仍可直接导出。	The server is too old to support export size estimates; you can still export directly.
+	这个组织版本需要连接组织服务器才能按所选图片品质导出；连接后重试。	This organization version needs a connection to the organization server to export at the selected image quality; reconnect and try again.
+	这份演示不在本地库中，需要连接组织服务器才能导出；连接后重试。	This presentation is not in the local library; connect to the organization server to export it, then try again.
+	这份演示需要连接组织服务器才能按所选图片品质导出；可改用原始品质，或连接后重试。	This presentation needs a connection to the organization server to export at the selected image quality; use original quality instead, or reconnect and try again.
+	服务端未确认图片品质档位，可能版本过旧，请更新服务端后重试；本次未保存文件。	The server did not confirm the image quality tier and may be too old; update the server and try again. No file was saved.
+	这份演示需要连接组织服务器才能预估所选图片品质的大小；仍可改用原始品质或连接后重试。	This presentation needs a connection to the organization server to estimate the size at the selected image quality; use original quality instead, or reconnect and try again.

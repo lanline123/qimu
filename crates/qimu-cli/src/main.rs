@@ -417,8 +417,8 @@ enum IndexesCommand {
         kind: Option<String>,
         #[arg(long)]
         lang: Option<String>,
-        /// Image quality: original, 220, 150, 96, or custom:<ppi> (72–600).
-        #[arg(long, default_value = "original")]
+        /// Image quality: original, 150, or 220.
+        #[arg(long, default_value = "original", value_parser = local::parse_image_quality_arg)]
         image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
@@ -526,8 +526,8 @@ enum ShowroomCommand {
         id: String,
         #[arg(long, default_value = "personal")]
         kind: String,
-        /// Image quality: original, 220, 150, 96, or custom:<ppi> (72–600).
-        #[arg(long, default_value = "original")]
+        /// Image quality: original, 150, or 220.
+        #[arg(long, default_value = "original", value_parser = local::parse_image_quality_arg)]
         image_quality: ExportImageQuality,
         #[arg(short, long)]
         out: String,
@@ -1026,6 +1026,10 @@ fn deck_current_state(
             tag: src.tag.clone(),
         }),
         exported_ms: qimu_core::auth::now_ms(),
+        // The current resolution is source-quality; the file's
+        // own tier stays on the file manifest, not this one.
+        image_quality: "original".to_string(),
+        exported_page_fps: Vec::new(),
         bindings,
     };
     Ok((current, grouped))
@@ -1570,7 +1574,7 @@ fn run() -> Result<i32, String> {
                         &format!("/v1/module-indexes/{id}/export"),
                         Some(json!({ "kind": kind, "language": lang, "image_quality": image_quality })),
                     )?;
-                    verify_custom_export_quality(&r, image_quality)?;
+                    verify_export_quality(&r, image_quality)?;
                     let data = r
                         .get("data_base64")
                         .and_then(|v| v.as_str())
@@ -1711,7 +1715,7 @@ fn run() -> Result<i32, String> {
                         &format!("/v1/showroom/{id}/export"),
                         Some(json!({ "kind": kind, "image_quality": image_quality })),
                     )?;
-                    verify_custom_export_quality(&r, image_quality)?;
+                    verify_export_quality(&r, image_quality)?;
                     let data = r
                         .get("data_base64")
                         .and_then(|v| v.as_str())
@@ -2601,12 +2605,17 @@ fn lan_run(library: &Option<String>, json: bool, cmd: LanCommand) -> Result<i32,
     }
 }
 
-/// Do not save a deck from an older server that ignored the requested PPI.
-fn verify_custom_export_quality(response: &Value, quality: ExportImageQuality) -> Result<(), String> {
-    if matches!(quality, ExportImageQuality::Custom(_))
-        && response.get("image_quality_applied") != Some(&json!(quality))
+/// Do not save a deck from an older server that ignored the
+/// requested tier: any non-original export must come back with
+/// `image_quality_applied` naming exactly the tier asked for.
+fn verify_export_quality(response: &Value, quality: ExportImageQuality) -> Result<(), String> {
+    let key = local::image_quality_key(quality)?;
+    if key != "original"
+        && response.get("image_quality_applied").and_then(Value::as_str) != Some(key)
     {
-        return Err("服务器未确认自定义 PPI，请更新服务器后重试。".to_string());
+        return Err(format!(
+            "服务器未确认图片品质 {key}，请更新服务器后重试。"
+        ));
     }
     Ok(())
 }
@@ -2616,7 +2625,7 @@ mod export_quality_tests {
     use super::*;
 
     #[test]
-    fn command_parser_accepts_custom_bounds_only() {
+    fn command_parser_accepts_only_surviving_tiers() {
         for prefix in [
             &["qimu", "indexes", "export", "id"][..],
             &["qimu", "showroom", "export", "id"],
@@ -2624,8 +2633,8 @@ mod export_quality_tests {
             &["qimu", "lib", "export", "showroom", "id"],
         ] {
             for (quality, accepted) in [
-                ("custom:72", true), ("custom:600", true),
-                ("custom:071", false), ("custom:601", false),
+                ("original", true), ("150", true), ("220", true),
+                ("96", false), ("custom:150", false), ("custom:72", false),
             ] {
                 let args = prefix.iter().copied().chain(["--image-quality", quality, "-o", "deck.pptx"]);
                 assert_eq!(Cli::try_parse_from(args).is_ok(), accepted, "{prefix:?}: {quality}");
@@ -2634,11 +2643,17 @@ mod export_quality_tests {
     }
 
     #[test]
-    fn rejects_old_server_missing_custom_confirmation() {
-        let quality = ExportImageQuality::custom(144).unwrap();
-        assert!(verify_custom_export_quality(&json!({}), quality).is_err());
-        assert!(verify_custom_export_quality(&json!({"image_quality_applied":"custom:144"}), quality).is_ok());
-        assert!(verify_custom_export_quality(&json!({}), ExportImageQuality::Original).is_ok());
+    fn rejects_old_server_missing_tier_confirmation() {
+        assert!(verify_export_quality(&json!({}), ExportImageQuality::Ppi150).is_err());
+        assert!(verify_export_quality(
+            &json!({"image_quality_applied":"150"}),
+            ExportImageQuality::Ppi150
+        ).is_ok());
+        assert!(verify_export_quality(
+            &json!({"image_quality_applied":"220"}),
+            ExportImageQuality::Ppi150
+        ).is_err());
+        assert!(verify_export_quality(&json!({}), ExportImageQuality::Original).is_ok());
     }
 }
 
