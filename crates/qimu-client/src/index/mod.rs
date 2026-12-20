@@ -685,11 +685,14 @@ pub(super) struct CanonicalBranchCreate {
 pub(super) enum CanonicalSubmissionTarget {
     Index {
         index_id: String,
-        /// The frozen commit the package builds from (None =
-        /// core's standing freeze choice in the package
-        /// builder: the pin board first, else the caller's
-        /// commit, else the main-branch head). A presentation
-        /// target names its item's anchored commit here.
+        /// The source commit the package builds from, as
+        /// chosen in the dialog's 发布来源 list: Some(id) is
+        /// an explicit commit (a presentation's anchor, the
+        /// detail head, an opened history commit, or a
+        /// source the user picked) and wins over the pin
+        /// board in core's packager; None is the published
+        /// board source itself (core resolves the board,
+        /// then the main-branch head if the board is gone).
         commit_id: Option<String>,
     },
     Module {
@@ -765,8 +768,10 @@ pub(super) struct CanonicalSubmission {
 /// One row of the submission create picker (line T7): a
 /// local index, or a local presentation anchored on one.
 /// Both land on the same index target — a presentation
-/// row names its anchored commit, an index row leaves the
-/// freeze to core's standing choice (pin board first).
+/// row names its anchored commit (preserved as the dialog
+/// default), an index row names no commit and the dialog
+/// source list defaults it (published board if any, else
+/// the head; the user can switch in the dialog).
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CanonicalSubmissionPickRow {
     pub(super) label: String,
@@ -980,6 +985,11 @@ pub(super) struct IndexState {
     /// choices ride with the package, frozen at submission
     /// time (publish retired, user ruling 2026-12-07).
     pub(super) submission_sources: Vec<(Option<String>, String)>,
+    /// Why the publish-source list could not be read in
+    /// full (audit B5): non-empty blocks confirmation —
+    /// a failed source read must never silently change
+    /// which version the dialog defaults to.
+    pub(super) submission_source_error: String,
     pub(super) submission_check: String,
     pub(super) submission_preview: Option<serde_json::Value>,
     pub(super) canonical_submission: Option<CanonicalSubmission>,
@@ -1096,6 +1106,7 @@ impl Default for IndexState {
             canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
             submission_sources: Vec::new(),
+            submission_source_error: String::new(),
             submission_check: String::new(),
             submission_preview: None,
             canonical_submission: None,
@@ -1149,6 +1160,7 @@ impl IndexState {
         self.canonical_index_manage = None;
         self.canonical_submission = None;
         self.submission_sources.clear();
+        self.submission_source_error.clear();
         self.submission_check.clear();
         self.submission_preview = None;
         self.canonical_submission_pick = None;
@@ -1196,6 +1208,15 @@ impl IndexState {
         self.canonical_exports_open = false;
         self.canonical_lineage_open = false;
         self.canonical_pick_open = false;
+        // The submission dialog names a source commit of
+        // the branch it was opened on (audit B11): it and
+        // its source list / preflight state retire with
+        // the switch, like the picker below.
+        self.canonical_submission = None;
+        self.submission_sources.clear();
+        self.submission_source_error.clear();
+        self.submission_check.clear();
+        self.submission_preview = None;
         self.canonical_submission_pick = None;
         self.canonical_branch_create = None;
         // The seam import-insert ticket (line ZA) names a
@@ -1240,7 +1261,7 @@ mod canonical_pick_session_tests {
                 folder_id: String::new(),
                 scope: "dept".to_string(),
                 publish_strategy: "latest".to_string(),
-                intro: "投稿说明草稿".to_string(),
+                intro: "发布说明草稿".to_string(),
                 note: String::new(),
                 supersedes: String::new(),
                 supersedes_options: Vec::new(),
@@ -1248,6 +1269,10 @@ mod canonical_pick_session_tests {
             page_set_options: Vec::new(),
             }),
             canonical_submission_pick: Some(CanonicalSubmissionPick::default()),
+            submission_sources: vec![(None, "已发布版本 · c1".to_string())],
+            submission_source_error: "钉板读取失败".to_string(),
+            submission_check: "共 1 页".to_string(),
+            submission_preview: Some(serde_json::Value::Null),
             ..Default::default()
         };
         st.clear_canonical_pick_session();
@@ -1261,6 +1286,13 @@ mod canonical_pick_session_tests {
         // over the old display set, not identity state.
         assert!(st.canonical_submission.is_none());
         assert!(st.canonical_submission_pick.is_none());
+        // The publish-source list, its read error, the
+        // preflight summary and the preview retire with
+        // the dialog they belonged to.
+        assert!(st.submission_sources.is_empty());
+        assert!(st.submission_source_error.is_empty());
+        assert!(st.submission_check.is_empty());
+        assert!(st.submission_preview.is_none());
         // Identity state is not interaction state.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
     }
@@ -1285,6 +1317,9 @@ mod canonical_branch_tests {
         let st = IndexState::default();
         assert_eq!(st.canonical_branch, "main");
         assert!(st.canonical_branch_create.is_none());
+        assert!(st.submission_sources.is_empty());
+        assert!(st.submission_source_error.is_empty());
+        assert!(st.submission_check.is_empty());
     }
 
     #[test]
@@ -1299,6 +1334,26 @@ mod canonical_branch_tests {
             canonical_lineage_open: true,
             canonical_pick_open: true,
             canonical_branch_create: Some(branch_dialog()),
+            canonical_submission: Some(CanonicalSubmission {
+                target: CanonicalSubmissionTarget::Index {
+                    index_id: "idx-1".to_string(),
+                    commit_id: Some("c1".to_string()),
+                },
+                title: "索引".to_string(),
+                folder_id: String::new(),
+                scope: "dept".to_string(),
+                publish_strategy: "latest".to_string(),
+                intro: String::new(),
+                note: String::new(),
+                supersedes: String::new(),
+                supersedes_options: Vec::new(),
+                page_set_language: String::new(),
+                page_set_options: Vec::new(),
+            }),
+            submission_sources: vec![(Some("c1".to_string()), "历史版本 · c1".to_string())],
+            submission_source_error: "历史读取失败".to_string(),
+            submission_check: "共 1 页".to_string(),
+            submission_preview: Some(serde_json::Value::Null),
             ..Default::default()
         };
         st.canonical_enter_branch("dev".to_string());
@@ -1312,6 +1367,13 @@ mod canonical_branch_tests {
         assert!(!st.canonical_lineage_open);
         assert!(!st.canonical_pick_open);
         assert!(st.canonical_branch_create.is_none());
+        // The submission dialog and its source/preflight
+        // state named the old branch's commits.
+        assert!(st.canonical_submission.is_none());
+        assert!(st.submission_sources.is_empty());
+        assert!(st.submission_source_error.is_empty());
+        assert!(st.submission_check.is_empty());
+        assert!(st.submission_preview.is_none());
         // The open index is identity state and stays.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
     }

@@ -327,14 +327,24 @@ impl App {
         }
     }
 
-    /// Open the submission dialog for one index (line XM1):
-    /// the toolbar 投稿 seat's landing — the dialog is
-    /// face-level state on this face, so arming it here
-    /// opens it over the wall or the workspace alike. The
-    /// record read is the same list read the face's own
-    /// arming spends; the commit choice is the caller's
-    /// (the toolbar rides core's standing freeze choice:
-    /// pin board first, else the head).
+    /// Open the publish-to-organization dialog for one
+    /// index (line XM1): the toolbar 发布到组织 seat's
+    /// landing — the dialog is face-level state on this
+    /// face, so arming it here opens it over the wall or
+    /// the workspace alike. The record read is the same
+    /// list read the face's own arming spends. The commit
+    /// choice is the caller's when the caller names one
+    /// (a showroom/picker anchored commit, the detail
+    /// head, an opened history commit) and is preserved
+    /// as the dialog default; only the detail pins face
+    /// defaults to the published board, and a caller that
+    /// names no commit (wall / picker index row) defaults
+    /// to the published board if any, else the head —
+    /// that entry-dependent default is unchanged pending
+    /// a ruling (audit B3). A failed source read is
+    /// recorded in `submission_source_error` and blocks
+    /// confirmation instead of silently changing the
+    /// default (audit B1/B5).
     pub(crate) fn canonical_open_submission(
         &mut self,
         index_id: &str,
@@ -351,35 +361,66 @@ impl App {
             .map(|x| s(x, "name"))
             .unwrap_or_default();
         let mut sources = Vec::new();
+        let mut source_errors: Vec<String> = Vec::new();
         let mut commit_id = commit_id;
         if let Some(local) = &self.local {
             let store = local.lock_timed("submission_sources");
             let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
             let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
-            let head = store.get_module_index_branch_head(index_id, branch).ok().flatten();
+            let head = match store.get_module_index_branch_head(index_id, branch) {
+                Ok(head) => head,
+                Err(e) => {
+                    source_errors.push(format!("当前已保存版本读取失败：{e}"));
+                    None
+                }
+            };
             if let Some(id) = &head {
                 sources.push((Some(id.clone()), format!("当前已保存版本 · {branch} · {id}")));
             }
-            if let Ok(Some(board)) = store.list_module_index_pins(index_id) {
-                sources.push((None, format!("已发布版本 · {}", board.commit_id)));
-                if self.page == Page::Showroom || (detail && self.index.canonical_pins_open) {
-                    commit_id = None;
+            // Some(true) = published board stands, Some(false)
+            // = none, None = the read failed (not "no board").
+            let board_read = match store.list_module_index_pins(index_id) {
+                Ok(Some(board)) => {
+                    sources.push((None, format!("已发布版本 · {}", board.commit_id)));
+                    Some(true)
                 }
-            } else if commit_id.is_none() {
-                commit_id = head.clone();
-            }
-            for commit in store.list_module_index_commits(index_id, branch).unwrap_or_default() {
-                if head.as_ref() != Some(&commit.id) {
-                    sources.push((Some(commit.id.clone()), format!("历史版本 · {} · {}", commit.message, commit.id)));
+                Ok(None) => Some(false),
+                Err(e) => {
+                    source_errors.push(format!("已发布版本（钉板）读取失败：{e}"));
+                    None
+                }
+            };
+            commit_id = submission_default_commit(
+                commit_id,
+                detail && self.index.canonical_pins_open,
+                board_read,
+                head.clone(),
+            );
+            match store.list_module_index_commits(index_id, branch) {
+                Ok(commits) => {
+                    for commit in commits {
+                        if head.as_ref() != Some(&commit.id) {
+                            sources.push((Some(commit.id.clone()), format!("历史版本 · {} · {}", commit.message, commit.id)));
+                        }
+                    }
+                }
+                Err(e) => {
+                    source_errors.push(format!("历史版本读取失败：{e}"));
                 }
             }
+            // An anchored commit outside this branch's
+            // history still stands as a selectable source.
             if let Some(id) = &commit_id {
                 if !sources.iter().any(|(choice, _)| choice == &commit_id) {
                     sources.insert(0, (Some(id.clone()), format!("选定版本 · {id}")));
                 }
             }
+        } else {
+            source_errors.push("本地库未打开".to_string());
         }
         self.index.submission_sources = sources;
+        self.index.submission_source_error = source_errors.join("；");
+        self.index.submission_check.clear();
         let supersedes_options = self.submission_supersedes_options(Some(index_id));
         self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
@@ -402,7 +443,7 @@ impl App {
     }
 
     /// Arm the submission dialog on a MODULE target (line
-    /// YH — the #30 wall's 投稿 seat): the package will
+    /// YH — the #30 wall's 提交新版本 seat): the package will
     /// carry the module's standing resolution, frozen. The
     /// dialog title is the module's own name, read through
     /// the same modules list read the faces spend.
@@ -418,6 +459,9 @@ impl App {
             .map(|m| s(m, "name"))
             .unwrap_or_default();
         let supersedes_options = self.submission_supersedes_options(None);
+        self.index.submission_sources.clear();
+        self.index.submission_source_error.clear();
+        self.index.submission_check.clear();
         self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Module {
@@ -438,7 +482,7 @@ impl App {
     }
 
     /// Arm the submission dialog on a VERSION target (line
-    /// YH — the #31 face's 投稿 seat): the package will
+    /// YH — the #31 face's 提交新版本 seat): the package will
     /// carry exactly the named version, frozen. The caller
     /// (the toolbar seat) builds the dialog title from the
     /// face's own snapshot — module name and version number
@@ -451,6 +495,9 @@ impl App {
         title: String,
     ) {
         let supersedes_options = self.submission_supersedes_options(None);
+        self.index.submission_sources.clear();
+        self.index.submission_source_error.clear();
+        self.index.submission_check.clear();
         self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
             target: CanonicalSubmissionTarget::Version {
@@ -513,7 +560,7 @@ impl App {
     /// msg and only a gated-through click opens the
     /// picker, so the pick never ends at a dead confirm.
     pub(crate) fn canonical_open_submission_pick(&mut self) {
-        if self.require_org_online("投稿") && self.need_identity("投稿") {
+        if self.require_org_online("发布到组织") && self.need_identity("发布到组织") {
             let indexes = self
                 .call_work("GET", "/v1/module-indexes", None)
                 .ok()
@@ -536,7 +583,7 @@ impl App {
 
     /// The create picker itself (line T7): local indexes
     /// and local presentations, one selection session —
-    /// click selects, double-click or 选择并投稿 arms the
+    /// click selects, double-click or 选择并发布 arms the
     /// standing submission dialog on the pick (the same
     /// dialog, the same package road, the same review
     /// chain; this face only chooses the object). The
@@ -553,13 +600,13 @@ impl App {
             ctx,
             crate::modal_kit::ModalSpec::new(
                 egui::Id::new("canonical-submission-pick"),
-                "新建投稿",
+                "发布到组织",
                 ChromeIcon::Bell,
             )
             .no_icon()
             .width(420.0),
             |ui| {
-                ui.label("选择要投稿的索引或演示，提交后进入审批。");
+                ui.label("选择要发布到组织的索引或演示，提交后进入审批，审核通过后由管理员上架。");
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut pick.search)
@@ -574,7 +621,7 @@ impl App {
                     })
                     .collect();
                 if visible.is_empty() {
-                    ui.label("本地库里没有可投稿的索引或演示。");
+                    ui.label("本地库里没有可发布到组织的索引或演示。");
                 } else {
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
@@ -610,7 +657,7 @@ impl App {
                             ))
                     });
                     if ui
-                        .add_enabled(picked.is_some(), egui::Button::new("选择并投稿"))
+                        .add_enabled(picked.is_some(), egui::Button::new("选择并发布"))
                         .clicked()
                     {
                         chosen = picked.cloned();
@@ -627,8 +674,10 @@ impl App {
         if let Some(row) = chosen {
             // The dialog arms on the pick through the
             // standing index seat: a presentation row's
-            // anchored commit rides, an index row leaves
-            // the freeze to core's standing choice.
+            // anchored commit rides and stays the dialog
+            // default; an index row names no commit, so
+            // the source list defaults it (published
+            // board if any, else the head).
             self.canonical_open_submission(&row.index_id, row.commit_id.clone());
         } else if !cancel {
             self.index.canonical_submission_pick = Some(pick);
@@ -637,8 +686,9 @@ impl App {
 
     /// Render the armed submission dialog on a face OTHER
     /// than the index face (line YH): the dialog state lives
-    /// on the index face's state, but the toolbar's 投稿
-    /// seat now arms it from the showroom, #30 and #31 as
+    /// on the index face's state, but the toolbar's
+    /// 发布到组织 / 提交新版本 seat now arms it from
+    /// the showroom, #30 and #31 as
     /// well — the shell calls this after the page body on
     /// every non-index page, and the same panel (its own
     /// title rides inside) renders in a window so the dialog
@@ -863,11 +913,11 @@ impl App {
 
     /// Fix the named index down as a local presentation
     /// (line YH — the local-fix road, a separate button from
-    /// 投稿 by the user's ruling): freeze every entry at
+    /// 发布到组织 by the user's ruling): freeze every entry at
     /// its current resolution into a fresh local index and
     /// file it in the local showroom (「我的」). Purely
     /// local — no gates, no server call. The seat is the
-    /// toolbar icon beside 投稿 (line YN, user ruling
+    /// toolbar icon beside 发布到组织 (line YN, user ruling
     /// 2026-12-07 13:40); it calls this helper directly,
     /// so no CanonicalAction carries the road any more.
     pub(crate) fn fix_index_local_presentation(&mut self, index_id: &str) {
@@ -995,5 +1045,103 @@ impl App {
         self.index.canonical_lineage_open = false;
         self.index.canonical_compare = None;
         self.index.canonical_compare_picks.clear();
+    }
+}
+
+/// The publish dialog's default source commit (audit
+/// B1/B5). `board_read`: Some(true) a published board
+/// stands, Some(false) none, None the board read failed.
+/// An explicit caller commit (showroom/picker anchor,
+/// detail head, opened history) is preserved; only the
+/// detail pins face defaults to the published board
+/// (None). A caller naming no commit defaults to the
+/// published board if any, else the head — and on a
+/// failed board read it does NOT fall through to the
+/// head: the caller records the read error and blocks
+/// confirmation, so the default never changes silently.
+fn submission_default_commit(
+    caller: Option<String>,
+    detail_pins_open: bool,
+    board_read: Option<bool>,
+    head: Option<String>,
+) -> Option<String> {
+    if detail_pins_open && board_read == Some(true) {
+        return None;
+    }
+    if caller.is_some() {
+        return caller;
+    }
+    match board_read {
+        Some(true) => None,
+        Some(false) => head,
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod submission_default_commit_tests {
+    use super::submission_default_commit;
+
+    fn some(id: &str) -> Option<String> {
+        Some(id.to_string())
+    }
+
+    #[test]
+    fn anchored_commit_survives_a_published_board() {
+        // Showroom / picker presentation row: the anchored
+        // commit is the default even with a board standing.
+        assert_eq!(
+            submission_default_commit(some("anchor"), false, Some(true), some("head")),
+            some("anchor")
+        );
+        // Opened history commit and detail head likewise.
+        assert_eq!(
+            submission_default_commit(some("hist"), false, Some(true), some("head")),
+            some("hist")
+        );
+        assert_eq!(
+            submission_default_commit(some("head"), false, Some(true), some("head")),
+            some("head")
+        );
+    }
+
+    #[test]
+    fn pins_face_defaults_to_the_published_board() {
+        assert_eq!(
+            submission_default_commit(some("head"), true, Some(true), some("head")),
+            None
+        );
+        // No board: the pins face keeps the caller's head.
+        assert_eq!(
+            submission_default_commit(some("head"), true, Some(false), some("head")),
+            some("head")
+        );
+    }
+
+    #[test]
+    fn unnamed_caller_defaults_board_else_head() {
+        // Wall / picker index row (entry-dependent default
+        // unchanged pending a ruling, audit B3).
+        assert_eq!(submission_default_commit(None, false, Some(true), some("head")), None);
+        assert_eq!(
+            submission_default_commit(None, false, Some(false), some("head")),
+            some("head")
+        );
+        assert_eq!(submission_default_commit(None, false, Some(false), None), None);
+    }
+
+    #[test]
+    fn failed_board_read_never_falls_through_to_head() {
+        assert_eq!(submission_default_commit(None, false, None, some("head")), None);
+        // An explicit caller commit is still preserved; the
+        // recorded read error blocks confirmation upstream.
+        assert_eq!(
+            submission_default_commit(some("anchor"), false, None, some("head")),
+            some("anchor")
+        );
+        assert_eq!(
+            submission_default_commit(some("head"), true, None, some("head")),
+            some("head")
+        );
     }
 }

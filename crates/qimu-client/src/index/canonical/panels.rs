@@ -213,20 +213,43 @@ impl App {
         let mut keep = true;
         // A module/version submission is one thing only
         // (user ruling 2026-12-20): submit a new version of
-        // that module for review — no landing choice stands
-        // in the dialog. An index submission keeps the
-        // standing 投稿 wording.
+        // that module for review. An index submission is
+        // 发布到组织演示厅: it goes through review and an
+        // admin puts it on the shelf afterwards — the
+        // wording below says so and never promises that
+        // approval alone shelves it (audit B9/B10).
         let new_version = matches!(
             submission.target,
             CanonicalSubmissionTarget::Module { .. }
                 | CanonicalSubmissionTarget::Version { .. }
         );
+        // Every field the confirm sends, snapshotted before
+        // the draw: any change after a preview retires the
+        // preview (and its preflight summary) so the next
+        // confirm re-checks and re-previews instead of
+        // sending unpreviewed choices (audit B6).
+        let fields_before = (
+            match &submission.target {
+                CanonicalSubmissionTarget::Index { commit_id, .. } => commit_id.clone(),
+                _ => None,
+            },
+            submission.title.clone(),
+            submission.folder_id.clone(),
+            submission.scope.clone(),
+            submission.publish_strategy.clone(),
+            submission.intro.clone(),
+            submission.note.clone(),
+            submission.supersedes.clone(),
+            submission.page_set_language.clone(),
+        );
+        let source_error = self.index.submission_source_error.clone();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text(
                 if new_version { "提交新版本" } else { "发布到组织演示厅" }.to_string(),
             ));
             ui.add_space(4.0);
             if let CanonicalSubmissionTarget::Index { commit_id, .. } = &mut submission.target {
+                ui.label("发布来源");
                 let before = commit_id.clone();
                 let choices = &self.index.submission_sources;
                 let current = choices.iter().find(|(id, _)| id.as_ref() == commit_id.as_ref())
@@ -239,14 +262,24 @@ impl App {
                     });
                 if before != *commit_id {
                     self.index.submission_preview = None;
+                    self.index.submission_check.clear();
                 }
+            }
+            if !source_error.is_empty() {
+                ui.strong(format!(
+                    "发布来源读取不完整：{source_error}。来源不完整时不能提交，请取消后重试。"
+                ));
             }
             let preview = self.index.submission_preview.as_ref();
             egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 210.0).clamp(90.0, 490.0)).show(ui, |ui| {
             if let Some(m) = preview {
                 ui.strong(self.index.submission_check.as_str());
                 ui.label(format!("提交说明 · {}", s(&m["commit"], "message")));
-                ui.strong(format!("实际投稿分支 {} · 含下列全部语言和备注", s(&m["commit"], "branch")));
+                ui.strong(format!(
+                    "{} {} · 含下列全部语言和备注",
+                    if new_version { "实际提交分支" } else { "实际发布分支" },
+                    s(&m["commit"], "branch")
+                ));
                 for v in m["versions"].as_array().into_iter().flatten() {
                     let module = m["modules"].as_array().into_iter().flatten()
                         .find(|x| x["id"] == v["module_id"]).map(|x| s(x,"name")).unwrap_or_default();
@@ -268,7 +301,7 @@ impl App {
             // editable here — the CLI's --title. The
             // review queues name the package by it, so
             // confirm refuses a blank one (actions.rs).
-            ui.label("投稿标题");
+            ui.label(if new_version { "提交标题" } else { "发布标题" });
             ui.add(
                 egui::TextEdit::singleline(&mut submission.title)
                     .hint_text("审批队列里显示的标题")
@@ -306,7 +339,11 @@ impl App {
             ui.add_space(6.0);
             // ── How wide ──
             ui.label("公开范围");
-            ui.label("审批通过并落地后，条目按此范围公开。");
+            ui.label(if new_version {
+                "审核通过并落地后，按此范围公开。"
+            } else {
+                "审核通过后由管理员上架，上架后条目按此范围公开（以状态为准）。"
+            });
             for (value, title, hint) in [
                 ("org_public", "全公司", "公司全体成员登录后可见，未登录看不到"),
                 ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
@@ -396,7 +433,7 @@ impl App {
             }
             ui.add_space(6.0);
             // ── The words ──
-            ui.label("投稿说明");
+            ui.label(if new_version { "版本说明" } else { "发布说明" });
             ui.add(
                 egui::TextEdit::multiline(&mut submission.intro)
                     .hint_text("落地条目的简介")
@@ -420,7 +457,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label("重提指向");
                 if ui
-                    .selectable_label(submission.supersedes.is_empty(), "新投稿（不指向旧投稿）")
+                    .selectable_label(submission.supersedes.is_empty(), "新提交（不指向旧提交）")
                     .clicked()
                 {
                     submission.supersedes = String::new();
@@ -452,11 +489,17 @@ impl App {
             };
             ui.label(format!("{target} · {scope} · {strategy}"));
             ui.horizontal(|ui| {
-                if ui.button(if preview.is_some() {
+                let confirm_label = if preview.is_some() {
                     if new_version { "提交新版本" } else { "提交审核" }
+                } else if new_version {
+                    "提交前检查与预览"
                 } else {
                     "发布前检查与预览"
-                }).clicked() {
+                };
+                if ui
+                    .add_enabled(source_error.is_empty(), egui::Button::new(confirm_label))
+                    .clicked()
+                {
                     actions.push(CanonicalAction::ConfirmSubmission);
                 }
                 if ui.button("取消").clicked() {
@@ -465,6 +508,24 @@ impl App {
                 }
             });
         });
+        let fields_after = (
+            match &submission.target {
+                CanonicalSubmissionTarget::Index { commit_id, .. } => commit_id.clone(),
+                _ => None,
+            },
+            submission.title.clone(),
+            submission.folder_id.clone(),
+            submission.scope.clone(),
+            submission.publish_strategy.clone(),
+            submission.intro.clone(),
+            submission.note.clone(),
+            submission.supersedes.clone(),
+            submission.page_set_language.clone(),
+        );
+        if fields_after != fields_before {
+            self.index.submission_preview = None;
+            self.index.submission_check.clear();
+        }
         if keep {
             self.index.canonical_submission = Some(submission);
         }

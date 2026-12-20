@@ -19,8 +19,8 @@ pub(super) fn swap_lang_row(label: String, current: bool) -> egui::Button<'stati
     }
 }
 
-/// What the toolbar's 投稿 seat will package when it
-/// fires (line YH — the submission road's four object
+/// What the toolbar's 发布到组织 / 提交新版本 seat
+/// will package when it fires (line YH — the road's four object
 /// kinds, user ruling 2026-12-07 13:20): an index (from
 /// #20, or from the showroom, where the target is the
 /// presentation's anchored index and commit), a module
@@ -407,7 +407,7 @@ impl App {
                 Some(item) => {
                     let index_id = s(&item, "canon_index_id");
                     if index_id.is_empty() {
-                        (None, "该演示没有新版内容可投稿")
+                        (None, "该演示没有新版内容可发布")
                     } else if !self
                         .local
                         .as_ref()
@@ -441,7 +441,7 @@ impl App {
         // object, read the same open-first-else-selection
         // way — and only on the index face, the one face
         // that read belongs to. Off the face the seat
-        // stands disabled beside 投稿, the way the other
+        // stands disabled beside 发布到组织， the way the other
         // seats stand down off theirs.
         let fix_target: Option<String> = if on_index {
             self.index
@@ -740,17 +740,22 @@ impl App {
             // entry. Off the submission faces it stands
             // down as before; no seat is added or removed.
             let submit_tip = if submit_ready {
-                if on_index { "发布到组织演示厅，审核通过后上架" } else { "投稿当前选中的对象" }.to_string()
+                if on_index || on_showroom {
+                    "发布到组织演示厅：提交审核，审核通过后由管理员上架（以状态为准）"
+                } else {
+                    "提交当前选中对象的新版本，提交后进入审批"
+                }
+                .to_string()
             } else if submit_reason.is_empty() {
-                "新建投稿：选择要投稿的索引或演示".to_string()
+                "发布到组织：选择要发布的索引或演示".to_string()
             } else {
-                format!("新建投稿：选择要投稿的索引或演示（{submit_reason}）")
+                format!("发布到组织：选择要发布的索引或演示（{submit_reason}）")
             };
             let submit = if on_submit_face {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Publish,
-                    if on_index { "发布到组织" } else { "投稿" },
+                    if on_index || on_showroom { "发布到组织" } else { "投稿" },
                     &submit_tip,
                     true,
                     false,
@@ -761,9 +766,9 @@ impl App {
             }
             .clicked();
             // The local-fix seat (line YN, user ruling
-            // 2026-12-07 13:40): 固定到演示 stands beside
-            // 投稿 as a peer icon — same bar, same form, a
-            // different road. The submission pushes the
+            // 2026-12-07 13:40): 仅本机演示 stands beside
+            // 发布到组织 as a peer icon — same bar, same
+            // form, a different road. Publishing pushes the
             // index to the organization for review; this
             // one freezes it into a local presentation in
             // 「我的」 and never leaves the machine, so no
@@ -985,25 +990,46 @@ impl App {
                 // (line YH) the seat fired on — the index face
                 // renders it in place, the shell's overlay
                 // renders it over the others. An index target
-                // builds with core's standing freeze choice
-                // (pin board first, else the named commit,
-                // else the head).
-                if self.require_org_online("投稿") && self.need_identity("投稿") {
+                // names its source commit explicitly (the
+                // showroom anchor, the opened history commit,
+                // or the detail head); the dialog's source
+                // list preserves that choice, and only the
+                // pins face / an unnamed caller defaults to
+                // the published board (seats.rs).
+                let gate = match &submit_object {
+                    Some(SubmitObject::Module { .. })
+                    | Some(SubmitObject::Version { .. }) => "提交新版本",
+                    _ => "发布到组织",
+                };
+                if self.require_org_online(gate) && self.need_identity(gate) {
                     match &submit_object {
                         Some(SubmitObject::Index {
                             index_id,
                             commit_id,
                         }) => {
                             let mut selected = commit_id.clone();
+                            // History face with no version opened,
+                            // or compare mode: refuse like the
+                            // 仅本机演示 seat instead of silently
+                            // defaulting to the branch head
+                            // (audit B2).
+                            let mut history_unselected = false;
                             if on_index && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str())
                                 && !self.index.canonical_pins_open {
                                 if let Some(id) = &self.index.canonical_history {
                                     if !id.is_empty() && self.index.canonical_compare.is_none() {
                                         selected = Some(id.clone());
+                                    } else {
+                                        history_unselected = true;
                                     }
+                                } else if self.index.canonical_compare.is_some() {
+                                    history_unselected = true;
                                 }
                             }
-                            if selected.is_none() && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str()) {
+                            if history_unselected {
+                                self.msg = "请先打开一个历史版本".into();
+                            }
+                            if !history_unselected && selected.is_none() && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str()) {
                                 let branch = self.index.canonical_branch.clone();
                                 let path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
                                 match self.call_work("GET", &path, None) {
@@ -1012,16 +1038,20 @@ impl App {
                                             .filter(|id| !id.is_empty());
                                         if selected.is_none() {
                                             self.msg =
-                                                "当前分支没有可投稿的提交，请先保存".into();
+                                                "当前分支没有可发布的提交，请先保存".into();
                                         }
                                     }
                                     Err(e) => {
                                         self.msg =
-                                            format!("当前分支读取失败，暂不能投稿：{e}");
+                                            format!("当前分支读取失败，暂不能发布：{e}");
                                     }
                                 }
                             }
-                            if selected.is_some() || self.index.canonical_selected_id.as_deref() != Some(index_id.as_str()) {
+                            if !history_unselected
+                                && (selected.is_some()
+                                    || self.index.canonical_selected_id.as_deref()
+                                        != Some(index_id.as_str()))
+                            {
                                 self.canonical_open_submission(index_id, selected);
                             }
                         }

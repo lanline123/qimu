@@ -25,7 +25,7 @@ impl App {
         let mut ledger = ui.data_mut(|d| d.get_temp::<bool>(key)).unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut ledger, false, "分支与提交");
-            ui.selectable_value(&mut ledger, true, "我的组织投稿");
+            ui.selectable_value(&mut ledger, true, "我的组织发布");
         });
         ui.data_mut(|d| d.insert_temp(key, ledger));
         ui.separator();
@@ -38,7 +38,7 @@ impl App {
         // picker chooses the index or presentation, the
         // standing dialog takes the rest. The toolbar
         // seat remains for a face selection.
-        if ui.button("新建投稿").clicked() {
+        if ui.button("发布到组织").clicked() {
             self.canonical_open_submission_pick();
         }
         ui.add_space(6.0);
@@ -51,7 +51,7 @@ impl App {
             hasher.finish()
         };
         let key = egui::Id::new((&self.server, token_hash, self.active, index_id, self.org_online()));
-        let refresh = btn_default(ui, "刷新投稿记录").clicked();
+        let refresh = btn_default(ui, "刷新发布记录").clicked();
         // Failures expire in 3 s, successes stand 30 s (B12):
         // a transient disconnect must not pin the error face.
         if refresh || !self.index.submission_ledger.as_ref().is_some_and(|(scope, when, result)| {
@@ -83,12 +83,12 @@ impl App {
                 if mine.is_err() {
                     empty_note(
                         ui,
-                        "投稿记录保存在组织服务器上，登录并连接服务器后在这里查看。",
+                        "发布记录保存在组织服务器上，登录并连接服务器后在这里查看。",
                     );
                     return;
                 }
                 if rows.is_empty() {
-                    empty_note(ui, "这个索引还没有投稿记录。点「新建投稿」或顶部工具栏的投稿图标提交后，记录会留在这里。");
+                    empty_note(ui, "这个索引还没有发布记录。点「发布到组织」或顶部工具栏的发布图标提交审核后，记录会留在这里。");
                     return;
                 }
                 for item in &rows {

@@ -1080,11 +1080,31 @@ impl App {
 
     fn canonical_action_confirm_submission(&mut self) {
         let Some(submission) = self.index.canonical_submission.take() else { return };
+        // Index road = 发布到组织 (review, then an admin
+        // shelves it); module/version road = 提交新版本.
+        // Every message below follows that split (B10).
+        let is_index = matches!(
+            submission.target,
+            CanonicalSubmissionTarget::Index { .. }
+        );
+        let verb = if is_index { "发布" } else { "提交" };
+        // A failed publish-source read blocks confirmation
+        // (audit B5): the dialog shows the error and the
+        // default source was never silently changed.
+        if is_index && !self.index.submission_source_error.is_empty() {
+            self.msg = format!(
+                "发布来源读取不完整：{}。请取消后重试。",
+                self.index.submission_source_error
+            );
+            self.index.canonical_submission = Some(submission);
+            return;
+        }
         // The review gates stand at the send, in
         // review.rs's posture: they speak through
         // msg and the dialog reopens with the
         // choices intact — nothing is half-sent.
-        if !self.require_org_online("投稿") || !self.need_identity("投稿") {
+        let gate = if is_index { "发布到组织" } else { "提交新版本" };
+        if !self.require_org_online(gate) || !self.need_identity(gate) {
             self.index.canonical_submission = Some(submission);
             return;
         }
@@ -1093,7 +1113,7 @@ impl App {
         // the dialog left standing — never a package the
         // review queues cannot name.
         if !canonical_submission_title_ok(&submission.title) {
-            self.msg = "投稿失败：请填写投稿标题".to_string();
+            self.msg = format!("{verb}失败：请填写{verb}标题");
             self.index.canonical_submission = Some(submission);
             return;
         }
@@ -1134,27 +1154,62 @@ impl App {
         let (manifest, files) = match package {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
-                self.msg = format!("投稿组包失败：{e}");
+                self.msg = format!("{verb}组包失败：{e}");
                 self.index.canonical_submission = Some(submission);
                 return;
             }
             None => {
-                self.msg = "投稿失败：本地库未打开".to_string();
+                self.msg = format!("{verb}失败：本地库未打开");
                 self.index.canonical_submission = Some(submission);
                 return;
             }
         };
-        let baseline = match &submission.target {
-            CanonicalSubmissionTarget::Index { index_id, .. } => self.local.as_ref()
-                .and_then(|local| local.lock_timed("submission_baseline")
-                    .read_module_index_frozen_manifest(index_id).ok().flatten()),
-            _ => None,
+        // The comparison baseline is the published pin
+        // board's frozen manifest on THIS machine — not
+        // the last organization submission (audit B4).
+        // Missing and read-failed are stated in the
+        // summary, never silently omitted.
+        let (baseline, baseline_note) = match &submission.target {
+            CanonicalSubmissionTarget::Index { index_id, .. } => {
+                match self.local.as_ref().map(|local| {
+                    local
+                        .lock_timed("submission_baseline")
+                        .read_module_index_frozen_manifest(index_id)
+                }) {
+                    Some(Ok(Some(manifest))) => (Some(manifest), None),
+                    Some(Ok(None)) => (
+                        None,
+                        Some(
+                            "对比已发布钉板：无对比基线（本机尚无钉板冻结清单，未做增删改对比）"
+                                .to_string(),
+                        ),
+                    ),
+                    Some(Err(e)) => (
+                        None,
+                        Some(format!(
+                            "对比已发布钉板：冻结清单读取失败，未能对比（{e}）"
+                        )),
+                    ),
+                    None => (
+                        None,
+                        Some(
+                            "对比已发布钉板：本地库未打开，未能对比".to_string(),
+                        ),
+                    ),
+                }
+            }
+            _ => (None, None),
         };
-        let check = match submission_preflight(&manifest, baseline.as_ref()) {
+        let check = match submission_preflight(
+            &manifest,
+            baseline.as_ref(),
+            baseline_note.as_deref(),
+        ) {
             Ok(summary) => summary,
             Err(reason) => {
-                self.msg = format!("发布前检查失败：{reason}");
+                self.msg = format!("{verb}前检查失败：{reason}");
                 self.index.submission_preview = None;
+                self.index.submission_check.clear();
                 self.index.canonical_submission = Some(submission);
                 return;
             }
@@ -1165,7 +1220,7 @@ impl App {
         let manifest = match serde_json::to_value(&manifest) {
             Ok(v) => v,
             Err(e) => {
-                self.msg = format!("投稿组包失败：{e}");
+                self.msg = format!("{verb}组包失败：{e}");
                 self.index.canonical_submission = Some(submission);
                 return;
             }
@@ -1176,7 +1231,7 @@ impl App {
             self.index.submission_check = check;
             self.index.submission_preview = Some(manifest);
             self.index.canonical_submission = Some(submission);
-            self.msg = "请核对本次实际投稿内容，含所有语言组和备注".into();
+            self.msg = format!("请核对本次实际{verb}内容，含所有语言组和备注");
             return;
         }
         self.index.submission_preview = None;
@@ -1191,6 +1246,9 @@ impl App {
         match self.call("POST", "/v1/submissions", Some(body)) {
             Ok(v) => {
                 self.index.submission_ledger = None;
+                self.index.submission_check.clear();
+                self.index.submission_sources.clear();
+                self.index.submission_source_error.clear();
                 // Pending cache conversion (line C): the
                 // server now holds this package under its
                 // submission id; when the my-submissions
@@ -1209,12 +1267,21 @@ impl App {
                 // says which — the submitter must
                 // never read a queued package as
                 // landed.
-                self.msg = match s(&v, "state").as_str() {
-                    "pending_dept" => "已投稿，等待部门审核".to_string(),
-                    "pending_admin" => {
-                        "已投稿，等待管理员审核".to_string()
+                self.msg = match (is_index, s(&v, "state").as_str()) {
+                    (true, "pending_dept") => {
+                        "已提交审核，等待部门审核；审核通过后由管理员上架".to_string()
                     }
-                    _ => "已投稿".to_string(),
+                    (true, "pending_admin") => {
+                        "已提交审核，等待管理员审核；审核通过后由管理员上架".to_string()
+                    }
+                    (true, _) => "已提交审核".to_string(),
+                    (false, "pending_dept") => {
+                        "已提交新版本，等待部门审核".to_string()
+                    }
+                    (false, "pending_admin") => {
+                        "已提交新版本，等待管理员审核".to_string()
+                    }
+                    (false, _) => "已提交新版本".to_string(),
                 };
             }
             Err(e) => {
@@ -1225,7 +1292,7 @@ impl App {
                 // A standing pending package for the
                 // same index is the server's own
                 // refusal and surfaces verbatim.
-                self.msg = format!("投稿失败：{e}");
+                self.msg = format!("{verb}失败：{e}");
                 self.index.canonical_submission = Some(submission);
             }
         }
@@ -1233,6 +1300,9 @@ impl App {
 
     fn canonical_action_cancel_submission(&mut self) {
         self.index.submission_preview = None;
+        self.index.submission_check.clear();
+        self.index.submission_sources.clear();
+        self.index.submission_source_error.clear();
         self.index.canonical_submission = None;
     }
 
@@ -1258,17 +1328,31 @@ impl App {
 fn submission_preflight(
     manifest: &qimu_core::store::CanonSubmissionManifest,
     baseline: Option<&qimu_core::frozen_manifest::FrozenManifest>,
+    baseline_note: Option<&str>,
 ) -> Result<String, String> {
     use std::collections::{BTreeSet, HashMap};
     let mut previous = HashMap::<(String, String), Vec<(String, String)>>::new();
     if let Some(old) = baseline {
         for page in &old.pages {
-            previous.entry((page.page_id.clone(), page.language.clone()))
-                .or_default().push((page.content_hash.clone(), page.notes_hash.clone()));
+            // Language codes compare case-insensitively
+            // (zh-CN vs zh-cn is one language, audit B7).
+            previous
+                .entry((page.page_id.clone(), page.language.to_ascii_lowercase()))
+                .or_default()
+                .push((page.content_hash.clone(), page.notes_hash.clone()));
         }
     }
-    let languages: BTreeSet<_> = manifest.versions.iter()
-        .flat_map(|v| v.groups.iter().map(|g| g.language.as_str())).collect();
+    // Display languages, deduplicated case-insensitively,
+    // first-seen spelling kept.
+    let mut languages: Vec<&str> = Vec::new();
+    for group in manifest.versions.iter().flat_map(|v| v.groups.iter()) {
+        if !languages
+            .iter()
+            .any(|lang| lang.eq_ignore_ascii_case(&group.language))
+        {
+            languages.push(group.language.as_str());
+        }
+    }
     let mut total = 0usize;
     let mut added = 0usize;
     let mut changed = 0usize;
@@ -1282,7 +1366,11 @@ fn submission_preflight(
             .filter(|g| !g.pages.is_empty())
             .ok_or_else(|| format!("第 {} 项缺少 {} 页面", pos + 1, entry.language))?;
         for lang in &languages {
-            if !version.groups.iter().any(|g| g.language == *lang && !g.pages.is_empty()) {
+            if !version
+                .groups
+                .iter()
+                .any(|g| g.language.eq_ignore_ascii_case(lang) && !g.pages.is_empty())
+            {
                 missing.insert(format!("第 {} 项缺 {}", pos + 1, lang));
             }
         }
@@ -1292,7 +1380,10 @@ fn submission_preflight(
             }
             total += 1;
             if !page.notes_text.trim().is_empty() { notes += 1; }
-            let key = (page.source_page_id.clone(), group.language.clone());
+            let key = (
+                page.source_page_id.clone(),
+                group.language.to_ascii_lowercase(),
+            );
             match previous.get_mut(&key).and_then(|rows| rows.pop()) {
                 Some((hash, script)) => {
                     if hash != page.content_hash || script != qimu_core::frozen_manifest::notes_hash(&page.notes_text) {
@@ -1304,14 +1395,207 @@ fn submission_preflight(
         }
     }
     if total == 0 { return Err("演示没有可用页面".into()); }
-    let langs = languages.into_iter().collect::<Vec<_>>().join("、");
+    let langs = languages.join("、");
     let mut summary = format!("共 {total} 页 · 语言 {langs} · 含备注 {notes} 页");
     if baseline.is_some() {
         let removed: usize = previous.values().map(Vec::len).sum();
-        summary.push_str(&format!("\n对比上次本机发布：新增 {added} 页 · 删除 {removed} 页 · 修改 {changed} 页"));
+        summary.push_str(&format!(
+            "\n对比已发布钉板（本机冻结清单）：新增 {added} 页 · 删除 {removed} 页 · 修改 {changed} 页"
+        ));
+    } else if let Some(note) = baseline_note {
+        summary.push_str(&format!("\n{note}"));
     }
     if !missing.is_empty() {
         summary.push_str(&format!("\n译文不全：{}", missing.into_iter().collect::<Vec<_>>().join("，")));
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod submission_preflight_tests {
+    use super::submission_preflight;
+    use qimu_core::frozen_manifest::{FrozenManifest, FrozenManifestPage};
+    use qimu_core::store::{
+        CanonSubmissionCommit, CanonSubmissionEntry, CanonSubmissionGroup,
+        CanonSubmissionManifest, CanonSubmissionPage, CanonSubmissionVersion,
+    };
+
+    fn page(id: &str, notes: &str) -> CanonSubmissionPage {
+        CanonSubmissionPage {
+            source_page_id: id.to_string(),
+            fingerprint: format!("fp-{id}"),
+            content_hash: format!("hash-{id}"),
+            notes_text: notes.to_string(),
+        }
+    }
+
+    fn version(
+        id: &str,
+        groups: Vec<(&str, Vec<CanonSubmissionPage>)>,
+    ) -> CanonSubmissionVersion {
+        CanonSubmissionVersion {
+            id: id.to_string(),
+            module_id: format!("m-{id}"),
+            number: "1.0.0".to_string(),
+            created_ms: 0,
+            groups: groups
+                .into_iter()
+                .map(|(language, pages)| CanonSubmissionGroup {
+                    language: language.to_string(),
+                    pages,
+                })
+                .collect(),
+        }
+    }
+
+    fn manifest(
+        entries: Vec<(&str, &str)>,
+        versions: Vec<CanonSubmissionVersion>,
+    ) -> CanonSubmissionManifest {
+        CanonSubmissionManifest {
+            format: 2,
+            index_name: "演示".to_string(),
+            commit: CanonSubmissionCommit {
+                branch: "main".to_string(),
+                message: String::new(),
+                entries: entries
+                    .into_iter()
+                    .map(|(version_id, language)| CanonSubmissionEntry {
+                        entry: qimu_core::module_model::ModuleIndexEntry {
+                            version_id: version_id.to_string(),
+                            language: language.to_string(),
+                            policy_json: String::new(),
+                            entry_json: String::new(),
+                        },
+                    })
+                    .collect(),
+            },
+            modules: Vec::new(),
+            versions,
+        }
+    }
+
+    #[test]
+    fn language_case_difference_is_not_missing_translation() {
+        // Entry presents zh-CN, the version's group is
+        // spelled zh-cn, and en stands beside it: no
+        // 译文不全 may be reported (audit B7).
+        let m = manifest(
+            vec![("v1", "zh-CN")],
+            vec![version(
+                "v1",
+                vec![
+                    ("zh-cn", vec![page("p1", "讲稿"), page("p2", "")]),
+                    ("en", vec![page("p3", "")]),
+                ],
+            )],
+        );
+        let summary = submission_preflight(
+            &m,
+            None,
+            Some("对比已发布钉板：无对比基线（本机尚无钉板冻结清单，未做增删改对比）"),
+        )
+        .unwrap();
+        assert!(summary.contains("共 2 页"), "{summary}");
+        assert!(summary.contains("含备注 1 页"), "{summary}");
+        assert!(!summary.contains("译文不全"), "{summary}");
+        assert!(summary.contains("无对比基线"), "{summary}");
+    }
+
+    #[test]
+    fn zero_pages_is_a_hard_failure() {
+        let m = manifest(vec![], vec![version("v1", vec![("zh", vec![page("p1", "")])])]);
+        let err = submission_preflight(&m, None, None).unwrap_err();
+        assert!(err.contains("没有可用页面"), "{err}");
+        // An entry whose language group is empty also fails.
+        let m = manifest(
+            vec![("v1", "zh")],
+            vec![version("v1", vec![("zh", vec![])])],
+        );
+        assert!(submission_preflight(&m, None, None).is_err());
+    }
+
+    #[test]
+    fn repeated_entries_count_each_occurrence() {
+        let m = manifest(
+            vec![("v1", "zh"), ("v1", "zh")],
+            vec![version(
+                "v1",
+                vec![("zh", vec![page("p1", "讲稿"), page("p2", "")])],
+            )],
+        );
+        let summary = submission_preflight(&m, None, None).unwrap();
+        assert!(summary.contains("共 4 页"), "{summary}");
+        assert!(summary.contains("含备注 2 页"), "{summary}");
+    }
+
+    #[test]
+    fn truly_missing_language_is_still_reported() {
+        // Union semantics unchanged pending a ruling: each
+        // entry is checked against every language in the
+        // package, case-insensitively.
+        let m = manifest(
+            vec![("v1", "zh"), ("v2", "en")],
+            vec![
+                version("v1", vec![("zh", vec![page("p1", "")])]),
+                version("v2", vec![("en", vec![page("p2", "")])]),
+            ],
+        );
+        let summary = submission_preflight(&m, None, None).unwrap();
+        assert!(summary.contains("译文不全"), "{summary}");
+        assert!(summary.contains("第 1 项缺 en"), "{summary}");
+        assert!(summary.contains("第 2 项缺 zh"), "{summary}");
+    }
+
+    #[test]
+    fn baseline_comparison_names_the_published_board() {
+        let m = manifest(
+            vec![("v1", "zh-cn")],
+            vec![version("v1", vec![("zh-cn", vec![page("p1", "")])])],
+        );
+        let baseline = FrozenManifest {
+            index_id: "idx-1".to_string(),
+            index_name: "演示".to_string(),
+            commit_id: Some("c1".to_string()),
+            requested_language: None,
+            created_ms: 0,
+            entries: Vec::new(),
+            pages: vec![FrozenManifestPage {
+                sequence: 0,
+                entry_position: 0,
+                page_position: 0,
+                page_id: "p1".to_string(),
+                reference_id: String::new(),
+                // Case differs from the package group; the
+                // page is the same page, not added+removed.
+                language: "ZH-CN".to_string(),
+                title: String::new(),
+                description: String::new(),
+                fingerprint: "fp-p1".to_string(),
+                content_hash: "hash-p1".to_string(),
+                notes_hash: qimu_core::frozen_manifest::notes_hash(""),
+            }],
+        };
+        let summary = submission_preflight(&m, Some(&baseline), None).unwrap();
+        assert!(
+            summary.contains("对比已发布钉板（本机冻结清单）：新增 0 页 · 删除 0 页 · 修改 0 页"),
+            "{summary}"
+        );
+        assert!(!summary.contains("上次本机发布"), "{summary}");
+    }
+
+    #[test]
+    fn baseline_read_failure_is_stated_not_silent() {
+        let m = manifest(
+            vec![("v1", "zh")],
+            vec![version("v1", vec![("zh", vec![page("p1", "")])])],
+        );
+        let summary = submission_preflight(
+            &m,
+            None,
+            Some("对比已发布钉板：冻结清单读取失败，未能对比（boom）"),
+        )
+        .unwrap();
+        assert!(summary.contains("读取失败，未能对比（boom）"), "{summary}");
+    }
 }
