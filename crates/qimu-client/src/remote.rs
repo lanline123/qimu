@@ -59,6 +59,8 @@ pub(super) struct RetrySpec {
 /// void (DESIGN §2.3, the cross-account hard line).
 #[derive(Clone)]
 pub(super) struct RouteSnap {
+    pub(super) content_language: String,
+    pub(super) deck_language: Option<(String, String)>,
     pub(super) local: Option<std::sync::Arc<local_store::LocalStore>>,
     pub(super) server: String,
     pub(super) token: Option<String>,
@@ -943,8 +945,26 @@ impl RemoteHub {
 
 impl App {
     /// The identity this moment's submissions execute under.
+    fn active_deck_language(&self) -> Option<(String, String)> {
+        if self.page == Page::Showroom {
+            if let SrFrame::Deck(deck) = self.showroom.stack.top() {
+                if let Some(lang) = deck.view_lang.as_ref().filter(|v| !v.is_empty()) {
+                    return Some((s(&deck.item, "id"), lang.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn presentation_language(&self, item_id: &str) -> String {
+        self.active_deck_language().filter(|(id, _)| id == item_id)
+            .map(|(_, lang)| lang).unwrap_or_else(|| self.pref_lang())
+    }
+
     fn route_snap(&self) -> RouteSnap {
         RouteSnap {
+            content_language: self.pref_lang(),
+            deck_language: self.active_deck_language(),
             local: self.local.clone(),
             server: self.server.clone(),
             token: self.token.clone(),
@@ -1940,6 +1960,8 @@ mod tests {
         rest: bool,
     ) -> QueuedWrite {
         let snap = RouteSnap {
+            content_language: String::new(),
+            deck_language: None,
             local: None,
             server: String::new(),
             token: None,
@@ -2093,6 +2115,8 @@ mod tests {
         let (root, local, module_id, index_id) = gate_seed_library("knock");
         let local = std::sync::Arc::new(local);
         let snap = |cooldown_active: bool| RouteSnap {
+            content_language: String::new(),
+            deck_language: None,
             local: Some(local.clone()),
             server: server.clone(),
             token: None,
@@ -2101,6 +2125,8 @@ mod tests {
             may_knock: true,
         };
         let snap_no_session = RouteSnap {
+            content_language: String::new(),
+            deck_language: None,
             local: Some(local.clone()),
             server: server.clone(),
             token: None,
@@ -2240,5 +2266,12 @@ mod tests {
         let _ = server_thread.join();
         drop(local);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+impl RouteSnap {
+    pub(super) fn presentation_language(&self, item_id: &str) -> &str {
+        self.deck_language.as_ref().filter(|(id, _)| id == item_id)
+            .map(|(_, lang)| lang.as_str()).unwrap_or(&self.content_language)
     }
 }

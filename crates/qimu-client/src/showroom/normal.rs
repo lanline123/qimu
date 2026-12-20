@@ -779,7 +779,7 @@ impl App {
         // library, assemble and export it in-process instead;
         // anything else keeps the server path.
         let outcome = match &self.local {
-            Some(local) => local.assemble_showroom_deck(&s(item, "id"), form == "notes"),
+            Some(local) => local.assemble_showroom_in_language(&s(item, "id"), form == "notes", &self.presentation_language(&s(item, "id"))),
             None => None,
         };
         match outcome {

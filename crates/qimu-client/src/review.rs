@@ -452,6 +452,7 @@ impl App {
         let online = self.org_online();
         for sub in &subs {
             let state = s(sub, "state");
+            let can_open = state == "landed" && matches!(s(sub, "publication_state").as_str(), "live" | "");
             let sub_id = s(sub, "id");
             let card_key = format!("mine:{sub_id}");
             // The whole-card gesture read (line XF),
@@ -506,7 +507,12 @@ impl App {
                                 badge(ui, tr("待管理员发布"), BadgeTone::Warn)
                             }
                             "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
-                            "landed" => badge(ui, tr("已落地"), BadgeTone::Ok),
+                            "landed" => match s(&sub, "publication_state").as_str() {
+                            "removed" => badge(ui, tr("已审核 · 已下架"), BadgeTone::Warn),
+                            "offline" => badge(ui, tr("已审核 · 未上架"), BadgeTone::Warn),
+                            "live" => badge(ui, tr("已审核 · 已上架"), BadgeTone::Ok),
+                            _ => badge(ui, tr("已落地"), BadgeTone::Ok),
+                        },
                             "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
                             _ => badge(ui, tr("被驳回"), BadgeTone::Bad),
                         }
@@ -585,7 +591,7 @@ impl App {
                             {
                                 withdraw = Some(s(sub, "id"));
                             }
-                            if state == "landed"
+                            if can_open
                                 && btn_default(ui, tr("去演示厅查看")).clicked()
                             {
                                 goto_showroom = true;
@@ -602,7 +608,7 @@ impl App {
             if review_state_is_pending(&state) && online {
                 nodes.push(CardMenuNode::item(0, tr("撤回")));
             }
-            if state == "landed" {
+            if can_open {
                 nodes.push(CardMenuNode::item(1, tr("去演示厅查看")));
             }
             if !nodes.is_empty() {
@@ -1157,7 +1163,12 @@ impl App {
                             badge(ui, tr("待管理员发布"), BadgeTone::Warn)
                         }
                         "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
-                        "landed" => badge(ui, tr("已落地"), BadgeTone::Ok),
+                        "landed" => match s(&sub, "publication_state").as_str() {
+                            "removed" => badge(ui, tr("已审核 · 已下架"), BadgeTone::Warn),
+                            "offline" => badge(ui, tr("已审核 · 未上架"), BadgeTone::Warn),
+                            "live" => badge(ui, tr("已审核 · 已上架"), BadgeTone::Ok),
+                            _ => badge(ui, tr("已落地"), BadgeTone::Ok),
+                        },
                         "rejected" => badge(ui, tr("已驳回"), BadgeTone::Bad),
                         "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
                         _ => {}

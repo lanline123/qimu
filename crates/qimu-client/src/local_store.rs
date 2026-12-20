@@ -881,16 +881,27 @@ impl LocalStore {
     /// local: nothing on this road leaves the machine.
     /// Returns the created row in exactly the shape
     /// `list_local_showroom` feeds the wall.
-    pub fn fix_index_as_local_presentation(&self, index_id: &str) -> Result<Value, String> {
+    pub fn fix_index_as_local_presentation(
+        &self, index_id: &str, branch: &str, history: Option<&str>, published: bool,
+    ) -> Result<Value, String> {
         let (new_index_id, title) = {
             let store = self.store.lock().unwrap();
             let index = store
                 .get_module_index(index_id)?
                 .ok_or_else(|| "本地库中没有这个索引".to_string())?;
             let title = index.name.clone();
+            let selected = if published {
+                store.list_module_index_pins(index_id)?.ok_or("尚未发布")?;
+                None
+            } else if let Some(commit_id) = history {
+                Some(commit_id.to_string())
+            } else {
+                Some(store.get_module_index_branch_head(index_id, branch)?
+                    .ok_or("当前分支没有可发布的提交")?)
+            };
             let landing = store.land_module_index_frozen_copy(
                 index_id,
-                None,
+                selected.as_deref(),
                 &self.default_group_id,
                 &self.owner.display_name,
             )?;
@@ -1373,20 +1384,27 @@ impl LocalStore {
         item_id: &str,
         include_notes: bool,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
-        self.assemble_showroom_deck_inner(item_id, include_notes, None, false)
+        self.assemble_showroom_in_language(item_id, include_notes, "")
+    }
+
+    pub fn assemble_showroom_in_language(
+        &self, item_id: &str, include_notes: bool, language: &str,
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
+        self.assemble_showroom_deck_inner(item_id, include_notes, None, false, language)
             .map(|result| result.map(|(bytes, pages, _, _, _, _, _)| (bytes, pages)))
     }
 
     pub fn assemble_showroom_deck_with_quality(
         &self,
         item_id: &str,
+        language: &str,
         include_notes: bool,
         image_quality: qimu_core::store_media::ExportImageQuality,
     ) -> Option<Result<(Vec<u8>, i64, usize, Vec<(String, usize)>), String>> {
         if let Err(error) = ensure_export_quality_allowed(image_quality) {
             return Some(Err(error));
         }
-        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), false)
+        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), false, language)
             .map(|result| {
                 result.map(|(bytes, pages, degraded, _, _, _, safety)| {
                     (bytes, pages, degraded, safety)
@@ -1427,10 +1445,30 @@ impl LocalStore {
             String,
         >,
     > {
+        self.estimate_showroom_in_language(item_id, include_notes, image_quality, "")
+    }
+
+    pub fn estimate_showroom_in_language(
+        &self,
+        item_id: &str,
+        include_notes: bool,
+        language: &str,
+        image_quality: qimu_core::store_media::ExportImageQuality,
+    ) -> Option<
+        Result<
+            (
+                qimu_core::store_media::PptxSizeEstimate,
+                Vec<u8>,
+                i64,
+                (u64, i64),
+            ),
+            String,
+        >,
+    > {
         if let Err(error) = ensure_export_quality_allowed(image_quality) {
             return Some(Err(error));
         }
-        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), true)
+        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), true, language)
             .map(|result| {
                 result.and_then(|(_, pages, _, estimate, bytes, stamp, _)| {
                     match (estimate, bytes, stamp) {
@@ -1449,6 +1487,7 @@ impl LocalStore {
         include_notes: bool,
         image_quality: Option<qimu_core::store_media::ExportImageQuality>,
         estimate_only: bool,
+        language: &str,
     ) -> Option<
         Result<
             (
@@ -1492,13 +1531,16 @@ impl LocalStore {
                 .canon_index_id
                 .as_deref()
                 .expect("canon anchor checked above");
-            let entries = store.read_showroom_canon_entries(
-                canon_index_id,
-                item.canon_commit_id.as_deref(),
-                None,
-            )?;
+            let entries = if store.index_is_frozen_with_manifest(canon_index_id)? {
+                Vec::new()
+            } else {
+                store.read_showroom_canon_entries(
+                    canon_index_id, item.canon_commit_id.as_deref(),
+                    Some(language).filter(|s| !s.is_empty()),
+                )?
+            };
             let (pkgs, bindings, binding_scripts) =
-                store.canon_export_material(&entries)?;
+                store.strategy_export_material(canon_index_id, &entries)?;
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
@@ -2050,6 +2092,7 @@ impl LocalStore {
     pub fn showroom_deck_spec(
         &self,
         item_id: &str,
+        language: &str,
         include_notes: bool,
     ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
         let store = self.lock_timed("showroom_deck_spec");
@@ -2068,7 +2111,7 @@ impl LocalStore {
             let presentation = store.read_canon_presentation(
                 &index_id,
                 item.canon_commit_id.as_deref(),
-                None,
+                Some(language).filter(|s| !s.is_empty()),
             )?;
             // The values' own error is carried, not raised
             // here: the standing order raises it only after

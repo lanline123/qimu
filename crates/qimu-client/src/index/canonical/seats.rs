@@ -350,6 +350,36 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|x| s(x, "name"))
             .unwrap_or_default();
+        let mut sources = Vec::new();
+        let mut commit_id = commit_id;
+        if let Some(local) = &self.local {
+            let store = local.lock_timed("submission_sources");
+            let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
+            let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
+            let head = store.get_module_index_branch_head(index_id, branch).ok().flatten();
+            if let Some(id) = &head {
+                sources.push((Some(id.clone()), format!("当前已保存版本 · {branch} · {id}")));
+            }
+            if let Ok(Some(board)) = store.list_module_index_pins(index_id) {
+                sources.push((None, format!("已发布版本 · {}", board.commit_id)));
+                if self.page == Page::Showroom || (detail && self.index.canonical_pins_open) {
+                    commit_id = None;
+                }
+            } else if commit_id.is_none() {
+                commit_id = head.clone();
+            }
+            for commit in store.list_module_index_commits(index_id, branch).unwrap_or_default() {
+                if head.as_ref() != Some(&commit.id) {
+                    sources.push((Some(commit.id.clone()), format!("历史版本 · {} · {}", commit.message, commit.id)));
+                }
+            }
+            if let Some(id) = &commit_id {
+                if !sources.iter().any(|(choice, _)| choice == &commit_id) {
+                    sources.insert(0, (Some(id.clone()), format!("选定版本 · {id}")));
+                }
+            }
+        }
+        self.index.submission_sources = sources;
         let supersedes_options = self.submission_supersedes_options(Some(index_id));
         self.index.submission_preview = None;
         self.index.canonical_submission = Some(CanonicalSubmission {
@@ -846,10 +876,17 @@ impl App {
         // library in-process, and the receipt names where
         // the product stands (the VZ copy seat's wording
         // discipline).
-        match self
-            .local
-            .as_ref()
-            .map(|l| l.fix_index_as_local_presentation(index_id))
+        let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
+        let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
+        let published = detail && self.index.canonical_pins_open;
+        let history = if detail && !published { self.index.canonical_history.as_deref() } else { None };
+        if history.is_some() && (history == Some("") || self.index.canonical_compare.is_some()) {
+            self.msg = "请先打开一个历史版本".into();
+            return;
+        }
+        match self.local.as_ref().map(|l| {
+            l.fix_index_as_local_presentation(index_id, branch, history, published)
+        })
         {
             Some(Ok(row)) => {
                 self.refresh_local();

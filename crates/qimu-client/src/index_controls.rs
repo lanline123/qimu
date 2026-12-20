@@ -740,7 +740,7 @@ impl App {
             // entry. Off the submission faces it stands
             // down as before; no seat is added or removed.
             let submit_tip = if submit_ready {
-                "投稿当前选中的对象".to_string()
+                if on_index { "发布到组织演示厅，审核通过后上架" } else { "投稿当前选中的对象" }.to_string()
             } else if submit_reason.is_empty() {
                 "新建投稿：选择要投稿的索引或演示".to_string()
             } else {
@@ -750,7 +750,7 @@ impl App {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Publish,
-                    "投稿",
+                    if on_index { "发布到组织" } else { "投稿" },
                     &submit_tip,
                     true,
                     false,
@@ -771,12 +771,12 @@ impl App {
             // from the #20.1.1 header pill cluster, where
             // line YH first landed it.
             let fix = if fix_ready || !on_index {
-                icons.tool(ui, ChromeIcon::Fix, "固定到演示", fix_ready, false, true)
+                icons.tool(ui, ChromeIcon::Fix, "仅本机演示", fix_ready, false, true)
             } else {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Fix,
-                    "固定到演示",
+                    "仅本机演示",
                     "先打开一个索引",
                     false,
                     false,
@@ -995,6 +995,14 @@ impl App {
                             commit_id,
                         }) => {
                             let mut selected = commit_id.clone();
+                            if on_index && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str())
+                                && !self.index.canonical_pins_open {
+                                if let Some(id) = &self.index.canonical_history {
+                                    if !id.is_empty() && self.index.canonical_compare.is_none() {
+                                        selected = Some(id.clone());
+                                    }
+                                }
+                            }
                             if selected.is_none() && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str()) {
                                 let branch = self.index.canonical_branch.clone();
                                 let path = format!("/v1/module-indexes/{index_id}/branches/{branch}");

@@ -979,6 +979,8 @@ pub(super) struct IndexState {
     /// surface, if any (line XM1): the folder + audience
     /// choices ride with the package, frozen at submission
     /// time (publish retired, user ruling 2026-12-07).
+    pub(super) submission_sources: Vec<(Option<String>, String)>,
+    pub(super) submission_check: String,
     pub(super) submission_preview: Option<serde_json::Value>,
     pub(super) canonical_submission: Option<CanonicalSubmission>,
     /// The submission create picker (line T7), when it
@@ -1093,6 +1095,8 @@ impl Default for IndexState {
             canonical_index_folders: std::collections::HashMap::new(),
             canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
+            submission_sources: Vec::new(),
+            submission_check: String::new(),
             submission_preview: None,
             canonical_submission: None,
             canonical_submission_pick: None,
@@ -1144,6 +1148,8 @@ impl IndexState {
         self.canonical_import_insert = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
+        self.submission_sources.clear();
+        self.submission_check.clear();
         self.submission_preview = None;
         self.canonical_submission_pick = None;
         self.canonical_merge = None;

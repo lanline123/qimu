@@ -837,7 +837,19 @@ pub(crate) async fn list_submissions(
             it.reviewed_by = name.clone();
         }
     }
-    Ok(Json(json!({ "items": items })))
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let mut row = json!(item);
+        if let Some(id) = item.landed_showroom_id.as_deref() {
+            row["publication_state"] = match store.get_showroom(id).map_err(bad)? {
+                Some(entry) if entry.state == "live" => json!("live"),
+                Some(entry) if entry.state == "rejected" => json!("removed"),
+                _ => json!("offline"),
+            };
+        }
+        rows.push(row);
+    }
+    Ok(Json(json!({ "items": rows })))
 }
 
 pub(crate) async fn review_submission(
@@ -3018,6 +3030,7 @@ pub(crate) async fn remove_library_entry(
 pub(crate) fn showroom_export_entries(
     store: &Store,
     item: &ShowroomRec,
+    language: Option<&str>,
 ) -> Result<
     (Vec<qimu_core::module_model::ModuleIndexEntry>, SourceRef),
     (StatusCode, Json<Value>),
@@ -3025,9 +3038,12 @@ pub(crate) fn showroom_export_entries(
     let Some(canon_index_id) = &item.canon_index_id else {
         return Err(bad("该演示为旧版条目，已随旧锚退役，无法导出"));
     };
-    let entries = store
-        .read_showroom_canon_entries(canon_index_id, item.canon_commit_id.as_deref(), None)
-        .map_err(bad)?;
+    let entries = if store.index_is_frozen_with_manifest(canon_index_id).map_err(bad)? {
+        Vec::new()
+    } else {
+        store.read_showroom_canon_entries(canon_index_id, item.canon_commit_id.as_deref(), language)
+            .map_err(bad)?
+    };
     let source = SourceRef {
         index_id: canon_index_id.clone(),
         branch: "main".to_string(),
@@ -3085,7 +3101,7 @@ async fn showroom_pptx_request(
             if !store.showroom_item_access(&user, &item).map_err(bad)? {
                 return Err(not_found());
             }
-            showroom_export_entries(&store, &item)?
+            showroom_export_entries(&store, &item, req.language.as_deref())?
         };
         let kind = req.kind.as_deref().unwrap_or("personal");
         let include_notes = req.include_notes.unwrap_or(false);
@@ -3147,6 +3163,7 @@ pub(crate) fn deck_to_pdf(deck: &[u8], form: &str, page: Option<usize>) -> Resul
 
 #[derive(Deserialize)]
 pub(crate) struct PdfExportReq {
+    language: Option<String>,
     kind: Option<String>,
     form: Option<String>,
     page: Option<usize>,
@@ -3184,7 +3201,7 @@ pub(crate) async fn export_showroom_pdf(
             return Err(not_found());
         }
         let exporter: Option<UserRec> = Some(user);
-        let (entries, source) = showroom_export_entries(&store, &item)?;
+        let (entries, source) = showroom_export_entries(&store, &item, req.language.as_deref())?;
         let kind = req.kind.as_deref().unwrap_or("personal");
         (entries, source, exporter, kind)
     };
@@ -3552,6 +3569,7 @@ mod share_route_tests {
     async fn pptx_estimates_obey_export_access_and_measure_the_actual_package() {
         let (st, _, root, _, carol, _, index_id, item_id) = fixture("pptx-estimate");
         let request = || Json(ExportReq {
+            language: None,
             kind: Some("company".to_string()),
             include_notes: Some(true),
             image_quality: Some(json!("150")),

@@ -219,6 +219,7 @@ pub(super) enum EstimateCacheKey {
     },
     Showroom {
         item_id: String,
+        language: String,
         quality: ExportImageQuality,
         stamp: (u64, i64),
     },
@@ -299,6 +300,7 @@ fn take_cached_canonical(
 }
 
 fn take_cached_showroom(
+    language: &str,
     item_id: &str,
     quality: ExportImageQuality,
     stamp: (u64, i64),
@@ -306,9 +308,10 @@ fn take_cached_showroom(
     take_estimate_cache(|key| match key {
         EstimateCacheKey::Showroom {
             item_id: cached_id,
+            language: cached_language,
             quality: cached_quality,
             stamp: cached_stamp,
-        } => cached_id == item_id && *cached_quality == quality && *cached_stamp == stamp,
+        } => cached_language == language && cached_id == item_id && *cached_quality == quality && *cached_stamp == stamp,
         EstimateCacheKey::Canonical { .. } => false,
     })
 }
@@ -980,7 +983,7 @@ pub(super) async fn exec_produce(
             form,
             page,
         } => {
-            let mut body = json!({ "kind": "personal", "form": form });
+            let mut body = json!({ "language": snap.presentation_language(&item_id), "kind": "personal", "form": form });
             if let Some(p) = page {
                 body["page"] = json!(p);
             }
@@ -1441,10 +1444,10 @@ async fn canon_land(
         .local
         .as_ref()
         .ok_or_else(|| tr("本地库未打开，无法落地").to_string())?;
-    let path = format!(
-        "{}?transfer=1",
-        crate::canon_present::presentation_fetch_path(item_id, "")
+    let mut path = crate::canon_present::presentation_fetch_path(
+        item_id, snap.presentation_language(item_id),
     );
+    path.push_str(if path.contains('?') { "&transfer=1" } else { "?transfer=1" });
     let mut payload = client
         .call(&snap.server, snap.token.as_deref(), "GET", &path, None)
         .await
@@ -1587,7 +1590,7 @@ async fn deck_bytes(
     // at this tier already encoded the final deck.
     if include_notes {
         if let Some(stamp) = snap.local.as_ref().and_then(|local| local.change_stamp()) {
-            if let Some(cached) = take_cached_showroom(item_id, image_quality, stamp) {
+            if let Some(cached) = take_cached_showroom(snap.presentation_language(item_id), item_id, image_quality, stamp) {
                 return Ok((
                     cached.bytes,
                     cached.pages,
@@ -1598,7 +1601,7 @@ async fn deck_bytes(
         }
     }
     if let Some(local) = &snap.local {
-        match local.assemble_showroom_deck_with_quality(item_id, include_notes, image_quality) {
+        match local.assemble_showroom_deck_with_quality(item_id, snap.presentation_language(item_id), include_notes, image_quality) {
             Some(Ok(pair)) => return Ok(pair),
             Some(Err(e)) => {
                 startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
@@ -1623,7 +1626,7 @@ async fn deck_bytes(
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "kind": "personal", "include_notes": include_notes, "image_quality": image_quality })),
+            Some(json!({ "language": snap.presentation_language(item_id), "kind": "personal", "include_notes": include_notes, "image_quality": image_quality })),
         )
         .await
         .map_err(|f| f.into_string())?;
@@ -1651,7 +1654,7 @@ async fn deck_pdf(
     knocked: &mut bool,
 ) -> Result<(Vec<u8>, usize), String> {
     if let Some(local) = &snap.local {
-        match local.assemble_showroom_deck(item_id, false) {
+        match local.assemble_showroom_in_language(item_id, false, snap.presentation_language(item_id)) {
             Some(Ok((deck, _))) => {
                 return match local_render::export_pdf(&deck, "slides", None, true) {
                     Ok(bytes) => Ok((bytes, 0)),
@@ -1673,7 +1676,7 @@ async fn deck_pdf(
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export-pdf"),
-            Some(json!({ "kind": "personal", "form": "slides" })),
+            Some(json!({ "language": snap.presentation_language(item_id), "kind": "personal", "form": "slides" })),
         )
         .await
         .map_err(|f| f.into_string())?;
@@ -1696,7 +1699,7 @@ async fn share_item_bytes(
     if let Some((bytes, _)) = local_first(
         snap.local
             .as_ref()
-            .and_then(|local| local.assemble_showroom_deck(item_id, true)),
+            .and_then(|local| local.assemble_showroom_in_language(item_id, true, snap.presentation_language(item_id))),
         "本地组装分享稿件失败，回退服务端导出",
     ) {
         return Ok(bytes);
@@ -1707,7 +1710,7 @@ async fn share_item_bytes(
             snap.token.as_deref(),
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "kind": "personal" })),
+            Some(json!({ "language": snap.presentation_language(item_id), "kind": "personal", "include_notes": true })),
         )
         .await
         .map_err(|f| f.into_string())?;

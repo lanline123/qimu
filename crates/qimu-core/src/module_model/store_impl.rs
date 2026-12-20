@@ -1905,10 +1905,7 @@ impl crate::store::Store {
     /// left a stale or hollow manifest behind would
     /// present the wrong deck as frozen.
     pub fn set_module_index_pins(&mut self, index_id: &str, commit_id: &str) -> Result<ModuleIndexPinSet, String> {
-        let order = self.base_lang_order();
-        let set = set_index_pins(&mut self.conn, index_id, commit_id, &order).map_err(|e| e.to_string())?;
-        self.freeze_module_index_manifest(index_id, Some(commit_id), None)?;
-        Ok(set)
+        self.set_module_index_pins_with_strategy(index_id, commit_id, None)
     }
 
     pub fn list_module_index_pins(&self, index_id: &str) -> Result<Option<ModuleIndexPinSet>, String> {
@@ -1919,8 +1916,10 @@ impl crate::store::Store {
     /// manifest clear together — neither half of the
     /// publish freeze outlives the other.
     pub fn clear_module_index_pins(&mut self, index_id: &str) -> Result<(), String> {
-        clear_index_pins(&self.conn, index_id).map_err(|e| e.to_string())?;
-        self.clear_module_index_frozen_manifest(index_id)
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        clear_index_pins(&tx, index_id).map_err(|e| e.to_string())?;
+        crate::frozen_manifest::clear_frozen_manifest(&tx, index_id).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// One index's publish strategy (line B2): the tier its
@@ -1960,10 +1959,22 @@ impl crate::store::Store {
         commit_id: &str,
         strategy: Option<PublishStrategy>,
     ) -> Result<ModuleIndexPinSet, String> {
-        let pin_set = self.set_module_index_pins(index_id, commit_id)?;
+        // Commit revisions, board, strategy and captured pages as one publication.
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let order = self.base_lang_order();
+        let versions: Vec<_> = self.read_module_index_entries_resolved(commit_id)?
+            .into_iter().map(|entry| entry.version_id).collect();
+        publish_pending_page_revisions_for_versions_tx(&tx, &versions)
+            .map_err(|e| e.to_string())?;
+        set_index_pins_tx(&tx, index_id, commit_id, &order).map_err(|e| e.to_string())?;
         if let Some(strategy) = strategy {
-            self.set_module_index_publish_strategy(index_id, strategy)?;
+            set_index_publish_strategy(&tx, index_id, strategy).map_err(|e| e.to_string())?;
         }
+        let pin_set = self.list_module_index_pins(index_id)?
+            .ok_or_else(|| "索引为空，无法发布".to_string())?;
+        let presentation = self.read_canon_presentation_standing(index_id, Some(commit_id), None)?;
+        self.capture_frozen_manifest_in_tx(&presentation)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(pin_set)
     }
 
@@ -1989,6 +2000,9 @@ impl crate::store::Store {
         surface: StrategySurface,
         requested_language: Option<&str>,
     ) -> Result<Vec<ModuleIndexEntry>, String> {
+        if let Some(rows) = self.frozen_presentation_entries(index_id)? {
+            return Ok(rows);
+        }
         let order = self.base_lang_order();
         read_index_pins_resolved_for_surface(
             &self.conn,
@@ -2012,6 +2026,32 @@ impl crate::store::Store {
     /// rung down — and with neither board nor commit the
     /// presentation is empty.
     pub fn read_showroom_canon_entries(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<ModuleIndexEntry>, String> {
+        if let Some(rows) = self.frozen_presentation_entries(index_id)? {
+            return Ok(rows);
+        }
+        self.standing_showroom_entries(index_id, commit_id, requested_language)
+    }
+
+    fn frozen_presentation_entries(&self, index_id: &str) -> Result<Option<Vec<ModuleIndexEntry>>, String> {
+        if self.get_module_index_publish_strategy(index_id)? != PublishStrategy::Frozen {
+            return Ok(None);
+        }
+        Ok(self.read_module_index_frozen_manifest(index_id)?.map(|manifest| {
+            manifest.entries.into_iter().map(|entry| ModuleIndexEntry {
+                version_id: entry.version_id,
+                language: entry.language,
+                policy_json: entry.policy_json,
+                entry_json: entry.entry_json,
+            }).collect()
+        }))
+    }
+
+    pub(crate) fn standing_showroom_entries(
         &self,
         index_id: &str,
         commit_id: Option<&str>,

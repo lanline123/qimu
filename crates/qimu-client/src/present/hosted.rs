@@ -28,7 +28,7 @@ impl App {
         // fallback ever ran. A local assembly failure falls back
         // to the server export below, unchanged (T1 discipline).
         let local_bytes = match &self.local {
-            Some(local) => match local.assemble_showroom_deck(item_id, true) {
+            Some(local) => match local.assemble_showroom_in_language(item_id, true, &self.presentation_language(item_id)) {
                 Some(Ok(v)) => Some(v),
                 Some(Err(e)) => {
                     startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
@@ -51,7 +51,7 @@ impl App {
                 let v = self.call(
                     "POST",
                     &format!("/v1/showroom/{item_id}/export"),
-                    Some(json!({ "kind": "personal", "include_notes": true })),
+                    Some(json!({ "language": self.presentation_language(item_id), "kind": "personal", "include_notes": true })),
                 )?;
                 let data = v
                     .get("data_base64")
@@ -449,7 +449,7 @@ impl App {
         let spec = self
             .local
             .as_ref()
-            .and_then(|l| l.showroom_deck_spec(item_id, true));
+            .and_then(|l| l.showroom_deck_spec(item_id, &self.presentation_language(item_id), true));
         if let Some(Ok(spec)) = spec {
             if self.try_direct_show(title, &spec, mode, from) {
                 return true;

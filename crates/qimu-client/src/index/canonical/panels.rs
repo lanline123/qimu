@@ -223,12 +223,29 @@ impl App {
         );
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text(
-                if new_version { "提交新版本" } else { "投稿" }.to_string(),
+                if new_version { "提交新版本" } else { "发布到组织演示厅" }.to_string(),
             ));
             ui.add_space(4.0);
-            let preview = self.index.submission_preview.clone();
+            if let CanonicalSubmissionTarget::Index { commit_id, .. } = &mut submission.target {
+                let before = commit_id.clone();
+                let choices = &self.index.submission_sources;
+                let current = choices.iter().find(|(id, _)| id.as_ref() == commit_id.as_ref())
+                    .map(|(_, name)| name.as_str()).unwrap_or("默认版本");
+                egui::ComboBox::from_id_salt("submission_commit")
+                    .selected_text(current).show_ui(ui, |ui| {
+                        for (id, name) in choices {
+                            ui.selectable_value(commit_id, id.clone(), name.as_str());
+                        }
+                    });
+                if before != *commit_id {
+                    self.index.submission_preview = None;
+                }
+            }
+            let preview = self.index.submission_preview.as_ref();
             egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 210.0).clamp(90.0, 490.0)).show(ui, |ui| {
-            if let Some(m) = &preview {
+            if let Some(m) = preview {
+                ui.strong(self.index.submission_check.as_str());
+                ui.label(format!("提交说明 · {}", s(&m["commit"], "message")));
                 ui.strong(format!("实际投稿分支 {} · 含下列全部语言和备注", s(&m["commit"], "branch")));
                 for v in m["versions"].as_array().into_iter().flatten() {
                     let module = m["modules"].as_array().into_iter().flatten()
@@ -428,12 +445,17 @@ impl App {
                 other if other.starts_with(qimu_core::store::SCOPE_GROUP_PREFIX) => "指定群组",
                 other => other,
             };
-            ui.label(format!("{} · {}", target, scope));
+            let strategy = match submission.publish_strategy.as_str() {
+                "frozen" => "完全冻结",
+                "reviewed" => "跟随审核版",
+                _ => "始终最新",
+            };
+            ui.label(format!("{target} · {scope} · {strategy}"));
             ui.horizontal(|ui| {
                 if ui.button(if preview.is_some() {
-                    if new_version { "提交新版本" } else { "确认投稿" }
+                    if new_version { "提交新版本" } else { "提交审核" }
                 } else {
-                    "预览实际投稿内容"
+                    "发布前检查与预览"
                 }).clicked() {
                     actions.push(CanonicalAction::ConfirmSubmission);
                 }

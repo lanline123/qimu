@@ -97,7 +97,12 @@ impl App {
                         "pending_dept" => "待部门审核",
                         "pending_admin" => "待管理员审核",
                         "pending" => "待审核",
-                        "landed" => "已落地",
+                        "landed" => match s(item, "publication_state").as_str() {
+                            "live" => "已审核 · 已上架",
+                            "removed" => "已审核 · 已下架",
+                            "offline" => "已审核 · 未上架",
+                            _ => "已落地",
+                        },
                         "rejected" => "已驳回",
                         "expired" => "已过期",
                         _ => "未知状态",

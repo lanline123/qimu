@@ -2215,7 +2215,7 @@ Err(error) => {
         if let Some((bytes, _)) = local_first(
             self.local
                 .as_ref()
-                .and_then(|local| local.assemble_showroom_deck(item_id, true)),
+                .and_then(|local| local.assemble_showroom_in_language(item_id, true, &self.presentation_language(item_id))),
             "本地组装分享稿件失败，回退服务端导出",
         ) {
             return Ok(bytes);
@@ -2223,7 +2223,7 @@ Err(error) => {
         let v = self.call(
             "POST",
             &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "kind": "personal" })),
+            Some(json!({ "language": self.presentation_language(item_id), "kind": "personal", "include_notes": true })),
         )?;
         server_export_bytes(&v, "服务端导出未返回文件内容")
     }

@@ -109,6 +109,15 @@ pub struct CanonPresentation {
 }
 
 impl CanonPresentation {
+    pub fn resolved_entries(&self) -> Vec<ModuleIndexEntry> {
+        self.entries.iter().map(|entry| ModuleIndexEntry {
+            version_id: entry.version_id.clone(),
+            language: entry.language.clone(),
+            policy_json: entry.policy_json.clone(),
+            entry_json: entry.entry_json.clone(),
+        }).collect()
+    }
+
     pub fn page_count(&self) -> usize {
         self.entries.iter().map(|e| e.pages.len()).sum()
     }
@@ -229,7 +238,7 @@ impl Store {
         let index = self
             .get_module_index(index_id)?
             .ok_or_else(|| "演示锚定的索引不存在".to_string())?;
-        let resolved = self.read_showroom_canon_entries(
+        let resolved = self.standing_showroom_entries(
             index_id,
             commit_id,
             requested_language,
@@ -383,25 +392,33 @@ impl Store {
             std::collections::HashSet::new();
         let mut group_built: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
+        let snapshot = if self.get_module_index_publish_strategy(index_id)?
+            == crate::module_model::PublishStrategy::Frozen {
+            self.read_module_index_frozen_manifest(index_id)?
+        } else { None };
         for entry in &presentation.entries {
-            let version = self
-                .get_module_version(&entry.version_id)?
-                .ok_or_else(|| "演示条目无法解析到版本".to_string())?;
-            if version.kind != VersionKind::Formal {
-                return Err("演示条目解析到的版本不是正式版，不能取用".into());
-            }
-            let number = version
-                .number
-                .clone()
-                .ok_or_else(|| "演示条目解析到的正式版没有版本号".to_string())?;
+            // A frozen package owns its bytes and identities even after source deletion.
+            let number = entry.version_number.clone()
+                .ok_or_else(|| "演示条目不是正式版，不能取用".to_string())?;
+            let created_ms = if let Some(frozen) = &snapshot {
+                frozen.created_ms
+            } else {
+                let version = self.get_module_version(&entry.version_id)?
+                    .ok_or_else(|| "演示条目无法解析到版本".to_string())?;
+                if version.kind != VersionKind::Formal {
+                    return Err("演示条目不是正式版，不能取用".into());
+                }
+                version.created_ms
+            };
             if !modules.iter().any(|m| m.id == entry.module_id) {
-                let module = self
-                    .get_module_record(&entry.module_id)?
-                    .ok_or_else(|| "演示条目引用的模块不存在".to_string())?;
+                let description = if snapshot.is_some() {
+                    String::new()
+                } else {
+                    self.get_module_record(&entry.module_id)?
+                        .ok_or_else(|| "演示条目引用的模块不存在".to_string())?.description
+                };
                 modules.push(crate::store::CanonSubmissionModule {
-                    id: module.id.clone(),
-                    name: module.name.clone(),
-                    description: module.description.clone(),
+                    id: entry.module_id.clone(), name: entry.module_name.clone(), description,
                 });
             }
             let vpos = match versions.iter().position(|v| v.id == entry.version_id) {
@@ -411,7 +428,7 @@ impl Store {
                         id: entry.version_id.clone(),
                         module_id: entry.module_id.clone(),
                         number,
-                        created_ms: version.created_ms,
+                        created_ms,
                         groups: Vec::new(),
                     });
                     versions.len() - 1
@@ -426,11 +443,7 @@ impl Store {
                             page.page_id
                         ));
                     }
-                    let bytes = self
-                        .get_module_page_content(&page.page_id)?
-                        .ok_or_else(|| {
-                            format!("演示页面内容不存在：{}", page.page_id)
-                        })?;
+                    let bytes = self.file_get(&page.content_hash)?;
                     let mut h = Sha256::new();
                     h.update(&bytes);
                     let content_hash = format!("{:x}", h.finalize());
@@ -480,16 +493,8 @@ impl Store {
     /// exact body `POST /v1/submissions` stages and
     /// `land_submission` consumes.
     ///
-    /// The frozen set is the index's pin board when one
-    /// exists, else the caller's commit, else the main branch
-    /// head — read through the same unified resolution chain
-    /// every other consumer shares
-    /// (`read_showroom_canon_entries`: pin board first,
-    /// anchored commit behind it), so the package names
-    /// exactly the versions a publish freeze would freeze.
-    /// The manifest's commit carries the frozen commit's own
-    /// branch and message.
-    ///
+    /// An explicit working or historical commit always wins. With no
+    /// explicit choice, use the published board, then the main head.
     /// One deliberate difference from the fetch bundle: a
     /// submission carries each resolved version WHOLE —
     /// every language group the version owns, in full —
@@ -528,33 +533,37 @@ impl Store {
         let index = self
             .get_module_index(index_id)?
             .ok_or_else(|| "投稿的索引不存在".to_string())?;
-        // The frozen commit: the pin board's own commit when
-        // a board exists (the board is the standing freeze and
-        // the resolution read prefers it over any commit),
-        // else the caller's commit — validated against the
-        // index — else the main branch head.
-        let pin_set = self.list_module_index_pins(index_id)?;
-        let frozen_commit_id = match &pin_set {
-            Some(set) => Some(set.commit_id.clone()),
-            None => match commit_id {
-                Some(id) => {
-                    let commit = self
-                        .get_module_index_commit(id)?
-                        .ok_or_else(|| "投稿的索引提交不存在".to_string())?;
-                    if commit.index_id != index_id {
-                        return Err("投稿的索引提交不属于该索引".into());
+        let (frozen_commit_id, resolved) = if let Some(id) = commit_id {
+            let commit = self.get_module_index_commit(id)?
+                .filter(|c| c.index_id == index_id)
+                .ok_or_else(|| "投稿的提交不存在或不属于该索引".to_string())?;
+            (Some(commit.id), self.read_module_index_entries_resolved(id)?)
+        } else {
+            let id = match self.list_module_index_pins(index_id)? {
+                Some(set) => {
+                    if self.index_is_frozen_with_manifest(index_id)? {
+                        let (mut manifest, files) = self.build_canon_presentation_fetch(
+                            index_id, Some(&set.commit_id), None)?;
+                        if let Some(commit) = self.get_module_index_commit(&set.commit_id)? {
+                            manifest.commit.branch = commit.branch;
+                            manifest.commit.message = commit.message;
+                        }
+                        if manifest.commit.entries.is_empty() {
+                            return Err("投稿的索引没有任何条目".into());
+                        }
+                        return Ok((manifest, files));
                     }
-                    Some(id.to_string())
+                    Some(set.commit_id)
                 }
                 None => self.get_module_index_branch_head(index_id, "main")?,
-            },
+            };
+            let rows = self.read_showroom_canon_entries(index_id, id.as_deref(), None)?;
+            (id, rows)
         };
         let frozen_commit = match &frozen_commit_id {
             Some(id) => self.get_module_index_commit(id)?,
             None => None,
         };
-        let resolved =
-            self.read_showroom_canon_entries(index_id, frozen_commit_id.as_deref(), None)?;
         if resolved.is_empty() {
             return Err("投稿的索引没有任何条目".into());
         }

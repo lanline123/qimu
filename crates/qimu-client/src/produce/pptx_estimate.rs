@@ -224,8 +224,9 @@ async fn showroom(
 ) -> Result<(PptxSizeEstimate, Option<CachedEstimateDeck>), String> {
     if let Some(local) = snap.local.clone() {
         let local_id = id.clone();
+        let language = snap.presentation_language(&id).to_owned();
         let estimate = tokio::task::spawn_blocking(move || {
-            local.estimate_showroom_deck_with_bytes(&local_id, true, quality)
+            local.estimate_showroom_in_language(&local_id, true, &language, quality)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -244,6 +245,7 @@ async fn showroom(
                 }
                 let entry = CachedEstimateDeck::new(
                     EstimateCacheKey::Showroom {
+                        language: snap.presentation_language(&id).to_owned(),
                         item_id: id,
                         quality,
                         stamp,
@@ -276,7 +278,7 @@ async fn showroom(
             "POST",
             &format!("/v1/showroom/{id}/export-estimate"),
             // Keep speaker notes in the preview, like the LAN PPTX export.
-            Some(json!({ "kind": "personal", "include_notes": true, "image_quality": quality })),
+            Some(json!({ "language": snap.presentation_language(&id), "kind": "personal", "include_notes": true, "image_quality": quality })),
         )
         .await
         .map_err(|f| estimate_server_error(f.into_string()))?;

@@ -79,15 +79,14 @@ fn presentation_item_for_read(
 /// the submitter rendered as display name with the stable
 /// id alongside.
 fn presentation_item_value(
-    st: &St,
+    names: Option<&serde_json::Map<String, Value>>,
     item: &qimu_core::store::ShowroomRec,
     submitter_names: &std::collections::HashMap<String, String>,
     guest: bool,
 ) -> Value {
     let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
-    {
-        let store = st.store.lock().unwrap();
-        value = payload_with_names(&store, "showroom", &item.id, value);
+    if let Some(map) = names.filter(|map| !map.is_empty()) {
+        value["names"] = Value::Object(map.clone());
     }
     if guest {
         // Retained narrowing from 527e4f6e: a guest wire
@@ -148,12 +147,8 @@ pub(crate) async fn list_presentations(
         .get("lang")
         .map(|s| s.as_str())
         .filter(|s| !s.is_empty());
-    // Phase one, under the store lock: filter to the
-    // caller's live canonical set and read each row's
-    // presentation summary. The lock is then dropped before
-    // the per-item wire presentation, which locks again per
-    // item (the showroom list's own pattern).
-    let (kept, summaries, submitter_names) = {
+    // Resolve each distinct anchor once, then serialize outside the lock.
+    let (kept, summaries, submitter_names, total, names) = {
         let store = st.store.lock().unwrap();
         let mut items = store.list_showroom(Some("live")).map_err(bad)?;
         items.retain(|item| item.canon_index_id.is_some());
@@ -169,9 +164,18 @@ pub(crate) async fn list_presentations(
                 kept.push(item);
             }
         }
+        // Paginate only after access and scope filtering. Older clients
+        // omit limit and still receive the complete list.
+        let offset = q.get("offset").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 500)).unwrap_or(kept.len());
+        let total = kept.len();
+        let kept: Vec<_> = kept.into_iter().skip(offset).take(limit).collect();
+        let mut cache = std::collections::HashMap::new();
         let mut summaries = Vec::with_capacity(kept.len());
         for item in &kept {
-            let summary = store
+            let key = (item.canon_index_id.clone(), item.canon_commit_id.clone());
+            let summary = cache.entry(key).or_insert_with(|| store
                 .read_canon_presentation(
                     item.canon_index_id.as_deref().unwrap_or_default(),
                     item.canon_commit_id.as_deref(),
@@ -188,22 +192,25 @@ pub(crate) async fn list_presentations(
                         presentation.page_count(),
                         presentation.languages(),
                         cover,
+                        presentation.resolved_entries(),
                     )
                 })
-                .unwrap_or((0, 0, Vec::new(), None));
+                .unwrap_or_default()).clone();
             summaries.push(summary);
         }
         let submitter_names: std::collections::HashMap<String, String> = store
             .list_users()
             .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
             .unwrap_or_default();
-        (kept, summaries, submitter_names)
+        let ids = kept.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        let names = store.object_names_maps("showroom", &ids).unwrap_or_default();
+        (kept, summaries, submitter_names, total, names)
     };
     let mut rows = Vec::with_capacity(kept.len());
-    for (item, (entry_count, page_count, languages, cover_page_id)) in
+    for (item, (entry_count, page_count, languages, cover_page_id, canon_entries)) in
         kept.iter().zip(summaries)
     {
-        let mut value = presentation_item_value(&st, item, &submitter_names, user.is_none());
+        let mut value = presentation_item_value(names.get(&item.id), item, &submitter_names, user.is_none());
         value["entry_count"] = json!(entry_count);
         value["page_count"] = json!(page_count);
         value["languages"] = json!(languages);
@@ -217,19 +224,10 @@ pub(crate) async fn list_presentations(
         // legacy resolution leaves `resolved_entries`
         // empty, exactly as the showroom list presents it.
         value["resolved_entries"] = json!([]);
-        if let Some(canon_index_id) = &item.canon_index_id {
-            let store = st.store.lock().unwrap();
-            if let Ok(canon_entries) = store.read_showroom_canon_entries(
-                canon_index_id,
-                item.canon_commit_id.as_deref(),
-                lang,
-            ) {
-                value["canon_entries"] = json!(canon_entries);
-            }
-        }
+        value["canon_entries"] = json!(canon_entries);
         rows.push(value);
     }
-    Ok(Json(json!({ "items": rows })))
+    Ok(Json(json!({ "items": rows, "total": total })))
 }
 
 /// GET /v1/presentations/:id — one presentation's full
@@ -266,11 +264,12 @@ pub(crate) async fn get_presentation(
             .unwrap_or_default();
         (presentation, submitter_names)
     };
+    let names = st.store.lock().unwrap().object_names_map("showroom", &item.id).ok();
     let mut presentation_value =
         serde_json::to_value(&presentation).unwrap_or(Value::Null);
     presentation_value["page_count"] = json!(presentation.page_count());
     Ok(Json(json!({
-        "item": presentation_item_value(&st, &item, &submitter_names, user.is_none()),
+        "item": presentation_item_value(names.as_ref(), &item, &submitter_names, user.is_none()),
         "presentation": presentation_value,
     })))
 }
@@ -401,7 +400,7 @@ pub(crate) async fn presentation_thumb(
         // components are kept free of path separators the
         // same way there).
         let key = format!(
-            "mvthumb-{}-{}-{}-{}",
+            "presentation-v3-{}-{}-{}-{}",
             entry.version_id, entry.language, pg.page_id, pg.content_hash
         )
         .replace('/', "_")
@@ -415,10 +414,7 @@ pub(crate) async fn presentation_thumb(
         let render_bytes = if cache_file.exists() {
             Vec::new()
         } else {
-            store
-                .get_module_page_content(&pg.page_id)
-                .map_err(bad)?
-                .ok_or_else(not_found)?
+            store.file_get(&pg.content_hash).map_err(bad)?
         };
         (cache_dir, cache_file, render_bytes)
     };

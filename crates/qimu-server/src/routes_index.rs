@@ -170,7 +170,10 @@ fn build_export_canon_package(
     let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
         let store = st.store.lock().unwrap();
         let (pkgs, bindings, binding_scripts) =
-            store.canon_export_material(entries).map_err(bad)?;
+            match source.as_ref() {
+                Some(anchor) => store.strategy_export_material(&anchor.index_id, entries),
+                None => store.canon_export_material(entries),
+            }.map_err(bad)?;
         if pkgs.is_empty() {
             return Err(bad("没有可导出的页面"));
         }
@@ -651,6 +654,7 @@ pub(crate) fn finish_material_deck(
 /// fields from older clients are ignored by serde.)
 #[derive(Deserialize)]
 pub(crate) struct ExportReq {
+    pub(crate) language: Option<String>,
     pub(crate) kind: Option<String>,
     pub(crate) include_notes: Option<bool>,
     /// Untyped on purpose: `parse_image_quality` owns the

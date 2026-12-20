@@ -1144,6 +1144,21 @@ impl App {
                 return;
             }
         };
+        let baseline = match &submission.target {
+            CanonicalSubmissionTarget::Index { index_id, .. } => self.local.as_ref()
+                .and_then(|local| local.lock_timed("submission_baseline")
+                    .read_module_index_frozen_manifest(index_id).ok().flatten()),
+            _ => None,
+        };
+        let check = match submission_preflight(&manifest, baseline.as_ref()) {
+            Ok(summary) => summary,
+            Err(reason) => {
+                self.msg = format!("发布前检查失败：{reason}");
+                self.index.submission_preview = None;
+                self.index.canonical_submission = Some(submission);
+                return;
+            }
+        };
         // Kept typed for the pending cache conversion
         // recorded at send time (line C).
         let typed_manifest = manifest.clone();
@@ -1156,7 +1171,9 @@ impl App {
             }
         };
         // Rebuild at confirmation so changed content always requires a fresh preview.
-        if self.index.submission_preview.as_ref() != Some(&manifest) {
+        if self.index.submission_preview.as_ref() != Some(&manifest)
+            || self.index.submission_check != check {
+            self.index.submission_check = check;
             self.index.submission_preview = Some(manifest);
             self.index.canonical_submission = Some(submission);
             self.msg = "请核对本次实际投稿内容，含所有语言组和备注".into();
@@ -1234,4 +1251,67 @@ impl App {
         self.page_ref.target.activate_card(list, entry_id);
         self.canonical_service_cut();
     }
+}
+
+// Count displayed occurrences, including repeated entries. The package also
+// carries translations, but they are not extra slides in this presentation.
+fn submission_preflight(
+    manifest: &qimu_core::store::CanonSubmissionManifest,
+    baseline: Option<&qimu_core::frozen_manifest::FrozenManifest>,
+) -> Result<String, String> {
+    use std::collections::{BTreeSet, HashMap};
+    let mut previous = HashMap::<(String, String), Vec<(String, String)>>::new();
+    if let Some(old) = baseline {
+        for page in &old.pages {
+            previous.entry((page.page_id.clone(), page.language.clone()))
+                .or_default().push((page.content_hash.clone(), page.notes_hash.clone()));
+        }
+    }
+    let languages: BTreeSet<_> = manifest.versions.iter()
+        .flat_map(|v| v.groups.iter().map(|g| g.language.as_str())).collect();
+    let mut total = 0usize;
+    let mut added = 0usize;
+    let mut changed = 0usize;
+    let mut notes = 0usize;
+    let mut missing = BTreeSet::new();
+    for (pos, row) in manifest.commit.entries.iter().enumerate() {
+        let entry = &row.entry;
+        let version = manifest.versions.iter().find(|v| v.id == entry.version_id)
+            .ok_or_else(|| format!("第 {} 项引用的版本不存在", pos + 1))?;
+        let group = version.groups.iter().find(|g| g.language.eq_ignore_ascii_case(&entry.language))
+            .filter(|g| !g.pages.is_empty())
+            .ok_or_else(|| format!("第 {} 项缺少 {} 页面", pos + 1, entry.language))?;
+        for lang in &languages {
+            if !version.groups.iter().any(|g| g.language == *lang && !g.pages.is_empty()) {
+                missing.insert(format!("第 {} 项缺 {}", pos + 1, lang));
+            }
+        }
+        for page in &group.pages {
+            if page.content_hash.is_empty() || page.fingerprint.is_empty() {
+                return Err(format!("第 {} 项有页面缺少内容或指纹", pos + 1));
+            }
+            total += 1;
+            if !page.notes_text.trim().is_empty() { notes += 1; }
+            let key = (page.source_page_id.clone(), group.language.clone());
+            match previous.get_mut(&key).and_then(|rows| rows.pop()) {
+                Some((hash, script)) => {
+                    if hash != page.content_hash || script != qimu_core::frozen_manifest::notes_hash(&page.notes_text) {
+                        changed += 1;
+                    }
+                }
+                None => added += 1,
+            }
+        }
+    }
+    if total == 0 { return Err("演示没有可用页面".into()); }
+    let langs = languages.into_iter().collect::<Vec<_>>().join("、");
+    let mut summary = format!("共 {total} 页 · 语言 {langs} · 含备注 {notes} 页");
+    if baseline.is_some() {
+        let removed: usize = previous.values().map(Vec::len).sum();
+        summary.push_str(&format!("\n对比上次本机发布：新增 {added} 页 · 删除 {removed} 页 · 修改 {changed} 页"));
+    }
+    if !missing.is_empty() {
+        summary.push_str(&format!("\n译文不全：{}", missing.into_iter().collect::<Vec<_>>().join("，")));
+    }
+    Ok(summary)
 }
