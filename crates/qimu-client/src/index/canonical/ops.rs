@@ -80,7 +80,19 @@ impl App {
         let Some(seed) = session.reselect.clone() else {
             return false;
         };
-        let before = self.canonical_stored_entries_on(&seed.index_id, &seed.branch);
+        let before = match self.call_work("GET",
+            &format!("/v1/module-indexes/{}/branches/{}", seed.index_id, seed.branch), None)
+            .and_then(|head| head["stored_entries"].as_array().cloned().ok_or_else(|| "缺少索引原始条目".to_string())) {
+            Ok(before) => before,
+            Err(e) => {
+                self.msg = format!("读取索引失败，草稿已保留：{e}");
+                return false;
+            }
+        };
+        if before != seed.entries {
+            self.msg = "索引已更新，未覆盖新内容。请先核对分支再重新选页。".into();
+            return false;
+        }
         let mut used = vec![false; before.len()];
         let mut rows: Vec<Value> = Vec::with_capacity(session.picks.len());
         let mut slots: Vec<(String, String)> = Vec::with_capacity(session.picks.len());

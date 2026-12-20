@@ -530,6 +530,12 @@ fn resolve_data_dir() -> std::path::PathBuf {
 /// exit non-zero.
 fn fatal_startup(msg: &str) -> ! {
     eprintln!("启幕服务器启动失败：{msg}");
+    #[cfg(windows)]
+    if windows_service::active() {
+        let _ = std::fs::write(resolve_data_dir().join("startup-error.txt"), msg);
+        windows_service::failed();
+        std::process::exit(1);
+    }
     eprintln!("按回车键关闭此窗口。");
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
@@ -685,8 +691,21 @@ async fn admin_shutdown(
     })))
 }
 
+mod release;
+#[cfg(windows)]
+mod windows_service;
+
+fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().any(|arg| arg == "--service") {
+        windows_service::dispatch();
+        return;
+    }
+    run_server();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_server() {
     let data_dir = resolve_data_dir();
     // Audit2 X2 ordering: instance lock BEFORE Store::open, so a
     // second instance never re-runs migrations against the live
@@ -697,6 +716,13 @@ async fn main() {
         Ok(l) => l,
         Err(e) => fatal_startup(&e),
     };
+    #[cfg(windows)]
+    if windows_service::active() && std::env::var_os("QIMU_SERVER_DATA_DIR").is_none() {
+        fatal_startup("服务数据目录未配置，已停止初始化");
+    }
+    if let Err(e) = release::before_open(&data_dir) {
+        fatal_startup(&format!("升级前备份失败，未打开数据库：{e}"));
+    }
     let store = match Store::open(&data_dir) {
         Ok(s) => s,
         Err(e) => fatal_startup(&format!(
@@ -709,30 +735,8 @@ async fn main() {
         Ok("0") | Ok("false") => false,
         _ => data_dir.join("standalone.on").exists(),
     };
-    if store.user_count().map(|c| c == 0).unwrap_or(false) {
-        let env_pw = std::env::var("QIMU_ADMIN_PASSWORD").ok();
-        let pw = env_pw.clone().unwrap_or_else(|| "admin12345".to_string());
-        if let Err(e) = store.ensure_seed(&pw) {
-            fatal_startup(&format!("初始化管理员账号失败：{e}"));
-        }
-        // Default-password containment (audit H6): when the seed
-        // password is the built-in default, the account carries
-        // the must-change flag — its first login can do nothing
-        // but change the password (see the auth gate). The
-        // password itself is no longer printed to stdout.
-        // Standalone installs are exempt: the loopback owner
-        // mapping never passes a login screen, and single-machine
-        // use must stay zero-account (standalone ruling); the
-        // default-password exposure there is the machine owner's
-        // own console, not the LAN.
-        if env_pw.is_none() && !standalone {
-            if let Ok(admin) = store.user_by_username("admin") {
-                let _ = store.set_must_change_password(&admin.id, true);
-            }
-            println!("首次启动：已创建超级管理员 admin（初始口令为内置默认值，首次登录必须修改；可用环境变量 QIMU_ADMIN_PASSWORD 指定初始口令）");
-        } else {
-            println!("首次启动：已创建超级管理员 admin（可用环境变量 QIMU_ADMIN_PASSWORD 指定初始口令）");
-        }
+    if let Err(e) = release::initialize(&store, &data_dir, standalone) {
+        fatal_startup(&format!("初始化管理员失败：{e}"));
     }
     if standalone {
         println!("单机模式：回环来源的免登录请求按本机所有者处理（设 QIMU_STANDALONE=0 可禁用）");
@@ -783,6 +787,7 @@ async fn main() {
                     "service": "qimu-server",
                     "name": machine_name(),
                     "version": env!("CARGO_PKG_VERSION"),
+                    "build": option_env!("QIMU_BUILD_ID").unwrap_or("dev"),
                     "apiVersion": API_VERSION,
                     "caps": server_caps(),
                     "minClientApi": MIN_CLIENT_API,
@@ -1157,10 +1162,11 @@ async fn main() {
         .layer(axum::middleware::from_fn(peer_ip_layer))
         .layer(axum::middleware::from_fn(protocol_layer))
         .with_state(state.clone());
-    let port: u16 = std::env::var("QIMU_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8730);
+    let port = match std::env::var("QIMU_PORT") {
+        Ok(raw) => raw.parse::<u16>().ok().filter(|n| *n > 0)
+            .unwrap_or_else(|| fatal_startup("QIMU_PORT 必须为 1 到 65535 之间的整数")),
+        Err(_) => 8730,
+    };
     state
         .http_port
         .store(port, std::sync::atomic::Ordering::Relaxed);
@@ -1168,20 +1174,18 @@ async fn main() {
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
-            // Most common cause: another qimu-server is already
-            // running (the installer registers a logon autostart
-            // entry), so a double-clicked second instance has nothing
-            // to do. Say so instead of dying on an expect() panic.
-            let probe = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-            if std::net::TcpStream::connect(probe).is_ok() {
-                fatal_startup(&format!(
-                    "端口 {port} 上已有一个启幕服务器在运行，无需重复启动。\
-                     直接打开客户端连接它即可；若要重启，先关掉已运行的实例。"
-                ));
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                fatal_startup(&format!("端口 {port} 被占用，请关闭占用进程或修改 QIMU_PORT 后重试。"));
             }
             fatal_startup(&format!("无法监听 {addr}：{e}"))
         }
     };
+    release::record_version(&data_dir).unwrap_or_else(|e| fatal_startup(&e));
+    #[cfg(windows)]
+    if windows_service::active() {
+        let _ = std::fs::remove_file(data_dir.join("startup-error.txt"));
+        windows_service::ready();
+    }
     println!(
         "qimu-server listening on http://{addr} (data dir: {})",
         data_dir.display()
@@ -1234,7 +1238,7 @@ async fn main() {
     .with_graceful_shutdown(async move {
         tokio::select! {
             _ = shutdown_wait => {}
-            _ = tokio::signal::ctrl_c() => {}
+            _ = release::termination() => {}
         }
     });
     if let Err(e) = serve.await {

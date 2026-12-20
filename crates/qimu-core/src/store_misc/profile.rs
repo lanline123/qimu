@@ -83,6 +83,21 @@ impl Store {
         Ok(v)
     }
 
+    /// Only replace the exact draft this window read. Another open
+    /// client may be editing the same library.
+    pub fn save_index_draft(&self, previous: &str, value: &str) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let current: String = tx.query_row(
+            "SELECT COALESCE((SELECT value FROM settings WHERE key='index_build_autosave'), '')",
+            [], |row| row.get(0),
+        ).map_err(db_err)?;
+        if current != previous {
+            return Err("另一个窗口已更改索引草稿，未覆盖其内容".into());
+        }
+        self.set_setting("index_build_autosave", value)?;
+        tx.commit().map_err(db_err)
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> SResult<()> {
         self.conn
             .execute(

@@ -1059,14 +1059,17 @@ pub(crate) async fn post_admin_backup(State(st): State<St>, headers: HeaderMap) 
         return Err(forbidden());
     }
     let ts = qimu_core::auth::now_ms();
-    let dest = st.data_dir.join("backups").join(format!("backup-{ts}"));
+    let base = crate::release::backup_root(&st.data_dir).map_err(bad)?;
+    let dest = base.join(format!("backup-{ts}-{}", qimu_core::auth::new_id("manual")));
     let path_str = dest.display().to_string();
     let st_blk = st.clone();
     let dest_blk = dest;
     let path_blk = path_str.clone();
     let files = tokio::task::spawn_blocking(move || -> Result<usize, (StatusCode, Json<Value>)> {
         let store = st_blk.store.lock().unwrap();
-        let files = store.backup_to(&dest_blk).map_err(bad)?;
+        let staging = dest_blk.with_extension("partial");
+        let files = store.backup_to(&staging).map_err(bad)?;
+        std::fs::rename(&staging, &dest_blk).map_err(|e| bad(e.to_string()))?;
         let _ = store.set_setting("last_backup_ms", &ts.to_string());
         let _ = store.set_setting("last_backup_path", &path_blk);
         let _ = store.set_setting("last_backup_files", &files.to_string());

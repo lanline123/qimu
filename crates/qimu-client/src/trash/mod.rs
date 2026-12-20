@@ -150,10 +150,8 @@ pub(super) struct TrashState {
     /// this line above them.
     pub(super) load_note: String,
     pub(super) confirm: Option<CanonTrashConfirm>,
-    /// The empty-the-bin prompt stands open (line ZH):
-    /// a bool, not a row set — the prompt names whatever
-    /// the bin holds when the answer lands, read off the
-    /// rows at that frame.
+    // The confirmation applies only to the rows shown when it opened.
+    empty_snapshot: Vec<(String, i64)>,
     pub(super) empty_confirm: bool,
     /// The module bin's rows (line XT-6, gap G5): whole
     /// modules deleted from the #30 wall, restored and
@@ -210,6 +208,7 @@ impl TrashState {
             load_note: String::new(),
             confirm: None,
             empty_confirm: false,
+            empty_snapshot: Vec::new(),
             module_rows: vec![],
             module_confirm: None,
             module_card_rects: std::collections::HashMap::new(),
@@ -1125,7 +1124,12 @@ impl App {
             self.trash.loaded = false;
         }
         if ask_empty {
-            self.trash.empty_confirm = true;
+            if !self.trash.load_error.is_empty() || !self.trash.load_note.is_empty() {
+                self.msg = "回收站加载不完整，请刷新后再清空".into();
+            } else {
+                self.trash.empty_snapshot = self.trash_snapshot();
+                self.trash.empty_confirm = true;
+            }
         }
         if let Some(c) = ask {
             self.trash.confirm = Some(c);
@@ -1612,8 +1616,23 @@ impl App {
     /// history (the purge caliber, line YS: a purge is
     /// irreversible by design). Each purge marks the bin
     /// stale, so the page reloads onto the empty state.
+    fn trash_snapshot(&self) -> Vec<(String, i64)> {
+        let mut keys: Vec<_> = self.trash.rows.iter()
+            .map(|r| (format!("version:{}", r.version_id), r.trashed_ms))
+            .chain(self.trash.module_rows.iter().map(|r| (format!("module:{}", r.module_id), r.trashed_ms)))
+            .chain(self.trash.item_rows.iter().map(|r| (format!("item:{}", s(r, "id")), i(r, "trashed_ms"))))
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
     pub(super) fn trash_empty_confirm_ui(&mut self, ui: &mut egui::Ui) {
         if !self.trash.empty_confirm {
+            return;
+        }
+        if !self.trash.loaded || self.trash.empty_snapshot != self.trash_snapshot() {
+            self.trash.empty_confirm = false;
+            self.msg = "回收站内容已变化，请刷新并重新确认".into();
             return;
         }
         let nv = self.trash.rows.len();

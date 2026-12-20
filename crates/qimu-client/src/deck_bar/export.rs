@@ -728,6 +728,7 @@ impl App {
         };
         match std::fs::write(&path, bytes) {
             Ok(()) => {
+                self.export_saved(&path);
                 self.msg = format!("{} {}", tr("已保存"), path.display());
                 if let Some((id, snapshot)) = ledger {
                     if let Err(e) = self.record_canon_export(&id, "pptx", &path, bytes.len() as i64, snapshot) {

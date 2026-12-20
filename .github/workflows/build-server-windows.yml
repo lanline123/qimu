@@ -1,24 +1,16 @@
-# 启幕服务端 Windows 安装包构建 —— 独立于 build-windows (客户端) 的
-# 服务端专用流水线。用户 2026-12-04 点头: 给构建流水线加 server
-# 构建 (在 2026-11-24「只建客户端」口径上为服务端开口子);
-# build-windows 的客户端 job 一字不动, 本文件只新增、不改既有。
-#
-# 路径与 build-windows 同环境: ubuntu + mingw 交叉编译
-# x86_64-pc-windows-gnu -> makensis 出服务端 NSIS 包 -> artifact 上传。
-# 服务端本体走 staging profile (与客户端包同口径); deckcraft-cli 在
-# vendor/deckcraft 自有 workspace 内构建 (该 workspace 无 staging
-# profile, 沿用 2026-11-23 原配方: --release, 其产物进服务器包,
-# 服务器 exe 同目录解析渲染器)。
-# 字体口径同全站: 全走系统字体, 不设 CRAFT_FONTS_* (2026-11-25 改定)。
-# 手动触发 (workflow_dispatch)。
-#
-# 落仓须知: 本文件经 PAT Contents API 写入 (GitHub App 无 workflows
-# 写权限)。
-
 name: build-server-windows
 
 on:
   workflow_dispatch:
+    inputs:
+      signed_release:
+        description: "Require successful checks for this commit and sign the release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   build-server:
@@ -89,25 +81,6 @@ jobs:
             . -> target
             vendor/deckcraft -> target
 
-      - name: Build server (staging profile, windows-gnu)
-        run: cargo build --profile staging --target x86_64-pc-windows-gnu -p qimu-server
-
-      # deckcraft-cli: 服务器的缩略图渲染器 (服务器按 exe 同目录
-      # 解析)。在 vendor/deckcraft 子模块 workspace 内构建 —— 沿用
-      # 2026-11-23 原配方; test -f 是该步的出货门: 渲染器缺席的服务
-      # 器包不许静默出货。
-      - name: Build deckcraft-cli (release, windows-gnu)
-        working-directory: vendor/deckcraft
-        run: |
-          cargo build --release --target x86_64-pc-windows-gnu -p deckcraft-cli
-          test -f target/x86_64-pc-windows-gnu/release/deckcraft-cli.exe
-
-      - name: Stage binaries for NSIS
-        run: |
-          mkdir -p packaging/win
-          cp target/x86_64-pc-windows-gnu/staging/qimu-server.exe packaging/win/
-          cp vendor/deckcraft/target/x86_64-pc-windows-gnu/release/deckcraft-cli.exe packaging/win/
-
       - name: Generate installer icon (brand logo)
         shell: pwsh
         run: |
@@ -131,18 +104,27 @@ jobs:
           $bw.Write([uint32]$png.Length); $bw.Write([uint32]22)
           $bw.Write($png); $bw.Flush()
           [System.IO.File]::WriteAllBytes("packaging/qimu.ico", $ms.ToArray())
+          New-Item -ItemType Directory -Force packaging/win | Out-Null
           Copy-Item packaging/qimu.ico packaging/win/qimu.ico
           Write-Host "qimu.ico generated: $((Get-Item packaging/qimu.ico).Length) bytes"
 
-      - name: Build server installer
-        working-directory: packaging
-        run: |
-          cp 启幕-服务器.nsi qimu-server-setup.nsi
-          LC_ALL=C.UTF-8 makensis qimu-server-setup.nsi
+      - name: Install Authenticode tooling
+        if: inputs.signed_release
+        run: sudo apt-get update && sudo apt-get install -y osslsigncode
+      - name: Build release, sign and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QIMU_SIGN_REQUIRED: ${{ inputs.signed_release && '1' || '0' }}
+          QIMU_RELEASE_GATE: ${{ inputs.signed_release && 'required' || 'dev' }}
+          QIMU_SIGN_PFX_BASE64: ${{ inputs.signed_release && secrets.QIMU_SIGN_PFX_BASE64 || '' }}
+          QIMU_SIGN_PASSWORD: ${{ inputs.signed_release && secrets.QIMU_SIGN_PASSWORD || '' }}
+        run: bash tools/release.sh server
 
-      - name: Upload server installer
+      - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: qimu-windows-server-setup
+          if-no-files-found: error
           path: |
             packaging/启幕服务端-Setup.exe
+            packaging/启幕服务端-Setup.exe.sha256

@@ -30,6 +30,7 @@ mod template;
 /// into a fixed entry. Drafts never appear as a `Some`
 /// choice (fixed-purity, ruling 2026-12-06 00:12).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CanonicalPick {
     pub(super) module_id: String,
     pub(super) version_id: Option<String>,
@@ -59,6 +60,7 @@ pub(super) struct CanonicalImportInsert {
 /// separate template-library object or template kind of
 /// index.
 #[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CanonicalTemplateSource {
     pub(super) index_id: String,
     pub(super) name: String,
@@ -114,6 +116,7 @@ pub(super) struct CanonicalTemplateSource {
 /// rule, dropped picks leave the index. `None` on the
 /// session is the plain build-an-index flow.
 #[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CanonicalReselectSeed {
     pub(super) index_id: String,
     pub(super) index_name: String,
@@ -122,6 +125,7 @@ pub(super) struct CanonicalReselectSeed {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct BuildIndexSession {
     pub(super) pending_shell: Option<String>,
     /// The picks so far, in pick order: the finish writes

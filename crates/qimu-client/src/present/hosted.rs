@@ -162,6 +162,7 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
+        let notice = crate::release_ui::check_show(std::iter::once(bytes))?;
         // The show slot (view slots phase 3): a new show
         // closes the old one — tear an occupied slot down
         // with the natural-end teardown before this start
@@ -204,6 +205,7 @@ impl App {
         let d = show.damage;
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
+        self.msg.push_str(&notice);
         Ok(())
     }
 
@@ -226,6 +228,7 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
+        let notice = crate::release_ui::check_show(spec.pages.iter().map(|page| page.package.as_slice()))?;
         let from = if spec.page_count() > 0 {
             from.min(spec.page_count() - 1)
         } else {
@@ -264,6 +267,7 @@ impl App {
         let d = show.damage;
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
+        self.msg.push_str(&notice);
         crate::perf_log(&format!(
             "show.direct title={} pages={} total_ms={}",
             title,

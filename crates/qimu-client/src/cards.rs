@@ -669,6 +669,9 @@ impl App {
     ) {
         let h = width * 9.0 / 16.0;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+        // Reserve layout for every card, but only request textures for
+        // the visible rows and one row ahead/behind the viewport.
+        if !ui.clip_rect().expand(h + CARD_BODY_H).intersects(rect) { return; }
         let inner = cover_top_rect(rect);
         let painter = ui.painter();
         if let Some(item_id) = presentation {

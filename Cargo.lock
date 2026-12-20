@@ -5128,7 +5128,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qimu-bridge"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde",
  "windows 0.58.0",
@@ -5136,7 +5136,7 @@ dependencies = [
 
 [[package]]
 name = "qimu-cli"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -5152,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "qimu-client"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -5194,7 +5194,7 @@ dependencies = [
 
 [[package]]
 name = "qimu-core"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "argon2",
  "craft-atomic",
@@ -5216,7 +5216,7 @@ dependencies = [
 
 [[package]]
 name = "qimu-license-center"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "argon2",
  "axum",
@@ -5230,7 +5230,7 @@ dependencies = [
 
 [[package]]
 name = "qimu-render"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "deckcraft-engine",
  "deckcraft-fonts",
@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "qimu-server"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -7,7 +7,7 @@
 # 宿主 cargo-zigbuild 交叉编译 x86_64-unknown-linux-gnu.2.32
 # (glibc <= 2.32), 不经容器/apt 装包。
 #
-# 产物构成 (代码实查): qimu-server 本体一个 (staging profile,
+# 产物构成 (代码实查): qimu-server 本体一个 (release profile,
 # 与 Windows 服务端包同口径)。渲染 (缩略图 / 编辑预览 / PDF
 # 导出) 自 2026-12-05 起走进程内 qimu-render 直调 (与客户端
 # 同一批库函数), 不再随包 deckcraft-cli —— 此前它作为运行期
@@ -81,20 +81,22 @@ jobs:
           workspaces: |
             . -> target
 
-      - name: Build server (staging profile, glibc 2.32 target)
-        run: cargo zigbuild --profile staging -p qimu-server --target x86_64-unknown-linux-gnu.2.32
+      - name: Build server (release profile, glibc 2.32 target)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/release.sh linux
 
       - name: Stage package (binaries + INSTALL + systemd unit)
         run: |
           SHORT=${GITHUB_SHA::8}
           PKG="qimu-server-$SHORT"
           mkdir -p "dist/$PKG"
-          cp target/x86_64-unknown-linux-gnu/staging/qimu-server "dist/$PKG/"
+          cp target/x86_64-unknown-linux-gnu/release/qimu-server "dist/$PKG/"
           chmod +x "dist/$PKG/qimu-server"
           {
             echo "commit: $GITHUB_SHA"
             echo "target: x86_64-unknown-linux-gnu.2.32 (glibc <= 2.32)"
-            echo "server profile: staging"
+            echo "server profile: release"
           } > "dist/$PKG/VERSION.txt"
           cat > "dist/$PKG/qimu-server.service" <<'UNIT_EOF'
           [Unit]
@@ -110,6 +112,7 @@ jobs:
           ExecStart=/opt/qimu-server/qimu-server
           # 数据目录显式钉住, 不随运行用户的 HOME 漂移
           Environment=QIMU_SERVER_DATA_DIR=/opt/qimu-server/data
+          Environment=QIMU_BACKUP_DIR=/opt/qimu-server/backups
           Environment=QIMU_PORT=8730
           # 仅首次启动需要: 初始管理员口令。首次启动完成后建议
           # 删掉这一行再 systemctl daemon-reload (留在 unit 里
@@ -167,7 +170,7 @@ jobs:
           数据库里还没有任何用户时，首次启动自动创建超级管理员 **`admin`**：
 
           - 启动前设了环境变量 `QIMU_ADMIN_PASSWORD`，就用它作初始口令；
-          - 没设则为内置默认值 `admin12345`——此时账号带「首次登录必须改密」标记：用默认值第一次登录只能修改口令，做不了别的。**建议首次启动就设 `QIMU_ADMIN_PASSWORD`。**
+          - 未指定时，随机生成一次性密码写入数据目录下的 initial-admin.txt。首次登录后必须修改。
           - 控制台会打印「首次启动：已创建超级管理员 admin …」的提示（口令本身不打印）。
 
           之后所有账号都由管理员在启幕客户端里发放和管理；服务端自身没有管理界面——用管理员账号登录的客户端就是控制台。
@@ -196,11 +199,14 @@ jobs:
             objdump -T "$b" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true
           done
           tar -czf "dist/qimu-server-linux-x86_64-$SHORT.tar.gz" -C dist "$PKG"
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
           ls -la dist/
 
       - name: Upload server package
         uses: actions/upload-artifact@v4
         with:
           name: qimu-server-linux
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
           if-no-files-found: error

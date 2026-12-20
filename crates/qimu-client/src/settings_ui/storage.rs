@@ -771,7 +771,7 @@ impl App {
             section_title(
                 ui,
                 "备份与主机",
-                "对组织服务器数据库与文件目录执行一致性快照备份（存于服务器数据目录 backups/ 下）。",
+                "备份数据库与内容文件。默认保存到数据目录旁的独立目录，服务器可通过 QIMU_BACKUP_DIR 指定其他磁盘。",
             );
             if let Some(info) = &self.settings.server_backup_info {
                 let host = s(info, "host_name");

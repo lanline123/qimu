@@ -156,6 +156,9 @@ pub(crate) async fn change_password(
     store
         .change_password(&user.id, &req.current_password, &req.new_password)
         .map_err(bad)?;
+    if user.username == "admin" && user.must_change_password {
+        let _ = std::fs::remove_file(st.data_dir.join("initial-admin.txt"));
+    }
     if let Some(token) = bearer_token(&headers) {
         store
             .delete_other_sessions(&user.id, &token)

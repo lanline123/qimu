@@ -194,11 +194,11 @@ fn package_from_main_head_carries_every_language_group() {
 }
 
 #[test]
-fn package_from_pin_board_freezes_the_pinned_set() {
+fn explicit_commit_wins_and_unspecified_source_uses_pin_board() {
     let mut src = seed_source("pins", true);
     // The head moves on after the freeze: a second commit
-    // with a single entry. The package must still carry the
-    // PINNED set, whichever commit the caller names.
+    // with a single entry. Explicit selection and published-board
+    // selection are distinct choices in the submission dialog.
     let module_b = src
         .store
         .get_module_version(&src.version_b)
@@ -215,8 +215,14 @@ fn package_from_pin_board_freezes_the_pinned_set() {
             .store
             .build_module_index_submission_package(&src.index_id, commit_arg)
             .unwrap();
-        assert_eq!(manifest.commit.entries.len(), 3);
-        assert_eq!(manifest.commit.message, "c1");
+        if commit_arg.is_some() {
+            assert_eq!(manifest.commit.entries.len(), 1);
+            assert_eq!(manifest.commit.message, "c2");
+            assert_eq!(manifest.commit.entries[0].entry.version_id, src.version_b);
+        } else {
+            assert_eq!(manifest.commit.entries.len(), 3);
+            assert_eq!(manifest.commit.message, "c1");
+        }
         // Pin-board provenance names this store's board; it
         // never leaves the store in a package.
         for e in &manifest.commit.entries {

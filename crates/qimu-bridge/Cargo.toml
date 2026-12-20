@@ -1,6 +1,6 @@
 [package]
 name = "qimu-bridge"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "PowerPoint bridge: drives the running PowerPoint via COM automation for in-place slide replacement (spec §4.3). Phase 1 = COM bridge, no add-in deployment."

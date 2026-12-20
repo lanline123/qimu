@@ -1,6 +1,16 @@
 //! 导入域：PPT 导入管线、重复导入/页面合并/疑似重复提示。
 
 use super::*;
+use crate::release_ui::{READING, CANCEL, SPLITTING, COMMITTING};
+use std::sync::atomic::Ordering as StageOrder;
+
+fn claim_import(stage: &std::sync::atomic::AtomicU8, tx: &std::sync::mpsc::Sender<ImportEvent>, gen: u64) -> bool {
+    if stage.compare_exchange(READING, COMMITTING, StageOrder::AcqRel, StageOrder::Acquire).is_ok() {
+        return true;
+    }
+    let _ = tx.send(ImportEvent::Failed(gen, "导入已取消，未写入内容".into()));
+    false
+}
 
 
 /// Events from the import worker thread. `Opened` was the staged
@@ -559,6 +569,7 @@ fn module_import_lazy_call(
     opened_value: &Value,
     plan_json: Option<Value>,
     progress: Option<&(std::sync::mpsc::Sender<ImportEvent>, u64)>,
+    stage: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<(String, Vec<String>), String> {
     let plan = plan_json.unwrap_or_else(|| {
         opened_value
@@ -619,8 +630,12 @@ fn module_import_lazy_call(
     // one page); the loop's real exits are the outcome's
     // done/failed flags.
     let split_path = format!("/v1/module-imports/{pending_id}/split");
+    if let Some(stage) = stage { stage.store(SPLITTING, StageOrder::Release); }
     let mut last = Value::Null;
     for _ in 0..(slide_count + 16) {
+        if stage.is_some_and(|flag| flag.load(StageOrder::Acquire) == CANCEL) {
+            return Err("已暂停拆分，已写入的页面保留，下次启动将继续。".into());
+        }
         let outcome = work_call_thread(
             local,
             server,
@@ -735,7 +750,7 @@ pub(super) fn module_import_bytes_thread(
         .map(|a| a.len())
         .unwrap_or(0);
     if module_import_uses_lazy(page_count) {
-        module_import_lazy_call(local, server, token, target, name, bytes, &value, None, None)
+        module_import_lazy_call(local, server, token, target, name, bytes, &value, None, None, None)
     } else {
         module_import_commit_call(local, server, token, target, name, bytes, &value, None)
     }
@@ -948,6 +963,7 @@ impl App {
         let wake = self.egui_ctx.clone();
         self.importing = Some(name.clone());
         self.msg = format!("{busy_label}「{name}」…");
+        let stage = self.begin_import_status();
         std::thread::spawn(move || {
             // The deck is read on the worker (perf line P4):
             // a large file's read no longer freezes the UI
@@ -980,6 +996,7 @@ impl App {
                 Some(body),
             ) {
                 Ok(value) => {
+                    if !claim_import(&stage, &tx, gen) { return; }
                     // Whole-deck duplicate (line P5-2, design
                     // V2 §3): the open's verdict pre-empts the
                     // plan flow — the duplicate prompt decides
@@ -1064,6 +1081,7 @@ impl App {
                                 &value,
                                 plan_json,
                                 Some(&(tx.clone(), gen)),
+                                Some(stage.as_ref()),
                             ))
                         } else {
                             Some(module_import_commit_call(
@@ -1118,6 +1136,7 @@ impl App {
         let page_count: usize = prompt.blocks.iter().map(|b| b.pages.len()).sum();
         let opened_value = json!({ "opened": prompt.opened });
         self.msg = format!("正在按计划导入「{}」…", prompt.filename);
+        let stage = self.begin_import_status();
         std::thread::spawn(move || {
             // Re-read on the worker (P4), as the direct
             // flow reads: the Failed beat clears `importing`
@@ -1136,6 +1155,7 @@ impl App {
                     return;
                 }
             };
+            if !claim_import(&stage, &tx, gen) { return; }
             let done = if module_import_uses_lazy(page_count) {
                 module_import_lazy_call(
                     &local,
@@ -1147,6 +1167,7 @@ impl App {
                     &opened_value,
                     Some(plan_json),
                     Some(&(tx.clone(), gen)),
+                    Some(stage.as_ref()),
                 )
             } else {
                 module_import_commit_call(
@@ -1695,6 +1716,7 @@ impl App {
                 let gen = self.import_gen;
                 let wake = self.egui_ctx.clone();
                 self.msg = format!("正在导入「{}」…", d.filename);
+                let stage = self.begin_import_status();
                 std::thread::spawn(move || {
                     // The duplicate decision is made (this is
                     // the import-anyway resume), so the lazy
@@ -1712,6 +1734,7 @@ impl App {
                         .and_then(Value::as_array)
                         .map(|a| a.len())
                         .unwrap_or(0);
+                    if !claim_import(&stage, &tx, gen) { return; }
                     let done = if module_import_uses_lazy(page_count) {
                         module_import_lazy_call(
                             &local,
@@ -1723,6 +1746,7 @@ impl App {
                             &d.open_value,
                             plan_json,
                             Some(&(tx.clone(), gen)),
+                            Some(stage.as_ref()),
                         )
                     } else {
                         module_import_commit_call(

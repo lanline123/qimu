@@ -57,7 +57,7 @@ jobs:
           shared-key: qimu-license-center-zigbuild
 
       - name: Cargo zigbuild (license center, release, glibc 2.32 target)
-        run: cargo zigbuild --release -p qimu-license-center --target x86_64-unknown-linux-gnu.2.32
+        run: cargo zigbuild --release --locked -p qimu-license-center --target x86_64-unknown-linux-gnu.2.32
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -35,6 +35,7 @@ mod host_capture;
 mod http;
 mod i18n;
 mod importing;
+mod release_ui;
 mod index;
 mod index_controls;
 mod local_env;
@@ -1068,6 +1069,7 @@ struct App {
     /// assemble, store) never runs on the UI thread.
     import_tx: std::sync::mpsc::Sender<ImportEvent>,
     import_rx: std::sync::mpsc::Receiver<ImportEvent>,
+    release_ui: release_ui::ReleaseUi,
     importing: Option<String>,
     /// 106 async open (2026-12-02): the in-flight editor-open
     /// job (full_editor.rs) whose deck bytes load on a worker
@@ -1640,6 +1642,7 @@ impl App {
             translate_prep_notes: None,
             import_tx,
             import_rx,
+            release_ui: Default::default(),
             importing: None,
             editor_opening: None,
             export_batch: None,
@@ -2194,6 +2197,7 @@ impl App {
         if self.msg != self.toast_msg || self.toast_nonce != self.toast_seen_nonce {
             let shown = error_text::humanize_error_text(&self.msg);
             if shown != self.msg {
+                self.release_ui.detail = error_text::redact_sensitive(&self.msg);
                 paste_log(
                     "msg_raw",
                     &error_text::redact_sensitive(&self.msg),
@@ -2878,6 +2882,7 @@ impl eframe::App for App {
                     // message seat; `importing` stays set
                     // until the terminal Done.
                     if g == self.import_gen {
+                        self.release_ui.progress = Some((split_count, slide_count));
                         self.msg = format!(
                             "正在导入…已落地 {split_count}/{slide_count} 页"
                         );
@@ -3122,6 +3127,7 @@ impl eframe::App for App {
         let screen = ui.max_rect();
         self.workspace_ui(ui);
         self.os_drop_wall_catch(ui);
+        self.release_status(ui);
         self.toast(ui, screen);
         self.login_window(ui);
         self.about_window(ui);
@@ -3541,6 +3547,7 @@ impl App {
                             {
                                 self.msg = match std::fs::write(&path, &bytes) {
                                     Ok(()) => {
+                                        self.export_saved(&path);
                                         // Line YZ: the export
                                         // ledger records only
                                         // now — the fallback's
@@ -3608,6 +3615,31 @@ impl App {
                         .size(12.5)
                         .color(palette_color(TEXT_WEAK)),
                     );
+                    ui.label(format!("构建 {}", option_env!("QIMU_BUILD_ID").unwrap_or("dev")));
+                    if !self.release_ui.detail.is_empty() {
+                        ui.collapsing("最近一次错误详情", |ui| {
+                            ui.label(&self.release_ui.detail);
+                        });
+                    }
+                    if ui.button("导出脱敏诊断信息").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_file_name("qimu-diagnostics.txt").save_file() {
+                            let mut report = format!("Qimu {} ({})\n{} {}\nlocal={} offline={}\n",
+                                env!("CARGO_PKG_VERSION"), option_env!("QIMU_BUILD_ID").unwrap_or("dev"),
+                                std::env::consts::OS, std::env::consts::ARCH,
+                                self.local.is_some(), self.org_unreachable.get());
+                            if let Ok(log) = std::fs::read_to_string(qimu_home().join("client-startup.log")) {
+                                for line in log.lines().rev().filter(|line| line.contains("gl renderer=")
+                                    || line.contains("qimu-client starting") || line.contains("exited normally")).take(40) {
+                                    report.push_str(&error_text::redact_sensitive(line));
+                                    report.push('\n');
+                                }
+                            }
+                            self.msg = match std::fs::write(&path, report) {
+                                Ok(()) => "已导出诊断信息".into(),
+                                Err(e) => format!("诊断信息保存失败：{e}"),
+                            };
+                        }
+                    }
                 });
             });
         if !open {

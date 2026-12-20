@@ -509,11 +509,11 @@ impl App {
                     .set_file_name(format!("{stem}.pdf"))
                     .save_file()
                 {
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => format!(
-                            "已保存{}",
-                            crate::deck_bar::pdf_quality_notice(image_quality_degraded(&report))
-                        ),
+                    self.msg = match std::fs::write(&path, bytes) {
+                        Ok(()) => {
+                            self.export_saved(&path);
+                            format!("已保存{}", crate::deck_bar::pdf_quality_notice(image_quality_degraded(&report)))
+                        }
                         Err(e) => format!("保存失败：{e}"),
                     };
                 }
@@ -665,6 +665,7 @@ impl App {
                 {
                     self.msg = match std::fs::write(&path, &bytes) {
                         Ok(()) => {
+                            self.export_saved(&path);
                             // Line YZ: the export ledger
                             // records only now — the file is
                             // actually on disk (a cancelled
