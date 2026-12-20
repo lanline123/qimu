@@ -443,7 +443,15 @@ impl Store {
                             page.page_id
                         ));
                     }
-                    let bytes = self.file_get(&page.content_hash)?;
+                    if page.content_hash.is_empty() {
+                        return Err(format!(
+                            "演示页面缺少内容哈希，不能取用：{}",
+                            page.page_id
+                        ));
+                    }
+                    let bytes = self.file_get(&page.content_hash).map_err(|e| {
+                        format!("演示页面内容不存在（页 {}）：{e}", page.page_id)
+                    })?;
                     let mut h = Sha256::new();
                     h.update(&bytes);
                     let content_hash = format!("{:x}", h.finalize());

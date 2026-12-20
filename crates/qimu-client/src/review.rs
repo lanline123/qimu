@@ -508,11 +508,15 @@ impl App {
                             }
                             "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
                             "landed" => match s(&sub, "publication_state").as_str() {
-                            "removed" => badge(ui, tr("已审核 · 已下架"), BadgeTone::Warn),
-                            "offline" => badge(ui, tr("已审核 · 未上架"), BadgeTone::Warn),
-                            "live" => badge(ui, tr("已审核 · 已上架"), BadgeTone::Ok),
-                            _ => badge(ui, tr("已落地"), BadgeTone::Ok),
-                        },
+                                "removed" => badge(ui, tr("已审核 · 已下架"), BadgeTone::Warn),
+                                "trashed" => badge(ui, tr("已审核 · 已进回收站"), BadgeTone::Warn),
+                                "missing" => badge(ui, tr("已审核 · 已删除"), BadgeTone::Warn),
+                                "pending" | "rejected" | "offline" => {
+                                    badge(ui, tr("已审核 · 未上架"), BadgeTone::Warn)
+                                }
+                                "live" => badge(ui, tr("已审核 · 已上架"), BadgeTone::Ok),
+                                _ => badge(ui, tr("已落地"), BadgeTone::Ok),
+                            },
                             "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
                             _ => badge(ui, tr("被驳回"), BadgeTone::Bad),
                         }
@@ -1165,7 +1169,11 @@ impl App {
                         "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
                         "landed" => match s(&sub, "publication_state").as_str() {
                             "removed" => badge(ui, tr("已审核 · 已下架"), BadgeTone::Warn),
-                            "offline" => badge(ui, tr("已审核 · 未上架"), BadgeTone::Warn),
+                            "trashed" => badge(ui, tr("已审核 · 已进回收站"), BadgeTone::Warn),
+                            "missing" => badge(ui, tr("已审核 · 已删除"), BadgeTone::Warn),
+                            "pending" | "rejected" | "offline" => {
+                                badge(ui, tr("已审核 · 未上架"), BadgeTone::Warn)
+                            }
                             "live" => badge(ui, tr("已审核 · 已上架"), BadgeTone::Ok),
                             _ => badge(ui, tr("已落地"), BadgeTone::Ok),
                         },

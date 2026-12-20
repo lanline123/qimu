@@ -757,6 +757,47 @@ fn share_follow_sweep(
     (Some(stamp), true, changed)
 }
 
+/// The publication state of a landed submission's showroom
+/// row, for the submitter/reviewer faces (fix-forward
+/// 310cc53b A-D2/C-D2). The showroom state vocabulary is
+/// `pending_dept|pending_admin|live|rejected|down`, and an
+/// administrator takedown writes `down` — so `down` is the
+/// one state that reads `removed` （已下架）; `rejected` is
+/// never a takedown and keeps its own value. A row hidden by
+/// the trash overlay reads `trashed` and a row that no
+/// longer exists reads `missing`: neither is dressed up as
+/// a plain not-yet-published `offline`. `pending` covers
+/// both review gates; `offline` remains only for a state
+/// outside the closed vocabulary (defensive, unreachable
+/// through `set_showroom_state`).
+fn publication_state(
+    store: &Store,
+    landed_showroom_id: &str,
+) -> Result<&'static str, (StatusCode, Json<Value>)> {
+    match store.get_showroom(landed_showroom_id).map_err(bad)? {
+        Some(entry) => Ok(match entry.state.as_str() {
+            "live" => "live",
+            "down" => "removed",
+            "pending_dept" | "pending_admin" | "pending" => "pending",
+            "rejected" => "rejected",
+            _ => "offline",
+        }),
+        // `get_showroom` hides trashed rows; the unfiltered
+        // read tells trash apart from a row that is gone.
+        None => Ok(
+            if store
+                .get_showroom_any(landed_showroom_id)
+                .map_err(bad)?
+                .is_some()
+            {
+                "trashed"
+            } else {
+                "missing"
+            },
+        ),
+    }
+}
+
 pub(crate) async fn list_submissions(
     State(st): State<St>,
     headers: HeaderMap,
@@ -841,11 +882,7 @@ pub(crate) async fn list_submissions(
     for item in items {
         let mut row = json!(item);
         if let Some(id) = item.landed_showroom_id.as_deref() {
-            row["publication_state"] = match store.get_showroom(id).map_err(bad)? {
-                Some(entry) if entry.state == "live" => json!("live"),
-                Some(entry) if entry.state == "rejected" => json!("removed"),
-                _ => json!("offline"),
-            };
+            row["publication_state"] = json!(publication_state(&store, id)?);
         }
         rows.push(row);
     }
@@ -1107,8 +1144,17 @@ pub(crate) async fn submission_manifest_view(
     let events = store
         .list_review_events("submission", &id)
         .map_err(bad)?;
+    // The detail face carries the same `publication_state`
+    // the list injects (fix-forward 310cc53b C-D2): without
+    // it the detail badge could only fall back to the
+    // generic landed wording and contradicted the list.
+    let mut sub_value = json!(sub);
+    if let Some(landed_id) = sub.landed_showroom_id.as_deref() {
+        sub_value["publication_state"] =
+            json!(publication_state(&store, landed_id)?);
+    }
     Ok(Json(json!({
-        "submission": sub,
+        "submission": sub_value,
         "manifest": manifest,
         "review_events": events,
     })))
@@ -3038,12 +3084,25 @@ pub(crate) fn showroom_export_entries(
     let Some(canon_index_id) = &item.canon_index_id else {
         return Err(bad("该演示为旧版条目，已随旧锚退役，无法导出"));
     };
-    let entries = if store.index_is_frozen_with_manifest(canon_index_id).map_err(bad)? {
-        Vec::new()
-    } else {
-        store.read_showroom_canon_entries(canon_index_id, item.canon_commit_id.as_deref(), language)
-            .map_err(bad)?
-    };
+    // No empty-entry sentinel for frozen decks
+    // (fix-forward 310cc53b A-D4): the frozen read itself
+    // returns the manifest entries, so `entries` is always
+    // the real snapshot resolved under the caller's lock.
+    // Assembly re-checks the strategy under its own lock
+    // (`strategy_export_material`): still frozen, the
+    // manifest material wins; unfrozen in between, these
+    // snapshot entries materialize instead of an empty set
+    // failing as "no exportable pages". An empty language
+    // means no requested language, exactly as on the local
+    // leg (C-D4) — never a literal "" lookup.
+    let language = language.filter(|s| !s.is_empty());
+    let entries = store
+        .read_showroom_canon_entries(
+            canon_index_id,
+            item.canon_commit_id.as_deref(),
+            language,
+        )
+        .map_err(bad)?;
     let source = SourceRef {
         index_id: canon_index_id.clone(),
         branch: "main".to_string(),
@@ -3539,6 +3598,131 @@ mod share_route_tests {
             .unwrap_or_else(|_| panic!("intent {intent:?} must be accepted"));
             assert_eq!(rec["state"], "pending_admin", "intent {intent:?}");
         }
+    }
+
+
+    /// Fix-forward 310cc53b A-D2/C-D2: a landed submission
+    /// reports the showroom row's real publication state on
+    /// BOTH faces. An administrator takedown writes `down`
+    /// and must read `removed` (never `offline`); `rejected`
+    /// is not a takedown and must not read `removed`; the
+    /// detail door injects the same field the list does.
+    #[tokio::test]
+    async fn landed_submission_publication_state_follows_takedown_on_list_and_detail() {
+        let (st, _group, root_token, _bob, _carol, _bob_id, index_id, item_id) =
+            fixture("publication-state");
+        let sub_id = "sub-publication-state".to_string();
+        {
+            let store = st.store.lock().unwrap();
+            let root = store
+                .list_users()
+                .unwrap()
+                .into_iter()
+                .find(|u| u.role == "super")
+                .unwrap();
+            let rec = SubmissionRec {
+                id: sub_id.clone(),
+                title: "上架状态投稿".to_string(),
+                intro: String::new(),
+                submitter_id: root.id.clone(),
+                submitter_name: root.display_name.clone(),
+                state: "landed".to_string(),
+                note: String::new(),
+                review_note: String::new(),
+                reviewed_by: String::new(),
+                reviewed_ms: 0,
+                created_ms: qimu_core::auth::now_ms(),
+                supersedes: None,
+                source_index_id: None,
+                landed_index_id: Some(index_id.clone()),
+                landed_showroom_id: Some(item_id.clone()),
+                entry_count: 1,
+                page_count: 2,
+                land_error: String::new(),
+                folder_id: None,
+                folder_name: String::new(),
+                scope: "org_public".to_string(),
+                source_server: String::new(),
+                publish_strategy: "latest".to_string(),
+            };
+            store.insert_submission(&rec, "{}").unwrap();
+        }
+        let list_state = |st: St, token: String| async move {
+            let mut q = HashMap::new();
+            q.insert("mine".to_string(), "1".to_string());
+            let Json(value) =
+                list_submissions(State(st), headers(&token), Query(q))
+                    .await
+                    .unwrap();
+            value["items"][0]["publication_state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let detail_state = |st: St, token: String, id: String| async move {
+            let Json(value) = submission_manifest_view(
+                State(st),
+                headers(&token),
+                Path(id),
+            )
+            .await
+            .unwrap();
+            value["submission"]["publication_state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        // Live after landing, on both faces.
+        assert_eq!(
+            list_state(st.clone(), root_token.clone()).await,
+            "live"
+        );
+        assert_eq!(
+            detail_state(st.clone(), root_token.clone(), sub_id.clone()).await,
+            "live"
+        );
+        // Administrator takedown: `down` reads `removed`.
+        {
+            let store = st.store.lock().unwrap();
+            store.takedown_showroom(&item_id).unwrap();
+        }
+        assert_eq!(
+            list_state(st.clone(), root_token.clone()).await,
+            "removed"
+        );
+        assert_eq!(
+            detail_state(st.clone(), root_token.clone(), sub_id.clone()).await,
+            "removed"
+        );
+        // `rejected` is not a takedown: never `removed`.
+        {
+            let store = st.store.lock().unwrap();
+            store.set_showroom_state(&item_id, "rejected").unwrap();
+        }
+        assert_eq!(
+            list_state(st.clone(), root_token.clone()).await,
+            "rejected"
+        );
+        // Trashed row and missing row are their own values,
+        // not a plain `offline`.
+        {
+            let store = st.store.lock().unwrap();
+            store.set_showroom_state(&item_id, "live").unwrap();
+            store
+                .trash_add("showroom", &item_id, "分享演示", "", "")
+                .unwrap();
+            assert_eq!(
+                publication_state(&store, &item_id).unwrap(),
+                "trashed"
+            );
+            assert_eq!(
+                publication_state(&store, "showroom-no-such-row").unwrap(),
+                "missing"
+            );
+        }
+        let dir = st.data_dir.clone();
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn create_share_h(

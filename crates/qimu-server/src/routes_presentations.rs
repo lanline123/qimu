@@ -120,6 +120,40 @@ fn presentation_item_value(
     value
 }
 
+/// Explicit pagination parameters for the presentation
+/// list (fix-forward 310cc53b A-D6): an absent `offset` is
+/// 0 and an absent `limit` is the complete list (older
+/// clients), but a present parameter must mean what it
+/// says — `limit` in 1..=500, `offset` a non-negative
+/// integer. Anything else (`limit=0`, `limit=-5`,
+/// `limit=abc`, `offset=abc`) is a caller error (400),
+/// never silently corrected to a different page.
+fn presentation_pagination(
+    q: &HashMap<String, String>,
+) -> Result<(usize, Option<usize>), (StatusCode, Json<Value>)> {
+    let offset = match q.get("offset") {
+        None => 0,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| bad(format!("分页参数 offset 不合法：{raw}")))?,
+    };
+    let limit = match q.get("limit") {
+        None => None,
+        Some(raw) => {
+            let n = raw
+                .parse::<usize>()
+                .map_err(|_| bad(format!("分页参数 limit 不合法：{raw}")))?;
+            if !(1..=500).contains(&n) {
+                return Err(bad(format!(
+                    "分页参数 limit 须在 1 到 500 之间：{raw}"
+                )));
+            }
+            Some(n)
+        }
+    };
+    Ok((offset, limit))
+}
+
 /// GET /v1/presentations — the approved canonical
 /// presentations the caller may reach, optionally narrowed
 /// to one scope bucket (`scope=org|dept|group|public|
@@ -147,6 +181,10 @@ pub(crate) async fn list_presentations(
         .get("lang")
         .map(|s| s.as_str())
         .filter(|s| !s.is_empty());
+    // Validate pagination before any row is read, like the
+    // scope bucket above: a malformed page request is a
+    // caller error, not a silently different page.
+    let (offset, limit) = presentation_pagination(&q)?;
     // Resolve each distinct anchor once, then serialize outside the lock.
     let (kept, summaries, submitter_names, total, names) = {
         let store = st.store.lock().unwrap();
@@ -166,36 +204,67 @@ pub(crate) async fn list_presentations(
         }
         // Paginate only after access and scope filtering. Older clients
         // omit limit and still receive the complete list.
-        let offset = q.get("offset").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok())
-            .map(|n| n.clamp(1, 500)).unwrap_or(kept.len());
+        // The order is total — newest first, id as the
+        // tiebreak — so same-millisecond rows cannot repeat
+        // or vanish across pages (fix-forward A-D6); the
+        // store list's created_ms order alone is not total.
+        kept.sort_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let total = kept.len();
+        let limit = limit.unwrap_or(kept.len());
         let kept: Vec<_> = kept.into_iter().skip(offset).take(limit).collect();
         let mut cache = std::collections::HashMap::new();
         let mut summaries = Vec::with_capacity(kept.len());
         for item in &kept {
             let key = (item.canon_index_id.clone(), item.canon_commit_id.clone());
-            let summary = cache.entry(key).or_insert_with(|| store
-                .read_canon_presentation(
-                    item.canon_index_id.as_deref().unwrap_or_default(),
+            let summary = cache.entry(key).or_insert_with(|| {
+                let index_id =
+                    item.canon_index_id.as_deref().unwrap_or_default();
+                match store.read_canon_presentation(
+                    index_id,
                     item.canon_commit_id.as_deref(),
                     lang,
-                )
-                .ok()
-                .map(|presentation| {
-                    let cover = presentation
-                        .entries
-                        .iter()
-                        .find_map(|e| e.pages.first().map(|p| p.page_id.clone()));
-                    (
-                        presentation.entries.len(),
-                        presentation.page_count(),
-                        presentation.languages(),
-                        cover,
-                        presentation.resolved_entries(),
-                    )
-                })
-                .unwrap_or_default()).clone();
+                ) {
+                    Ok(presentation) => {
+                        let cover = presentation.entries.iter().find_map(|e| {
+                            e.pages.first().map(|p| p.page_id.clone())
+                        });
+                        (
+                            presentation.entries.len(),
+                            presentation.page_count(),
+                            presentation.languages(),
+                            cover,
+                            presentation.resolved_entries(),
+                        )
+                    }
+                    // Broken anchor (fix-forward A-D5): the
+                    // summary degrades to zero, but
+                    // `canon_entries` still gets its own
+                    // per-row resolution attempt — the
+                    // pre-310cc53b behaviour — so a row
+                    // whose full presentation no longer
+                    // resolves keeps whatever entries the
+                    // standing chain can still name (the
+                    // wall's cover/language machinery reads
+                    // them) instead of blanking the card.
+                    Err(_) => (
+                        0,
+                        0,
+                        Vec::new(),
+                        None,
+                        store
+                            .read_showroom_canon_entries(
+                                index_id,
+                                item.canon_commit_id.as_deref(),
+                                lang,
+                            )
+                            .unwrap_or_default(),
+                    ),
+                }
+            }).clone();
             summaries.push(summary);
         }
         let submitter_names: std::collections::HashMap<String, String> = store
@@ -360,13 +429,16 @@ pub(crate) async fn fetch_presentation(
 /// (`lang`, optional), and the page renders from its
 /// canonical single-page package through the standing
 /// render + disk-cache machinery (`qimu_render::
-/// render_frag_thumbs`). The cache key is the client's
-/// `module_page_thumb` key verbatim —
-/// `mvthumb-{version_id}-{language}-{page_id}-{content_hash}`
-/// under `<root>/thumbs/deckcraft-v2/` — so a render is
-/// named the same way on both ends, and a content edit
-/// (which moves the hash) re-renders under a fresh key on
-/// both. The gate is this channel's one read gate: an
+/// render_frag_thumbs`). The cache key is
+/// `presentation-v3-{version_id}-{language}-{page_id}-{content_hash}`
+/// under `<root>/thumbs/deckcraft-v2/` — deliberately NOT
+/// the client's `mvthumb-` key (310cc53b renamed it when
+/// the render bytes switched to a by-hash file-store read,
+/// so no pre-rename render is served for the new read;
+/// the old `mvthumb-*` cache directories are orphaned by
+/// that rename and only disk cleanup reclaims them). A
+/// content edit moves the hash and re-renders under a
+/// fresh key. The gate is this channel's one read gate: an
 /// item outside the caller's audience has no thumbnail
 /// either, and answers 404 like every other read here.
 pub(crate) async fn presentation_thumb(
@@ -396,9 +468,8 @@ pub(crate) async fn presentation_thumb(
         let sequence = presentation.page_sequence();
         let (entry_pos, pg) = sequence.get(page).ok_or_else(not_found)?;
         let entry = &presentation.entries[*entry_pos];
-        // The client's canonical thumb key, verbatim (its
-        // components are kept free of path separators the
-        // same way there).
+        // The v3 thumb key (see the door comment above;
+        // components are kept free of path separators).
         let key = format!(
             "presentation-v3-{}-{}-{}-{}",
             entry.version_id, entry.language, pg.page_id, pg.content_hash
@@ -411,10 +482,21 @@ pub(crate) async fn presentation_thumb(
             .join("deckcraft-v2")
             .join(&key);
         let cache_file = qimu_render::epoch_dir(&cache_dir).join("0.png");
+        // A page with no content record has an empty hash:
+        // that is the old read's 404, not a file-store
+        // error on "" (fix-forward A-D7).
+        if pg.content_hash.is_empty() {
+            return Err(not_found());
+        }
         let render_bytes = if cache_file.exists() {
             Vec::new()
         } else {
-            store.file_get(&pg.content_hash).map_err(bad)?
+            store.file_get(&pg.content_hash).map_err(|e| {
+                bad(format!(
+                    "演示页面内容不存在（页 {}）：{e}",
+                    pg.page_id
+                ))
+            })?
         };
         (cache_dir, cache_file, render_bytes)
     };
@@ -649,6 +731,39 @@ mod presentation_channel_tests {
             .iter()
             .map(|it| it["id"].as_str().unwrap_or_default().to_string())
             .collect()
+    }
+
+    /// Fix-forward 310cc53b A-D6: pagination parameters
+    /// mean what they say — absent is the old complete
+    /// list, present-but-invalid is an error, never a
+    /// silently corrected page.
+    #[test]
+    fn presentation_pagination_rejects_silently_corrected_values() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<String, String>>()
+        };
+        assert_eq!(presentation_pagination(&q(&[])).unwrap(), (0, None));
+        assert_eq!(
+            presentation_pagination(&q(&[("offset", "2"), ("limit", "500")]))
+                .unwrap(),
+            (2, Some(500))
+        );
+        for pairs in [
+            vec![("limit", "0")],
+            vec![("limit", "-5")],
+            vec![("limit", "501")],
+            vec![("limit", "abc")],
+            vec![("offset", "-1")],
+            vec![("offset", "abc")],
+        ] {
+            assert!(
+                presentation_pagination(&q(&pairs)).is_err(),
+                "{pairs:?} must be refused, not corrected"
+            );
+        }
     }
 
     #[tokio::test]

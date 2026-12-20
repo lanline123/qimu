@@ -891,13 +891,13 @@ impl LocalStore {
                 .ok_or_else(|| "本地库中没有这个索引".to_string())?;
             let title = index.name.clone();
             let selected = if published {
-                store.list_module_index_pins(index_id)?.ok_or("尚未发布")?;
+                store.list_module_index_pins(index_id)?.ok_or_else(|| tr("尚未发布").to_string())?;
                 None
             } else if let Some(commit_id) = history {
                 Some(commit_id.to_string())
             } else {
                 Some(store.get_module_index_branch_head(index_id, branch)?
-                    .ok_or("当前分支没有可发布的提交")?)
+                    .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?)
             };
             let landing = store.land_module_index_frozen_copy(
                 index_id,
@@ -1445,7 +1445,7 @@ impl LocalStore {
             String,
         >,
     > {
-        self.estimate_showroom_in_language(item_id, include_notes, image_quality, "")
+        self.estimate_showroom_in_language(item_id, include_notes, "", image_quality)
     }
 
     pub fn estimate_showroom_in_language(
@@ -1531,14 +1531,16 @@ impl LocalStore {
                 .canon_index_id
                 .as_deref()
                 .expect("canon anchor checked above");
-            let entries = if store.index_is_frozen_with_manifest(canon_index_id)? {
-                Vec::new()
-            } else {
-                store.read_showroom_canon_entries(
-                    canon_index_id, item.canon_commit_id.as_deref(),
-                    Some(language).filter(|s| !s.is_empty()),
-                )?
-            };
+            // No empty-entry sentinel for frozen decks: the
+            // frozen read itself returns the manifest entries,
+            // so `entries` is always the real snapshot this
+            // lock resolved, and strategy materialization
+            // below runs under the same lock (fix-forward
+            // 310cc53b A-D4).
+            let entries = store.read_showroom_canon_entries(
+                canon_index_id, item.canon_commit_id.as_deref(),
+                Some(language).filter(|s| !s.is_empty()),
+            )?;
             let (pkgs, bindings, binding_scripts) =
                 store.strategy_export_material(canon_index_id, &entries)?;
             if pkgs.is_empty() {
