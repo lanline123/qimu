@@ -10,8 +10,25 @@ export QIMU_BUILD_ID=${QIMU_BUILD_ID:-${sha:0:12}}
 case "$QIMU_BUILD_ID" in *[!a-zA-Z0-9._-]*) echo "Invalid build ID" >&2; exit 2;; esac
 if [[ ${QIMU_RELEASE_GATE:-required} != dev ]]; then
     for flow in check-rust test-rust module-model; do
-        result=$(gh run list --workflow "$flow.yml" --commit "$sha" --limit 1 --json conclusion --jq '.[0].conclusion')
-        [[ $result == success ]] || { echo "$flow is not green for $sha" >&2; exit 1; }
+        # Any successful run for this exact commit passes: a later
+        # cancelled or still-running re-dispatch must not mask an
+        # earlier green. The three failure shapes stay distinguishable.
+        if ! result=$(gh run list --workflow "$flow.yml" --commit "$sha" --limit 100 --json status,conclusion --jq 'if any(.[]; .conclusion == "success") then "success" elif length == 0 then "none" elif any(.[]; .status != "completed") then "running" else "failed:" + (.[0].conclusion // "none") end'); then
+            echo "$flow: cannot query workflow runs for $sha (gh failed)" >&2
+            exit 1
+        fi
+        case "$result" in
+            success) ;;
+            none)
+                echo "$flow has no run for $sha; dispatch it and wait for success" >&2
+                exit 1 ;;
+            running)
+                echo "$flow is still running for $sha and has no successful run yet" >&2
+                exit 1 ;;
+            *)
+                echo "$flow has no successful run for $sha (latest conclusion: ${result#failed:})" >&2
+                exit 1 ;;
+        esac
     done
 fi
 unset GH_TOKEN

@@ -421,8 +421,13 @@ impl App {
                     }
                     Err(_) => module_failed = true,
                 }
-                // Deleted decks/products overlay rows.
-                if let Ok(r) = self.call_work("GET", "/v1/trash", None) {
+                // Deleted decks/products overlay rows. A
+                // failure folds into the note like the module
+                // section, so the empty-the-bin guard sees the
+                // incomplete load instead of stale rows.
+                let mut item_failed = false;
+                match self.call_work("GET", "/v1/trash", None) {
+                    Ok(r) => {
                     let items = r
                         .get("items")
                         .and_then(|x| x.as_array())
@@ -440,6 +445,8 @@ impl App {
                         .item_card_rects
                         .retain(|id, _| items.iter().any(|r| &s(r, "id") == id));
                     self.trash.item_rows = items;
+                    }
+                    Err(_) => item_failed = true,
                 }
                 self.trash.loaded = true;
                 self.trash.load_error.clear();
@@ -453,6 +460,9 @@ impl App {
                 }
                 if module_failed {
                     notes.push(tr("已删模块读取失败").to_string());
+                }
+                if item_failed {
+                    notes.push(tr("已删演示/产品读取失败").to_string());
                 }
                 self.trash.load_note = notes.join("；");
             }
@@ -1620,7 +1630,10 @@ impl App {
         let mut keys: Vec<_> = self.trash.rows.iter()
             .map(|r| (format!("version:{}", r.version_id), r.trashed_ms))
             .chain(self.trash.module_rows.iter().map(|r| (format!("module:{}", r.module_id), r.trashed_ms)))
-            .chain(self.trash.item_rows.iter().map(|r| (format!("item:{}", s(r, "id")), i(r, "trashed_ms"))))
+            .chain(self.trash.item_rows.iter().map(|r| {
+                let deleted = i(r, "deleted_ms");
+                (format!("item:{}", s(r, "id")), if deleted != 0 { deleted } else { i(r, "trashed_ms") })
+            }))
             .collect();
         keys.sort_unstable();
         keys
@@ -1628,6 +1641,11 @@ impl App {
 
     pub(super) fn trash_empty_confirm_ui(&mut self, ui: &mut egui::Ui) {
         if !self.trash.empty_confirm {
+            return;
+        }
+        if !self.trash.load_error.is_empty() || !self.trash.load_note.is_empty() {
+            self.trash.empty_confirm = false;
+            self.msg = "回收站加载不完整，已取消清空，请刷新后重新确认".into();
             return;
         }
         if !self.trash.loaded || self.trash.empty_snapshot != self.trash_snapshot() {

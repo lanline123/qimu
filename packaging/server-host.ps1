@@ -24,6 +24,22 @@ if ($service -or $ServiceMode) {
         if ($env:QIMU_SERVER_DATA_DIR -or $env:QIMU_DATA_DIR -or $env:QIMU_PORT -or $env:QIMU_ADMIN_PASSWORD) {
             throw 'Service mode requires machine defaults. Use console mode for custom settings.'
         }
+        # First service creation must not silently open an empty
+        # database when console-mode data already exists elsewhere:
+        # refuse and name the old location instead of migrating
+        # automatically. (This file stays pure ASCII for Windows
+        # PowerShell 5.1, so the Chinese folder name below is built
+        # from code points.)
+        if (!(Test-Path -LiteralPath (Join-Path $root 'data\qimu.db'))) {
+            $legacyData = @(
+                (Join-Path $InstallDir 'qimu-data\qimu.db'),
+                (Join-Path $env:ProgramData ((-join [char[]](0x542F, 0x5E55)) + '\data\qimu.db')),
+                (Join-Path $env:USERPROFILE '.qimu\server-data\qimu.db')
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if ($legacyData) {
+                throw "Existing Qimu data found at $legacyData, but service mode would start with an empty database under $root\data. Refusing to create the service; migrate the old data first or keep using console mode."
+            }
+        }
         if (Test-Path -LiteralPath $root) {
             if ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid data directory' }
         } else {

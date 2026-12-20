@@ -1067,9 +1067,20 @@ pub(crate) async fn post_admin_backup(State(st): State<St>, headers: HeaderMap) 
     let path_blk = path_str.clone();
     let files = tokio::task::spawn_blocking(move || -> Result<usize, (StatusCode, Json<Value>)> {
         let store = st_blk.store.lock().unwrap();
-        let staging = dest_blk.with_extension("partial");
-        let files = store.backup_to(&staging).map_err(bad)?;
-        std::fs::rename(&staging, &dest_blk).map_err(|e| bad(e.to_string()))?;
+        let staging = std::path::PathBuf::from(format!("{}.partial", dest_blk.display()));
+        let attempt = store.backup_to(&staging).map_err(bad)
+            .and_then(|files| std::fs::rename(&staging, &dest_blk)
+                .map(|()| files).map_err(|e| bad(e.to_string())));
+        let files = match attempt {
+            Ok(files) => files,
+            Err(e) => {
+                // Never leave a (possibly full-size) .partial behind.
+                if let Err(clean) = std::fs::remove_dir_all(&staging) {
+                    eprintln!("清理失败备份 {} 失败：{clean}", staging.display());
+                }
+                return Err(e);
+            }
+        };
         let _ = store.set_setting("last_backup_ms", &ts.to_string());
         let _ = store.set_setting("last_backup_path", &path_blk);
         let _ = store.set_setting("last_backup_files", &files.to_string());

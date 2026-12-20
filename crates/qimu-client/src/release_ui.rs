@@ -15,6 +15,11 @@ pub(crate) struct ReleaseUi {
     pub progress: Option<(usize, usize)>,
     pub last_export: Option<(std::path::PathBuf, Instant)>,
     pub detail: String,
+    /// The shown message `detail` belongs to, so a later plain
+    /// message can clear the stale detail without wiping the
+    /// one say() just recorded for the current message.
+    pub detail_msg: String,
+    last_save_error: String,
     original: String,
     draft_root: Option<std::path::PathBuf>,
     recover: Option<BuildIndexSession>,
@@ -50,9 +55,10 @@ impl App {
             state.undo.clear();
             state.redo.clear();
             state.next_save = None;
+            state.last_save_error.clear();
         }
         if state.recover.is_some() || state.saved == self.build_index { return; }
-        if self.build_index.is_some() && state.next_save.is_some_and(|t| Instant::now() < t) {
+        if state.next_save.is_some_and(|t| Instant::now() < t) {
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
@@ -69,9 +75,20 @@ impl App {
         };
         state.next_save = Some(Instant::now() + Duration::from_millis(650));
         if let Err(e) = store.save_index_draft(&state.original, &data) {
-            self.msg = format!("草稿未保存，请检查本地库可用空间：{e}");
+            // Same failure retried on the throttle must not
+            // re-toast every beat; a CAS conflict is not a
+            // disk-space problem and must not be worded as one.
+            if state.last_save_error != e {
+                self.msg = if e.contains("另一个窗口已更改") {
+                    format!("草稿未保存：{e}。对方窗口处理完后本窗口会自动重试保存。")
+                } else {
+                    format!("草稿未保存，请检查本地库可用空间：{e}")
+                };
+                state.last_save_error = e;
+            }
             return;
         }
+        state.last_save_error.clear();
         state.original = data;
         if self.build_index.is_none() {
             state.undo.clear();
@@ -136,20 +153,48 @@ impl App {
             else if self.named_session_active() { self.say("组织连接已恢复"); }
         }
         if offline { ctx.request_repaint_after(Duration::from_secs(1)); }
-        let welcome = *self.release_ui.welcome.get_or_insert_with(|| !qimu_home().join(".welcome-done").exists());
-        if self.release_ui.recover.is_some() && self.build_index.is_none() &&
+        let mut welcome = *self.release_ui.welcome.get_or_insert_with(|| !qimu_home().join(".welcome-done").exists());
+        if welcome {
+            // Existing users predate .welcome-done: a saved
+            // connection or a library already holding content
+            // files counts as welcomed, permanently — so a
+            // later logout cannot spring the window either.
+            let library_used = self.local.as_ref().is_some_and(|l| {
+                std::fs::read_dir(l.root.join("files")).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.path().is_file() || std::fs::read_dir(entry.path())
+                            .is_ok_and(|mut sub| sub.next().is_some())
+                    })
+                })
+            });
+            if !self.conns.is_empty() || library_used {
+                self.release_ui.welcome = Some(false);
+                let _ = std::fs::create_dir_all(qimu_home());
+                let _ = std::fs::write(qimu_home().join(".welcome-done"), b"1");
+                welcome = false;
+            }
+        }
+        if self.release_ui.recover.is_some() &&
             self.local.as_ref().map(|l| &l.root) == self.release_ui.draft_root.as_ref() && self.local.is_some() {
+            // Never hide an undecided recovery behind a new
+            // session: autosave is paused while it stands, and
+            // the old draft is only dropped by an explicit
+            // 放弃草稿. 继续编辑 stays disabled while a session
+            // is open so it cannot silently replace it.
             egui::Window::new("发现未完成的索引").collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
                     if let Some(draft) = &self.release_ui.recover {
                         ui.label(format!("{} · {} 个模块", draft.name, draft.picks.len()));
                     }
+                    if self.build_index.is_some() {
+                        ui.label("当前正在编辑新的索引：先处理这份未完成草稿，当前修改才会自动保存。");
+                    }
                     ui.horizontal(|ui| {
-                        if ui.button("继续编辑").clicked() { self.restore_draft(true); }
+                        if ui.add_enabled(self.build_index.is_none(), egui::Button::new("继续编辑")).clicked() { self.restore_draft(true); }
                         if ui.button("放弃草稿").clicked() { self.restore_draft(false); }
                     });
                 });
-            return;
+            if self.build_index.is_none() { return; }
         }
         if welcome && self.conns.is_empty() && !self.login_open && self.build_index.is_none() {
             egui::Window::new("欢迎使用启幕").collapsible(false).resizable(false)
@@ -163,7 +208,7 @@ impl App {
                             let _ = std::fs::create_dir_all(qimu_home());
                             let _ = std::fs::write(qimu_home().join(".welcome-done"), b"1");
                             if org { self.login_open = true; }
-                            else { self.navigate_to(Page::Content); }
+                            else if self.page == Page::Home { self.navigate_to(Page::Content); }
                         }
                     });
                 });
@@ -184,9 +229,11 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     if offline { ui.label("离线 · 自动重连中"); }
                     if self.build_index.is_some() {
-                        let saved = self.build_index == self.release_ui.saved;
+                        let blocked = self.release_ui.recover.is_some();
+                        let saved = !blocked && self.build_index == self.release_ui.saved;
                         ui.horizontal(|ui| {
-                            ui.label(if saved { "草稿已保存" } else { "正在保存草稿" });
+                            ui.label(if blocked { "先处理未完成草稿，当前修改暂未保存" }
+                                else if saved { "草稿已保存" } else { "正在保存草稿" });
                             if ui.add_enabled(saved && !self.release_ui.undo.is_empty(), egui::Button::new("撤销")).clicked() {
                                 self.step_draft(true);
                             }

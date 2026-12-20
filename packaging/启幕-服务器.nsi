@@ -88,6 +88,12 @@ FunctionEnd
 
 Section "启幕服务端" SEC_SERVER
   SectionIn RO
+  ; A8: remember whether the service already existed before this
+  ; install starts; the initial-admin hint at the end is only for
+  ; first creation, not for every upgrade. $R5 = sc query exit code
+  ; (0 = service already present).
+  nsExec::Exec '"$SYSDIR\sc.exe" query QimuServer'
+  Pop $R5
   ; 写文件前最后复检一次: 防向导期间服务器又被拉起 (.onInit 已查
   ; 过, 没在运行时这里只是百毫秒级静默通过)。仍在运行且关不掉/
   ; 选否 → Abort, 此刻本段尚未写任何文件。
@@ -145,21 +151,25 @@ Section "启幕服务端" SEC_SERVER
     Abort
   ${EndIf}
   ${If} $R4 != ""
+  ${AndIf} $R5 != "0"
     MessageBox MB_OK "服务已启动。首次登录请以管理员身份查看 %ProgramData%\QimuServer\data\initial-admin.txt。" /SD IDOK
   ${EndIf}
 SectionEnd
 
 Section "Uninstall"
-  nsExec::Exec '"$SYSDIR\sc.exe" query QimuServer'
+  ; A5: remove the service through server-host.ps1, which verifies
+  ; the service belongs to this installation and waits for it to
+  ; stop before deleting (bare sc stop/delete did neither). No
+  ; service present is fine; any failure aborts the uninstall
+  ; with the reason shown instead of half-removing things.
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\server-host.ps1" "server-host.ps1"
+  nsExec::ExecToStack /TIMEOUT=100000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\server-host.ps1" -InstallDir "$INSTDIR" -Action Remove'
+  Pop $R0
   Pop $R1
-  ${If} $R1 == "0"
-    nsExec::Exec '"$SYSDIR\sc.exe" stop QimuServer'
-    Pop $R1
-    nsExec::Exec '"$SYSDIR\sc.exe" delete QimuServer'
-    Pop $R1
-    ${If} $R1 != 0
-      Abort
-    ${EndIf}
+  ${If} $R0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "无法停止并删除 QimuServer 服务，卸载已中止。$\r$\n$R1" /SD IDOK
+    Abort
   ${EndIf}
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "QimuServer"
   Delete "$SMPROGRAMS\启幕\启幕服务端.lnk"

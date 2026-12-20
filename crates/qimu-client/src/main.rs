@@ -2037,10 +2037,17 @@ impl App {
         // 被换掉的原文脱敏后进日志定位，屏幕只看人话。
         let shown = error_text::humanize_error_text(&text);
         if shown != text {
+            self.release_ui.detail = error_text::redact_sensitive(&text);
+            self.release_ui.detail_msg = shown.clone();
             paste_log(
                 "say_raw",
                 &error_text::redact_sensitive(&text),
             );
+        } else {
+            // A new plain/success message retires the previous
+            // error detail instead of leaving it stale.
+            self.release_ui.detail.clear();
+            self.release_ui.detail_msg.clear();
         }
         let text = shown;
         // Paste log P8, completed (pastefix2b): EVERY said
@@ -2198,11 +2205,17 @@ impl App {
             let shown = error_text::humanize_error_text(&self.msg);
             if shown != self.msg {
                 self.release_ui.detail = error_text::redact_sensitive(&self.msg);
+                self.release_ui.detail_msg = shown.clone();
                 paste_log(
                     "msg_raw",
                     &error_text::redact_sensitive(&self.msg),
                 );
                 self.msg = shown;
+            } else if self.msg != self.release_ui.detail_msg {
+                // New message with no rewrite (and not the one
+                // say() recorded detail for): clear stale detail.
+                self.release_ui.detail.clear();
+                self.release_ui.detail_msg.clear();
             }
         }
         if self.msg != self.toast_msg || self.toast_nonce != self.toast_seen_nonce {

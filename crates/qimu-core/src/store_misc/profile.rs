@@ -86,16 +86,35 @@ impl Store {
     /// Only replace the exact draft this window read. Another open
     /// client may be editing the same library.
     pub fn save_index_draft(&self, previous: &str, value: &str) -> SResult<()> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        let current: String = tx.query_row(
-            "SELECT COALESCE((SELECT value FROM settings WHERE key='index_build_autosave'), '')",
-            [], |row| row.get(0),
-        ).map_err(db_err)?;
-        if current != previous {
-            return Err("另一个窗口已更改索引草稿，未覆盖其内容".into());
+        // BEGIN IMMEDIATE (the ensure_seed pattern; conn is not
+        // &mut, so no transaction_with_behavior): the write lock
+        // is taken BEFORE the previous re-check, so two clients
+        // on one library serialize here instead of the loser
+        // dying on SQLITE_BUSY_SNAPSHOT after a deferred read.
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let result = (|| -> SResult<()> {
+            let current: String = self.conn.query_row(
+                "SELECT COALESCE((SELECT value FROM settings WHERE key='index_build_autosave'), '')",
+                [], |row| row.get(0),
+            ).map_err(db_err)?;
+            if current != previous {
+                return Err("另一个窗口已更改索引草稿，未覆盖其内容".into());
+            }
+            self.set_setting("index_build_autosave", value)
+        })();
+        match result {
+            Ok(()) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-        self.set_setting("index_build_autosave", value)?;
-        tx.commit().map_err(db_err)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> SResult<()> {

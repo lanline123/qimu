@@ -634,7 +634,14 @@ fn module_import_lazy_call(
     let mut last = Value::Null;
     for _ in 0..(slide_count + 16) {
         if stage.is_some_and(|flag| flag.load(StageOrder::Acquire) == CANCEL) {
-            return Err("已暂停拆分，已写入的页面保留，下次启动将继续。".into());
+            // Only a local library re-drives pending splits at
+            // launch (module_lazy_resume); a server session's
+            // pending record is not resumed by this client.
+            return Err(if local.is_some() {
+                "已暂停拆分，已写入的页面保留，下次启动将继续。".into()
+            } else {
+                "已暂停拆分，已写入的页面保留；组织服务器上的导入不会自动继续，请重新导入以续完剩余页面。".into()
+            });
         }
         let outcome = work_call_thread(
             local,

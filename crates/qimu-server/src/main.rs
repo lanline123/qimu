@@ -717,7 +717,11 @@ async fn run_server() {
         Err(e) => fatal_startup(&e),
     };
     #[cfg(windows)]
-    if windows_service::active() && std::env::var_os("QIMU_SERVER_DATA_DIR").is_none() {
+    // Empty/blank counts as unconfigured: resolve_data_dir would
+    // skip it and fall back to another directory, which is exactly
+    // what this guard exists to prevent in service mode.
+    if windows_service::active()
+        && std::env::var("QIMU_SERVER_DATA_DIR").map(|v| v.trim().is_empty()).unwrap_or(true) {
         fatal_startup("服务数据目录未配置，已停止初始化");
     }
     if let Err(e) = release::before_open(&data_dir) {
