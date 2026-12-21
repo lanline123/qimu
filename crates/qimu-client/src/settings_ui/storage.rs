@@ -26,6 +26,23 @@ pub(crate) fn cache_policy_label(mode: &str) -> &'static str {
     }
 }
 
+/// The registration-time mirror of `relocate_library`'s
+/// execution guard: the target must not exist, or must be an
+/// empty directory. Anything else — a non-empty ordinary
+/// folder, an initialized-but-empty library (it still holds
+/// `qimu.db` and friends), an unreadable directory, a dangling
+/// symlink — is refused when the move is registered, not
+/// discovered at the next launch.
+fn relocate_target_blocked(target: &std::path::Path) -> bool {
+    if target.symlink_metadata().is_err() {
+        return false; // does not exist: execution creates it
+    }
+    match std::fs::read_dir(target) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(_) => true,
+    }
+}
+
 impl App {
     pub(crate) fn settings_offline_cache(&mut self, ui: &mut egui::Ui) {
         ui.label(format!("管理员策略：{}", cache_policy_label(cache_policy_mode(&self.cache_policy))));
@@ -221,6 +238,41 @@ impl App {
             .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
+        // Legacy offline-cache leftovers (retired encrypted
+        // snapshots) are cleaned only by hand, never
+        // automatically; the row appears only while an old
+        // index still lists entries.
+        let (legacy_entries, legacy_bytes) = legacy_cache_orphans();
+        if legacy_entries > 0 {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "检测到旧版离线缓存 {} 条 · {:.1} MB（旧版加密快照，现版本不再打开）",
+                        legacy_entries,
+                        legacy_bytes as f64 / 1_048_576.0
+                    ))
+                    .size(11.5)
+                    .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
+                    .color(palette_color(ROSE)),
+                );
+                if btn_danger(ui, tr("清理旧版缓存")).clicked() {
+                    let (removed, freed, failures) = clean_legacy_cache();
+                    self.msg = if failures == 0 {
+                        format!(
+                            "已清理旧版缓存 {} 条，释放 {:.1} MB",
+                            removed,
+                            freed as f64 / 1_048_576.0
+                        )
+                    } else {
+                        format!(
+                            "旧版缓存清理未完成：{} 处文件删除失败，索引已保留，可稍后重试",
+                            failures
+                        )
+                    };
+                }
+            });
+        }
         let user_set = client_settings()
             .get("cache_dir")
             .and_then(|v| v.as_str())
@@ -479,11 +531,8 @@ impl App {
             self.say("所选路径是一个文件，不能用作数据目录");
             return;
         }
-        if local_store::probe_library(&target)
-            .map(|c| c.has_content())
-            .unwrap_or(false)
-        {
-            self.say("新目录里已有另一个启幕库，不会覆盖或合并；请换一个空目录");
+        if relocate_target_blocked(&target) {
+            self.say("新目录不是空目录：搬迁要求目标不存在或为空目录，不会覆盖或合并；请换一个空目录");
             return;
         }
         let mut b = local_store::read_bootstrap();
@@ -768,5 +817,39 @@ impl App {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod relocate_target_tests {
+    use super::relocate_target_blocked;
+
+    #[test]
+    fn registration_guard_mirrors_execution_guard() {
+        let base = std::env::temp_dir().join(format!(
+            "qimu-relocate-target-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Missing target: execution creates it.
+        assert!(!relocate_target_blocked(&base.join("missing")));
+        // Empty directory: allowed.
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!relocate_target_blocked(&empty));
+        // Non-empty ordinary folder: refused at registration.
+        let occupied = base.join("occupied");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("notes.txt"), "x").unwrap();
+        assert!(relocate_target_blocked(&occupied));
+        // Initialized-but-empty library (holds qimu.db): refused.
+        let empty_lib = base.join("empty-lib");
+        std::fs::create_dir_all(&empty_lib).unwrap();
+        std::fs::write(empty_lib.join("qimu.db"), "").unwrap();
+        assert!(relocate_target_blocked(&empty_lib));
+        // A plain file is not an empty directory.
+        assert!(relocate_target_blocked(&occupied.join("notes.txt")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

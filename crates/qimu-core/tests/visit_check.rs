@@ -172,7 +172,10 @@ fn missing_files_link_expired_share_and_withdrawn_block_offline() {
             "缺失手册",
             "",
             "",
-            "/nonexistent/visit/manual.pdf",
+            // Blob form whose bytes never landed locally:
+            // the missing-file shape under the unified
+            // file-material gate.
+            &product_material_blob_path(&"0".repeat(64), "manual.pdf"),
             "",
         )
         .unwrap();

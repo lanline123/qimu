@@ -200,6 +200,11 @@ pub(crate) async fn list_showroom(
         };
     let state = state_owned.as_deref();
     let mut items = store.list_showroom(state).map_err(bad)?;
+    // Legacy-anchored rows (no canonical index) can no
+    // longer be opened, exported or shared — every read
+    // face refuses them — so they must not surface as
+    // dead cards in the list either (audit S1).
+    items.retain(|item| item.canon_index_id.is_some());
     if user.role != "super" {
         let u = &user;
         // Department-gate queue + handled records for a

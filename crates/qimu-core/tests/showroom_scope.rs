@@ -27,10 +27,11 @@ struct Org {
     alice: String,
     bob: String,
     carol: String,
+    index_id: String,
 }
 
 fn org(tag: &str) -> (std::path::PathBuf, Org) {
-    let (root, store) = temp_store(tag);
+    let (root, mut store) = temp_store(tag);
     let company = store.create_department("公司", None).unwrap();
     let rd = store.create_department("研发部", Some(&company.id)).unwrap();
     let fe = store.create_department("前端组", Some(&rd.id)).unwrap();
@@ -44,6 +45,19 @@ fn org(tag: &str) -> (std::path::PathBuf, Org) {
     let carol = store
         .create_user("carol", "Carol", "test-password", Some(&mkt.id), "member")
         .unwrap();
+    // The standing publish shape anchors on a real
+    // canonical index. Its group is visible to Alice
+    // alone, so the submitter keeps source access while
+    // Bob / Carol can only be reached by the item's
+    // scope — a fake anchor id would read as "source
+    // gone" and refuse even the submitter.
+    let group = store.create_group("源组").unwrap();
+    store
+        .add_grant(&group.id, "user", &alice.id, "view")
+        .unwrap();
+    let index = store
+        .create_module_index_in_group("演示索引", &group.id, "")
+        .unwrap();
     (
         root,
         Org {
@@ -55,6 +69,7 @@ fn org(tag: &str) -> (std::path::PathBuf, Org) {
             alice: alice.id,
             bob: bob.id,
             carol: carol.id,
+            index_id: index.id,
         },
     )
 }
@@ -64,7 +79,7 @@ fn item(org: &Org, scope: &str) -> qimu_core::store::ShowroomRec {
         .insert_showroom_canonical(
             "季度汇报",
             "",
-            "fixture-index",
+            &org.index_id,
             "fixture-commit",
             &org.alice,
             "live",
@@ -188,7 +203,7 @@ fn folders_must_come_from_the_showroom_tree() {
         .insert_showroom_canonical(
             "季度汇报",
             "",
-            "fixture-index",
+            &o.index_id,
             "fixture-commit",
             &o.alice,
             "live",

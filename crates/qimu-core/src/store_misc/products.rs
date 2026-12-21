@@ -33,6 +33,46 @@ pub fn product_material_is_file_kind(kind: &str) -> bool {
     )
 }
 
+/// Why a material row fails the unified material gate
+/// (fix-forward D1): the three doors that admit a row —
+/// `add_product_material_body`, `import_product_snapshot`
+/// and `land_product_snapshot_manifest` — all run
+/// `validate_material_row` so the same row is refused
+/// identically however it arrives; each door keeps its
+/// own wording for the two failures. Copying an existing
+/// row (`duplicate_product*`) is not a door: stock rows
+/// copy verbatim and are never re-gated.
+enum MaterialRowReject {
+    /// File kind whose path is not the blob form.
+    FileRef,
+    /// PPT kind whose ref_kind names no supported
+    /// reference (legacy `deck` / `index` / empty).
+    PptRef,
+}
+
+fn validate_material_row(
+    kind: &str,
+    ref_kind: &str,
+    path: &str,
+) -> Result<(), MaterialRowReject> {
+    if product_material_is_file_kind(kind)
+        && product_material_blob_ref(path).is_none()
+    {
+        return Err(MaterialRowReject::FileRef);
+    }
+    if kind == "ppt"
+        && !matches!(
+            ref_kind,
+            PRODUCT_REF_MODULE_INDEX
+                | PRODUCT_REF_MODULE_VERSION
+                | PRODUCT_REF_SHOWROOM
+        )
+    {
+        return Err(MaterialRowReject::PptRef);
+    }
+    Ok(())
+}
+
 /// A photo material's standard-card cover reference
 /// (line C, product photo album): one photo material
 /// is one row whose `path` carries the blob form, and
@@ -340,9 +380,17 @@ impl Store {
         product: &ProductRec,
         materials: &[ProductMaterialRec],
     ) -> SResult<ProductRec> {
-        if materials.iter().any(|m| product_material_is_file_kind(&m.kind)
-            && product_material_blob_ref(&m.path).is_none()) {
-            return Err("产品材料文件引用无效".into());
+        for m in materials {
+            validate_material_row(&m.kind, &m.ref_kind, &m.path).map_err(
+                |reject| match reject {
+                    MaterialRowReject::FileRef => {
+                        "产品材料文件引用无效".to_string()
+                    }
+                    MaterialRowReject::PptRef => {
+                        "无效的演示材料引用".to_string()
+                    }
+                },
+            )?;
         }
         self.conn
             .execute(
@@ -619,12 +667,14 @@ impl Store {
         url: &str,
         body: &str,
     ) -> SResult<ProductMaterialRec> {
-        if product_material_is_file_kind(kind) && product_material_blob_ref(path).is_none() {
-            return Err("请先上传材料文件".into());
-        }
-        if kind == "ppt" && !matches!(ref_kind, PRODUCT_REF_MODULE_INDEX | PRODUCT_REF_MODULE_VERSION | PRODUCT_REF_SHOWROOM) {
-            return Err("无效的演示材料引用".into());
-        }
+        validate_material_row(kind, ref_kind, path).map_err(|reject| {
+            match reject {
+                MaterialRowReject::FileRef => "请先上传材料文件".to_string(),
+                MaterialRowReject::PptRef => {
+                    "无效的演示材料引用".to_string()
+                }
+            }
+        })?;
         let id = new_id("prm");
         let sort: i64 = self
             .conn
@@ -1407,10 +1457,21 @@ impl Store {
                 }
             }
             if product_material_is_file_kind(&m.kind) {
-                let (hash, _) = product_material_blob_ref(&m.path)
-                    .ok_or_else(|| "材料文件引用无效".to_string())?;
-                self.file_get(&hash)?;
-                push_blob(&mut blobs, &hash);
+                // Soft, like the PPT deck leg above and the
+                // cover leg below (fix-forward D2): a file
+                // blob whose bytes are not in this library
+                // (or a stock row still in filesystem-path
+                // form) travels as a row without its blob —
+                // never the whole snapshot. The receiver's
+                // integrity check names the row; a path-form
+                // row is refused by the landing gate.
+                if let Some((hash, _)) =
+                    product_material_blob_ref(&m.path)
+                {
+                    if self.file_get(&hash).is_ok() {
+                        push_blob(&mut blobs, &hash);
+                    }
+                }
             }
             material_rows.push(serde_json::json!({
                 "kind": m.kind,
@@ -1856,12 +1917,19 @@ impl Store {
         }
         if let Some(materials) = manifest["materials"].as_array() {
             for row in materials {
-                let kind = row["kind"].as_str().unwrap_or_default();
-                if product_material_is_file_kind(kind)
-                    && product_material_blob_ref(row["path"].as_str().unwrap_or_default()).is_none()
-                {
-                    return Err("产品快照包含无效的材料文件引用".into());
-                }
+                validate_material_row(
+                    row["kind"].as_str().unwrap_or_default(),
+                    row["ref_kind"].as_str().unwrap_or_default(),
+                    row["path"].as_str().unwrap_or_default(),
+                )
+                .map_err(|reject| match reject {
+                    MaterialRowReject::FileRef => {
+                        "产品快照包含无效的材料文件引用".to_string()
+                    }
+                    MaterialRowReject::PptRef => {
+                        "无效的演示材料引用".to_string()
+                    }
+                })?;
             }
         }
         let mut landed_blobs: Vec<String> = Vec::new();

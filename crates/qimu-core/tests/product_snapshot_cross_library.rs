@@ -227,3 +227,117 @@ fn material_rejects_filesystem_paths_before_snapshot() {
     std::fs::remove_file(&outside).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn snapshot_doors_reject_legacy_ppt_ref_kinds() {
+    // Fix-forward D1: the unified material gate stands on
+    // every door. A PPT row naming a retired reference
+    // form (deck / index / empty) is refused by snapshot
+    // import and by manifest landing exactly as `add`
+    // refuses it, and the refusal leaves no half-landed
+    // product or material behind.
+    let root = temp_root("snap-gate");
+    let mut store = Store::open(&root).unwrap();
+    let product = store
+        .create_product("产品", "", "personal", "alice", None)
+        .unwrap();
+    let good = store
+        .add_product_material(
+            &product.id,
+            "ppt",
+            "演示",
+            "module_version",
+            "foreign-version-id",
+            "",
+            "",
+        )
+        .unwrap();
+
+    for ref_kind in ["deck", "index", ""] {
+        let mut bad = good.clone();
+        bad.ref_kind = ref_kind.to_string();
+        assert!(
+            store.import_product_snapshot(&product, &[bad]).is_err(),
+            "import must refuse ppt ref_kind {ref_kind:?}"
+        );
+        let mats = store.list_product_materials(&product.id).unwrap();
+        assert_eq!(mats.len(), 1, "refused import writes nothing");
+        assert_eq!(mats[0].ref_kind, "module_version");
+
+        let manifest = serde_json::json!({
+            "format": "qimu-product-snapshot",
+            "version": 1,
+            "product": {"name": "旧快照", "intro": "", "cover_ref": ""},
+            "materials": [{
+                "kind": "ppt",
+                "title": "旧演示",
+                "ref_kind": ref_kind,
+                "ref_id": "legacy-id",
+                "path": "",
+                "url": "",
+                "body": "",
+                "folder_id": "",
+                "sort": 1,
+            }],
+            "material_folders": [],
+            "deck_hash": "",
+            "blobs": [],
+        });
+        assert!(
+            store
+                .land_product_snapshot_manifest(&manifest, &[], "bob")
+                .is_err(),
+            "landing must refuse ppt ref_kind {ref_kind:?}"
+        );
+        assert_eq!(
+            store.list_products().unwrap().len(),
+            1,
+            "refused landing creates no product"
+        );
+    }
+
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_assembly_soft_degrades_missing_file_blob() {
+    // Fix-forward D2: a file material in blob form whose
+    // bytes are not in this library must not sink the
+    // whole snapshot — the row travels without its blob,
+    // like the PPT deck and cover legs, and the
+    // receiver's integrity check names it.
+    let root = temp_root("snap-soft-file");
+    let store = Store::open(&root).unwrap();
+    let product = store
+        .create_product("产品", "", "personal", "alice", None)
+        .unwrap();
+    let missing_hash = "0".repeat(64);
+    store
+        .add_product_material(
+            &product.id,
+            "pdf",
+            "缺失手册",
+            "",
+            "",
+            &qimu_core::store_misc::product_material_blob_path(
+                &missing_hash,
+                "manual.pdf",
+            ),
+            "",
+        )
+        .unwrap();
+
+    let (manifest, blobs) = store
+        .product_snapshot_manifest(&product.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest["materials"].as_array().unwrap().len(), 1);
+    assert!(
+        !blobs.iter().any(|h| h == &missing_hash),
+        "missing bytes are not claimed in the blob list"
+    );
+
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

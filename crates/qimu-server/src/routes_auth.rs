@@ -92,14 +92,18 @@ pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): J
     }
 }
 
+/// Idempotent (audit S2): logging out with no session, an
+/// already-deleted session, or a stock guest token is a
+/// successful disconnect, not a 401 — the caller's goal
+/// state (no live session) already holds. Only a session
+/// that actually resolves is revoked here.
 pub(crate) async fn logout(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    let token = bearer_token(&headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
-    let store = st.store.lock().unwrap();
-    match store.session_by_token(&token) {
-        Ok(Some(_)) => {}
-        _ => return Err(err(StatusCode::UNAUTHORIZED, "未登录")),
+    if let Some(token) = bearer_token(&headers) {
+        let store = st.store.lock().unwrap();
+        if let Ok(Some(_)) = store.session_by_token(&token) {
+            store.logout(&token).map_err(bad)?;
+        }
     }
-    store.logout(&token).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 

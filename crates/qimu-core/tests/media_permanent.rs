@@ -192,6 +192,6 @@ fn permanent_precheck_rejects_retired_tiers_and_png() {
         assert!(store
             .compress_media_permanent(&hash, tier, "test", "x")
             .unwrap_err()
-            .contains("已取消"));
+            .contains("图片品质只能选原图、150 PPI 或 220 PPI。"));
     }
 }

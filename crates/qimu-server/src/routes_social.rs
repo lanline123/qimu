@@ -1475,6 +1475,13 @@ pub(crate) async fn create_share(
             if item.state != "live" {
                 return Err(bad("待审、驳回或已下架的演示不能分享；发布通过后才能分享"));
             }
+            // A legacy-anchored item (no canonical index)
+            // cannot be opened by any recipient; refuse
+            // instead of minting a reference-only share
+            // whose snapshot assembly must fail (audit S1).
+            if item.canon_index_id.is_none() {
+                return Err(bad("演示缺少发布索引，无法分享"));
+            }
             item.title.clone()
         }
         "module_index" => {
@@ -2997,6 +3004,12 @@ pub(crate) async fn save_to_library(
         .ok_or_else(|| not_found())?;
     if !store.showroom_item_access(&user, &item).map_err(bad)? {
         return Err(forbidden());
+    }
+    // A legacy-anchored item (no canonical index) can
+    // never be opened from the library; refuse instead
+    // of planting a dead entry (audit S1).
+    if item.canon_index_id.is_none() {
+        return Err(bad("演示缺少发布索引，无法保存到我的库"));
     }
     if let Some(e) = store
         .list_library(&user.id)

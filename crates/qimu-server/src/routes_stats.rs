@@ -37,20 +37,24 @@ pub(crate) struct ClientHelloReq {
 /// The named-session startup handshake (contract §4.2, carry
 /// point 2): a restored named session says "this installation
 /// is here" once per launch, so presence is recorded at launch
-/// instead of at the next password login. No session — or a
-/// stock guest session — records nothing and is *not* an
-/// error: the
-/// statistics path never surfaces as a failure. (A present but
-/// invalid token keeps the platform's standing 401 semantics
-/// via session_user.)
+/// instead of at the next password login. No session, a
+/// stock guest token, or any other invalid token records
+/// nothing and is *not* an error: the statistics path
+/// never surfaces as a failure, so this handshake never
+/// answers 401 — an unresolvable session simply degrades
+/// to recorded:false (audit S2).
 pub(crate) async fn client_hello(
     State(st): State<St>,
     headers: HeaderMap,
     Json(req): Json<ClientHelloReq>,
 ) -> Api<Value> {
-    match session_user(&st, &headers)? {
-        Some(_) => {}
-        None => return Ok(Json(json!({ "ok": true, "recorded": false }))),
+    match session_user(&st, &headers) {
+        Ok(Some(_)) => {}
+        // No session, a stock guest session, or an invalid
+        // token: record nothing, never fail the handshake.
+        Ok(None) | Err(_) => {
+            return Ok(Json(json!({ "ok": true, "recorded": false })))
+        }
     }
     let Some(install_id) = req.install_id.as_deref().filter(|s| !s.is_empty()) else {
         return Ok(Json(json!({ "ok": true, "recorded": false })));

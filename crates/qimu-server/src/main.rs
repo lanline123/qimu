@@ -289,7 +289,13 @@ fn peer_is_loopback(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// Only requests without a bearer token may use the standalone owner mapping.
+/// Resolve a presented bearer session to its named user.
+/// No bearer token is Ok(None) — the caller decides what
+/// that means (auth_allow_pending may then try the
+/// standalone owner mapping; this function itself does
+/// no such mapping). A presented token that is invalid,
+/// expired, or carries no user (a stock guest session)
+/// is a 401.
 fn session_user(
     st: &St,
     headers: &HeaderMap,

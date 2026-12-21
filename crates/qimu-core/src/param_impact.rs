@@ -920,9 +920,22 @@ mod tests {
                 "",
             )
             .unwrap();
-        // 旧格式材料：不解析、必须列入 unreadable。
+        // 旧格式材料：字节已上传成 blob（文件材料统一
+        // blob 形），.doc 旧格式不解析、必须列入 unreadable。
+        let doc_hash = store.file_put(b"legacy-doc-bytes").unwrap();
         store
-            .add_product_material(&product.id, "word", "旧规格.doc", "", "", "", "")
+            .add_product_material(
+                &product.id,
+                "word",
+                "旧规格.doc",
+                "",
+                "",
+                &crate::store_misc::product_material_blob_path(
+                    &doc_hash,
+                    "旧规格.doc",
+                ),
+                "",
+            )
             .unwrap();
 
         let change = ParamChange {
