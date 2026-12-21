@@ -212,17 +212,11 @@ pub struct ModuleMergeOutcome {
     /// Identities and kinds never change; only ownership does
     /// (a colliding formal number renumbers, ruling 2026-12-20).
     pub transferred_version_ids: Vec<String>,
-    /// Legacy response shape: a module merge no longer demotes
-    /// any formal, so this is always 0.
-    pub demoted_formal_count: usize,
     /// Index branch heads that received a re-anchor commit.
     pub reanchored_branch_count: usize,
 }
 
-/// Why the simple-bind probe refused the combination (line YO):
-/// the drop falls through to the ordinary module merge, and the
-/// receipt names the reason. The codes are machine-stable; the
-/// faces render the wording.
+/// Stable reasons returned by the explicit merge review.
 pub const SIMPLE_BIND_BLOCK_SOURCE_FORMAL_NOT_UNIQUE: &str = "source_formal_not_unique";
 /// The target module has no in-use version to anchor the bind.
 pub const SIMPLE_BIND_BLOCK_TARGET_NO_IN_USE: &str = "target_has_no_in_use_version";
@@ -230,10 +224,7 @@ pub const SIMPLE_BIND_BLOCK_TARGET_NO_IN_USE: &str = "target_has_no_in_use_versi
 /// the source formal version's languages.
 pub const SIMPLE_BIND_BLOCK_LANGUAGE_OVERLAP: &str = "language_overlap";
 
-/// The read-only verdict of the simple-bind probe (line YO,
-/// rebuilding the retired old-model combination on the
-/// canonical model per the user rulings of 2026-12-07 13:45):
-/// dropping module A onto module B binds simply when A's one
+/// The merge review offers language binding when the source's one
 /// active formal version can move every one of its language
 /// page groups into B's in-use version — the page groups change
 /// home, nothing binds language to language. `blocked_code` is
@@ -271,7 +262,6 @@ pub struct SimpleBindOutcome {
     /// Every source version identity transferred to the target
     /// (the dissolve half), in the source's version order.
     pub transferred_version_ids: Vec<String>,
-    pub demoted_formal_count: usize,
     pub reanchored_branch_count: usize,
 }
 

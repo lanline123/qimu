@@ -21,7 +21,7 @@ $port = if ($env:QIMU_PORT) { [int]$env:QIMU_PORT } else { 8730 }
 if ($service -or $ServiceMode) {
     $root = Join-Path $env:ProgramData 'QimuServer'
     if (!$service) {
-        if ($env:QIMU_SERVER_DATA_DIR -or $env:QIMU_DATA_DIR -or $env:QIMU_PORT -or $env:QIMU_ADMIN_PASSWORD) {
+        if ($env:QIMU_SERVER_DATA_DIR -or $env:QIMU_PORT -or $env:QIMU_ADMIN_PASSWORD) {
             throw 'Service mode requires machine defaults. Use console mode for custom settings.'
         }
         # First service creation must not silently open an empty

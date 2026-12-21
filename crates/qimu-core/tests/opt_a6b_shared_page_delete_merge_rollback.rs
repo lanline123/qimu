@@ -827,7 +827,6 @@ fn opt_a6b_module_merge_preserves_transferred_versions_and_leaves_every_shared_r
         outcome.transferred_version_ids,
         vec![source_formal.clone(), source_draft.clone()]
     );
-    assert_eq!(outcome.demoted_formal_count, 0);
     assert_eq!(outcome.reanchored_branch_count, 0, "no index in this file");
 
     // What updates: the source module is dissolved; its

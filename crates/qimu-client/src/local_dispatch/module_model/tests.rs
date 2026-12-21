@@ -1008,7 +1008,7 @@ fn local_module_merge_route_preserves_versions_and_dissolves_source() {
         .clone();
     assert_eq!(outcome["dissolved_module_id"], b_id);
     assert_eq!(outcome["target_module_id"], a_id);
-    assert_eq!(outcome["demoted_formal_count"], 0);
+    assert!(outcome.get("demoted_formal_count").is_none());
     assert_eq!(
         outcome["transferred_version_ids"].as_array().unwrap().len(),
         2

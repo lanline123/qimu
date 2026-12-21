@@ -257,27 +257,19 @@ impl Store {
         Ok(hash)
     }
 
-    fn has_recipes(&self) -> SResult<bool> {
-        // Read-only opens of pre-upgrade libraries do not install schema.
-        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master
-            WHERE type='table' AND name='pptx_file_recipes')", [], |r| r.get(0)).map_err(db_err)
-    }
-
     pub fn file_reader(&self, hash: &str) -> SResult<FileReader> {
         let mut recipe = None;
         let mut recipe_error = None;
-        if self.has_recipes()? {
-            let row = self.conn.prepare_cached("SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1")
-                .map_err(db_err)?.query_row([hash], |r| r.get::<_, String>(0))
-                .optional().map_err(db_err)?;
-            if let Some(json) = row {
-                match Recipe::decode(&json) {
-                    Ok(decoded) => recipe = Some(decoded),
-                    // Not raised here: the read falls back
-                    // to a verified whole file when one
-                    // stands (see FileReader::read).
-                    Err(error) => recipe_error = Some(error),
-                }
+        let row = self.conn.prepare_cached("SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1")
+            .map_err(db_err)?.query_row([hash], |r| r.get::<_, String>(0))
+            .optional().map_err(db_err)?;
+        if let Some(json) = row {
+            match Recipe::decode(&json) {
+                Ok(decoded) => recipe = Some(decoded),
+                // Not raised here: the read falls back
+                // to a verified whole file when one
+                // stands (see FileReader::read).
+                Err(error) => recipe_error = Some(error),
             }
         }
         Ok(FileReader { backend: self.blob(), hash: hash.into(), recipe, recipe_error })
@@ -303,7 +295,6 @@ impl Store {
         mut roots: HashSet<String>,
         sweep_time: Option<i64>,
     ) -> SResult<HashSet<String>> {
-        if !self.has_recipes()? { return Ok(roots); }
         let mut parts = HashSet::new();
         let mut ages = Vec::new();
         let mut stmt = self.conn.prepare("SELECT file_hash,recipe,unused_since FROM pptx_file_recipes").map_err(db_err)?;
@@ -362,7 +353,6 @@ impl Store {
     /// logged and skipped, never fatal.
     pub(crate) fn unaged_recipe_objects(&self) -> SResult<HashSet<String>> {
         let mut objects = HashSet::new();
-        if !self.has_recipes()? { return Ok(objects); }
         let mut stmt = self.conn.prepare(
             "SELECT file_hash,recipe FROM pptx_file_recipes WHERE unused_since IS NULL",
         ).map_err(db_err)?;

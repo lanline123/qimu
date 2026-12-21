@@ -162,7 +162,7 @@ fn permanent_mode_keeps_frozen_snapshot_package_and_live_page_unchanged() {
 }
 
 #[test]
-fn readonly_pre_migration_media_audit_still_pins_original_bytes() {
+fn incomplete_media_schema_stops_collection_instead_of_guessing_references() {
     let root = temp_root("permanent-legacy-audit");
     let store = Store::open(&root).unwrap();
     let orig = store.file_put(b"legacy-original").unwrap();
@@ -178,9 +178,7 @@ fn readonly_pre_migration_media_audit_still_pins_original_bytes() {
     drop(conn);
 
     let reader = Store::open_readonly(&root).unwrap();
-    let refs = reader.referenced_file_hashes().unwrap();
-    assert!(refs.contains(&orig));
-    assert!(refs.contains(&dst));
+    assert!(reader.referenced_file_hashes().is_err());
 }
 
 #[test]

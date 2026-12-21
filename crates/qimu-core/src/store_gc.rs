@@ -211,18 +211,7 @@ impl Store {
             // Existing audit rows and normal in-place compression stay
             // conservative. Only the explicit permanent path writes 0;
             // all other tables still mark their own protected references.
-            let has_keep_source: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('media_inplace_log')
-                               WHERE name='keep_source')",
-                [],
-                |r| r.get(0),
-            ).map_err(db_err)?;
-            let sql = if has_keep_source {
-                "SELECT DISTINCT orig_hash FROM media_inplace_log WHERE keep_source<>0"
-            } else {
-                // Read-only opens of older libraries do not apply migrations.
-                "SELECT DISTINCT orig_hash FROM media_inplace_log"
-            };
+            let sql = "SELECT DISTINCT orig_hash FROM media_inplace_log WHERE keep_source<>0";
             let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
             for row in rows {

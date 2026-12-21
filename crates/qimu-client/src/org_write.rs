@@ -110,7 +110,6 @@ pub(super) enum OrgShape {
     /// local mirror on success, and a forbidding policy
     /// also retires the auto-cache preference.
     CachePolicy {
-        allowed: bool,
         mode: String,
         max_mb: i64,
     },
@@ -470,12 +469,10 @@ impl App {
                             }));
                         }
                         OrgShape::CachePolicy {
-                            allowed,
                             ref mode,
                             max_mb,
                         } => {
                             self.cache_policy = json!({
-                                "allowed": allowed,
                                 "mode": mode,
                                 "max_mb": max_mb
                             });

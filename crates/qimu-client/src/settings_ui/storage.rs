@@ -6,15 +6,8 @@ use super::*;
 pub(crate) fn cache_policy_mode(policy: &Value) -> &'static str {
     match policy.get("mode").and_then(|v| v.as_str()) {
         Some("manual") => "manual",
-        Some("forbid") => "forbid",
         Some("allow") => "allow",
-        _ => {
-            if policy.get("allowed").and_then(|v| v.as_bool()) == Some(false) {
-                "forbid"
-            } else {
-                "allow"
-            }
-        }
+        _ => "forbid",
     }
 }
 
@@ -238,41 +231,6 @@ impl App {
             .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
-        // Legacy offline-cache leftovers (retired encrypted
-        // snapshots) are cleaned only by hand, never
-        // automatically; the row appears only while an old
-        // index still lists entries.
-        let (legacy_entries, legacy_bytes) = legacy_cache_orphans();
-        if legacy_entries > 0 {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "检测到旧版离线缓存 {} 条 · {:.1} MB（旧版加密快照，现版本不再打开）",
-                        legacy_entries,
-                        legacy_bytes as f64 / 1_048_576.0
-                    ))
-                    .size(11.5)
-                    .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
-                    .color(palette_color(ROSE)),
-                );
-                if btn_danger(ui, tr("清理旧版缓存")).clicked() {
-                    let (removed, freed, failures) = clean_legacy_cache();
-                    self.msg = if failures == 0 {
-                        format!(
-                            "已清理旧版缓存 {} 条，释放 {:.1} MB",
-                            removed,
-                            freed as f64 / 1_048_576.0
-                        )
-                    } else {
-                        format!(
-                            "旧版缓存清理未完成：{} 处文件删除失败，索引已保留，可稍后重试",
-                            failures
-                        )
-                    };
-                }
-            });
-        }
         let user_set = client_settings()
             .get("cache_dir")
             .and_then(|v| v.as_str())
@@ -793,13 +751,11 @@ impl App {
                     && (q_primary_button(ui, tr("保存策略")).clicked() || mode_changed)
                     && self.require_org_online("保存缓存策略")
                 {
-                    let allowed = next_mode != "forbid";
                     self.org_write_submit(
                         OrgChannel::Rest,
                         "PUT",
                         "/v1/settings/cache-policy".to_string(),
                         Some(json!({
-                            "allowed": allowed,
                             "mode": next_mode,
                             "max_mb": max_mb
                         })),
@@ -807,7 +763,6 @@ impl App {
                             .say("离线缓存策略已保存")
                             .mergeable()
                             .shape(OrgShape::CachePolicy {
-                                allowed,
                                 mode: next_mode.clone(),
                                 max_mb,
                             }),

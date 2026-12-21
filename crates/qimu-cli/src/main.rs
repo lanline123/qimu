@@ -28,9 +28,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     /// Local face only: library directory override. Default resolution
-    /// follows the client: bootstrap.json data_dir →
-    /// client-settings.json library_dir → $QIMU_CLIENT_DATA_DIR /
-    /// $QIMU_DATA_DIR → 数据根下 library。
+    /// Follows bootstrap.json data_dir, then $QIMU_CLIENT_DATA_DIR, then the standard library.
     #[arg(long, global = true)]
     library: Option<String>,
     #[command(subcommand)]
@@ -196,8 +194,8 @@ enum Command {
     },
     /// Show or set the offline-cache policy (set: super admin).
     CachePolicy {
-        #[arg(long)]
-        allowed: Option<bool>,
+        #[arg(long, value_parser = ["allow", "manual", "forbid"])]
+        mode: Option<String>,
         #[arg(long)]
         max_mb: Option<i64>,
     },
@@ -1273,8 +1271,8 @@ fn run() -> Result<i32, String> {
             Ok(0)
         }
 
-        Command::CachePolicy { allowed, max_mb } => {
-            if allowed.is_none() && max_mb.is_none() {
+        Command::CachePolicy { mode, max_mb } => {
+            if mode.is_none() && max_mb.is_none() {
                 print(&ctx.call("GET", "/v1/settings/cache-policy", None)?);
             } else {
                 let cur = ctx.call("GET", "/v1/settings/cache-policy", None)?;
@@ -1282,7 +1280,7 @@ fn run() -> Result<i32, String> {
                     "PUT",
                     "/v1/settings/cache-policy",
                     Some(json!({
-                        "allowed": allowed.unwrap_or_else(|| cur.get("allowed").and_then(|v| v.as_bool()).unwrap_or(true)),
+                        "mode": mode.as_deref().or_else(|| cur["mode"].as_str()),
                         "max_mb": max_mb.unwrap_or_else(|| cur.get("max_mb").and_then(|v| v.as_i64()).unwrap_or(500)),
                     })),
                 )?);

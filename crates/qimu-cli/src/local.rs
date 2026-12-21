@@ -16,8 +16,7 @@
 //! 命令面自线 I-6 起全量走 canonical 模型（模块/版本/页面/索引/
 //! 导入）；旧 unit/version/index 命令面已摘除，处置清单见 I-6 汇报。
 //!
-//! 库定位与客户端 `library_dir()` 同一优先级（见 `resolve_library`），
-//! 但 CLI 不做客户端启动时的旧库发现/搬迁/救援：只定位、只打开现状。
+//! 命令行按客户端的目录配置定位库，不执行待处理的搬迁。
 //! 命令图与口径见 qimu-cli-full/DESIGN.md。
 
 use base64::Engine as _;
@@ -107,10 +106,10 @@ fn require_yes(yes: bool, what: &str) -> Result<(), String> {
 // ---------------- 库定位 ----------------
 
 /// 用户自定义数据根（与客户端 `custom_data_root` 同口径）：
-/// 指针文件在旧根旁边的引导层 `<home>/.qimu-data-root.json`，
+/// 指针文件位于用户目录下的 .qimu-data-root.json。
 /// 根解析之前就能读到。缺失或损坏读作「未设置自定义」。
-fn custom_data_root(legacy: &Path) -> Option<PathBuf> {
-    let pointer = legacy.parent()?.join(".qimu-data-root.json");
+fn custom_data_root(user: &Path) -> Option<PathBuf> {
+    let pointer = user.parent()?.join(".qimu-data-root.json");
     let v = read_json_file(&pointer);
     let s = v.get("custom_root")?.as_str()?.trim();
     if s.is_empty() {
@@ -120,47 +119,19 @@ fn custom_data_root(legacy: &Path) -> Option<PathBuf> {
     }
 }
 
-/// 客户端的每用户数据根（与客户端 qimu_home 同口径）：用户
-/// 自定义（指针文件）优先，其次 Windows 上 D 盘存在时为
-/// `D:\QimuData`，否则为旧根 `~/.qimu`。与客户端的差别：
-/// CLI 只读定位、从不执行迁移——目标根尚无数据而数据还在
-/// 当前根时（客户端还没在新版本上启动过），CLI 按数据现址
-/// 读，客户端下次启动完成迁移后 CLI 自然跟随新根。
+/// Follow the configured root without executing a pending move.
 pub(crate) fn qimu_home() -> PathBuf {
-    let legacy = {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".into());
-        Path::new(&home).join(".qimu")
-    };
-    let has = |p: &Path| {
-        std::fs::read_dir(p)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
-    };
-    let custom = custom_data_root(&legacy);
-    if let Some(c) = &custom {
-        if has(c) {
-            return c.clone();
-        }
-    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    let user = Path::new(&home).join(".qimu");
+    let custom = custom_data_root(&user);
+    let has = |p: &Path| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
     #[cfg(target_os = "windows")]
-    {
-        if Path::new("D:\\").is_dir() {
-            let cand = PathBuf::from("D:\\QimuData");
-            if has(&cand) || (!has(&legacy) && custom.is_none()) {
-                return cand;
-            }
-        }
-    }
-    if !has(&legacy) {
-        // 任何根都还没有数据：已登记的自定义根就是客户端
-        // 下次启动要落的根，CLI 与它对齐。
-        if let Some(c) = &custom {
-            return c.clone();
-        }
-    }
-    legacy
+    let default = if Path::new("D:\\").is_dir() { PathBuf::from("D:\\QimuData") } else { user };
+    #[cfg(not(target_os = "windows"))]
+    let default = user;
+    custom.filter(|dir| has(dir) || !has(&default)).unwrap_or(default)
 }
 
 fn read_json_file(path: &Path) -> Value {
@@ -172,8 +143,6 @@ fn read_json_file(path: &Path) -> Value {
 
 /// 按客户端 `library_dir()` 的优先级定位库目录，返回 (路径, 命中的层级）。
 /// CLI 的 `--library` 是最高优先的显式覆盖（客户端没有这一级）。
-/// 与客户端的差别只在最后：标准目录为空时客户端会跑旧库发现/搬迁，
-/// CLI 不搬动任何库（DESIGN §2.3 的声明差别）。
 pub fn resolve_library(explicit: &Option<String>) -> (PathBuf, &'static str) {
     if let Some(d) = explicit {
         if !d.trim().is_empty() {
@@ -190,24 +159,8 @@ pub fn resolve_library(explicit: &Option<String>) -> (PathBuf, &'static str) {
     {
         return (PathBuf::from(d), "bootstrap.json 的 data_dir");
     }
-    let settings = read_json_file(&home.join("client-settings.json"));
-    if let Some(d) = settings
-        .get("library_dir")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return (
-            PathBuf::from(d),
-            "client-settings.json 的 library_dir（旧版设置）",
-        );
-    }
-    for var in ["QIMU_CLIENT_DATA_DIR", "QIMU_DATA_DIR"] {
-        if let Ok(d) = std::env::var(var) {
-            if !d.trim().is_empty() {
-                return (PathBuf::from(d), "环境变量");
-            }
-        }
+    if let Some(d) = std::env::var_os("QIMU_CLIENT_DATA_DIR").filter(|d| !d.is_empty()) {
+        return (PathBuf::from(d), "环境变量");
     }
     (home.join("library"), "标准目录（数据根下 library）")
 }
@@ -395,11 +348,6 @@ pub enum LibCommand {
         lang: Option<String>,
         #[arg(long)]
         blocks: Option<String>,
-        /// 兼容旧开关：旧提块链已退役，canonical 打开本身即给出
-        /// 缺省计划，此开关现等价于「用缺省计划」（无 --blocks 时
-        /// 本来就是缺省计划）。
-        #[arg(long)]
-        propose: bool,
     },
     /// 导入预演（canonical 打开）：只打开并打印页计划、缺省分块
     /// 计划与整册判重结论，不写任何 canonical 行（与本地分发
@@ -2343,7 +2291,6 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
             index_folder,
             lang,
             blocks,
-            propose: _,
         } => {
             let bytes = read_file(&path)?;
             let filename = deck_filename(&path);

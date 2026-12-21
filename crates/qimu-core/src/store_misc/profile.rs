@@ -210,7 +210,6 @@ impl Store {
         let staged_result = crate::module_model::vacuum_into_verified(
             &self.conn,
             &staged,
-            None,
         )
         .map_err(db_err);
         if let Err(e) = staged_result {

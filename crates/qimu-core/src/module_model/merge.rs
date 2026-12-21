@@ -171,25 +171,24 @@ pub fn merge_modules(
     let tx = conn.transaction()?;
     get_module(&tx, &request.target_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     get_module(&tx, &request.source_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let (transferred_version_ids, demoted_formal_count, reanchored_branch_count) =
+    let (transferred_version_ids, reanchored_branch_count) =
         dissolve_module_into_tx(&tx, &request.source_module_id, &request.target_module_id)?;
     tx.commit()?;
     Ok(ModuleMergeOutcome {
         target_module_id: request.target_module_id.clone(),
         dissolved_module_id: request.source_module_id.clone(),
         transferred_version_ids,
-        demoted_formal_count,
         reanchored_branch_count,
     })
 }
 
-/// Shared legacy landing for both whole-module moves and explicit language
+/// Shared landing for both whole-module moves and explicit language
 /// binding. The clipboard path calls the same move and reference helpers.
 pub(super) fn dissolve_module_into_tx(
     tx: &rusqlite::Transaction<'_>,
     source_module_id: &str,
     target_module_id: &str,
-) -> rusqlite::Result<(Vec<String>, usize, usize)> {
+) -> rusqlite::Result<(Vec<String>, usize)> {
     for id in [source_module_id, target_module_id] {
         if is_module_trashed(tx, id)? {
             return Err(rusqlite::Error::InvalidParameterName(
@@ -205,8 +204,7 @@ pub(super) fn dissolve_module_into_tx(
     )?;
     let transferred = super::paste_module::move_module_versions(tx, source_module_id, target_module_id)?;
     tx.execute("DELETE FROM modules WHERE id=?1", [source_module_id])?;
-    // Keep the legacy response shape: a module merge no longer demotes any formal.
-    Ok((transferred, 0, reanchored))
+    Ok((transferred, reanchored))
 }
 
 /// The simple-bind probe, shared by the read-only check and
@@ -357,7 +355,7 @@ pub fn merge_modules_simple_bind(
         ],
     )?;
 
-    let (transferred_version_ids, demoted_formal_count, reanchored_branch_count) =
+    let (transferred_version_ids, reanchored_branch_count) =
         dissolve_module_into_tx(&tx, &request.source_module_id, &request.target_module_id)?;
     tx.commit()?;
     Ok(SimpleBindOutcome {
@@ -368,7 +366,6 @@ pub fn merge_modules_simple_bind(
         moved_language_count,
         moved_page_count,
         transferred_version_ids,
-        demoted_formal_count,
         reanchored_branch_count,
     })
 }

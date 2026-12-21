@@ -907,19 +907,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_policy_mode_handles_legacy_and_explicit_modes() {
-        assert_eq!(
-            cache_policy_mode(&json!({ "allowed": true, "max_mb": 500 })),
-            "allow"
-        );
-        assert_eq!(
-            cache_policy_mode(&json!({ "allowed": false, "max_mb": 500 })),
-            "forbid"
-        );
-        assert_eq!(
-            cache_policy_mode(&json!({ "allowed": true, "mode": "manual", "max_mb": 500 })),
-            "manual"
-        );
+    fn cache_policy_requires_a_mode_and_preserves_manual_settings() {
+        for mode in ["allow", "manual", "forbid"] {
+            assert_eq!(cache_policy_mode(&json!({ "mode": mode })), mode);
+        }
+        assert_eq!(cache_policy_mode(&json!({})), "forbid");
+        assert_eq!(cache_policy_mode(&json!({ "mode": "unknown" })), "forbid");
     }
 
     #[test]

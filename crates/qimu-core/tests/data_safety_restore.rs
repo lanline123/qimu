@@ -1,11 +1,5 @@
-//! Data-safety recovery coverage (quality line Q3,
-//! 2026-12-19): whole-library backup restore, the pre-open
-//! migration snapshot, and recycle-bin no-expiry at the
-//! Store level. Rulings pinned here: local-library upgrades
-//! migrate incrementally with a whole-database backup taken
-//! first (2026-12-07), and the recycle bin only ever
-//! destroys on an explicit manual purge, never on age
-//! (2026-12-05 23:48).
+//! Recovery accepts current libraries only. Old databases must remain untouched.
+//! The recycle bin never destroys data based on age.
 
 mod common;
 
@@ -85,9 +79,7 @@ fn backup_directory_restores_and_snapshots_the_current_library_first() {
 }
 
 #[test]
-fn single_file_migration_snapshot_restores() {
-    // The qimu.db.bak-* single-file shape (migration and
-    // pre-open snapshots) is a restore source too.
+fn single_file_snapshot_restores() {
     let root = temp_root("q3-restore-file");
     let snapshot;
     {
@@ -105,6 +97,31 @@ fn single_file_migration_snapshot_restores() {
     assert_eq!(folder_names(&store), vec!["snapshotted".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn old_schema_is_rejected_before_writing_or_restoring() {
+    let root = temp_root("schema-current");
+    let old = temp_root("schema-old");
+    let db = old.join("qimu.db");
+    std::fs::create_dir_all(&old).unwrap();
+    Connection::open(&db).unwrap().execute_batch(
+        "CREATE TABLE module_model_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO module_model_meta VALUES('schema_version','23');"
+    ).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    for result in [Store::open_readonly(&old), Store::open(&old)] {
+        let message = result.err().expect("old database must be rejected");
+        assert!(message.contains("数据库版本不匹配"), "{message}");
+    }
+    assert!(!old.join("files").exists());
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    Store::open(&root).unwrap().create_folder("keep", None, "library", None).unwrap();
+    assert!(restore_library_backup(&root, &db).is_err());
+    assert_eq!(folder_names(&Store::open(&root).unwrap()), vec!["keep".to_string()]);
+    assert!(bak_files(&root, "prerestore").is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(old).unwrap();
 }
 
 #[test]

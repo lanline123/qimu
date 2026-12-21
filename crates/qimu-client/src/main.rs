@@ -1564,7 +1564,7 @@ impl App {
             ext_open_rx: None,
             ext_open_started: None,
             ext_open_ctx: None,
-            cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
+            cache_policy: json!({ "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             pd_covers: std::collections::HashMap::new(),
             content: ContentState::default(),

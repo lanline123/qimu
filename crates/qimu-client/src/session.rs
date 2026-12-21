@@ -1061,7 +1061,7 @@ impl App {
         // Org data proper.
         self.org = json!({});
         self.grants.clear();
-        self.cache_policy = json!({ "allowed": true, "max_mb": 500 });
+        self.cache_policy = json!({ "mode": "allow", "max_mb": 500 });
         self.enterprise_status = json!({ "subscribed": false, "features": {} });
         self.ai_status = None;
         self.lang_options.clear();

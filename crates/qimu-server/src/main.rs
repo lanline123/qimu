@@ -431,21 +431,15 @@ fn dir_writable(p: &std::path::Path) -> bool {
     }
 }
 
-/// Data directory resolution: $QIMU_SERVER_DATA_DIR wins (the
-/// legacy $QIMU_DATA_DIR is still honored as a fallback — audit2
-/// F-N2: one variable used to name BOTH this server's data root and
-/// the client's local-library root, so a machine-wide setting could
-/// collide the two onto one directory); otherwise a `qimu-data`
+/// Use QIMU_SERVER_DATA_DIR first, otherwise a qimu-data
 /// folder beside the executable **that already holds a database**
 /// (installed layouts, e.g. D:\Program Files\启幕); otherwise a
 /// per-user/system fallback so a read-only install dir (C:\Program
 /// Files) still works.
 fn resolve_data_dir() -> std::path::PathBuf {
-    for var in ["QIMU_SERVER_DATA_DIR", "QIMU_DATA_DIR"] {
-        if let Ok(d) = std::env::var(var) {
-            if !d.trim().is_empty() {
-                return std::path::PathBuf::from(d);
-            }
+    if let Ok(d) = std::env::var("QIMU_SERVER_DATA_DIR") {
+        if !d.trim().is_empty() {
+            return std::path::PathBuf::from(d);
         }
     }
     if let Ok(exe) = std::env::current_exe() {

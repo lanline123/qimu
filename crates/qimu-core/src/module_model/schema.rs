@@ -2,24 +2,6 @@
 
 use super::*;
 
-/// The oldest canonical schema this build can migrate in place.
-/// Every library a delivered package has ever written is at
-/// this version or newer (the first delivered package already
-/// carried schema 13), so the chain below covers every real
-/// library there is.
-pub(crate) const MIGRATION_BASE_VERSION: i64 = 13;
-
-/// The in-place migration chain: one (from, to) step per schema
-/// version bump, in ascending order. THE RULE (user ruling
-/// 2026-12-07, line YI): SCHEMA_VERSION may only be raised
-/// together with a new step appended here whose `to` is the new
-/// version — `install` migrates a stored library up the chain
-/// and never, under any version mismatch, discards canonical
-/// tables. The `schema_version_never_outruns_the_migration_chain`
-/// test pins the chain's top to SCHEMA_VERSION, so a bump
-/// without its migration step fails CI instead of wiping the
-/// libraries of everyone who installs the new package.
-pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22), (22, 23), (23, 24)];
 /// Schema 22 (line B2b): the complete-freeze manifest —
 /// one index's actual displayed list captured at
 /// publish/freeze time (entry order and landed language;
@@ -33,8 +15,6 @@ pub(crate) const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16)
 /// board: they are the freeze-time trace and must
 /// survive the sources being purged; only index_id
 /// cascades, so deleting the index deletes its freeze.
-/// One DDL source for install and the 21→22 migration
-/// step alike, so the two can never diverge.
 pub(crate) const FROZEN_MANIFEST_DDL: &str = "
          CREATE TABLE IF NOT EXISTS module_index_frozen_manifests (
             index_id TEXT PRIMARY KEY REFERENCES module_indexes(id) ON DELETE CASCADE,
@@ -75,56 +55,41 @@ pub(crate) const FROZEN_MANIFEST_DDL: &str = "
             ON module_index_frozen_pages(index_id,entry_position,page_position);
          ";
 
-/// Install the canonical normalized model. Idempotent and safe to run on every open.
-///
-/// A stored library older than SCHEMA_VERSION is migrated in
-/// place along MIGRATION_STEPS with every row preserved; before
-/// the first step runs, the database file is backed up next to
-/// itself (see `backup_database_before_migration`). A stored
-/// version the chain cannot reach — older than the chain base,
-/// newer than this build, or unparseable — is refused with an
-/// error and left exactly as found: install never drops a
-/// canonical table.
-pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS module_model_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-         );"
-    )?;
-    let installed: Option<String> = conn.query_row(
-        "SELECT value FROM module_model_meta WHERE key='schema_version'",
+/// Check before changing the journal mode, creating tables or restoring a backup.
+/// Only a new database may have no application objects.
+pub(crate) fn check_schema(conn: &Connection, allow_empty: bool) -> rusqlite::Result<()> {
+    let (empty, has_meta): (bool, bool) = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'),
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='module_model_meta')",
         [],
-        |r| r.get(0),
-    ).optional()?;
-    if installed.is_none() {
-        // Data-safety (Q3): canonical tables without a version
-        // stamp are NOT a fresh library. Stamping them current
-        // would mask whatever columns their real version lacks
-        // (CREATE TABLE IF NOT EXISTS never adds a column to an
-        // existing table) and strand the data behind later
-        // "no such column" failures. Refuse, untouched, exactly
-        // like an out-of-range stamp; a genuinely fresh library
-        // has no canonical tables yet and proceeds.
-        let canonical_tables: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
-             AND name IN ('modules','module_versions','module_indexes')",
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if empty && allow_empty {
+        return Ok(());
+    }
+    let stamp: Option<String> = if has_meta {
+        conn.query_row(
+            "SELECT value FROM module_model_meta WHERE key='schema_version'",
             [],
-            |r| r.get(0),
-        )?;
-        if canonical_tables > 0 {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "canonical tables exist but schema_version is missing;                  library left untouched".into(),
-            ));
-        }
+            |row| row.get(0),
+        ).optional()?
+    } else {
+        None
+    };
+    let version = stamp.as_deref().and_then(|s| s.parse::<i64>().ok());
+    if version != Some(SCHEMA_VERSION) {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "数据库版本不匹配（需要 {SCHEMA_VERSION}，实际 {}），请使用当前版本创建的库或备份",
+            version.map_or_else(|| "无有效版本标记".to_string(), |v| v.to_string())
+        )));
     }
-    if let Some(raw) = installed.as_deref() {
-        let stored = raw.trim().parse::<i64>().ok();
-        if stored != Some(SCHEMA_VERSION) {
-            migrate_schema_in_place(conn, raw, stored)?;
-        }
-    }
+    Ok(())
+}
+
+pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
+    check_schema(conn, true)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let tx = conn.unchecked_transaction()?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS module_model_meta (
             key TEXT PRIMARY KEY,
@@ -322,7 +287,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          -- canonical content record. Rows are born lazily:
          -- a page with no rows snapshots its standing state
          -- as revision 1 at its first recorded edit or
-         -- listing, so the migration itself writes nothing.
+         -- listing.
          CREATE TABLE IF NOT EXISTS module_page_revisions (
             id TEXT PRIMARY KEY,
             page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
@@ -348,17 +313,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_page_revisions(page_id) WHERE status='pending_publish';
          CREATE INDEX IF NOT EXISTS module_page_revisions_by_page
             ON module_page_revisions(page_id, revision_no);
-         -- The note column rides schema 13 (line DF4, gap
-         -- G4): the index wall shows it as the small text
-         -- following the index name, the legacy wall's
-         -- note placement. Schema 13 is the migration
-         -- chain's base version, so every stored library
-         -- already carries the column.
-         -- The seat column rides schema 14 (line WJ): the
-         -- #20 wall's drag order inside the index's folder
-         -- group, written whole by reseat_indexes; 0 means
-         -- never seated, and the wall keeps the incoming
-         -- list order for those rows.
+         -- A zero seat keeps the incoming order within the folder.
          CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -460,15 +415,6 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_index_entries_version
             ON module_index_entries(version_id);
-         -- Perf line P7 (local-library lock/query): folder-home
-         -- lookups had no index — folder_has_contents counts
-         -- modules/module_indexes by folder_id and the open-time
-         -- scope backfill groups both tables by folder_id, so
-         -- each paid a full table scan under the store lock.
-         -- Pure index additions, created idempotently on every
-         -- install like every index above: no schema-version
-         -- bump and no migration step (the p7_ prefix keeps
-         -- these names clear of the search line's indexes).
          CREATE INDEX IF NOT EXISTS p7_modules_folder
             ON modules(folder_id);
          CREATE INDEX IF NOT EXISTS p7_module_indexes_folder
@@ -637,306 +583,10 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(FROZEN_MANIFEST_DDL)?;
     conn.execute(
         "INSERT INTO module_model_meta(key,value) VALUES('schema_version',?1)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+         ON CONFLICT(key) DO NOTHING",
         params![SCHEMA_VERSION.to_string()],
     )?;
-    Ok(())
-}
-
-/// Bring a stored library from its recorded schema version up
-/// to SCHEMA_VERSION along MIGRATION_STEPS — or refuse, leaving
-/// the library exactly as found, when the chain does not cover
-/// the recorded version (below the chain base, ahead of this
-/// build, or not a number at all).
-fn migrate_schema_in_place(
-    conn: &Connection,
-    raw: &str,
-    stored: Option<i64>,
-) -> rusqlite::Result<()> {
-    let Some(from) = stored.filter(|v| (MIGRATION_BASE_VERSION..SCHEMA_VERSION).contains(v)) else {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "canonical schema_version {raw:?} is outside the migration range \
-             {MIGRATION_BASE_VERSION}..{SCHEMA_VERSION}; library left untouched"
-        )));
-    };
-    let backup = backup_database_before_migration(conn, from)?;
-    let outcome = run_migration_chain(conn, from);
-    if let Ok(Some(db_path)) = database_file_path(conn) {
-        write_migration_log(&db_path, backup.as_ref(), from, &outcome);
-    }
-    outcome
-}
-
-/// Run the chain's steps from `from` upward inside one
-/// transaction, restamping the recorded version after each
-/// step: a failure rolls the library back to exactly its
-/// pre-migration shape, and the file backup taken beforehand
-/// is the second line of defence.
-fn run_migration_chain(conn: &Connection, from: i64) -> rusqlite::Result<()> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let outcome = (|| -> rusqlite::Result<()> {
-        for &(step_from, step_to) in MIGRATION_STEPS {
-            if step_from < from {
-                continue;
-            }
-            apply_migration_step(conn, step_from)?;
-            conn.execute(
-                "UPDATE module_model_meta SET value=?1 WHERE key='schema_version'",
-                params![step_to.to_string()],
-            )?;
-        }
-        Ok(())
-    })();
-    match outcome {
-        Ok(()) => conn.execute_batch("COMMIT"),
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
-        }
-    }
-}
-
-/// One chain step, reconstructed from the schema's git history
-/// — each step is exactly the delta its version bump shipped:
-/// 13→14 the index wall seat (line WJ), 14→15 the module wall
-/// seat (line WK), 15→16 the whole-module recycle bin (line
-/// XT-1), 16→17 the pinned in-use version (line YC), 17→18 the
-/// index export + lineage ledgers (line YQ), 18→19 the
-/// lightweight assembly ledgers (line ZC), 19→20 the version
-/// card name, 20→21 the optional page translation links
-/// (line C), 21→22 the complete-freeze manifest ledgers
-/// (line B2b), 22→23 the page revision ledger (line B1),
-/// 23→24 the update-effect event ledger (line C). Every
-/// statement is idempotent, so a library that somehow already
-/// carries part of a step still migrates cleanly.
-fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
-    match from {
-        13 => add_column_if_missing(conn, "module_indexes", "seat", "INTEGER NOT NULL DEFAULT 0"),
-        14 => add_column_if_missing(conn, "modules", "seat", "INTEGER NOT NULL DEFAULT 0"),
-        15 => {
-            add_column_if_missing(
-                conn,
-                "module_version_trash",
-                "batch_id",
-                "TEXT NOT NULL DEFAULT ''",
-            )?;
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS module_trash (
-                    module_id TEXT PRIMARY KEY REFERENCES modules(id) ON DELETE CASCADE,
-                    batch_id TEXT NOT NULL,
-                    trashed_ms INTEGER NOT NULL
-                 );",
-            )
-        }
-        16 => add_column_if_missing(conn, "modules", "pinned_in_use_version_id", "TEXT"),
-        17 => {
-            // The export ledger and the lineage ledger
-            // (line YQ): pure additions — every existing
-            // row is untouched, and a library that already
-            // carries the tables (a retried migration)
-            // passes through unchanged.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS module_index_exports (
-                    id TEXT PRIMARY KEY,
-                    index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
-                    kind TEXT NOT NULL,
-                    file_name TEXT NOT NULL DEFAULT '',
-                    byte_count INTEGER NOT NULL DEFAULT 0,
-                    created_ms INTEGER NOT NULL
-                 );
-                 CREATE INDEX IF NOT EXISTS module_index_exports_by_index
-                    ON module_index_exports(index_id, created_ms);
-                 CREATE TABLE IF NOT EXISTS module_index_lineage (
-                    index_id TEXT PRIMARY KEY,
-                    source_index_id TEXT NOT NULL DEFAULT '',
-                    source_index_name TEXT NOT NULL DEFAULT '',
-                    kind TEXT NOT NULL DEFAULT '',
-                    created_ms INTEGER NOT NULL
-                 );",
-            )
-        }
-        18 => {
-            // The lightweight assembly ledgers (line ZC):
-            // pure additions — two new tables, every
-            // existing row untouched, and a library that
-            // already carries them (a retried migration)
-            // passes through unchanged.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS module_assemblies (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    created_ms INTEGER NOT NULL,
-                    updated_ms INTEGER NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS module_assembly_pages (
-                    id TEXT PRIMARY KEY,
-                    assembly_id TEXT NOT NULL REFERENCES module_assemblies(id) ON DELETE CASCADE,
-                    page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE RESTRICT,
-                    position INTEGER NOT NULL CHECK(position>=0),
-                    created_ms INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE(assembly_id, position)
-                 );
-                 CREATE INDEX IF NOT EXISTS module_assembly_pages_by_assembly
-                    ON module_assembly_pages(assembly_id, position);
-                 CREATE INDEX IF NOT EXISTS module_assembly_pages_by_page
-                    ON module_assembly_pages(page_id);",
-            )
-        }
-        19 => add_column_if_missing(
-            conn,
-            "module_versions",
-            "name",
-            "TEXT NOT NULL DEFAULT ''",
-        ),
-        20 => {
-            // The optional cross-language page translation
-            // links (line C): pure addition — one new table,
-            // every existing row untouched, and a library
-            // that already carries it (a retried migration)
-            // passes through unchanged.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS module_page_translation_links (
-                    id TEXT PRIMARY KEY,
-                    source_page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
-                    target_page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
-                    source_stamp TEXT NOT NULL DEFAULT '',
-                    created_ms INTEGER NOT NULL DEFAULT 0,
-                    reviewed_ms INTEGER NOT NULL DEFAULT 0,
-                    CHECK(source_page_id<>target_page_id),
-                    UNIQUE(source_page_id, target_page_id)
-                 );
-                 CREATE INDEX IF NOT EXISTS module_page_translation_links_source
-                    ON module_page_translation_links(source_page_id);
-                 CREATE INDEX IF NOT EXISTS module_page_translation_links_target
-                    ON module_page_translation_links(target_page_id);",
-            )
-        }
-        // The complete-freeze manifest ledgers (line
-        // B2b): pure additions — every existing row is
-        // untouched, and a library that already carries
-        // the tables (a retried migration) passes
-        // through unchanged. The DDL is install's own
-        // constant, so the two shapes cannot diverge.
-        21 => conn.execute_batch(FROZEN_MANIFEST_DDL),
-        22 => {
-            // The page revision ledger (line B1): one new
-            // table plus its indexes, every existing row
-            // untouched. No backfill: a page's baseline
-            // revision is snapshotted lazily at its first
-            // recorded edit or listing, so the migration
-            // itself writes no revision rows.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS module_page_revisions (
-                    id TEXT PRIMARY KEY,
-                    page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE CASCADE,
-                    revision_no INTEGER NOT NULL CHECK(revision_no>=1),
-                    status TEXT NOT NULL
-                        CHECK(status IN ('current','pending_publish','history')),
-                    source TEXT NOT NULL DEFAULT '',
-                    content_hash TEXT NOT NULL DEFAULT '',
-                    fingerprint TEXT NOT NULL DEFAULT '',
-                    text_fp TEXT NOT NULL DEFAULT '',
-                    loose_fp TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    description TEXT NOT NULL DEFAULT '',
-                    notes_text TEXT NOT NULL DEFAULT '',
-                    has_content_record INTEGER NOT NULL DEFAULT 0,
-                    restored_from_revision_id TEXT,
-                    created_ms INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE(page_id, revision_no)
-                 );
-                 CREATE UNIQUE INDEX IF NOT EXISTS module_page_revisions_one_current
-                    ON module_page_revisions(page_id) WHERE status='current';
-                 CREATE UNIQUE INDEX IF NOT EXISTS module_page_revisions_one_pending
-                    ON module_page_revisions(page_id) WHERE status='pending_publish';
-                 CREATE INDEX IF NOT EXISTS module_page_revisions_by_page
-                    ON module_page_revisions(page_id, revision_no);",
-            )
-        }
-        23 => {
-            // The update-effect event ledger (line C):
-            // pure addition — an empty ledger on every
-            // existing library, recording only from the
-            // first formalize after this build lands.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS update_effect_events (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL CHECK(kind IN ('showroom','product')),
-                    object_id TEXT NOT NULL,
-                    module_id TEXT NOT NULL,
-                    version_id TEXT NOT NULL,
-                    created_ms INTEGER NOT NULL
-                 );
-                 CREATE INDEX IF NOT EXISTS update_effect_events_by_kind_time
-                    ON update_effect_events(kind, created_ms);",
-            )
-        }
-        _ => Err(rusqlite::Error::InvalidParameterName(format!(
-            "no canonical migration step from schema {from}"
-        ))),
-    }
-}
-
-/// ALTER TABLE ADD COLUMN, skipped when the column is already
-/// there (a partially repaired library). Table and column are
-/// always this file's own constants, never outside input.
-fn add_column_if_missing(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    declaration: &str,
-) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let existing: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<_, _>>()?;
-    if existing.iter().any(|c| c == column) {
-        return Ok(());
-    }
-    conn.execute_batch(&format!(
-        "ALTER TABLE {table} ADD COLUMN {column} {declaration};"
-    ))
-}
-
-/// The database file behind this connection, or None for an
-/// in-memory database (nothing on disk to protect).
-fn database_file_path(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let mut stmt = conn.prepare("PRAGMA database_list")?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok(rows
-        .into_iter()
-        .find(|(name, _)| name == "main")
-        .map(|(_, file)| file)
-        .filter(|file| !file.is_empty()))
-}
-
-/// Snapshot the database file before a migration rewrites it.
-/// The copy lands next to the database, named
-/// `<db>.bak-v<from>-<yyyymmdd-hhmmss>`, and is taken with
-/// VACUUM INTO so it is transactionally consistent even with
-/// WAL mode on (Store::open enables WAL before install runs) —
-/// a plain file copy could miss the transactions still sitting
-/// in the -wal sidecar. Returns the backup's path, or None for
-/// an in-memory database. A backup that cannot be taken aborts
-/// the migration: no silent unprotected rewrite.
-fn backup_database_before_migration(
-    conn: &Connection,
-    from: i64,
-) -> rusqlite::Result<Option<PathBuf>> {
-    let Some(db_path) = database_file_path(conn)? else {
-        return Ok(None);
-    };
-    let (compact, _) = migration_timestamp(unix_now_ms());
-    // Unique name (Q3): the second-resolution stamp alone made
-    // a retry inside the same second collide with the previous
-    // attempt's backup, and VACUUM INTO refuses an existing
-    // target — the migration then aborted forever on a name,
-    // not on data. Suffix until free instead.
-    let backup = unique_backup_path(&format!("{db_path}.bak-v{from}-{compact}"));
-    vacuum_into_verified(conn, &backup, Some(from))?;
-    Ok(Some(backup))
+    tx.commit()
 }
 
 /// First free path at or after `base` (`base`, `base-2`, ...).
@@ -954,28 +604,20 @@ pub(crate) fn unique_backup_path(base: &str) -> PathBuf {
     unreachable!()
 }
 
-/// VACUUM INTO `target`, then prove the snapshot is actually
-/// restorable before anyone relies on it (Q3): open it
-/// read-only, require PRAGMA integrity_check = ok, and when
-/// `expect_stamp` is given require the canonical stamp inside
-/// to be exactly that version (the pre-migration shape). Any
-/// failure is an error the caller must treat as "no backup" —
-/// for the migration chain that aborts before any rewrite.
+/// Verify the snapshot before reporting a successful backup.
 pub(crate) fn vacuum_into_verified(
     conn: &Connection,
     target: &PathBuf,
-    expect_stamp: Option<i64>,
 ) -> rusqlite::Result<()> {
     let escaped = target.to_string_lossy().replace('\'', "''");
     conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
-    verify_backup_file(target, expect_stamp)
+    verify_backup_file(target)
 }
 
 /// The read-only half of `vacuum_into_verified`, shared with
 /// the whole-library restore path in store.rs.
 pub(crate) fn verify_backup_file(
     target: &std::path::Path,
-    expect_stamp: Option<i64>,
 ) -> rusqlite::Result<()> {
     let backup = Connection::open_with_flags(
         target,
@@ -989,79 +631,7 @@ pub(crate) fn verify_backup_file(
             target.display()
         )));
     }
-    if let Some(expect) = expect_stamp {
-        let stamped: Option<String> = backup
-            .query_row(
-                "SELECT value FROM module_model_meta WHERE key='schema_version'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if stamped.as_deref().and_then(|v| v.trim().parse::<i64>().ok()) != Some(expect) {
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-                "backup {} does not carry schema_version {expect}",
-                target.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Append the human-readable record of one migration to
-/// `<db>.migration.log` next to the database: when it ran, the
-/// schema step it took, where the pre-migration backup sits,
-/// and how it ended. Best-effort — a log that cannot be
-/// written never fails the migration it describes.
-fn write_migration_log(
-    db_path: &str,
-    backup: Option<&PathBuf>,
-    from: i64,
-    outcome: &rusqlite::Result<()>,
-) {
-    use std::io::Write as _;
-    let (_, readable) = migration_timestamp(unix_now_ms());
-    let result = match outcome {
-        Ok(()) => "ok".to_string(),
-        Err(err) => format!("FAILED: {err}"),
-    };
-    let backup_line = match backup {
-        Some(path) => path.display().to_string(),
-        None => "(in-memory database, no file backup)".to_string(),
-    };
-    let line = format!(
-        "[{readable}] canonical schema migration {from} -> {SCHEMA_VERSION}: {result}; \
-         database: {db_path}; backup: {backup_line}\n"
-    );
-    let log_path = format!("{db_path}.migration.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
-}
-
-/// Milliseconds since the Unix epoch (0 when the clock is
-/// somehow before it).
-pub(crate) fn unix_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// (compact, readable) renderings of an epoch-millisecond
-/// instant, e.g. ("20261207-131500", "2026-12-07 13:15:00 UTC").
-fn migration_timestamp(epoch_ms: i64) -> (String, String) {
-    let days = epoch_ms.div_euclid(86_400_000);
-    let tod = epoch_ms.rem_euclid(86_400_000);
-    let (year, month, day) = civil_from_days(days);
-    let (hh, mm, ss) = (tod / 3_600_000, (tod / 60_000) % 60, (tod / 1_000) % 60);
-    (
-        format!("{year:04}{month:02}{day:02}-{hh:02}{mm:02}{ss:02}"),
-        format!("{year:04}-{month:02}-{day:02} {hh:02}:{mm:02}:{ss:02} UTC"),
-    )
+    check_schema(&backup, false)
 }
 
 /// Days since the Unix epoch → (year, month, day), after

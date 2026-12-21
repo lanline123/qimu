@@ -3,14 +3,7 @@
 use super::*;
 
 
-
-/// The legacy per-user qimu home: `~/.qimu` (HOME, falling back
-/// to USERPROFILE). Still the root on non-Windows platforms and
-/// the fallback on Windows machines without a D: drive, and the
-/// place pre-D-drive installs keep their data until the one-time
-/// verified migration in `resolve_data_root` moves it — an empty
-/// default root must never silently strand data that still
-/// lives here.
+/// Default on systems without a writable D: drive.
 fn user_data_home() -> std::path::PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -262,57 +255,23 @@ fn custom_root_usable(dir: &std::path::Path) -> bool {
     }
 }
 
-/// Adopt the user-custom root, when one is registered. An
-/// established custom root (one holding data) is used as-is;
-/// an empty one receives the data through the verified
-/// one-time move, from whichever root currently holds it —
-/// the default root when it has content, otherwise the legacy
-/// user home (`~/.qimu`) when it does, so an empty custom root
-/// beside an empty default never strands legacy-home data. A
-/// failed move keeps the data's current root for this launch
-/// and retries at the next. `None` means the custom root is
-/// unusable (a file, nested inside another root or containing
-/// it, or not creatable): the caller falls through to the
-/// default resolution — a bad pointer must never strand data.
+/// Only an explicit custom-root request may move the current default directory.
 fn adopt_custom_root(
     default_root: &std::path::Path,
-    legacy: &std::path::Path,
     custom: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    if custom == legacy {
-        // Pinned to the legacy home itself (the user's way to
-        // stay put): that IS the resolution.
-        let _ = DATA_ROOT_NOTE.set(Some(format!(
-            "数据目录：{}（用户自定义）",
-            custom.display()
-        )));
-        return Some(legacy.to_path_buf());
-    }
-    if dir_has_content(custom) {
+    if custom == default_root || dir_has_content(custom) {
         let _ = DATA_ROOT_NOTE.set(Some(format!(
             "数据目录：{}（用户自定义）",
             custom.display()
         )));
         return Some(custom.to_path_buf());
     }
-    // Nested inside (or containing) either known root is
-    // refused; equality with the default root is not nesting —
-    // it falls through so legacy-home data still migrates into
-    // it exactly as the default resolution would move it.
-    let nested_with = if custom != default_root
-        && (custom.starts_with(default_root) || default_root.starts_with(custom))
-    {
-        Some(default_root)
-    } else if custom.starts_with(legacy) || legacy.starts_with(custom) {
-        Some(legacy)
-    } else {
-        None
-    };
-    if let Some(other) = nested_with {
+    if custom.starts_with(default_root) || default_root.starts_with(custom) {
         let _ = DATA_ROOT_NOTE.set(Some(format!(
             "自定义数据目录 {} 与原目录 {} 互相嵌套，已忽略自定义设置，继续按默认规则解析",
             custom.display(),
-            other.display()
+            default_root.display()
         )));
         return None;
     }
@@ -323,17 +282,7 @@ fn adopt_custom_root(
         )));
         return None;
     }
-    // The custom root is empty: the data's current home is the
-    // default root when it holds data, else the legacy home
-    // when it does.
-    let source = if dir_has_content(default_root) {
-        Some(default_root.to_path_buf())
-    } else if dir_has_content(legacy) {
-        Some(legacy.to_path_buf())
-    } else {
-        None
-    };
-    match source {
+    match dir_has_content(default_root).then(|| default_root.to_path_buf()) {
         Some(src) => {
             match move_to_custom_root(&src, custom) {
                 Ok(note) => {
@@ -387,66 +336,10 @@ fn adopt_custom_root(
 static DATA_ROOT_NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn resolve_data_root() -> std::path::PathBuf {
-    let legacy = user_data_home();
-    let default = preferred_data_root().unwrap_or_else(|| legacy.clone());
-    // A user-custom root outranks every default (user ruling
-    // 2026-12-02): it is consulted first, and the chain below
-    // runs only when no custom root is registered or the
-    // registered one is unusable.
-    if let Some(custom) = custom_data_root() {
-        if let Some(root) = adopt_custom_root(&default, &legacy, &custom) {
-            return root;
-        }
-    }
-    if default == legacy || dir_has_content(&default) {
-        // An established default root (or no move at all):
-        // adopt it; an existing root is never merged into.
-        return default;
-    }
-    if !dir_has_content(&legacy) {
-        // Fresh install: start on the default root directly.
-        // (Judged by content, not existence: the writability
-        // probe may already have created the empty directory.)
-        let _ = DATA_ROOT_NOTE.set(Some(format!(
-            "数据目录：{}（新安装，默认根目录）",
-            default.display()
-        )));
-        return default;
-    }
-    // The default root is empty and the legacy home holds the
-    // data: the one-time verified migration (user ruling
-    // 2026-12-02, 老数据安全迁移不丢库). Without it the empty
-    // default would silently strand the whole legacy root —
-    // library, servers.json, client-settings.json and
-    // bootstrap.json alike — behind a fresh-install face.
-    match move_to_custom_root(&legacy, &default) {
-        Ok(note) => {
-            eprintln!("[qimu] {note}");
-            let _ = DATA_ROOT_NOTE.set(Some(note));
-            default
-        }
-        Err(e) => {
-            // Another process may have completed the move
-            // meanwhile (its rename took the legacy home away):
-            // adopt the default root rather than "falling back"
-            // to a home that no longer exists.
-            if !legacy.exists() && dir_has_content(&default) {
-                return default;
-            }
-            // Never strand the data: drop the partial copy and
-            // keep using the legacy home; the next launch
-            // retries the move.
-            let _ = std::fs::remove_dir_all(&default);
-            let note = format!(
-                "数据目录迁移到 {} 失败（{e}），本次继续使用原目录 {}，数据未做任何改动",
-                default.display(),
-                legacy.display()
-            );
-            eprintln!("[qimu] {note}");
-            let _ = DATA_ROOT_NOTE.set(Some(note));
-            legacy
-        }
-    }
+    let default = preferred_data_root().unwrap_or_else(user_data_home);
+    custom_data_root()
+        .and_then(|custom| adopt_custom_root(&default, &custom))
+        .unwrap_or(default)
 }
 
 pub(super) fn qimu_home() -> std::path::PathBuf {
@@ -660,190 +553,6 @@ pub(super) fn cache_dir() -> std::path::PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(default_cache_dir)
-}
-
-
-/// Legacy offline-cache leftovers: the retired encrypted
-/// snapshot bundles (`index.json` plus one file per entry,
-/// bundle pieces and rendered thumbnails) that older clients
-/// left in the cache directory. The current client never opens
-/// them — organization decks land in the local library — but
-/// they are never deleted automatically either: the settings
-/// cache-path face offers a manual cleanup, and only the files
-/// the legacy index itself lists are removed. Candidate
-/// locations: the configured cache directory, the platform
-/// default, `cache` under the data root, and the pre-config
-/// `~/.qimu/cache`.
-fn legacy_cache_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    for cand in [
-        cache_dir(),
-        default_cache_dir(),
-        qimu_home().join("cache"),
-        user_data_home().join("cache"),
-    ] {
-        if !dirs.contains(&cand) {
-            dirs.push(cand);
-        }
-    }
-    dirs
-}
-
-fn legacy_cache_entries(dir: &std::path::Path) -> Vec<Value> {
-    let Ok(text) = std::fs::read_to_string(dir.join("index.json")) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-}
-
-/// Only a plain file name may be taken from the legacy index:
-/// a crafted or corrupt index must not point the cleanup at
-/// paths outside the cache directory.
-fn legacy_cache_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
-        None
-    } else {
-        Some(dir.join(name))
-    }
-}
-
-/// Every file and thumbnail directory the legacy index in
-/// `dir` owns: each entry's snapshot and index-detail files,
-/// its bundle pieces, the per-block thumbnail directories,
-/// and any decrypted scratch copy left in `open/`.
-fn legacy_cache_leftovers(
-    dir: &std::path::Path,
-    entries: &[Value],
-) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    let mut thumb_dirs: Vec<std::path::PathBuf> = Vec::new();
-    let mut push_file = |files: &mut Vec<std::path::PathBuf>, name: &str| {
-        if let Some(p) = legacy_cache_file(dir, name) {
-            if !files.contains(&p) {
-                files.push(p);
-            }
-        }
-    };
-    for e in entries {
-        push_file(&mut files, &s(e, "file"));
-        push_file(&mut files, &s(e, "index_file"));
-        if let Some(blocks) = e.get("blocks").and_then(|b| b.as_array()) {
-            for b in blocks {
-                push_file(&mut files, &s(b, "file"));
-                if let Some(thumbs) = legacy_cache_file(&dir.join("thumbs"), &s(b, "version_id")) {
-                    if !thumb_dirs.contains(&thumbs) {
-                        thumb_dirs.push(thumbs);
-                    }
-                }
-            }
-        }
-        let key = s(e, "key");
-        if !key.is_empty() {
-            if let Ok(rd) = std::fs::read_dir(dir.join("open")) {
-                let prefix = format!("{key}-");
-                for ent in rd.flatten() {
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(&prefix) && name.ends_with(".pptx") {
-                        // `name` came from read_dir, so it is a
-                        // plain file name by construction.
-                        let p = dir.join("open").join(&name);
-                        if !files.contains(&p) {
-                            files.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (files, thumb_dirs)
-}
-
-fn legacy_cache_orphans_in(dir: &std::path::Path) -> (usize, u64) {
-    let entries = legacy_cache_entries(dir);
-    if entries.is_empty() {
-        return (0, 0);
-    }
-    let (files, thumb_dirs) = legacy_cache_leftovers(dir, &entries);
-    let mut bytes: u64 = files
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum();
-    for thumbs in &thumb_dirs {
-        bytes += dir_manifest(thumbs).iter().map(|(_, n)| n).sum::<u64>();
-    }
-    for name in ["index.json", "cache.key"] {
-        if let Ok(m) = std::fs::metadata(dir.join(name)) {
-            bytes += m.len();
-        }
-    }
-    (entries.len(), bytes)
-}
-
-/// (entry count, bytes) of legacy cache leftovers across every
-/// candidate location; `(0, 0)` when there is nothing to clean.
-pub(super) fn legacy_cache_orphans() -> (usize, u64) {
-    legacy_cache_dirs()
-        .iter()
-        .map(|dir| legacy_cache_orphans_in(dir))
-        .fold((0, 0), |(n, b), (dn, db)| (n + dn, b + db))
-}
-
-fn clean_legacy_cache_in(dir: &std::path::Path) -> (usize, u64, usize) {
-    let entries = legacy_cache_entries(dir);
-    if entries.is_empty() {
-        return (0, 0, 0);
-    }
-    let (files, thumb_dirs) = legacy_cache_leftovers(dir, &entries);
-    let mut freed: u64 = 0;
-    let mut failures: usize = 0;
-    for p in &files {
-        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        match std::fs::remove_file(p) {
-            Ok(()) => freed += size,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => failures += 1,
-        }
-    }
-    for thumbs in &thumb_dirs {
-        let size: u64 = dir_manifest(thumbs).iter().map(|(_, n)| n).sum();
-        match std::fs::remove_dir_all(thumbs) {
-            Ok(()) => freed += size,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => failures += 1,
-        }
-    }
-    if failures == 0 {
-        // The index and its key go last, and only once every
-        // listed file is gone: a partial cleanup keeps the
-        // index so the manual cleanup can be retried.
-        for name in ["index.json", "cache.key"] {
-            let p = dir.join(name);
-            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            match std::fs::remove_file(&p) {
-                Ok(()) => freed += size,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => failures += 1,
-            }
-        }
-    }
-    (entries.len(), freed, failures)
-}
-
-/// Manually remove every legacy cache leftover the old index
-/// lists, across the candidate locations. Returns (entries,
-/// bytes freed, files that could not be removed). Never called
-/// automatically — only from the cleanup button.
-pub(super) fn clean_legacy_cache() -> (usize, u64, usize) {
-    legacy_cache_dirs()
-        .iter()
-        .map(|dir| clean_legacy_cache_in(dir))
-        .fold((0, 0, 0), |(n, b, f), (dn, db, df)| {
-            (n + dn, b + db, f + df)
-        })
 }
 
 pub(super) fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -1195,72 +904,4 @@ pub(super) fn load_uni_wall_seats() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod legacy_cache_cleanup_tests {
-    use super::*;
-
-    #[test]
-    fn clean_removes_only_index_listed_files() {
-        let base = std::env::temp_dir().join(format!(
-            "qimu-legacy-cache-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let dir = base.join("cache");
-        std::fs::create_dir_all(dir.join("thumbs/v1")).unwrap();
-        std::fs::create_dir_all(dir.join("open")).unwrap();
-        for (rel, body) in [
-            ("snap.bin", "snapshot"),
-            ("detail.json", "detail"),
-            ("block.bin", "block"),
-            ("thumbs/v1/t.png", "thumb"),
-            ("open/k1-deck.pptx", "scratch"),
-            ("cache.key", "key"),
-            ("keep.txt", "not listed"),
-        ] {
-            std::fs::write(dir.join(rel), body).unwrap();
-        }
-        std::fs::write(base.join("evil.bin"), "outside").unwrap();
-        std::fs::write(
-            dir.join("index.json"),
-            serde_json::to_string(&json!([
-                {
-                    "key": "k1",
-                    "file": "snap.bin",
-                    "index_file": "detail.json",
-                    "blocks": [{ "file": "block.bin", "version_id": "v1" }]
-                },
-                { "key": "k2", "file": "../evil.bin" }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let (entries, bytes) = legacy_cache_orphans_in(&dir);
-        assert_eq!(entries, 2);
-        assert!(bytes > 0);
-
-        let (removed, freed, failures) = clean_legacy_cache_in(&dir);
-        assert_eq!((removed, failures), (2, 0));
-        assert!(freed > 0);
-        for rel in [
-            "snap.bin",
-            "detail.json",
-            "block.bin",
-            "thumbs/v1",
-            "open/k1-deck.pptx",
-            "index.json",
-            "cache.key",
-        ] {
-            assert!(!dir.join(rel).exists(), "{rel} should be removed");
-        }
-        // Unlisted files and anything outside the cache
-        // directory (however the index spells it) stay.
-        assert!(dir.join("keep.txt").exists());
-        assert!(base.join("evil.bin").exists());
-        assert_eq!(legacy_cache_orphans_in(&dir), (0, 0));
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

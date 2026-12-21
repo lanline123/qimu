@@ -155,7 +155,7 @@ jobs:
 
           数据库（`qimu.db`）与文件仓都放在数据目录内。解析顺序（代码实查）：
 
-          1. 环境变量 `QIMU_SERVER_DATA_DIR`（旧名 `QIMU_DATA_DIR` 也认）；
+          1. 环境变量 `QIMU_SERVER_DATA_DIR`；
           2. 本体旁边的 `qimu-data/` 文件夹——**仅当里面已经有 `qimu.db` 时**才认作已有数据根，全新部署不会走这条；
           3. `$HOME/.qimu/server-data`（以运行进程的 `HOME` 为准）。
 

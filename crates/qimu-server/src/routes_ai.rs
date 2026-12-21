@@ -118,30 +118,30 @@ pub(crate) async fn get_cache_policy(State(st): State<St>, headers: HeaderMap) -
     // guests and tokenless requests are refused by auth —
     // ruling 2026-12-20 01:38, zero logged-out access): the
     // value is a
-    // device policy (allowed / mode / max_mb) the client applies to its
+    // device policy (mode / max_mb) the client applies to its
     // local offline cache; it carries no user data. Writing it
     // stays super-only (put_cache_policy below).
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let raw = store.get_setting("cache_policy").map_err(bad)?;
-    let mut policy: Value = raw
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "allowed": true, "mode": "allow", "max_mb": 500 }));
-    if policy.get("mode").and_then(|v| v.as_str()).is_none() {
-        let allowed = policy
-            .get("allowed")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        policy["mode"] = json!(if allowed { "allow" } else { "forbid" });
-    }
-    Ok(Json(policy))
+    let policy = match raw {
+        Some(s) => serde_json::from_str::<CachePolicyReq>(&s).map_err(|e| bad(e.to_string()))?,
+        None => CachePolicyReq { mode: CacheMode::Allow, max_mb: 500 },
+    };
+    Ok(Json(json!(policy)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CacheMode {
+    Allow,
+    Manual,
+    Forbid,
+}
+
+#[derive(Deserialize, serde::Serialize)]
 pub(crate) struct CachePolicyReq {
-    allowed: bool,
-    #[serde(default)]
-    mode: Option<String>,
+    mode: CacheMode,
     max_mb: i64,
 }
 
@@ -160,30 +160,8 @@ pub(crate) async fn put_cache_policy(
     if !(0..=102_400).contains(&req.max_mb) {
         return Err(bad("缓存上限超出允许范围（0–102400 MB）"));
     }
-    let mode = match req.mode.as_deref() {
-        Some("allow" | "manual" | "forbid") => req.mode.clone().unwrap(),
-        Some(other) => return Err(bad(format!("未知缓存模式：{other}"))),
-        None => {
-            if req.allowed {
-                "allow".to_string()
-            } else {
-                "forbid".to_string()
-            }
-        }
-    };
-    let effective_allowed = req.allowed && mode != "forbid";
     let store = st.store.lock().unwrap();
-    store
-        .set_setting(
-            "cache_policy",
-            &json!({
-                "allowed": effective_allowed,
-                "mode": mode,
-                "max_mb": req.max_mb
-            })
-            .to_string(),
-        )
-        .map_err(bad)?;
+    store.set_setting("cache_policy", &json!(req).to_string()).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 

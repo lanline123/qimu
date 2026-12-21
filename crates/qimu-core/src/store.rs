@@ -5,9 +5,11 @@
 //! group they hold at least one capability on; everything else does not
 //! exist as far as queries are concerned.
 
-use crate::auth::{hash_password, new_id, new_share_code, new_token, now_ms, verify_password};
+use crate::auth::{hash_password, now_ms};
 use crate::pptx::Package;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -80,13 +82,11 @@ pub(crate) fn db_err(e: rusqlite::Error) -> String {
     "数据库操作失败".to_string()
 }
 
-pub(crate) fn parse_increment(value: &str) -> SResult<crate::semver::Increment> {
-    match value {
-        "major" => Ok(crate::semver::Increment::Major),
-        "minor" => Ok(crate::semver::Increment::Minor),
-        "patch" => Ok(crate::semver::Increment::Patch),
-        _ => Err("未知的发布版本类型".into()),
-    }
+fn check_library_schema(conn: &Connection, allow_empty: bool) -> SResult<()> {
+    crate::module_model::check_schema(conn, allow_empty).map_err(|e| match e {
+        rusqlite::Error::InvalidParameterName(reason) => reason,
+        other => db_err(other),
+    })
 }
 
 /// A real Argon2 hash of a throwaway password, computed once per
@@ -140,9 +140,7 @@ pub struct FolderRec {
     /// belongs to (showroom | library | inbox | content | index).
     /// Sidebar trees are isolated per surface (user ruling
     /// 2026-11-24): a folder is listed, created under, moved and
-    /// renumbered only inside its own scope. Empty in rows from
-    /// before scoping; Store::open assigns those a scope from
-    /// homing evidence (see backfill_folder_scopes).
+    /// renumbered only inside its own scope.
     #[serde(default)]
     pub scope: String,
     /// Sidebar folder color (user ruling 2026-11-24): a "#RRGGBB"
@@ -781,10 +779,7 @@ pub struct ReviewEvent {
 /// The two pending states of the two-gate review chain
 /// (relay-model DESIGN §2.3): a subject waiting on its
 /// department gate (`pending_dept`) or on the admin publish
-/// gate (`pending_admin`). Before the chain existed there
-/// was a single `pending`, which always meant "waiting on
-/// super" — `Store::open` migrates those rows to
-/// `pending_admin`, so no live row keeps the old word.
+/// gate (pending_admin).
 pub fn review_is_pending(state: &str) -> bool {
     matches!(state, "pending_dept" | "pending_admin")
 }
@@ -1235,21 +1230,11 @@ CREATE TABLE IF NOT EXISTS param_bindings(id TEXT PRIMARY KEY, param_id TEXT NOT
 CREATE INDEX IF NOT EXISTS idx_param_bindings_param ON param_bindings(param_id);
 ";
 
-fn table_exists(conn: &Connection, table: &str) -> SResult<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        params![table],
-        |r| r.get::<_, i64>(0),
-    )
-    .map(|n| n != 0)
-    .map_err(db_err)
-}
-
 /// Whole-database snapshot next to `db_path`, named
 /// `<db>.bak-<tag>-<yyyymmdd-hhmmss>` (suffixed until free),
 /// taken with VACUUM INTO and verified restorable
 /// (integrity_check) before it counts as a backup. Failure
-/// is an error: callers abort the migration/restore that
+/// is an error: callers abort the restore that
 /// needed the snapshot rather than proceed unprotected.
 pub(crate) fn snapshot_database_file(
     conn: &Connection,
@@ -1259,7 +1244,7 @@ pub(crate) fn snapshot_database_file(
     let secs = now_ms() / 1000;
     let base = format!("{}.bak-{tag}-{secs}", db_path.display());
     let target = crate::module_model::unique_backup_path(&base);
-    crate::module_model::vacuum_into_verified(conn, &target, None)
+    crate::module_model::vacuum_into_verified(conn, &target)
         .map_err(db_err)?;
     Ok(target)
 }
@@ -1279,7 +1264,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: &Path) -> SResult<Store> {
-        std::fs::create_dir_all(root.join("files")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let conn = Connection::open(root.join("qimu.db")).map_err(db_err)?;
         // Concurrency posture (audit L5): several processes may
         // legitimately open one data directory (the server, the
@@ -1294,6 +1279,8 @@ impl Store {
         // client throat retries it with backoff.
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(db_err)?;
+        check_library_schema(&conn, true)?;
+        std::fs::create_dir_all(root.join("files")).map_err(|e| e.to_string())?;
         // WAL is load-bearing, not best-effort (dataconsist
         // audit F7): the concurrency posture above — readers
         // never waiting for a writer, the #106 read-only
@@ -1330,8 +1317,8 @@ impl Store {
         // commits are the accepted cost.
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(db_err)?;
-        conn.execute_batch(SCHEMA).map_err(db_err)?;
         crate::module_model::install(&conn).map_err(db_err)?;
+        conn.execute_batch(SCHEMA).map_err(db_err)?;
 
         // Perf line P7 (local-library lock/query): secondary
         // indexes for the local faces' standing lookups, each
@@ -1382,7 +1369,6 @@ impl Store {
                 root,
             ))),
         };
-        store.backfill_folder_scopes()?;
         // Base-language table baseline (user ruling
         // 2026-12-05 01:37): a library with no stored table
         // yet gets its initial one generated from the
@@ -1424,8 +1410,7 @@ impl Store {
     /// step (a contended lazy-split step can hold the main
     /// connection's transaction for the full busy window).
     ///
-    /// Deliberately NOT `Store::open`: no schema batch and no
-    /// migrations run here (both write), and no journal_mode
+    /// Only validate the schema here. No journal_mode
     /// pragma is issued — WAL is a persistent property of the
     /// database file, already set by the main open. The busy
     /// timeout matches the main connection's 30s, so a read
@@ -1447,6 +1432,7 @@ impl Store {
         .map_err(db_err)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(db_err)?;
+        check_library_schema(&conn, false)?;
         // Same read-path cache posture as the main open
         // (perf line P7); per-connection, best-effort.
         let _ = conn.pragma_update(None, "cache_size", -16384);
@@ -1458,102 +1444,6 @@ impl Store {
                 root,
             ))),
         })
-    }
-
-    /// One-time scope assignment for folder rows that predate
-    /// sidebar isolation (scope = ''). Evidence first, over the
-    /// folder's whole subtree: a subtree homing canonical
-    /// indexes belongs to the index tree, one homing canonical
-    /// modules to the content tree; a subtree homing both
-    /// follows its folder's own weight (a designated main
-    /// index or the majority kind, ties to index). A subtree
-    /// homing nothing is assigned to the showroom tree — an
-    /// empty folder holds no content, so nothing is lost
-    /// whichever tree lists it. Rows are never deleted and
-    /// only '' rows are touched, so a folder ends up in
-    /// exactly one tree. (The evidence tables are the
-    /// canonical pair since retire batch 5; the old
-    /// units/indexes_tbl evidence retired with them.)
-    fn backfill_folder_scopes(&self) -> SResult<()> {
-        let folders = self.list_folders()?;
-        if !folders.iter().any(|f| f.scope.is_empty()) {
-            return Ok(());
-        }
-        let homes = |sql: &str| -> SResult<std::collections::HashMap<String, i64>> {
-            let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })
-                .map_err(db_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            Ok(rows.into_iter().collect())
-        };
-        let idx_homes = homes(
-            "SELECT folder_id, COUNT(*) FROM module_indexes WHERE folder_id <> '' GROUP BY folder_id",
-        )?;
-        let unit_homes = homes(
-            "SELECT folder_id, COUNT(*) FROM modules WHERE folder_id <> '' GROUP BY folder_id",
-        )?;
-        let mut children: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for f in &folders {
-            if let Some(p) = &f.parent_id {
-                children.entry(p.clone()).or_default().push(f.id.clone());
-            }
-        }
-        // Subtree homing totals (indexes, modules); the depth cap
-        // keeps a broken parent cycle from looping forever.
-        fn subtree_totals(
-            id: &str,
-            children: &std::collections::HashMap<String, Vec<String>>,
-            idx_homes: &std::collections::HashMap<String, i64>,
-            unit_homes: &std::collections::HashMap<String, i64>,
-            depth: usize,
-        ) -> (i64, i64) {
-            let mut totals = (
-                idx_homes.get(id).copied().unwrap_or(0),
-                unit_homes.get(id).copied().unwrap_or(0),
-            );
-            if depth >= 64 {
-                return totals;
-            }
-            if let Some(kids) = children.get(id) {
-                for kid in kids {
-                    let (i, u) =
-                        subtree_totals(kid, children, idx_homes, unit_homes, depth + 1);
-                    totals.0 += i;
-                    totals.1 += u;
-                }
-            }
-            totals
-        }
-        for f in &folders {
-            if !f.scope.is_empty() {
-                continue;
-            }
-            let (i, u) = subtree_totals(&f.id, &children, &idx_homes, &unit_homes, 0);
-            let scope = match (i > 0, u > 0) {
-                (true, false) => "index",
-                (false, true) => "content",
-                (true, true) => {
-                    if f.main_index_id.is_some() || i >= u {
-                        "index"
-                    } else {
-                        "content"
-                    }
-                }
-                (false, false) => "showroom",
-            };
-            self.conn
-                .execute(
-                    "UPDATE folders SET scope=?2 WHERE id=?1 AND scope=''",
-                    params![f.id, scope],
-                )
-                .map_err(db_err)?;
-        }
-        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -1576,24 +1466,9 @@ pub struct LibraryRestoreOutcome {
     pub files_copied: usize,
 }
 
-/// Restore a whole-library backup into `root` (Q3: the
-/// recovery half that backup_to and the migration snapshots
-/// never had - until now a backup could only be used by
-/// hand-copying files over a live WAL database, sidecars
-/// and all).
-///
-/// `backup` is either a backup directory as `backup_to`
-/// writes it (`qimu.db` plus `files/`) or a single database
-/// file (a `qimu.db.bak-*` migration/pre-open snapshot).
-/// The caller must have closed every Store on `root` first;
-/// this function replaces the database file.
-///
-/// Safety order, each step aborting before the next:
-/// 1. The backup is verified first - integrity_check ok,
-///    and its canonical stamp, when present, inside the
-///    range this build can open (a newer build's library is
-///    refused, canonical tables without a stamp are
-///    refused). A bad backup changes nothing.
+/// Restore a backup directory or a single database snapshot. Callers must
+/// close all connections to the destination first.
+/// 1. Verify integrity and require the current schema before touching the destination.
 /// 2. The current database is snapshotted next to itself
 ///    (`bak-prerestore`, verified). If VACUUM cannot read
 ///    it - the corrupt-library case restore exists for -
@@ -1618,7 +1493,7 @@ pub fn restore_library_backup(
     if !src_db.is_file() {
         return Err(format!("备份数据库不存在：{}", src_db.display()));
     }
-    std::fs::create_dir_all(root.join("files")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let db_path = root.join("qimu.db");
     let same = match (
         std::fs::canonicalize(&src_db),
@@ -1631,78 +1506,8 @@ pub fn restore_library_backup(
         return Err("备份与当前库是同一个文件，已拒绝恢复".into());
     }
     // 1. Verify the backup before touching anything.
-    crate::module_model::verify_backup_file(&src_db, None).map_err(|e| {
-        format!("备份校验失败，已拒绝恢复（当前库未改动）：{e}")
-    })?;
-    {
-        let probe = Connection::open_with_flags(
-            &src_db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(db_err)?;
-        let canonical_tables: i64 = probe
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
-                 AND name IN ('modules','module_versions','module_indexes')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        let stamp: Option<String> = if table_exists(&probe, "module_model_meta")? {
-            probe
-                .query_row(
-                    "SELECT value FROM module_model_meta WHERE key='schema_version'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_err)?
-        } else {
-            None
-        };
-        // Q3 audit fix-forward: an empty file or a foreign
-        // SQLite database passes integrity_check and carries
-        // no stamp — restoring it would replace the library
-        // with a blank one. A real qimu backup (backup_to
-        // directory or migration snapshot) always holds the
-        // standing tables; require at least one of them.
-        let known_tables: i64 = probe
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
-                 AND name IN ('modules','users','settings','folders',
-                              'products','showroom','module_model_meta')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if known_tables == 0 {
-            return Err(
-                "备份里没有任何启幕数据表（空文件或不是启幕备份），已拒绝恢复（当前库未改动）"
-                    .into(),
-            );
-        }
-        match stamp.as_deref().map(|v| v.trim().parse::<i64>()) {
-            Some(Ok(v))
-                if (crate::module_model::MIGRATION_BASE_VERSION
-                    ..=crate::module_model::SCHEMA_VERSION)
-                    .contains(&v) => {}
-            Some(_) => {
-                return Err(format!(
-                    "备份的 schema_version {:?} 超出本版本可打开的范围 {}..={}，已拒绝恢复（当前库未改动）",
-                    stamp,
-                    crate::module_model::MIGRATION_BASE_VERSION,
-                    crate::module_model::SCHEMA_VERSION
-                ));
-            }
-            None if canonical_tables > 0 => {
-                return Err(
-                    "备份含 canonical 表但没有 schema_version，已拒绝恢复（当前库未改动）"
-                        .into(),
-                );
-            }
-            None => {}
-        }
-    }
+    crate::module_model::verify_backup_file(&src_db)
+        .map_err(|e| format!("备份校验失败，已拒绝恢复（当前库未改动）：{e}"))?;
     // 2. Snapshot the current database.
     let mut pre_restore_backup = None;
     if std::fs::metadata(&db_path).map(|m| m.len() > 0).unwrap_or(false) {
