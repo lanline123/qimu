@@ -780,7 +780,7 @@ impl App {
     /// ground / page label exactly as before.
     pub(super) fn paint_std_cover_at(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &egui::Ui,
         rect: egui::Rect,
         cover: &str,
         page: usize,

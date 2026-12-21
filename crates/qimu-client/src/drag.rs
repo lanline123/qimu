@@ -2144,7 +2144,7 @@ impl App {
     /// it is the one glyph that must read at a glance.
     pub(super) fn paint_drag_float(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &egui::Ui,
         rect: egui::Rect,
         face: &DragFloatFace,
         count: usize,
