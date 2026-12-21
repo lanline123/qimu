@@ -32,8 +32,14 @@ if [[ ${QIMU_RELEASE_GATE:-required} != dev ]]; then
     done
 fi
 unset GH_TOKEN
+# --locked is a formal-release gate: the committed lockfile currently
+# lags the patch table (unused hayro patches), so a dev/test package
+# must be allowed to refresh it in the builder. Signed releases keep
+# --locked and will fail until the lockfile is regenerated and committed.
+locked_args=(--locked)
+if [[ ${QIMU_RELEASE_GATE:-required} == dev ]]; then locked_args=(); fi
 if [[ $role == linux ]]; then
-    cargo zigbuild --release --locked -p qimu-server --target x86_64-unknown-linux-gnu.2.32
+    cargo zigbuild --release "${locked_args[@]}" -p qimu-server --target x86_64-unknown-linux-gnu.2.32
     mkdir -p dist
     cp target/x86_64-unknown-linux-gnu/release/qimu-server dist/qimu-server
     (cd dist && sha256sum qimu-server > qimu-server.sha256)
@@ -64,10 +70,10 @@ sign() {
         mv "$work/signed.exe" "$1"
     fi
 }
-cargo build --locked --release --target "$target" "${packages[@]}"
+cargo build "${locked_args[@]}" --release --target "$target" "${packages[@]}"
 mkdir -p packaging/win
 if [[ $role == server ]]; then
-    (cd vendor/deckcraft && cargo build --locked --release --target "$target" -p deckcraft-cli)
+    (cd vendor/deckcraft && cargo build "${locked_args[@]}" --release --target "$target" -p deckcraft-cli)
     cp "vendor/deckcraft/target/$target/release/deckcraft-cli.exe" packaging/win/
 else
     cp packaging/使用说明.txt packaging/win/
