@@ -706,13 +706,10 @@ impl App {
     /// the face's writes are all canonical module-model
     /// routes.
     ///
-    /// The old wall's gestures were re-judged one by one
-    /// under the new foundation, never revived wholesale:
-    /// card drags re-file (drop on a folder section) or arm
-    /// the module-merge confirmation (drop on a module
-    /// card); the drag-bind / simple-binding composite drops
-    /// have no canonical equivalent and are not carried;
-    /// the jump-to-this-wall pick sessions stay hosted by
+    /// Wall drops only reorder within the same folder.
+    /// The card menu's 合并到 opens the merge review.
+    /// Sidebar folder drops handle re-filing separately.
+    /// The jump-to-this-wall pick sessions stay hosted by
     /// the canonical pick panels on the index face (their
     /// landings unchanged) — the wall restores the browsing
     /// gestures only (select, double-click drills to #31).
@@ -2914,12 +2911,6 @@ impl App {
                                                     shift,
                                                 });
                                             }
-                                            // (A dragged card released over this one's centre
-                                            // arms the module-merge three-choice
-                                            // review — the drag resolve at the end
-                                            // of this body reads it, user ruling
-                                            // 2026-12-20; the drop itself never
-                                            // merges.)
                                             // 菜单节点懒构建（perf P2）：节点
                                             // 树（含文件夹子菜单、语言标签、
                                             // 六能力/缝段）只在菜单真正要显示
@@ -3342,28 +3333,8 @@ impl App {
                         drag.seat.ids.len(),
                     );
                     if ctx.released {
-                        // A single card dropped on another
-                        // card's centre arms the module-merge
-                        // three-choice review (user ruling
-                        // 2026-12-20); the drop itself never
-                        // merges. Edge drops keep the seam.
-                        let merge_target = if drag.seat.ids.len() == 1 {
-                            ctx.card_rects
-                                .iter()
-                                .find(|(cid, _, rect)| {
-                                    cid != &drag.seat.ids[0]
-                                        && rect.shrink(24.0).contains(pos)
-                                })
-                                .map(|(cid, _, _)| cid.clone())
-                        } else {
-                            None
-                        };
-                        if let Some(target_id) = merge_target {
-                            ctx.acts.push(ModuleWallAct::MergeInto {
-                                source: drag.seat.ids[0].clone(),
-                                target: target_id,
-                            });
-                        } else if let Some((folder, before)) = target {
+                        // Commit exactly the insertion point shown during the drag.
+                        if let Some((folder, before)) = target {
                             ctx.acts.push(ModuleWallAct::DropSeat(
                                 drag.seat.ids.clone(), folder, before,
                             ));
@@ -3458,10 +3429,7 @@ enum ModuleWallAct {
     /// The segment's delete: arm the whole-module
     /// delete confirm over the effective selection.
     DeleteModules(String),
-    /// Arm the module-merge three-choice review for this
-    /// pair (user ruling 2026-12-20): the card menu's
-    /// 合并到 pick and a card dropped on another card's
-    /// centre both land here; arming writes nothing.
+    /// Only the card menu's 合并到 command opens the merge review.
     MergeInto { source: String, target: String },
 }
 
