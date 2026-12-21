@@ -124,10 +124,7 @@ pub(crate) async fn get_cache_policy(State(st): State<St>, headers: HeaderMap) -
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let raw = store.get_setting("cache_policy").map_err(bad)?;
-    let policy = match raw {
-        Some(s) => serde_json::from_str::<CachePolicyReq>(&s).map_err(|e| bad(e.to_string()))?,
-        None => CachePolicyReq { mode: CacheMode::Allow, max_mb: 500 },
-    };
+    let policy = parse_stored_cache_policy(raw.as_deref());
     Ok(Json(json!(policy)))
 }
 
@@ -143,6 +140,56 @@ enum CacheMode {
 pub(crate) struct CachePolicyReq {
     mode: CacheMode,
     max_mb: i64,
+}
+
+fn default_cache_policy() -> CachePolicyReq {
+    CachePolicyReq { mode: CacheMode::Allow, max_mb: 500 }
+}
+
+/// Tolerant read of the stored `cache_policy` setting. The
+/// setting lives in the current server database, so rows
+/// written before `mode` existed (`{allowed, max_mb}`), rows
+/// missing a field, and outright corrupt JSON must not make
+/// every GET fail — the pre-cleanup GET derived `mode` from
+/// `allowed` (missing `allowed` meant allow) and fell back
+/// to the default policy on unparseable values, and this
+/// restores exactly that. Writing stays strict:
+/// `put_cache_policy` still requires a valid `mode` +
+/// `max_mb` pair, so a tolerant read never lets a bad value
+/// be written back. An unknown stored `mode` string fails
+/// closed to forbid, matching the client's
+/// `cache_policy_mode`; a missing or out-of-range `max_mb`
+/// reads as the 500 MB default rather than being served
+/// to clients to execute against their disks.
+fn parse_stored_cache_policy(raw: Option<&str>) -> CachePolicyReq {
+    let Some(raw) = raw else {
+        return default_cache_policy();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return default_cache_policy();
+    };
+    let Some(obj) = value.as_object() else {
+        return default_cache_policy();
+    };
+    let mode = match obj.get("mode").and_then(|v| v.as_str()) {
+        Some("allow") => CacheMode::Allow,
+        Some("manual") => CacheMode::Manual,
+        Some("forbid") => CacheMode::Forbid,
+        Some(_) => CacheMode::Forbid,
+        None => {
+            if obj.get("allowed").and_then(|v| v.as_bool()).unwrap_or(true) {
+                CacheMode::Allow
+            } else {
+                CacheMode::Forbid
+            }
+        }
+    };
+    let max_mb = obj
+        .get("max_mb")
+        .and_then(|v| v.as_i64())
+        .filter(|v| (0..=102_400).contains(v))
+        .unwrap_or(500);
+    CachePolicyReq { mode, max_mb }
 }
 
 pub(crate) async fn put_cache_policy(
@@ -1075,3 +1122,74 @@ pub(crate) async fn post_admin_backup(State(st): State<St>, headers: HeaderMap) 
     })))
 }
 
+#[cfg(test)]
+mod cache_policy_tests {
+    use super::*;
+
+    fn check(raw: Option<&str>, mode: &str, max_mb: i64) {
+        let policy = parse_stored_cache_policy(raw);
+        let got = match policy.mode {
+            CacheMode::Allow => "allow",
+            CacheMode::Manual => "manual",
+            CacheMode::Forbid => "forbid",
+        };
+        assert_eq!((got, policy.max_mb), (mode, max_mb), "raw={raw:?}");
+    }
+
+    #[test]
+    fn stored_cache_policy_reads_current_and_legacy_shapes() {
+        // Nothing stored yet, and the current shape.
+        check(None, "allow", 500);
+        check(Some(r#"{"mode":"manual","max_mb":123}"#), "manual", 123);
+        // Pre-mode shape: derive from allowed, both ways.
+        check(Some(r#"{"allowed":true,"max_mb":200}"#), "allow", 200);
+        check(Some(r#"{"allowed":false,"max_mb":200}"#), "forbid", 200);
+        // Transitional shape carrying both: explicit mode wins.
+        check(
+            Some(r#"{"allowed":false,"mode":"allow","max_mb":64}"#),
+            "allow",
+            64,
+        );
+        // A non-string mode counts as missing and derives.
+        check(
+            Some(r#"{"allowed":false,"mode":1,"max_mb":64}"#),
+            "forbid",
+            64,
+        );
+    }
+
+    #[test]
+    fn stored_cache_policy_fills_missing_fields() {
+        check(Some(r#"{"mode":"manual"}"#), "manual", 500);
+        check(Some(r#"{"allowed":false}"#), "forbid", 500);
+        check(Some(r#"{"max_mb":42}"#), "allow", 42);
+        check(Some("{}"), "allow", 500);
+    }
+
+    #[test]
+    fn stored_cache_policy_corruption_falls_back_to_default() {
+        check(Some("not json"), "allow", 500);
+        check(Some(""), "allow", 500);
+        check(Some("[1,2]"), "allow", 500);
+        check(Some(r#""allow""#), "allow", 500);
+        check(Some("null"), "allow", 500);
+        check(Some("42"), "allow", 500);
+    }
+
+    #[test]
+    fn stored_cache_policy_bad_values_fail_closed_or_default() {
+        // Unknown mode string: forbid, keep the stored cap.
+        check(Some(r#"{"mode":"sometimes","max_mb":64}"#), "forbid", 64);
+        check(
+            Some(r#"{"allowed":true,"mode":"sometimes","max_mb":64}"#),
+            "forbid",
+            64,
+        );
+        // Boundary caps are valid stored values, not defaults.
+        check(Some(r#"{"mode":"allow","max_mb":0}"#), "allow", 0);
+        // Out-of-range or non-numeric cap: default, keep mode.
+        check(Some(r#"{"mode":"allow","max_mb":-5}"#), "allow", 500);
+        check(Some(r#"{"mode":"allow","max_mb":999999}"#), "allow", 500);
+        check(Some(r#"{"mode":"manual","max_mb":"big"}"#), "manual", 500);
+    }
+}

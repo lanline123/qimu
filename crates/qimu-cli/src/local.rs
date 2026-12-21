@@ -119,19 +119,124 @@ fn custom_data_root(user: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Does `dir` hold anything at all? A missing or unreadable
+/// directory reads as empty. Mirrors the client's
+/// `dir_has_content` in `local_env.rs`.
+fn dir_has_content(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
+}
+
+/// Probe that `dir` can serve as a data root: create it, then
+/// write and remove a scratch file (named per process, so two
+/// processes probing the same fresh directory do not trip over
+/// each other). Mirrors the client's `dir_writable_probe`.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn dir_writable_probe(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".qimu-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"qimu") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The preferred data root on Windows, mirroring the client's
+/// `preferred_data_root`: `D:\QimuData` whenever a D: drive
+/// exists, but an established root (one that already holds
+/// data) is adopted as-is while a fresh one must pass the
+/// writability probe — a D: drive that cannot be written (or
+/// a `D:\QimuData` that is a file) degrades to the user home
+/// instead of stranding the CLI on a root the client would
+/// not use. `None` off Windows or without a usable D: drive.
+#[cfg(target_os = "windows")]
+fn preferred_data_root() -> Option<PathBuf> {
+    if !Path::new("D:\\").is_dir() {
+        return None;
+    }
+    let cand = PathBuf::from("D:\\QimuData");
+    if dir_has_content(&cand) || dir_writable_probe(&cand) {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn preferred_data_root() -> Option<PathBuf> {
+    None
+}
+
+/// Can `dir` serve as a fresh root (create + write probe where
+/// the platform probe exists)? Consulted only for a custom
+/// root that would start empty — an established root is
+/// adopted without probing. Mirrors the client's
+/// `custom_root_usable`.
+fn custom_root_usable(dir: &Path) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        dir_writable_probe(dir)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::fs::create_dir_all(dir).is_ok()
+    }
+}
+
+/// Follow a registered custom root under the same guards as
+/// the client's `adopt_custom_root`, in the same order, minus
+/// the move itself: the CLI never executes a pending move
+/// (see the module header), so where the client would move
+/// the default root into an empty custom root, the CLI stays
+/// on the default root the data still lives in until the
+/// client performs the move. `None` rejects the custom root
+/// and the caller falls back to the default root.
+fn follow_custom_root(default_root: &Path, custom: &Path) -> Option<PathBuf> {
+    if custom == default_root || dir_has_content(custom) {
+        return Some(custom.to_path_buf());
+    }
+    if custom.starts_with(default_root) || default_root.starts_with(custom) {
+        return None;
+    }
+    if custom.exists() && !custom.is_dir() {
+        return None;
+    }
+    if dir_has_content(default_root) {
+        // Pending move: the data is still in the default root;
+        // following the empty custom root would present an
+        // empty library, and moving it is the client's job.
+        return Some(default_root.to_path_buf());
+    }
+    // Fresh install with a custom root: start there, unless it
+    // cannot be created or written.
+    if custom_root_usable(custom) {
+        Some(custom.to_path_buf())
+    } else {
+        None
+    }
+}
+
 /// Follow the configured root without executing a pending move.
+/// Resolution mirrors the client's `resolve_data_root`: the
+/// preferred root (Windows D:, guarded as above) or `~/.qimu`
+/// is the default, and a registered custom root is followed
+/// only under the `adopt_custom_root` guards above.
 pub(crate) fn qimu_home() -> PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".into());
     let user = Path::new(&home).join(".qimu");
     let custom = custom_data_root(&user);
-    let has = |p: &Path| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
-    #[cfg(target_os = "windows")]
-    let default = if Path::new("D:\\").is_dir() { PathBuf::from("D:\\QimuData") } else { user };
-    #[cfg(not(target_os = "windows"))]
-    let default = user;
-    custom.filter(|dir| has(dir) || !has(&default)).unwrap_or(default)
+    let default = preferred_data_root().unwrap_or(user);
+    custom
+        .and_then(|custom| follow_custom_root(&default, &custom))
+        .unwrap_or(default)
 }
 
 fn read_json_file(path: &Path) -> Value {

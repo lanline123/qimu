@@ -221,6 +221,30 @@ impl App {
         let count = |key: &str| i(&stats, key).max(0);
         ui.label(mini_title_text(tr("更新效果")));
         ui.add_space(4.0);
+        // Caliber line: the auto-update counts name the day
+        // their event ledger started recording, since landings
+        // before it left no trace to count — without it a
+        // short count reads as the true figure.
+        let since = stats
+            .get("events_since_ms")
+            .and_then(Value::as_i64)
+            .map(|ms| {
+                format!(
+                    "{} {} {}",
+                    tr("本地库真实计数；自动更新自"),
+                    fmt_time(ms).split(' ').next().unwrap_or_default(),
+                    tr("起记录，此前无数据按 0 计")
+                )
+            })
+            .unwrap_or_else(|| {
+                tr("本地库真实计数；自动更新尚无记录，按 0 计").to_string()
+            });
+        ui.label(
+            egui::RichText::new(since)
+                .size(12.0)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(12.0);
         let saved = count("dedup_saved_bytes");
         let cards: [(String, String, String); 5] = [
             (

@@ -966,6 +966,17 @@ impl App {
     }
 
     pub(super) fn workspace_control_windows(&mut self, ctx: &egui::Context) {
+        // Customer display mode carries no chrome (shell.rs
+        // stands the menu bar/toolbar down): a menu left open
+        // on entry must not float over the customer face —
+        // the account menu now holds the identity switch and
+        // logout. Close both and skip rendering; exiting the
+        // mode does not resurrect them.
+        if self.pd_customer_active() {
+            self.workspace_controls.account_menu.close();
+            self.workspace_controls.server_menu.close();
+            return;
+        }
         if self.workspace_controls.account_menu.is_open() {
             let display_name = self
                 .user

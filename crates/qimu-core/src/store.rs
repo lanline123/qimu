@@ -1244,9 +1244,71 @@ pub(crate) fn snapshot_database_file(
     let secs = now_ms() / 1000;
     let base = format!("{}.bak-{tag}-{secs}", db_path.display());
     let target = crate::module_model::unique_backup_path(&base);
-    crate::module_model::vacuum_into_verified(conn, &target)
-        .map_err(db_err)?;
+    if let Err(e) = crate::module_model::vacuum_into_verified(conn, &target) {
+        // A verification failure (integrity / version
+        // mismatch, carried as InvalidParameterName) means
+        // VACUUM INTO succeeded, so `target` is the file
+        // this call just created — remove it instead of
+        // leaving an orphan snapshot next to the database
+        // when the caller falls back to a raw copy. Other
+        // errors may mean VACUUM never owned the target
+        // (e.g. it appeared concurrently), so only this
+        // call's own verified-failed file is deleted.
+        if matches!(&e, rusqlite::Error::InvalidParameterName(_)) {
+            let _ = std::fs::remove_file(&target);
+        }
+        return Err(db_err(e));
+    }
     Ok(target)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn failed_snapshot_verification_leaves_no_orphan_file() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-snapshot-orphan-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // A pre-existing snapshot from an earlier restore:
+        // this call must never delete anyone else's file.
+        let sentinel = root.join("qimu.db.bak-prerestore-0");
+        std::fs::write(&sentinel, b"earlier snapshot").unwrap();
+        // Current database at an old schema version: VACUUM
+        // succeeds, verification rejects the stamp.
+        let db_path = root.join("qimu.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE module_model_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO module_model_meta(key, value) VALUES('schema_version', '1');",
+        )
+        .unwrap();
+        let result = snapshot_database_file(&conn, &db_path, "prerestore");
+        assert!(result.is_err(), "old-version snapshot must be rejected");
+        drop(conn);
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "qimu.db".to_string(),
+                "qimu.db.bak-prerestore-0".to_string()
+            ],
+            "only the pre-existing snapshot may remain"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 pub struct Store {

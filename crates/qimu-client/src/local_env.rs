@@ -3,7 +3,14 @@
 use super::*;
 
 
-/// Default on systems without a writable D: drive.
+/// The legacy per-user qimu home: `~/.qimu` (HOME, falling back
+/// to USERPROFILE). Still the root on non-Windows platforms and
+/// the fallback on Windows machines without a D: drive, and the
+/// place pre-D-drive installs keep their data until the one-time
+/// verified migration in `resolve_data_root` moves it — an empty
+/// default root must never silently strand data that still
+/// lives here (its `library/qimu.db` may be a current-version
+/// library, not an old-format one).
 fn user_data_home() -> std::path::PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -255,23 +262,57 @@ fn custom_root_usable(dir: &std::path::Path) -> bool {
     }
 }
 
-/// Only an explicit custom-root request may move the current default directory.
+/// Adopt the user-custom root, when one is registered. An
+/// established custom root (one holding data) is used as-is;
+/// an empty one receives the data through the verified
+/// one-time move, from whichever root currently holds it —
+/// the default root when it has content, otherwise the legacy
+/// user home (`~/.qimu`) when it does, so an empty custom root
+/// beside an empty default never strands legacy-home data. A
+/// failed move keeps the data's current root for this launch
+/// and retries at the next. `None` means the custom root is
+/// unusable (a file, nested inside another root or containing
+/// it, or not creatable): the caller falls through to the
+/// default resolution — a bad pointer must never strand data.
 fn adopt_custom_root(
     default_root: &std::path::Path,
+    legacy: &std::path::Path,
     custom: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    if custom == default_root || dir_has_content(custom) {
+    if custom == legacy {
+        // Pinned to the legacy home itself (the user's way to
+        // stay put): that IS the resolution.
+        let _ = DATA_ROOT_NOTE.set(Some(format!(
+            "数据目录：{}（用户自定义）",
+            custom.display()
+        )));
+        return Some(legacy.to_path_buf());
+    }
+    if dir_has_content(custom) {
         let _ = DATA_ROOT_NOTE.set(Some(format!(
             "数据目录：{}（用户自定义）",
             custom.display()
         )));
         return Some(custom.to_path_buf());
     }
-    if custom.starts_with(default_root) || default_root.starts_with(custom) {
+    // Nested inside (or containing) either known root is
+    // refused; equality with the default root is not nesting —
+    // it falls through so legacy-home data still migrates into
+    // it exactly as the default resolution would move it.
+    let nested_with = if custom != default_root
+        && (custom.starts_with(default_root) || default_root.starts_with(custom))
+    {
+        Some(default_root)
+    } else if custom.starts_with(legacy) || legacy.starts_with(custom) {
+        Some(legacy)
+    } else {
+        None
+    };
+    if let Some(other) = nested_with {
         let _ = DATA_ROOT_NOTE.set(Some(format!(
             "自定义数据目录 {} 与原目录 {} 互相嵌套，已忽略自定义设置，继续按默认规则解析",
             custom.display(),
-            default_root.display()
+            other.display()
         )));
         return None;
     }
@@ -282,7 +323,17 @@ fn adopt_custom_root(
         )));
         return None;
     }
-    match dir_has_content(default_root).then(|| default_root.to_path_buf()) {
+    // The custom root is empty: the data's current home is the
+    // default root when it holds data, else the legacy home
+    // when it does.
+    let source = if dir_has_content(default_root) {
+        Some(default_root.to_path_buf())
+    } else if dir_has_content(legacy) {
+        Some(legacy.to_path_buf())
+    } else {
+        None
+    };
+    match source {
         Some(src) => {
             match move_to_custom_root(&src, custom) {
                 Ok(note) => {
@@ -336,10 +387,66 @@ fn adopt_custom_root(
 static DATA_ROOT_NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn resolve_data_root() -> std::path::PathBuf {
-    let default = preferred_data_root().unwrap_or_else(user_data_home);
-    custom_data_root()
-        .and_then(|custom| adopt_custom_root(&default, &custom))
-        .unwrap_or(default)
+    let legacy = user_data_home();
+    let default = preferred_data_root().unwrap_or_else(|| legacy.clone());
+    // A user-custom root outranks every default (user ruling
+    // 2026-12-02): it is consulted first, and the chain below
+    // runs only when no custom root is registered or the
+    // registered one is unusable.
+    if let Some(custom) = custom_data_root() {
+        if let Some(root) = adopt_custom_root(&default, &legacy, &custom) {
+            return root;
+        }
+    }
+    if default == legacy || dir_has_content(&default) {
+        // An established default root (or no move at all):
+        // adopt it; an existing root is never merged into.
+        return default;
+    }
+    if !dir_has_content(&legacy) {
+        // Fresh install: start on the default root directly.
+        // (Judged by content, not existence: the writability
+        // probe may already have created the empty directory.)
+        let _ = DATA_ROOT_NOTE.set(Some(format!(
+            "数据目录：{}（新安装，默认根目录）",
+            default.display()
+        )));
+        return default;
+    }
+    // The default root is empty and the legacy home holds the
+    // data: the one-time verified migration (user ruling
+    // 2026-12-02, 老数据安全迁移不丢库). Without it the empty
+    // default would silently strand the whole legacy root —
+    // library, servers.json, client-settings.json and
+    // bootstrap.json alike — behind a fresh-install face.
+    match move_to_custom_root(&legacy, &default) {
+        Ok(note) => {
+            eprintln!("[qimu] {note}");
+            let _ = DATA_ROOT_NOTE.set(Some(note));
+            default
+        }
+        Err(e) => {
+            // Another process may have completed the move
+            // meanwhile (its rename took the legacy home away):
+            // adopt the default root rather than "falling back"
+            // to a home that no longer exists.
+            if !legacy.exists() && dir_has_content(&default) {
+                return default;
+            }
+            // Never strand the data: drop the partial copy and
+            // keep using the legacy home; the next launch
+            // retries the move.
+            let _ = std::fs::remove_dir_all(&default);
+            let note = format!(
+                "数据目录迁移到 {} 失败（{e}），本次继续使用原目录 {}，数据未做任何改动",
+                default.display(),
+                legacy.display()
+            );
+            eprintln!("[qimu] {note}");
+            let _ = DATA_ROOT_NOTE.set(Some(note));
+            legacy
+        }
+    }
 }
 
 pub(super) fn qimu_home() -> std::path::PathBuf {

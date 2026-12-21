@@ -1922,3 +1922,13 @@
 	已审核 · 已删除	Approved · Deleted
 	尚未发布	Not published yet
 	当前分支还没有已保存的版本	This branch has no saved version yet
+	当前身份	Current identity
+	本地身份	Local identity
+	管理员身份 · 超级管理员	Admin identity · Super admin
+	管理员身份 · 部门管理员	Admin identity · Department admin
+	管理员身份	Admin identity
+	切换到管理员身份	Switch to admin identity
+	切回本地身份	Switch back to local identity
+	本地库真实计数；自动更新尚无记录，按 0 计	Real local-library counts; no auto-update records yet, counted as 0
+	本地库真实计数；自动更新自	Real local-library counts; auto-updates recorded since 
+	起记录，此前无数据按 0 计	 ; earlier data is counted as 0

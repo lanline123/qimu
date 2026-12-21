@@ -55,6 +55,15 @@ pub(crate) const FROZEN_MANIFEST_DDL: &str = "
             ON module_index_frozen_pages(index_id,entry_position,page_position);
          ";
 
+/// The one clean wording for a rejected stamp, carried in
+/// `InvalidParameterName` so callers may show it verbatim.
+fn schema_version_mismatch(version: Option<i64>) -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(format!(
+        "数据库版本不匹配（需要 {SCHEMA_VERSION}，实际 {}），请使用当前版本创建的库或备份",
+        version.map_or_else(|| "无有效版本标记".to_string(), |v| v.to_string())
+    ))
+}
+
 /// Check before changing the journal mode, creating tables or restoring a backup.
 /// Only a new database may have no application objects.
 pub(crate) fn check_schema(conn: &Connection, allow_empty: bool) -> rusqlite::Result<()> {
@@ -68,20 +77,34 @@ pub(crate) fn check_schema(conn: &Connection, allow_empty: bool) -> rusqlite::Re
         return Ok(());
     }
     let stamp: Option<String> = if has_meta {
-        conn.query_row(
-            "SELECT value FROM module_model_meta WHERE key='schema_version'",
-            [],
-            |row| row.get(0),
-        ).optional()?
+        match conn
+            .query_row(
+                "SELECT value FROM module_model_meta WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                // A malformed meta table (missing key/value
+                // columns, a non-text stamp) is a version
+                // mismatch, not a raw SQL error to surface:
+                // callers render InvalidParameterName text
+                // verbatim, so keep it clean and leave the
+                // original error in the process log.
+                eprintln!("[qimu] module_model_meta unreadable: {e}");
+                return Err(schema_version_mismatch(None));
+            }
+        }
     } else {
         None
     };
-    let version = stamp.as_deref().and_then(|s| s.parse::<i64>().ok());
+    let version = stamp
+        .as_deref()
+        .and_then(|s| s.trim().parse::<i64>().ok());
     if version != Some(SCHEMA_VERSION) {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "数据库版本不匹配（需要 {SCHEMA_VERSION}，实际 {}），请使用当前版本创建的库或备份",
-            version.map_or_else(|| "无有效版本标记".to_string(), |v| v.to_string())
-        )));
+        return Err(schema_version_mismatch(version));
     }
     Ok(())
 }
@@ -651,4 +674,57 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
         month as u32,
         day as u32,
     )
+}
+
+#[cfg(test)]
+mod check_schema_tests {
+    use super::*;
+
+    fn conn_with_meta(ddl_and_rows: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(ddl_and_rows).unwrap();
+        conn
+    }
+
+    #[test]
+    fn stamp_with_surrounding_whitespace_is_accepted() {
+        let conn = conn_with_meta(&format!(
+            "CREATE TABLE module_model_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO module_model_meta(key, value)
+             VALUES('schema_version', '  {SCHEMA_VERSION}  ');"
+        ));
+        check_schema(&conn, false).unwrap();
+    }
+
+    #[test]
+    fn malformed_meta_table_is_a_clean_version_mismatch() {
+        // Meta table exists but has no value column: the
+        // caller must see the mismatch wording, never the
+        // raw "no such column" SQL error.
+        let conn = conn_with_meta(
+            "CREATE TABLE module_model_meta(key TEXT PRIMARY KEY);
+             INSERT INTO module_model_meta(key) VALUES('schema_version');",
+        );
+        match check_schema(&conn, false) {
+            Err(rusqlite::Error::InvalidParameterName(msg)) => {
+                assert!(msg.contains("数据库版本不匹配"), "{msg}");
+                assert!(!msg.contains("no such column"), "{msg}");
+            }
+            other => panic!("expected clean version mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wrong_stamp_is_still_a_version_mismatch() {
+        let conn = conn_with_meta(
+            "CREATE TABLE module_model_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO module_model_meta(key, value) VALUES('schema_version', '1');",
+        );
+        match check_schema(&conn, false) {
+            Err(rusqlite::Error::InvalidParameterName(msg)) => {
+                assert!(msg.contains("实际 1"), "{msg}");
+            }
+            other => panic!("expected version mismatch, got {other:?}"),
+        }
+    }
 }
