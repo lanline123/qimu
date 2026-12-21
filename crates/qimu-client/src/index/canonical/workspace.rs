@@ -2004,7 +2004,7 @@ impl App {
             // right in its plain button form, then the 管理
             // menu pill (the four DF4 dialogs one click from
             // the header), then the face tabs in pill form —
-            // reading order 条目图墙 / 提交图 / 历史版本 /
+            // reading order 索引详情 / 提交图 / 历史版本 /
             // 钉板 / 导出记录 / 派生关系. The row rides the
             // reserve hand-back frame (right margin 10), so
             // the cluster's right edge lands on the mount's
@@ -2222,36 +2222,18 @@ impl App {
                                     },
                                 );
                             });
-                            if canonical_pill_button(ui, "派生关系", app.index.canonical_lineage_open) {
-                                actions.push(CanonicalAction::OpenLineageFace);
-                            }
-                            if canonical_pill_button(ui, "导出记录", app.index.canonical_exports_open) {
-                                actions.push(CanonicalAction::OpenExportsFace);
-                            }
-                            if canonical_pill_button(ui, "钉板", app.index.canonical_pins_open) {
-                                actions.push(CanonicalAction::OpenPinsFace);
-                            }
-                            if canonical_pill_button(
-                                ui,
-                                "历史版本",
-                                app.index.canonical_history.is_some(),
-                            ) {
-                                actions.push(CanonicalAction::OpenHistoryList);
-                            }
-                            if canonical_pill_button(ui, "提交图", app.index.canonical_submissions_open) {
-                                actions.push(CanonicalAction::OpenSubmissionsFace);
-                            }
-                            let on_work = canonical_detail_face(
-                                app.index.canonical_pins_open,
-                                app.index.canonical_compare.is_some(),
-                                app.index.canonical_history.is_some(),
-                                app.index.canonical_submissions_open,
-                                app.index.canonical_exports_open,
-                                app.index.canonical_lineage_open,
-                                app.index.canonical_merge.is_some(),
-                            ) == CanonicalDetailFace::Work;
-                            if canonical_pill_button(ui, "条目图墙", on_work) {
-                                actions.push(CanonicalAction::OpenWorkFace);
+                            for page in IndexPage::ALL.into_iter().rev() {
+                                let active = app.index.page == page && app.index.canonical_merge.is_none();
+                                if canonical_pill_button(ui, tr(page.identity().1), active) {
+                                    actions.push(match page {
+                                        IndexPage::Details => CanonicalAction::OpenWorkFace,
+                                        IndexPage::Submissions => CanonicalAction::OpenSubmissionsFace,
+                                        IndexPage::History => CanonicalAction::OpenHistoryList,
+                                        IndexPage::Pins => CanonicalAction::OpenPinsFace,
+                                        IndexPage::Exports => CanonicalAction::OpenExportsFace,
+                                        IndexPage::Lineage => CanonicalAction::OpenLineageFace,
+                                    });
+                                }
                             }
                             // The local-fix seat does NOT
                             // stand in this cluster any more
@@ -2266,40 +2248,35 @@ impl App {
                     }
                 });
             ui.add_space(15.0);
-            match canonical_detail_face(
-                self.index.canonical_pins_open,
-                self.index.canonical_compare.is_some(),
-                self.index.canonical_history.is_some(),
-                self.index.canonical_submissions_open,
-                self.index.canonical_exports_open,
-                self.index.canonical_lineage_open,
-                self.index.canonical_merge.is_some(),
-            ) {
-                CanonicalDetailFace::Pins => {
-                    self.canonical_pins_face(ui, &index_id, &module_names, &mut actions)
+            let page = self.index.page;
+            ui.push_id(("index-page", &index_id, page), |ui| {
+                match page {
+                    IndexPage::Pins => {
+                        self.canonical_pins_face(ui, &index_id, &module_names, &mut actions)
+                    }
+                    IndexPage::History if self.index.canonical_compare.is_some() => {
+                        self.canonical_compare_face(ui, &index_id, &module_names, &mut actions)
+                    }
+                    IndexPage::History => {
+                        self.canonical_history_face(ui, &index_id, &module_names, &mut actions)
+                    }
+                    IndexPage::Submissions => {
+                        self.canonical_submissions_face(ui, &index_id, &mut actions)
+                    }
+                    IndexPage::Exports => {
+                        self.canonical_exports_face(ui, &index_id, &mut actions)
+                    }
+                    IndexPage::Lineage => {
+                        self.canonical_lineage_face(ui, &index_id, &mut actions)
+                    }
+                    IndexPage::Details if self.index.canonical_merge.is_some() => {
+                        self.canonical_merge_face(ui, &index_id, &module_names, &mut actions)
+                    }
+                    IndexPage::Details => {
+                        self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions)
+                    }
                 }
-                CanonicalDetailFace::Compare => {
-                    self.canonical_compare_face(ui, &index_id, &module_names, &mut actions)
-                }
-                CanonicalDetailFace::History => {
-                    self.canonical_history_face(ui, &index_id, &module_names, &mut actions)
-                }
-                CanonicalDetailFace::Submissions => {
-                    self.canonical_submissions_face(ui, &index_id, &mut actions)
-                }
-                CanonicalDetailFace::Exports => {
-                    self.canonical_exports_face(ui, &index_id, &mut actions)
-                }
-                CanonicalDetailFace::Lineage => {
-                    self.canonical_lineage_face(ui, &index_id, &mut actions)
-                }
-                CanonicalDetailFace::Merge => {
-                    self.canonical_merge_face(ui, &index_id, &module_names, &mut actions)
-                }
-                CanonicalDetailFace::Work => {
-                    self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions)
-                }
-            }
+            });
             });
         }
 

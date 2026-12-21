@@ -1015,8 +1015,8 @@ impl App {
                             // (audit B2).
                             let mut history_unselected = false;
                             if on_index && self.index.canonical_selected_id.as_deref() == Some(index_id.as_str())
-                                && !self.index.canonical_pins_open {
-                                if let Some(id) = &self.index.canonical_history {
+                                && self.index.page != crate::index::IndexPage::Pins {
+                                if let Some(id) = self.index.history() {
                                     if !id.is_empty() && self.index.canonical_compare.is_none() {
                                         selected = Some(id.clone());
                                     } else {

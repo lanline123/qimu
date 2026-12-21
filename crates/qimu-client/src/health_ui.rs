@@ -87,8 +87,7 @@ impl App {
             HealthTargetKind::Index => {
                 self.page = Page::Index;
                 self.index.canonical_selected_id = Some(item.target_id.clone());
-                self.index.canonical_history = None;
-                self.index.canonical_pins_open = false;
+                self.index.route_to(crate::index::IndexPage::Details);
                 self.index.canonical_pick_open = false;
                 self.change_version = None;
                 self.page_ref.target.leave_workspace();

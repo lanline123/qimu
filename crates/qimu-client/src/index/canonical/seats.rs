@@ -47,10 +47,10 @@ impl App {
     // A failed snapshot read must never silently substitute the main branch.
     fn canonical_view_entries(&self, index_id: &str) -> Result<Vec<Value>, String> {
         let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
-        let mut path = if detail && self.index.canonical_pins_open {
+        let mut path = if detail && self.index.page == crate::index::IndexPage::Pins {
             format!("/v1/module-indexes/{index_id}/pins")
-        } else if detail && self.index.canonical_history.is_some() {
-            let commit = self.index.canonical_history.as_deref().unwrap_or_default();
+        } else if detail && self.index.history().is_some() {
+            let commit = self.index.history().map(String::as_str).unwrap_or_default();
             if commit.is_empty() || self.index.canonical_compare.is_some() {
                 return Err("请先打开一个历史版本".to_string());
             }
@@ -84,7 +84,7 @@ impl App {
         let lang = self.pref_lang();
         let requested = (!lang.is_empty()).then_some(lang.as_str());
         let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
-        let pins = detail && self.index.canonical_pins_open;
+        let pins = detail && self.index.page == crate::index::IndexPage::Pins;
         // Read the commit and its material together. A later branch change while
         // the user picks a file must not change the export ledger's attribution.
         let (packages, scripts, snapshot) = {
@@ -92,8 +92,8 @@ impl App {
             let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
             let commit_id = if pins {
                 store.list_module_index_pins(index_id)?.ok_or("尚未发布到钉板")?.commit_id
-            } else if detail && self.index.canonical_history.is_some() {
-                let id = self.index.canonical_history.clone().unwrap_or_default();
+            } else if detail && self.index.history().is_some() {
+                let id = self.index.history().cloned().unwrap_or_default();
                 if id.is_empty() || self.index.canonical_compare.is_some() {
                     return Err("请先打开一个历史版本".to_string());
                 }
@@ -126,7 +126,7 @@ impl App {
                 "page_count": binding.page_fps.len(),
             })).collect();
             let snapshot = json!({
-                "branch": if pins || (detail && self.index.canonical_history.is_some()) {
+                "branch": if pins || (detail && self.index.history().is_some()) {
                     commit.branch.as_str()
                 } else { branch },
                 "commit_id": commit_id,
@@ -155,9 +155,9 @@ impl App {
     /// version snapshot for the export ledger.
     pub(crate) fn canonical_index_export_selection(&self, index_id: &str) -> Result<Value, String> {
         let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
-        let pins = detail && self.index.canonical_pins_open;
-        let commit_id = if detail && !pins && self.index.canonical_history.is_some() {
-            let id = self.index.canonical_history.clone().unwrap_or_default();
+        let pins = detail && self.index.page == crate::index::IndexPage::Pins;
+        let commit_id = if detail && !pins && self.index.history().is_some() {
+            let id = self.index.history().cloned().unwrap_or_default();
             if id.is_empty() || self.index.canonical_compare.is_some() {
                 return Err("请先打开一个历史版本".to_string());
             }
@@ -241,7 +241,7 @@ impl App {
         let mut failed_entries = 0usize;
         let refs = self.reference_snapshot().ok();
         let frozen_board = self.index.canonical_selected_id.as_deref() == Some(index_id)
-            && self.index.canonical_pins_open && self.local.as_ref().is_some_and(|local| {
+            && self.index.page == crate::index::IndexPage::Pins && self.local.as_ref().is_some_and(|local| {
                 let store = local.lock_timed("index_preview");
                 store.get_module_index_publish_strategy(index_id).ok()
                     == Some(qimu_core::module_model::PublishStrategy::Frozen)
@@ -952,8 +952,8 @@ impl App {
         // discipline).
         let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
         let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
-        let published = detail && self.index.canonical_pins_open;
-        let history = if detail && !published { self.index.canonical_history.as_deref() } else { None };
+        let published = detail && self.index.page == crate::index::IndexPage::Pins;
+        let history = if detail && !published { self.index.history().map(String::as_str) } else { None };
         if history.is_some() && (history == Some("") || self.index.canonical_compare.is_some()) {
             self.msg = "请先打开一个历史版本".into();
             return;
@@ -1067,16 +1067,13 @@ impl App {
     /// no drift.
     pub(crate) fn open_canonical_merge_face(&mut self) {
         self.canonical_leave_entry_wall();
+        self.index.route_to(IndexPage::Details);
         self.index.canonical_merge = Some(CanonicalIndexMerge {
             source_branch: String::new(),
             plan: None,
             resolutions: std::collections::HashMap::new(),
         });
-        self.index.canonical_history = None;
-        self.index.canonical_pins_open = false;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_lineage_open = false;
+
         self.index.canonical_compare = None;
         self.index.canonical_compare_picks.clear();
     }

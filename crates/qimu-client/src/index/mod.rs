@@ -669,6 +669,7 @@ pub(super) struct CanonicalIndexManage {
 pub(super) struct CanonicalBranchCreate {
     pub(super) index_id: String,
     pub(super) from_branch: String,
+    pub(super) from_commit: Option<String>,
     pub(super) name: String,
     pub(super) existing: Vec<String>,
 }
@@ -881,6 +882,56 @@ pub(super) struct CanonicalWallDragDisplay {
     pub(super) flip_guard: Option<(egui::Pos2, (Option<String>, Option<String>))>,
 }
 
+/// Peer destinations in the selected index. Switching peers replaces the
+/// destination at this depth. Only history snapshots add a back step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IndexPage {
+    Details, Submissions, History, Pins, Exports, Lineage,
+}
+
+impl IndexPage {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Details, Self::Submissions, Self::History,
+        Self::Pins, Self::Exports, Self::Lineage,
+    ];
+
+    pub(crate) fn identity(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Details => ("20.1.1", "索引详情"),
+            Self::Submissions => ("20.1.2", "提交图"),
+            Self::Pins => ("20.1.3", "钉板"),
+            Self::History => ("20.1.4", "历史版本"),
+            Self::Exports => ("20.1.5", "导出记录"),
+            Self::Lineage => ("20.1.7", "派生关系"),
+        }
+    }
+}
+
+impl IndexState {
+    pub(crate) fn page_number(&self) -> &'static str {
+        if self.history().is_some_and(|id| !id.is_empty()) {
+            "20.1.6"
+        } else {
+            self.page.identity().0
+        }
+    }
+
+    pub(crate) fn history(&self) -> Option<&String> {
+        (self.page == IndexPage::History).then_some(&self.history_commit)
+    }
+
+    pub(crate) fn route_to(&mut self, page: IndexPage) {
+        self.page = page;
+        self.history_commit.clear();
+        self.canonical_compare = None;
+        self.canonical_compare_picks.clear();
+        self.canonical_merge = None;
+        if page == IndexPage::Submissions {
+            self.submission_ledger = None;
+        }
+    }
+}
+
 pub(super) struct IndexState {
     // Line E canonical surface state (#20.1.1 on the new
     // foundation). The surface reads and commits through the
@@ -932,38 +983,17 @@ pub(super) struct IndexState {
     // the global content-language preference (App::pref_lang)
     // like every other canonical face; the toolbar is its only
     // switch.
-    /// The historical commit open in the canonical history face
-    /// (the #20.1.3 analog): a read-only resolved read of that
-    /// commit through the same chain as the working face.
-    pub(super) canonical_history: Option<String>,
-    /// Whether the canonical surface shows the pin board (the
-    /// published face) instead of the working face.
-    pub(super) canonical_pins_open: bool,
-    /// Whether the canonical surface shows the submissions
-    /// face (line YQ): this index's records in the new
-    /// submission system, the restored 提交图 tab.
-    pub(super) canonical_submissions_open: bool,
+    pub(crate) page: IndexPage,
+    pub(crate) history_commit: String,
     // Session-scoped, short-lived ledger. The cache key holds a
     // hash of the server token, never the token itself.
     pub(super) submission_ledger: Option<(egui::Id, std::time::Instant, Result<Value, String>)>,
-    /// Whether the canonical surface shows the export
-    /// ledger face (line YQ): the restored 导出记录 tab,
-    /// reading the canonical export ledger (schema 18).
-    pub(super) canonical_exports_open: bool,
-    /// Whether the canonical surface shows the lineage face
-    /// (line YQ): the restored 派生关系 tab, reading the
-    /// canonical index lineage ledger (schema 18).
-    pub(super) canonical_lineage_open: bool,
     /// Whether the create-from-template picker stands on
     /// the canonical surface (line YW): the list of the
     /// library's indexes, one of which may seed a build
     /// session as its template.
     pub(super) canonical_template_pick_open: bool,
-    /// The two commits open in the history face's comparison
-    /// (line YV), as (from, to) in commit-time order. A
-    /// sub-state of the history face: it only stands while
-    /// `canonical_history` is open, and every face switch
-    /// clears it with the other face fields.
+    /// Comparison is scoped to the history page and its selected branch.
     pub(super) canonical_compare: Option<(String, String)>,
     /// The commits picked for comparison in the history
     /// commit list (line YV): zero, one or two commit IDs,
@@ -1144,12 +1174,9 @@ impl Default for IndexState {
             canonical_wall_blank_menu: None,
             canonical_search: String::new(),
             canonical_branch: "main".to_string(),
-            canonical_history: None,
-            canonical_pins_open: false,
-            canonical_submissions_open: false,
+            page: IndexPage::Details,
+            history_commit: String::new(),
             submission_ledger: None,
-            canonical_exports_open: false,
-            canonical_lineage_open: false,
             canonical_template_pick_open: false,
             canonical_compare: None,
             canonical_compare_picks: Vec::new(),
@@ -1259,15 +1286,11 @@ impl IndexState {
     /// workspace) is the caller's, as on the index switch.
     pub(super) fn canonical_enter_branch(&mut self, branch: String) {
         self.canonical_branch = branch;
-        self.canonical_history = None;
+        self.route_to(IndexPage::Details);
         // The history face's comparison (line YV) is its
         // sub-state: it clears with the face it rides on.
         self.canonical_compare = None;
         self.canonical_compare_picks.clear();
-        self.canonical_pins_open = false;
-        self.canonical_submissions_open = false;
-        self.canonical_exports_open = false;
-        self.canonical_lineage_open = false;
         self.canonical_pick_open = false;
         // The submission dialog names a source commit of
         // the branch it was opened on (audit B11): it and
@@ -1368,6 +1391,7 @@ mod canonical_branch_tests {
         CanonicalBranchCreate {
             index_id: "idx-1".to_string(),
             from_branch: "main".to_string(),
+            from_commit: None,
             name: "草稿名".to_string(),
             existing: vec!["main".to_string()],
         }
@@ -1388,11 +1412,8 @@ mod canonical_branch_tests {
         let mut st = IndexState {
             canonical_selected_id: Some("idx-1".to_string()),
             canonical_branch: "main".to_string(),
-            canonical_history: Some("c1".to_string()),
-            canonical_pins_open: true,
-            canonical_submissions_open: true,
-            canonical_exports_open: true,
-            canonical_lineage_open: true,
+            page: IndexPage::History,
+            history_commit: "c1".to_string(),
             canonical_pick_open: true,
             canonical_branch_create: Some(branch_dialog()),
             canonical_submission: Some(CanonicalSubmission {
@@ -1421,11 +1442,7 @@ mod canonical_branch_tests {
         assert_eq!(st.canonical_branch, "dev");
         // Every face and session the old branch carried
         // falls back / ends; nothing names its rows any more.
-        assert!(st.canonical_history.is_none());
-        assert!(!st.canonical_pins_open);
-        assert!(!st.canonical_submissions_open);
-        assert!(!st.canonical_exports_open);
-        assert!(!st.canonical_lineage_open);
+        assert!(st.history().is_none());
         assert!(!st.canonical_pick_open);
         assert!(st.canonical_branch_create.is_none());
         // The submission dialog and its source/preflight

@@ -2316,6 +2316,7 @@ impl App {
                 ContentFrame::Wall(_) => ("30", "wall"),
                 ContentFrame::Unit(_) => ("31", "detail"),
             },
+            Page::Index if self.index.canonical_selected_id.is_some() => (self.index.page_number(), "detail"),
             Page::Index => ("20", "wall"),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Wall => ("10", "wall"),

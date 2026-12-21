@@ -292,62 +292,6 @@ pub(in crate::index) fn canonical_pill_button(ui: &mut egui::Ui, label: &str, ac
     ui.add(btn).clicked()
 }
 
-/// One C28 mainline dot (prototype `.rg-dot`, line YZ2): a
-/// 14px node — the node's color as a 4px-radius core, a 3px
-/// panel ring (stroke radius 5.5), and a 2px halo in the
-/// node's own color (stroke radius 8). `panel` is the
-/// surrounding fill the ring must cut against.
-fn paint_repo_dot(
-    ui: &mut egui::Ui,
-    center: egui::Pos2,
-    color: egui::Color32,
-    panel: egui::Color32,
-) {
-    let painter = ui.painter();
-    painter.circle_filled(center, 4.0, color);
-    painter.circle_stroke(center, 5.5, egui::Stroke::new(3.0, panel));
-    painter.circle_stroke(center, 8.0, egui::Stroke::new(2.0, color));
-}
-
-/// One C28 mainline node (prototype `.rg-node` + `.rg-tag`,
-/// line YZ2): a 14px dot on top, the tag pill below (11px
-/// 800 ink-on-TEXT_MAIN pill, 15px tall), the column at
-/// least 56 wide. Returns the column rect so the caller can
-/// paint the link and wire the click.
-pub(super) fn paint_repo_node(
-    ui: &mut egui::Ui,
-    name: &str,
-    dot_color: egui::Color32,
-    panel: egui::Color32,
-) -> egui::Rect {
-    let tag_font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
-    let tag_w = ui
-        .painter()
-        .layout_no_wrap(name.to_string(), tag_font, panel)
-        .size()
-        .x
-        + 14.0;
-    let col_w = tag_w.max(56.0);
-    let col_rect = ui
-        .allocate_exact_size(egui::vec2(col_w, 33.0), egui::Sense::hover())
-        .0;
-    let dot_center = egui::pos2(col_rect.center().x, col_rect.top() + 7.0);
-    paint_repo_dot(ui, dot_center, dot_color, panel);
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-            egui::pos2(col_rect.left(), col_rect.top() + 18.0),
-            egui::vec2(col_w, 15.0),
-        )),
-        |ui| {
-            ui.horizontal_centered(|ui| {
-                chip_h(ui, name, panel, TEXT_MAIN, 15.0);
-            });
-        },
-    );
-    col_rect
-}
-
-/// Keep the next action visible even when the index has no rows yet.
 pub(super) fn index_notice(ui: &mut egui::Ui, title: &str, detail: &str) {
     egui::Frame::new()
         .inner_margin(egui::Margin::same(16))

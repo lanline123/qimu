@@ -1784,6 +1784,17 @@ impl crate::store::Store {
         create_index_branch(&self.conn, index_id, branch, from_branch).map_err(|e| e.to_string())
     }
 
+    pub fn fork_module_index_commit(&self, index_id: &str, branch: &str, commit_id: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let source = self.get_module_index_commit(commit_id)?
+            .filter(|c| c.index_id == index_id)
+            .ok_or_else(|| "起点提交不存在或不属于此索引".to_string())?;
+        create_index_branch(&tx, index_id, branch, None).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE module_index_branches SET head_commit_id=?1 WHERE index_id=?2 AND name=?3",
+            rusqlite::params![source.id,index_id,branch.trim()]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn read_module_index_entries(&self, commit_id: &str) -> Result<Vec<ModuleIndexEntry>, String> {
         read_index_entries(&self.conn, commit_id).map_err(|e| e.to_string())
     }
@@ -1872,8 +1883,11 @@ impl crate::store::Store {
 
     pub fn module_index_commit_graph(&self, index_id: &str) -> Result<serde_json::Value, String> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.id,c.branch,c.parent_commit_id,m.source_commit_id,c.author,c.message,c.created_ms
+            "SELECT c.id,c.branch,c.parent_commit_id,m.source_commit_id,c.author,c.message,c.created_ms,t.tag,
+                    (SELECT COUNT(*) FROM module_index_entries e WHERE e.commit_id=c.id),
+                    (SELECT COUNT(*) FROM module_index_entries e WHERE e.commit_id=c.parent_commit_id)
              FROM module_index_commits c LEFT JOIN module_index_merge_parents m ON m.commit_id=c.id
+             LEFT JOIN module_index_release_tags t ON t.commit_id=c.id
              WHERE c.index_id=?1 ORDER BY c.created_ms DESC,c.rowid DESC LIMIT 5000"
         ).map_err(|e| e.to_string())?;
         let commits = stmt.query_map([index_id], |r| Ok(serde_json::json!({
@@ -1881,7 +1895,8 @@ impl crate::store::Store {
             "parent_commit_id": r.get::<_, Option<String>>(2)?,
             "merge_parent_id": r.get::<_, Option<String>>(3)?,
             "author": r.get::<_, String>(4)?, "message": r.get::<_, String>(5)?,
-            "created_ms": r.get::<_, i64>(6)?,
+            "created_ms": r.get::<_, i64>(6)?, "tag": r.get::<_, Option<String>>(7)?,
+            "entry_count": r.get::<_, i64>(8)?, "previous_count": r.get::<_, i64>(9)?,
         }))).map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         let total: i64 = self.conn.query_row(
@@ -1891,6 +1906,7 @@ impl crate::store::Store {
         Ok(serde_json::json!({
             "branches": self.list_module_index_branches(index_id)?,
             "commits": commits,
+            "commit_actions": true,
             "truncated": total > 5000,
             "published": self.list_module_index_pins(index_id)?.map(|pins| pins.commit_id),
         }))
@@ -2065,7 +2081,17 @@ impl crate::store::Store {
         commit_id: &str,
         strategy: Option<PublishStrategy>,
     ) -> Result<ModuleIndexPinSet, String> {
-        // Commit revisions, board, strategy and captured pages as one publication.
+        self.publish_index_commit(index_id, commit_id, strategy, None)
+    }
+
+    pub fn publish_index_commit(
+        &mut self,
+        index_id: &str,
+        commit_id: &str,
+        strategy: Option<PublishStrategy>,
+        tag: Option<&str>,
+    ) -> Result<ModuleIndexPinSet, String> {
+        // A tag is immutable and only survives a successful publication.
         let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let order = self.base_lang_order();
         let versions: Vec<_> = self.read_module_index_entries_resolved(commit_id)?
@@ -2073,6 +2099,17 @@ impl crate::store::Store {
         publish_pending_page_revisions_for_versions_tx(&tx, &versions)
             .map_err(|e| e.to_string())?;
         set_index_pins_tx(&tx, index_id, commit_id, &order).map_err(|e| e.to_string())?;
+        if let Some(tag) = tag {
+            let tag = tag.trim();
+            if tag.is_empty() || tag.chars().count() > 32 || tag.chars().any(char::is_control) {
+                return Err("标签须为 1 至 32 个字符，不能包含控制字符".into());
+            }
+            let added = tx.execute(
+                "INSERT INTO module_index_release_tags(commit_id,index_id,tag) VALUES(?1,?2,?3)
+                 ON CONFLICT DO NOTHING", rusqlite::params![commit_id,index_id,tag],
+            ).map_err(|e| e.to_string())?;
+            if added == 0 { return Err("此提交已有标签，或标签名已被使用".into()); }
+        }
         if let Some(strategy) = strategy {
             set_index_publish_strategy(&tx, index_id, strategy).map_err(|e| e.to_string())?;
         }

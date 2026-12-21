@@ -658,3 +658,32 @@ fn import_occurrences_count_reuse_and_fresh_landings_apart_from_numbers() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn graph_forks_exact_commit_and_rejects_duplicate_tags_atomically() {
+    let root = temp_root("commit-graph-tag");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["第一页"], None);
+    let opened = store.open_module_import(&deck, Some("zh"), "原稿").unwrap();
+    let landed = store.commit_module_import_new_modules(
+        &opened, &opened.plan, &deck, "原稿", "grp-a", ""
+    ).unwrap();
+    let make = |store: &mut Store, name: &str| {
+        store.build_import_auto_index(&landed, "原稿.pptx", name, "tester", "grp-a", "")
+            .index_id.unwrap()
+    };
+    let id = make(&mut store, "主索引");
+    let other = make(&mut store, "另一索引");
+    let first = store.get_module_index_branch_head(&id, "main").unwrap().unwrap();
+    let entries = head_entries(&store, &id);
+    let next = store.commit_module_index_entries(&id, "main", "tester", "更新", &entries).unwrap();
+    assert!(store.fork_module_index_commit(&other, "dev", &first).is_err());
+    store.fork_module_index_commit(&id, "dev", &first).unwrap();
+    assert_eq!(store.get_module_index_branch_head(&id, "dev").unwrap().as_ref(), Some(&first));
+    store.publish_index_commit(&id, &first, None, Some("V1.0.0")).unwrap();
+    assert!(store.publish_index_commit(&id, &next, None, Some("v1.0.0")).is_err());
+    let graph = store.module_index_commit_graph(&id).unwrap();
+    assert_eq!(graph["published"].as_str(), Some(first.as_str()));
+    assert_eq!(graph["commits"][1]["tag"], "V1.0.0");
+    assert_eq!(graph["commits"][0]["entry_count"], 1);
+}

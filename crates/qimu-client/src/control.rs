@@ -419,7 +419,7 @@ impl App {
                 .index
                 .canonical_selected_id
                 .as_ref()
-                .map(|id| json!({ "kind": "index", "id": id })),
+                .map(|id| json!({ "kind": "index", "id": id, "page": self.index.page_number() })),
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
                     Some(json!({ "kind": "unit", "id": st.unit_id }))
@@ -518,7 +518,9 @@ impl App {
     /// normal open path, async reads included).
     fn control_open(&mut self, kind: &str, id: &str) -> Result<(), String> {
         match kind {
-            "index" => {
+            route if route == "index" || IndexPage::ALL.iter().any(|p| p.identity().0 == route) => {
+                let page = IndexPage::ALL.into_iter().find(|p| p.identity().0 == route)
+                    .unwrap_or(IndexPage::Details);
                 if !self
                     .control_canonical_indexes()?
                     .iter()
@@ -530,7 +532,11 @@ impl App {
                 // Select the opened index as well — opening
                 // the face alone left the driver on the
                 // wall (retire batch 2).
-                self.index.canonical_selected_id = Some(id.to_string());
+                if self.index.canonical_selected_id.as_deref() != Some(id) {
+                    self.index.canonical_enter_branch("main".into());
+                    self.index.canonical_selected_id = Some(id.to_string());
+                }
+                self.navigate_index_page(page);
                 self.open_index_face();
             }
             "unit" => {

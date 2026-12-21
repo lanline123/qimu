@@ -26,10 +26,12 @@ pub(crate) struct ModuleIndexBranchReq {
     name: String,
     #[serde(default)]
     from_branch: Option<String>,
+    from_commit: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexPinReq {
+    tag: Option<String>,
     commit_id: String,
     /// Publish strategy tier chosen with this publish
     /// (line B2): `latest` / `reviewed` / `frozen`. Absent
@@ -214,8 +216,12 @@ pub(crate) async fn create_module_index_branch_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
-    st.store.lock().unwrap()
-        .create_module_index_branch(&index_id, &req.name, req.from_branch.as_deref()).map_err(bad)?;
+    let store = st.store.lock().unwrap();
+    if let Some(commit) = req.from_commit.as_deref() {
+        store.fork_module_index_commit(&index_id, &req.name, commit).map_err(bad)?;
+    } else {
+        store.create_module_index_branch(&index_id, &req.name, req.from_branch.as_deref()).map_err(bad)?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -450,7 +456,7 @@ pub(crate) async fn set_module_index_pins_v2(
     };
     let mut store = st.store.lock().unwrap();
     let pin_set = store
-        .set_module_index_pins_with_strategy(&index_id, &req.commit_id, strategy)
+        .publish_index_commit(&index_id, &req.commit_id, strategy, req.tag.as_deref())
         .map_err(bad)?;
     let publish_strategy = store.get_module_index_publish_strategy(&index_id).map_err(bad)?;
     Ok(Json(json!({ "pin_set": pin_set, "publish_strategy": publish_strategy.as_str() })))

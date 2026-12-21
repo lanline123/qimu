@@ -280,8 +280,7 @@ impl App {
         if gestured && domain == TreeDomain::Index && self.index.canonical_selected_id.is_some() {
             self.index.canonical_selected_id = None;
             self.page_ref.target.leave_workspace();
-            self.index.canonical_history = None;
-            self.index.canonical_pins_open = false;
+            self.index.route_to(crate::index::IndexPage::Details);
         }
         // The index tree click also names the paste landing
         // (#20 line B, user ruling 2026-12-21): clicking the

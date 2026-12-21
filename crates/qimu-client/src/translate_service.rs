@@ -369,8 +369,7 @@ impl App {
             },
             Page::Index => {
                 self.index.canonical_selected_id.is_some()
-                    && self.index.canonical_history.is_none()
-                    && !self.index.canonical_pins_open
+                    && self.canonical_entry_wall_active()
             }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,

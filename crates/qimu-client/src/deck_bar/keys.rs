@@ -206,10 +206,8 @@ impl App {
                 // wall, and the wall itself takes the home
                 // deep-jump's return when its marker stands,
                 // as on the other two walls.
-                if matches!(
-                    self.index.canonical_history.as_deref(),
-                    Some(h) if !h.is_empty()
-                ) {
+                if self.index.canonical_compare.is_some()
+                    || self.index.history().is_some_and(|id| !id.is_empty()) {
                     Some("返回历史列表")
                 } else if self.index.canonical_selected_id.is_some() {
                     Some("返回索引墙")
@@ -443,15 +441,13 @@ impl App {
                     // back closes the slot with its close-out,
                     // one level, before the frame itself moves.
                     self.close_normal_slot();
-                } else if matches!(
-                    self.index.canonical_history.as_deref(),
-                    Some(h) if !h.is_empty()
-                ) {
+                } else if self.index.canonical_compare.is_some()
+                    || self.index.history().is_some_and(|id| !id.is_empty()) {
                     // A history detail folds to its list —
                     // the landing its own ‹ 返回历史列表
                     // link spent until the back convergence
                     // (user ruling 2026-12-06 17:50).
-                    self.index.canonical_history = Some(String::new());
+                    self.index.route_to(crate::index::IndexPage::History);
                 } else if self.index.canonical_selected_id.is_some() {
                     // The whole-page drill folds to the wall:
                     // the selection clears with the same
@@ -468,8 +464,7 @@ impl App {
                     self.index.canonical_branch = "main".to_string();
                     self.index.canonical_branch_create = None;
                     self.page_ref.target.leave_workspace();
-                    self.index.canonical_history = None;
-                    self.index.canonical_pins_open = false;
+                    self.index.route_to(crate::index::IndexPage::Details);
                     self.index.canonical_pick_open = false;
                     self.change_version = None;
                 } else if self.deep_source == Some(Page::Home) {

@@ -1554,7 +1554,11 @@ fn post_module_indexes_by_index_id_branches(local: &LocalStore, body: &Value, in
     let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
     let from = body.get("from_branch").and_then(Value::as_str);
     let store = local.store.lock().unwrap();
-    store.create_module_index_branch(index_id, name, from)?;
+    if let Some(commit) = body.get("from_commit").and_then(Value::as_str) {
+        store.fork_module_index_commit(index_id, name, commit)?;
+    } else {
+        store.create_module_index_branch(index_id, name, from)?;
+    }
     Ok(json!({ "ok": true }))
 }
 
@@ -1693,7 +1697,7 @@ fn post_module_indexes_by_index_id_pins(local: &LocalStore, body: &Value, index_
     };
     let mut store = local.store.lock().unwrap();
     let pin_set =
-        store.set_module_index_pins_with_strategy(index_id, commit_id, strategy)?;
+        store.publish_index_commit(index_id, commit_id, strategy, body.get("tag").and_then(Value::as_str))?;
     let publish_strategy = store.get_module_index_publish_strategy(index_id)?;
     Ok(json!({ "pin_set": pin_set, "publish_strategy": publish_strategy.as_str() }))
 }

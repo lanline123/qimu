@@ -274,6 +274,7 @@ impl App {
                 Ok(v) if v["head"].is_null() => {
                     self.index.canonical_wall_selected_id = Some(id.clone());
                     self.index.canonical_selected_id = Some(id.clone());
+                    self.index.route_to(IndexPage::Details);
                     self.index.canonical_branch = "main".into();
                     let ok = self.canonical_commit_entries(&id, rows, "重试创建索引");
                     if ok {
@@ -301,6 +302,7 @@ impl App {
                     if landed {
                         self.index.canonical_wall_selected_id = Some(id.clone());
                         self.index.canonical_selected_id = Some(id.clone());
+                        self.index.route_to(IndexPage::Details);
                         self.index.canonical_branch = "main".into();
                         self.msg = "索引已创建".to_string();
                         return true;
@@ -326,6 +328,7 @@ impl App {
                 }
                 self.index.canonical_wall_selected_id = Some(id.clone());
                 self.index.canonical_selected_id = Some(id.clone());
+                self.index.route_to(IndexPage::Details);
                 // A fresh index has main alone (line YT): it
                 // opens on main whatever branch a previous
                 // workspace left standing.

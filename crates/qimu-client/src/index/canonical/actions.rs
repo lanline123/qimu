@@ -15,12 +15,12 @@ impl App {
                 CanonicalAction::WallSelectIndex { id, mods, order } => {
                     self.canonical_action_wall_select_index(id, mods, order)
                 }
-                CanonicalAction::OpenWorkFace => self.canonical_action_open_work_face(),
-                CanonicalAction::OpenHistoryList => self.canonical_action_open_history_list(),
-                CanonicalAction::OpenPinsFace => self.canonical_action_open_pins_face(),
-                CanonicalAction::OpenSubmissionsFace => self.canonical_action_open_submissions_face(),
-                CanonicalAction::OpenExportsFace => self.canonical_action_open_exports_face(),
-                CanonicalAction::OpenLineageFace => self.canonical_action_open_lineage_face(),
+                CanonicalAction::OpenWorkFace => self.navigate_index_page(IndexPage::Details),
+                CanonicalAction::OpenHistoryList => self.navigate_index_page(IndexPage::History),
+                CanonicalAction::OpenPinsFace => self.navigate_index_page(IndexPage::Pins),
+                CanonicalAction::OpenSubmissionsFace => self.navigate_index_page(IndexPage::Submissions),
+                CanonicalAction::OpenExportsFace => self.navigate_index_page(IndexPage::Exports),
+                CanonicalAction::OpenLineageFace => self.navigate_index_page(IndexPage::Lineage),
                 CanonicalAction::OpenMergeFace => self.canonical_action_open_merge_face(),
                 CanonicalAction::MergePickSource(source) => self.canonical_action_merge_pick_source(source),
                 CanonicalAction::MergeResolve { entry_id, choice } => self.canonical_action_merge_resolve(entry_id, choice),
@@ -33,6 +33,12 @@ impl App {
                 CanonicalAction::ConfirmDeleteIndex => self.canonical_action_confirm_delete_index(),
                 CanonicalAction::CancelIndexManage => self.canonical_action_cancel_index_manage(),
                 CanonicalAction::SwitchBranch(name) => self.canonical_action_switch_branch(name),
+                CanonicalAction::ForkCommit { commit, existing } => {
+                    self.canonical_action_open_branch_create(existing);
+                    if let Some(dialog) = &mut self.index.canonical_branch_create {
+                        dialog.from_commit = Some(commit);
+                    }
+                }
                 CanonicalAction::OpenBranchCreate { existing } => self.canonical_action_open_branch_create(existing),
                 CanonicalAction::ConfirmBranchCreate => self.canonical_action_confirm_branch_create(),
                 CanonicalAction::CancelBranchCreate => self.canonical_action_cancel_branch_create(),
@@ -129,87 +135,14 @@ impl App {
     }
 
     pub(crate) fn canonical_entry_wall_active(&self) -> bool {
-        canonical_detail_face(
-            self.index.canonical_pins_open,
-            self.index.canonical_compare.is_some(),
-            self.index.canonical_history.is_some(),
-            self.index.canonical_submissions_open,
-            self.index.canonical_exports_open,
-            self.index.canonical_lineage_open,
-            self.index.canonical_merge.is_some(),
-        ) == CanonicalDetailFace::Work
+        self.index.page == IndexPage::Details && self.index.canonical_merge.is_none()
     }
 
-    fn canonical_action_open_work_face(&mut self) {
-        self.index.canonical_history = None;
-        self.index.canonical_pins_open = false;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_lineage_open = false;
-        self.index.canonical_merge = None;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
-    }
-
-    fn canonical_action_open_history_list(&mut self) {
-        self.canonical_leave_entry_wall();
-        self.index.canonical_history = Some(String::new());
-        self.index.canonical_pins_open = false;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_lineage_open = false;
-        self.index.canonical_merge = None;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
-    }
-
-    fn canonical_action_open_pins_face(&mut self) {
-        self.canonical_leave_entry_wall();
-        self.index.canonical_pins_open = true;
-        self.index.canonical_history = None;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_lineage_open = false;
-        self.index.canonical_merge = None;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
-    }
-
-    fn canonical_action_open_submissions_face(&mut self) {
-        self.canonical_leave_entry_wall();
-        self.index.submission_ledger = None;
-        self.index.canonical_submissions_open = true;
-        self.index.canonical_history = None;
-        self.index.canonical_pins_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_lineage_open = false;
-        self.index.canonical_merge = None;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
-    }
-
-    fn canonical_action_open_exports_face(&mut self) {
-        self.canonical_leave_entry_wall();
-        self.index.canonical_exports_open = true;
-        self.index.canonical_history = None;
-        self.index.canonical_pins_open = false;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_lineage_open = false;
-        self.index.canonical_merge = None;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
-    }
-
-    fn canonical_action_open_lineage_face(&mut self) {
-        self.canonical_leave_entry_wall();
-        self.index.canonical_lineage_open = true;
-        self.index.canonical_history = None;
-        self.index.canonical_pins_open = false;
-        self.index.canonical_submissions_open = false;
-        self.index.canonical_exports_open = false;
-        self.index.canonical_merge = None;
-        self.index.canonical_compare = None;
-        self.index.canonical_compare_picks.clear();
+    pub(crate) fn navigate_index_page(&mut self, page: IndexPage) {
+        if page != IndexPage::Details {
+            self.canonical_leave_entry_wall();
+        }
+        self.index.route_to(page);
     }
 
     fn canonical_action_open_merge_face(&mut self) {
@@ -340,7 +273,7 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|ix| s(ix, "name"))
             .unwrap_or_default();
-        self.canonical_action_open_work_face();
+        self.navigate_index_page(IndexPage::Details);
         self.canonical_leave_entry_wall();
         self.change_version = None;
         self.insert_pick = None;
@@ -478,11 +411,7 @@ impl App {
                     self.index.canonical_selected_id = None;
                     self.index.canonical_branch = "main".to_string();
                     self.index.canonical_branch_create = None;
-                    self.index.canonical_history = None;
-                    self.index.canonical_pins_open = false;
-                    self.index.canonical_submissions_open = false;
-                    self.index.canonical_exports_open = false;
-                    self.index.canonical_lineage_open = false;
+                    self.index.route_to(crate::index::IndexPage::Details);
                     self.index.canonical_pick_open = false;
                     self.index.canonical_pick_selection.clear();
                             self.change_version = None;
@@ -514,7 +443,9 @@ impl App {
         // activation target leaves with them —
         // its rows name the old branch's entries.
         if self.index.canonical_branch != name {
+            let page = self.index.page;
             self.index.canonical_enter_branch(name);
+            self.index.route_to(page);
             self.canonical_leave_entry_wall();
         }
     }
@@ -524,6 +455,7 @@ impl App {
         self.index.canonical_branch_create = Some(CanonicalBranchCreate {
             index_id,
             from_branch: self.index.canonical_branch.clone(),
+            from_commit: None,
             name: String::new(),
             existing,
         });
@@ -550,7 +482,10 @@ impl App {
             self.index.canonical_branch_create = Some(dialog);
             return;
         }
-        let body = canonical_branch_create_body(&name, &dialog.from_branch);
+        let body = match &dialog.from_commit {
+            Some(commit) => json!({"name":name,"from_commit":commit}),
+            None => canonical_branch_create_body(&name, &dialog.from_branch),
+        };
         match self.call_work(
             "POST",
             &format!("/v1/module-indexes/{}/branches", dialog.index_id),
@@ -567,7 +502,9 @@ impl App {
                 // face shows the same rows — now
                 // standing on the new branch, and
                 // the next commit lands there.
+                let page = self.index.page;
                 self.index.canonical_enter_branch(name.clone());
+                self.index.route_to(page);
                 self.canonical_leave_entry_wall();
                 self.msg = format!("已创建分支「{name}」");
             }
@@ -1030,7 +967,8 @@ impl App {
     // --- History, pins, submission and the clipboard seats ---
 
     fn canonical_action_open_history(&mut self, commit_id: String) {
-        self.index.canonical_history = Some(commit_id);
+        self.navigate_index_page(IndexPage::History);
+        self.index.history_commit = commit_id;
         self.index.canonical_compare = None;
     }
 

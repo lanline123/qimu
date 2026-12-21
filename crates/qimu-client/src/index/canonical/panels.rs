@@ -164,10 +164,11 @@ impl App {
         let mut keep = true;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text("新建分支"));
-            ui.label(format!(
-                "从分支「{}」的当前提交创建，新分支从同一起点开始。",
-                dialog.from_branch
-            ));
+            if let Some(commit) = &dialog.from_commit {
+                ui.label(format!("从提交 {} 创建分支", commit.chars().take(10).collect::<String>()));
+            } else {
+                ui.label(format!("从分支「{}」的当前提交创建，新分支从同一起点开始。", dialog.from_branch));
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut dialog.name)
                     .hint_text("输入分支名称")

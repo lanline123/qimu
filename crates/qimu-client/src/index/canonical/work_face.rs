@@ -169,7 +169,7 @@ impl App {
         // 2026-12-11 — index/change_version_session.rs).
 
         // No face head above the working wall (user
-        // ruling 2026-12-12): the 「条目图墙 · 分支 …」
+        // ruling 2026-12-12): the 「索引详情 · 分支 …」
         // title and its editable note, added 2026-12-11
         // to tell the tabs apart, are not wanted here.
         // The history / pin / submission faces keep

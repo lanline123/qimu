@@ -1287,23 +1287,24 @@
     }
 
     #[test]
-    fn detail_tabs_dispatch_to_distinct_faces() {
-        // User report 2026-12-11: the header tabs looked
-        // like one page. Each tab's state must dispatch
-        // to its own face, and only the all-closed state
-        // is the working wall.
-        use CanonicalDetailFace::*;
-        let f = |pins, cmp, hist, subs, exp, lin, merge| {
-            canonical_detail_face(pins, cmp, hist, subs, exp, lin, merge)
-        };
-        assert_eq!(f(false, false, false, false, false, false, false), Work);
-        assert_eq!(f(false, false, false, true, false, false, false), Submissions);
-        assert_eq!(f(false, false, true, false, false, false, false), History);
-        assert_eq!(f(false, true, true, false, false, false, false), Compare);
-        assert_eq!(f(true, false, false, false, false, false, false), Pins);
-        assert_eq!(f(false, false, false, false, true, false, false), Exports);
-        assert_eq!(f(false, false, false, false, false, true, false), Lineage);
-        assert_eq!(f(false, false, false, false, false, false, true), Merge);
+    fn index_pages_have_distinct_routes() {
+        let mut state = IndexState::default();
+        state.canonical_selected_id = Some("index".into());
+        state.canonical_enter_branch("dev".into());
+        state.route_to(IndexPage::History);
+        state.history_commit = "old".into();
+        state.canonical_compare = Some(("a".into(), "b".into()));
+        let mut ids = std::collections::HashSet::new();
+        for page in IndexPage::ALL {
+            state.route_to(page);
+            assert_eq!(state.page, page);
+            assert_eq!(state.canonical_selected_id.as_deref(), Some("index"));
+            assert_eq!(state.canonical_branch, "dev");
+            assert!(state.history_commit.is_empty());
+            assert!(state.canonical_compare.is_none());
+            assert!(ids.insert(page.identity().0));
+            assert_ne!(page.identity().0, "20.1.6");
+        }
     }
 
     #[test]

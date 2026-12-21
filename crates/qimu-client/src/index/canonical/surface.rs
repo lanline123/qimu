@@ -49,60 +49,6 @@ pub(super) struct EntryCardEdit<'a> {
     pub(super) actions: &'a mut Vec<CanonicalAction>,
 }
 
-/// Which sub-face the #20.1.1 workspace shows (user report
-/// 2026-12-11: the header tabs looked like one page). The
-/// six tabs ARE separate faces — 条目图墙 the editable
-/// working wall, 提交图 this index's submission ledger,
-/// 历史版本 the branch commit list and its read-only
-/// snapshot, 钉板 the frozen pin set, 导出记录 the export
-/// ledger, 派生关系 the lineage ledger — but three of
-/// them render entry-card walls, so without a face title
-/// they read as the same page. The dispatch is this one
-/// pure function of the face state (the header's active
-/// pill and the body below read the same verdict). The
-/// face heads added then to tell the tabs apart were all
-/// removed again (user ruling 2026-12-12: 全部都移除） —
-/// the active pill alone names the face.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::index) enum CanonicalDetailFace {
-    Work,
-    Submissions,
-    History,
-    Compare,
-    Pins,
-    Exports,
-    Lineage,
-    Merge,
-}
-
-pub(in crate::index) fn canonical_detail_face(
-    pins_open: bool,
-    compare_open: bool,
-    history_open: bool,
-    submissions_open: bool,
-    exports_open: bool,
-    lineage_open: bool,
-    merge_open: bool,
-) -> CanonicalDetailFace {
-    if pins_open {
-        CanonicalDetailFace::Pins
-    } else if compare_open && history_open {
-        CanonicalDetailFace::Compare
-    } else if history_open {
-        CanonicalDetailFace::History
-    } else if submissions_open {
-        CanonicalDetailFace::Submissions
-    } else if exports_open {
-        CanonicalDetailFace::Exports
-    } else if lineage_open {
-        CanonicalDetailFace::Lineage
-    } else if merge_open {
-        CanonicalDetailFace::Merge
-    } else {
-        CanonicalDetailFace::Work
-    }
-}
-
 pub(in crate::index) enum CanonicalAction {
     SelectIndex(String),
     /// A wall card's single click (user ruling
@@ -245,6 +191,7 @@ pub(in crate::index) enum CanonicalAction {
     /// duplicate check reads the snapshot; the open index
     /// and the fork source are read from the standing
     /// state when this applies).
+    ForkCommit { commit: String, existing: Vec<String> },
     OpenBranchCreate {
         existing: Vec<String>,
     },

@@ -206,7 +206,7 @@ impl App {
     pub(crate) fn canonical_service_paste(&mut self) {
         use crate::page_ref_state::ClipPayload;
         if !self.canonical_entry_wall_active() {
-            self.msg = "请回到条目图墙选择粘贴位置".to_string();
+            self.msg = "请回到索引详情选择粘贴位置".to_string();
             return;
         }
         let Some(index_id) = self.index.canonical_selected_id.clone() else {

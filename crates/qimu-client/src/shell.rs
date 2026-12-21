@@ -386,7 +386,7 @@ impl App {
     /// 32), products 40. Drill-down pages hang off their
     /// logical parent with dotted numbers: 索引详情
     /// 20.1 (its five faces registered
-    /// 20.1.1–20.1.5; the snapshot wall drilled from
+    /// 20.1.1–20.1.5 and 20.1.7; the snapshot wall drilled from
     /// 历史版本 registers 20.1.6), 新建索引 20.2 已废止
     /// (2026-12-02: the create flow is the #30 wall pick
     /// plus a one-step dialog — there is no create page),
@@ -741,20 +741,6 @@ impl App {
                 }
             }
             Page::Index => {
-                // The drill page carries its own number
-                // (line YB; the numbering table above:
-                // 索引详情 20.1, its entry-wall face
-                // registered 20.1.1). The canonical
-                // workspace is ONE page kind, so the
-                // number stays 20.1.1 on all three of its
-                // tabs and the standing tab rides the
-                // name/path only, in the original
-                // detail's form (索引页 · {name} ·
-                // {face}). The old five-face dotting is
-                // not revived: two of its faces no longer
-                // exist, and its 20.1.3 was reassigned to
-                // the published face by the user ruling of
-                // 2026-12-06 00:16.
                 if let Some(id) = self.index.canonical_selected_id.as_deref() {
                     let iname = self
                         .index
@@ -763,18 +749,13 @@ impl App {
                         .cloned()
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| id.to_string());
-                    let face = if self.index.canonical_pins_open {
-                        "钉板"
-                    } else if self.index.canonical_history.is_some() {
-                        "历史版本"
-                    } else {
-                        "条目图墙"
-                    };
-                    PageIdentity::new(
-                        Some("20.1.1"),
-                        format!("索引页 · {iname} · {face}"),
-                        vec!["索引总览".into(), iname, face.into()],
-                    )
+                    let number = self.index.page_number();
+                    let face = self.index.page.identity().1;
+                    let mut crumbs = vec!["索引总览".into(), iname.clone(), face.into()];
+                    if self.index.history().is_some_and(|id| !id.is_empty()) {
+                        crumbs.push("版本详情".into());
+                    }
+                    PageIdentity::new(Some(number), format!("索引页 · {iname} · {face}"), crumbs)
                 } else {
                     PageIdentity::new(Some("20"), "索引页".into(), vec!["索引总览".into()])
                 }
