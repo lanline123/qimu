@@ -898,8 +898,65 @@ impl App {
         ui.label(mini_title_text(tr("待保存 · 局域网分享")));
         ui.add_space(6.0);
         let pending = self.lan_pending.clone();
+        // The placeholder order (drag-float batch): the
+        // dragged row leaves the list, a placeholder slot
+        // stands at the seat, the other rows shift in
+        // display order. These rows have no cover concept
+        // — a pending share is a title and a sender, the
+        // content not yet saved — so the float below is
+        // the row itself, translucent, not a standard
+        // card face.
+        let codes: Vec<String> = pending
+            .iter()
+            .map(|p| normalize_lan_code(&s(p, "lan_code")))
+            .collect();
+        let dragged: Vec<String> = self
+            .lan_drag_press
+            .as_ref()
+            .filter(|seat| seat.armed())
+            .map(|seat| seat.ids.clone())
+            .unwrap_or_default();
+        let display: Vec<Option<usize>> = if dragged.is_empty() {
+            (0..pending.len()).map(Some).collect()
+        } else {
+            match dragfloat_begin(
+                ui,
+                "lan-pending-rects",
+                "lan-pending-order",
+                &codes,
+                &dragged,
+                true,
+            ) {
+                Some(slots) => slots
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().map(|id| {
+                            codes.iter().position(|c| c == id).unwrap_or(0)
+                        })
+                    })
+                    .collect(),
+                None => (0..pending.len()).map(Some).collect(),
+            }
+        };
         let mut row_rects: Vec<(String, egui::Rect)> = Vec::new();
-        for item in &pending {
+        for display_slot in &display {
+            let Some(at) = *display_slot else {
+                let height = self
+                    .lan_drag_press
+                    .as_ref()
+                    .map(|seat| seat.size.y)
+                    .unwrap_or(56.0);
+                let rect = dragfloat_placeholder_slot(
+                    ui,
+                    egui::vec2(ui.available_width(), height),
+                );
+                if let Some(first) = dragged.first() {
+                    row_rects.push((first.clone(), rect));
+                }
+                ui.add_space(8.0);
+                continue;
+            };
+            let item = &pending[at];
             let code = normalize_lan_code(&s(item, "lan_code"));
             let saving = self.lan_saving.contains(&code);
             let row = egui::Frame::new()
@@ -1047,16 +1104,69 @@ impl App {
             }
             ui.add_space(8.0);
         }
-        // The drop: the shared flat resolve paints the
-        // seam and the ghost; on release the pending list
-        // reseats through the one reorder arithmetic and
-        // persists in its new order.
-        if let Some(seat) = self.lan_drag_press.clone() {
-            if let Some(before) = flat_drag_resolve(ui, &seat, &row_rects, true) {
-                let codes: Vec<String> = pending
-                    .iter()
-                    .map(|p| normalize_lan_code(&s(p, "lan_code")))
-                    .collect();
+        dragfloat_store_rects(ui, "lan-pending-rects", row_rects.clone());
+        // The drop: the placeholder seat is the landing
+        // (drag-float batch), the row itself floats
+        // translucent under the pointer; no placeholder
+        // keeps the shared flat seam, ghost-free. On
+        // release the pending list reseats through the one
+        // reorder arithmetic and persists in its new order.
+        if let Some(seat) = self.lan_drag_press.clone().filter(|s| s.armed()) {
+            if let Some(pos) =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+            {
+                if ui.clip_rect().contains(pos) {
+                    let rect =
+                        drag_ghost_rect(pos, seat.grab, seat.size, ui.clip_rect());
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        rect,
+                        8.0,
+                        palette_color(CARD_BG).gamma_multiply(0.72),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        8.0,
+                        egui::Stroke::new(1.0, palette_color(ACCENT)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let font = egui::FontId::new(
+                        13.0,
+                        egui::FontFamily::Proportional,
+                    );
+                    let galley = painter.layout_no_wrap(
+                        seat.title.clone(),
+                        font,
+                        palette_color(TEXT_MAIN).gamma_multiply(0.85),
+                    );
+                    painter.galley(
+                        rect.min + egui::vec2(12.0, 10.0),
+                        galley,
+                        palette_color(TEXT_MAIN).gamma_multiply(0.85),
+                    );
+                }
+            }
+            let drop_before =
+                match dragfloat_active_before_for(ui, "lan-pending-order", &seat.ids)
+                {
+                    Some(before) => {
+                        let inside = ui
+                            .input(|i| {
+                                i.pointer
+                                    .interact_pos()
+                                    .or_else(|| i.pointer.hover_pos())
+                            })
+                            .is_some_and(|pos| ui.clip_rect().contains(pos));
+                        if inside && ui.input(|i| i.pointer.any_released()) {
+                            dragfloat_clear(ui, "lan-pending-order");
+                            Some(before)
+                        } else {
+                            None
+                        }
+                    }
+                    None => flat_drag_resolve(ui, &seat, &row_rects, false),
+                };
+            if let Some(before) = drop_before {
                 if let Some(next) =
                     reorder_next(&codes, &seat.ids, before.as_deref())
                 {

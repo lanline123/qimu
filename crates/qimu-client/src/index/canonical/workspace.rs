@@ -312,11 +312,24 @@ impl App {
             // wall's), and the post-render watch retires
             // whatever is left when the gesture ends, so a
             // release nobody consumed is a cancel.
+            // The drag display state shares the press's
+            // lifetime (drag-float batch): a consumer
+            // outside the wall — the sidebar tree filing
+            // the drop, rendered before the wall — retires
+            // the press without retiring the display, so a
+            // display with no press standing is cleared
+            // here, before anything reads it this frame.
+            if self.index.canonical_wall_press.is_none() {
+                self.canonical_wall_drag_display_clear();
+            }
             match gate_housekeep(
                 ui,
                 self.index.canonical_wall_press.as_mut().map(|p| &mut p.gate),
             ) {
-                DragSeatStep::Cancel => self.index.canonical_wall_press = None,
+                DragSeatStep::Cancel => {
+                    self.index.canonical_wall_press = None;
+                    self.canonical_wall_drag_display_clear();
+                }
                 DragSeatStep::Arm => {
                     if let Some(press) = &self.index.canonical_wall_press {
                         egui::DragAndDrop::set_payload(
@@ -350,7 +363,90 @@ impl App {
                 && ui.input(|i| i.pointer.primary_down())
             {
                 self.index.canonical_wall_press = None;
+                self.canonical_wall_drag_display_clear();
             }
+            // The drag-float display plan for this frame
+            // (user ruling 2026-12-21): once the drag is
+            // armed and the pointer stands in the content
+            // column, the wall renders with the dragged
+            // cards lifted out of their seats and
+            // placeholder slots opened at the landing seat
+            // (`drag_target`), the cards between shifting
+            // over under the shared shift animation. The
+            // seat is resolved BEFORE the render off the
+            // previous frame's geometry (see
+            // canonical_wall_drag_seat), so what the render
+            // shows is exactly where a release this frame
+            // lands. A pointer outside the content column
+            // (over the sidebar, whose filing frame is the
+            // protagonist there — the ff641604 caliber) or
+            // over a seat that cannot land (the dangling
+            // bucket) resolves no seat: the placeholder
+            // stands down and the dragged cards stand back
+            // in their seats under the armed wash. The
+            // facts memo is untouched either way — only the
+            // display order changes.
+            let drag_armed = matches!(
+                &self.index.canonical_wall_press,
+                Some(p) if p.gate.armed
+            );
+            let drag_ids: Vec<String> = if drag_armed {
+                self.index
+                    .canonical_wall_press
+                    .as_ref()
+                    .map(|p| p.ids.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let drag_placeholder_h = if drag_armed {
+                self.index
+                    .canonical_wall_press
+                    .as_ref()
+                    .map(|p| p.size.y)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let drag_target = if drag_armed {
+                self.canonical_wall_drag_seat(ui)
+            } else {
+                None
+            };
+            let drag_now = ui.input(|i| i.time);
+            // The drop's home proof and reseat group, read
+            // off the standing partition before the render
+            // lifts the dragged cards out of it: the render
+            // geometry no longer names the dragged cards'
+            // homes (they are not in it while the
+            // placeholder stands), so the resolve takes
+            // both from here. An id the wall does not
+            // present proves no home and takes the rehome
+            // road, exactly as the geometry-read proof did.
+            let drag_homes: Vec<(String, Option<String>)> = if drag_armed {
+                sections
+                    .iter()
+                    .flat_map(|sec| sec.rows.iter())
+                    .filter(|row| drag_ids.iter().any(|d| d == &s(row, "id")))
+                    .map(|row| {
+                        let f = s(row, "folder_id");
+                        (s(row, "id"), if f.is_empty() { None } else { Some(f) })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let drag_target_group: Vec<String> = match &drag_target {
+                Some((folder, _)) => {
+                    let key = folder.as_deref().unwrap_or("__root__");
+                    sections
+                        .iter()
+                        .find(|sec| sec.key == key)
+                        .map(|sec| sec.rows.iter().map(|r| s(r, "id")).collect())
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
             // The wall's content rects, collected for the
             // blank-click clear below (the shared wall
             // model in select.rs): section headers,
@@ -379,6 +475,13 @@ impl App {
             let mut wall_drag_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
             let mut wall_block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
             let mut wall_empty_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
+            // The placeholder slots' layout rects (drag-float
+            // batch): the next frame's seat resolution reads
+            // them as the keep zone — a pointer standing on
+            // the opened slots keeps the seat that opened
+            // them, which is half the anti-oscillation
+            // discipline (see canonical_wall_drag_seat).
+            let mut wall_placeholder_rects: Vec<egui::Rect> = Vec::new();
             // The wall's content margin (line UM, the UK
             // #30 posture): the folder sections scroll
             // inside a uniform 20px frame, so the group
@@ -463,7 +566,48 @@ impl App {
                                 let root_hdr =
                                     group_header(ui, "根目录", None, 0, |_| {});
                                 wall_content_rects.push(root_hdr);
-                                wall_block_rects.push((None, root_hdr));
+                                let mut root_bottom = root_hdr.bottom();
+                                // While the landing seat stands
+                                // in this empty root group, the
+                                // placeholder slots open under
+                                // its header in the card grid's
+                                // form (drag-float batch) — the
+                                // group holds no cards to shift,
+                                // so the slots are its whole
+                                // content and its block region
+                                // grows to cover them.
+                                if matches!(&drag_target, Some((None, _))) {
+                                    let prev_spacing = ui.spacing().item_spacing;
+                                    ui.spacing_mut().item_spacing =
+                                        egui::vec2(12.0, 12.0);
+                                    for _row in drag_ids.chunks(columns) {
+                                        ui.horizontal_top(|ui| {
+                                            for _ in _row {
+                                                let (rect, _) = ui
+                                                    .allocate_exact_size(
+                                                        egui::vec2(
+                                                            card_w,
+                                                            drag_placeholder_h,
+                                                        ),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                paint_drag_placeholder(ui, rect);
+                                                wall_content_rects.push(rect);
+                                                wall_placeholder_rects.push(rect);
+                                                root_bottom =
+                                                    root_bottom.max(rect.bottom());
+                                            }
+                                        });
+                                    }
+                                    ui.spacing_mut().item_spacing = prev_spacing;
+                                }
+                                wall_block_rects.push((
+                                    None,
+                                    egui::Rect::from_min_max(
+                                        root_hdr.min,
+                                        egui::pos2(root_hdr.right(), root_bottom),
+                                    ),
+                                ));
                                 ui.add_space(12.0);
                             }
                             for (at, sec) in sections.iter().enumerate() {
@@ -526,9 +670,21 @@ impl App {
                                 // them — no folder behind them to
                                 // file into), and only when the
                                 // folder holds no index at all.
+                                // While the landing seat stands in
+                                // this empty folder, the create-entry
+                                // placeholder stands down and the
+                                // placeholder slots open in its
+                                // place in the grid below
+                                // (drag-float batch) — the seat is
+                                // the protagonist, not the create
+                                // entries a drop would cover.
                                 if canonical_filter.is_none()
                                     && sec.note.is_some()
                                     && sec.rows.is_empty()
+                                    && !matches!(
+                                        &drag_target,
+                                        Some((Some(fid), _)) if *fid == sec.key
+                                    )
                                 {
                                     // The shared empty-placeholder card
                                     // (widgets::empty_placeholder_card,
@@ -573,9 +729,88 @@ impl App {
                                 // spacing. The cards' facts (cover,
                                 // count) were derived ahead of the
                                 // render, with the sections.
+                                // The section's display order for
+                                // this frame (drag-float batch):
+                                // while a landing seat stands, the
+                                // dragged cards are lifted out of
+                                // every section they home in (the
+                                // source groups close up) and the
+                                // target section's order is the
+                                // shared placeholder order — its
+                                // staying cards with one
+                                // placeholder slot per dragged
+                                // card opened at the seat, the
+                                // cards after it shifting back in
+                                // the grid. With no seat standing
+                                // (no drag, the pointer over the
+                                // sidebar, a seat that cannot
+                                // land) the section renders in its
+                                // standing order, dragged cards
+                                // included under the armed wash.
+                                // Only the display order is
+                                // rebuilt; the partition and the
+                                // facts memo stand untouched.
+                                let sec_folder: Option<String> =
+                                    if sec.key == "__root__" {
+                                        None
+                                    } else {
+                                        Some(sec.key.clone())
+                                    };
+                                let display_items: Vec<Option<&Value>> =
+                                    match &drag_target {
+                                        Some((folder, before))
+                                            if *folder == sec_folder =>
+                                        {
+                                            let group: Vec<String> = sec
+                                                .rows
+                                                .iter()
+                                                .map(|r| s(r, "id"))
+                                                .collect();
+                                            let by_id: std::collections::HashMap<
+                                                &str,
+                                                &Value,
+                                            > = sec
+                                                .rows
+                                                .iter()
+                                                .map(|r| {
+                                                    (
+                                                        r.get("id")
+                                                            .and_then(Value::as_str)
+                                                            .unwrap_or_default(),
+                                                        r,
+                                                    )
+                                                })
+                                                .collect();
+                                            drag_placeholder_order(
+                                                &group,
+                                                &drag_ids,
+                                                before.as_deref(),
+                                            )
+                                            .into_iter()
+                                            .map(|slot| {
+                                                slot.and_then(|id| {
+                                                    by_id.get(id.as_str()).copied()
+                                                })
+                                            })
+                                            .collect()
+                                        }
+                                        Some(_) => sec
+                                            .rows
+                                            .iter()
+                                            .filter(|r| {
+                                                !drag_ids
+                                                    .iter()
+                                                    .any(|d| d == &s(r, "id"))
+                                            })
+                                            .map(Some)
+                                            .collect(),
+                                        None => {
+                                            sec.rows.iter().map(Some).collect()
+                                        }
+                                    };
                                 let prev_spacing = ui.spacing().item_spacing;
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                for row in sec.rows.chunks(columns) {
+                                for row in display_items.chunks(columns) {
                                     // Row virtualization (perf
                                     // P2, the #30 wall's
                                     // discipline): an
@@ -591,12 +826,22 @@ impl App {
                                     let skip_h = if virt {
                                         let mut h = 0.0f32;
                                         let mut measured = true;
-                                        for index in row {
-                                            match self
-                                                .index
-                                                .canonical_card_heights
-                                                .height(&s(index, "id"))
-                                            {
+                                        for item in row {
+                                            // A placeholder slot's
+                                            // height is the pressed
+                                            // card's, known without
+                                            // a measurement; a card
+                                            // still needs its
+                                            // measured height, as
+                                            // before.
+                                            let item_h = match item {
+                                                None => Some(drag_placeholder_h),
+                                                Some(index) => self
+                                                    .index
+                                                    .canonical_card_heights
+                                                    .height(&s(index, "id")),
+                                            };
+                                            match item_h {
                                                 Some(ch) => h = h.max(ch),
                                                 None => {
                                                     measured = false;
@@ -620,15 +865,47 @@ impl App {
                                             egui::vec2(wall_w, row_h),
                                             egui::Sense::hover(),
                                         );
-                                        for (col, index) in
+                                        for (col, item) in
                                             row.iter().enumerate()
                                         {
-                                            let id = s(index, "id");
-                                            let ch = self
-                                                .index
-                                                .canonical_card_heights
-                                                .height(&id)
-                                                .unwrap_or(row_h);
+                                            // A virtualized
+                                            // placeholder slot
+                                            // synthesizes its
+                                            // exact rect the way a
+                                            // virtualized card
+                                            // does, into the
+                                            // placeholder geometry
+                                            // the seat resolution
+                                            // reads — never into
+                                            // the card geometry,
+                                            // so a slot can never
+                                            // be hit as a card.
+                                            let (id, ch, folder) = match item {
+                                                None => (
+                                                    None,
+                                                    drag_placeholder_h,
+                                                    None,
+                                                ),
+                                                Some(index) => {
+                                                    let id = s(index, "id");
+                                                    let ch = self
+                                                        .index
+                                                        .canonical_card_heights
+                                                        .height(&id)
+                                                        .unwrap_or(row_h);
+                                                    let f =
+                                                        s(index, "folder_id");
+                                                    (
+                                                        Some(id),
+                                                        ch,
+                                                        if f.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(f)
+                                                        },
+                                                    )
+                                                }
+                                            };
                                             let rect =
                                                 egui::Rect::from_min_size(
                                                     egui::pos2(
@@ -640,26 +917,50 @@ impl App {
                                                     egui::vec2(card_w, ch),
                                                 );
                                             wall_content_rects.push(rect);
-                                            wall_drag_rects.push((
-                                                id,
-                                                {
-                                                    let f =
-                                                        s(index, "folder_id");
-                                                    if f.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(f)
-                                                    }
-                                                },
-                                                rect,
-                                            ));
+                                            match id {
+                                                Some(id) => {
+                                                    wall_drag_rects
+                                                        .push((id, folder, rect))
+                                                }
+                                                None => wall_placeholder_rects
+                                                    .push(rect),
+                                            }
                                         }
                                         sec_bottom =
                                             sec_bottom.max(row_top + row_h);
                                         continue;
                                     }
+                                    let row_left = ui.cursor().left();
                                     ui.horizontal_top(|ui| {
-                                        for index in row {
+                                        for (col, item) in row.iter().enumerate() {
+                                            // A placeholder slot
+                                            // (drag-float batch):
+                                            // one grid seat of the
+                                            // pressed card's size,
+                                            // painted by the shared
+                                            // placeholder painter,
+                                            // recorded as layout
+                                            // geometry (content +
+                                            // the seat resolution's
+                                            // keep zone) and never
+                                            // as a card.
+                                            let Some(index) = item else {
+                                                let (rect, _) = ui
+                                                    .allocate_exact_size(
+                                                        egui::vec2(
+                                                            card_w,
+                                                            drag_placeholder_h,
+                                                        ),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                paint_drag_placeholder(ui, rect);
+                                                wall_content_rects.push(rect);
+                                                wall_placeholder_rects.push(rect);
+                                                sec_bottom =
+                                                    sec_bottom.max(rect.bottom());
+                                                continue;
+                                            };
+                                            let index = *index;
                                             let id = s(index, "id");
                                             rendered_cards += 1;
                                             let selected = selection_contains(
@@ -692,86 +993,211 @@ impl App {
                                                 missing: fell_back && !cover.is_empty(),
                                                 ..Default::default()
                                             };
-                                            let resp = self.std_card(
-                                                ui,
-                                                StdCard {
-                                                    width: card_w,
-                                                    min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
-                                                    title: &name,
-                                                    cover,
-                                                    cover_page: 0,
-                                                    cover_lang: None,
-                                                    cover_presentation: None,
-                                                    selected,
-                                                    scope: None,
-                                                    variant: CardVariant::Normal,
-                                                    cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::Indexes, &id),
-                                                },
-                                                |app, ui| {
-                                                    // The note rides the
-                                                    // body as the info
-                                                    // line (the text row
-                                                    // set it beside the
-                                                    // name; the card puts
-                                                    // it under the title,
-                                                    // the product card's
-                                                    // posture).
-                                                    if !note.is_empty() {
-                                                        ui.label(
-                                                            egui::RichText::new(note)
-                                                                .size(11.5)
-                                                                .color(palette_color(TEXT_WEAK)),
-                                                        );
-                                                    }
-                                                    card_tag_row(ui, &tags, |ui| {
-                                                        // Bottom-to-top
-                                                        // (ruling
-                                                        // 2026-12-12): any
-                                                        // referenced
-                                                        // entry version's
-                                                        // mark shows on
-                                                        // this index card,
-                                                        // and so does the
-                                                        // index's own
-                                                        // mark. The
-                                                        // fell-back cover's
-                                                        // 缺译 mark rides
-                                                        // the merged tags
-                                                        // (the tags'
-                                                        // `missing` field).
-                                                        app.paint_propagated_review_chip(
-                                                            ui,
-                                                            entry_vids,
-                                                            &id,
-                                                            "",
-                                                            "",
-                                                        );
-                                                    });
-                                                    std_list_card_meta(ui, |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{} · {}",
-                                                                craft_i18n::fmt(
-                                                                    tr("{n} 个条目"),
-                                                                    &[(
-                                                                        "n",
-                                                                        &entry_count.to_string()
-                                                                    )],
-                                                                ),
-                                                                created,
-                                                            ))
-                                                            .size(11.0)
+                                            let card = StdCard {
+                                                width: card_w,
+                                                min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                                title: &name,
+                                                cover,
+                                                cover_page: 0,
+                                                cover_lang: None,
+                                                cover_presentation: None,
+                                                selected,
+                                                scope: None,
+                                                variant: CardVariant::Normal,
+                                                cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::Indexes, &id),
+                                            };
+                                            let body = |app: &mut App, ui: &mut egui::Ui| {
+                                                // The note rides the
+                                                // body as the info
+                                                // line (the text row
+                                                // set it beside the
+                                                // name; the card puts
+                                                // it under the title,
+                                                // the product card's
+                                                // posture).
+                                                if !note.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(note)
+                                                            .size(11.5)
                                                             .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                }
+                                                card_tag_row(ui, &tags, |ui| {
+                                                    // Bottom-to-top
+                                                    // (ruling
+                                                    // 2026-12-12): any
+                                                    // referenced
+                                                    // entry version's
+                                                    // mark shows on
+                                                    // this index card,
+                                                    // and so does the
+                                                    // index's own
+                                                    // mark. The
+                                                    // fell-back cover's
+                                                    // 缺译 mark rides
+                                                    // the merged tags
+                                                    // (the tags'
+                                                    // `missing` field).
+                                                    app.paint_propagated_review_chip(
+                                                        ui,
+                                                        entry_vids,
+                                                        &id,
+                                                        "",
+                                                        "",
+                                                    );
+                                                });
+                                                std_list_card_meta(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} · {}",
+                                                            craft_i18n::fmt(
+                                                                tr("{n} 个条目"),
+                                                                &[(
+                                                                    "n",
+                                                                    &entry_count.to_string()
+                                                                )],
+                                                            ),
+                                                            created,
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                });
+                                            };
+                                            // The card's layout rect and
+                                            // its painted rect are one
+                                            // and the same off-drag.
+                                            // While the drag is armed
+                                            // they split (drag-float
+                                            // batch): the grid allocates
+                                            // the card's layout slot —
+                                            // the geometry every hit
+                                            // test, placeholder seat and
+                                            // block region reads — and
+                                            // the card itself paints in
+                                            // a child ui translated by
+                                            // the shared shift
+                                            // animation's offset for
+                                            // that slot, so a card the
+                                            // placeholder pushed aside
+                                            // glides to its new seat
+                                            // while its layout seat is
+                                            // already there. The offset
+                                            // moves paint alone; it
+                                            // never enters the geometry
+                                            // the next frame's seat
+                                            // resolution reads. Before
+                                            // the gate arms, the offset
+                                            // is still queried (and
+                                            // discarded) at the card's
+                                            // standing slot, seeding the
+                                            // animation with where the
+                                            // card stands so the first
+                                            // shift glides from there
+                                            // instead of snapping.
+                                            let (layout_rect, painted_rect) =
+                                                if drag_armed {
+                                                    let slot_h = self
+                                                        .index
+                                                        .canonical_card_heights
+                                                        .height(&id)
+                                                        .unwrap_or(card.min_height);
+                                                    let (slot_rect, _) = ui
+                                                        .allocate_exact_size(
+                                                            egui::vec2(card_w, slot_h),
+                                                            egui::Sense::hover(),
                                                         );
-                                                    });
-                                                },
-                                            );
-                                            wall_content_rects.push(resp.response.rect);
+                                                    let offset = match self
+                                                        .index
+                                                        .canonical_wall_drag_display
+                                                        .as_mut()
+                                                    {
+                                                        Some(display) => display
+                                                            .anim
+                                                            .offset(
+                                                                ui.ctx(),
+                                                                &id,
+                                                                slot_rect,
+                                                                drag_now,
+                                                            ),
+                                                        None => egui::Vec2::ZERO,
+                                                    };
+                                                    let mut child = ui.new_child(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(
+                                                                slot_rect
+                                                                    .translate(offset),
+                                                            )
+                                                            .layout(
+                                                                egui::Layout::top_down(
+                                                                    egui::Align::LEFT,
+                                                                ),
+                                                            )
+                                                            .id_salt((
+                                                                "canonical-wall-drag-card",
+                                                                id.as_str(),
+                                                            )),
+                                                    );
+                                                    let inner = self
+                                                        .std_card(&mut child, card, body);
+                                                    (
+                                                        egui::Rect::from_min_size(
+                                                            slot_rect.min,
+                                                            inner.response.rect.size(),
+                                                        ),
+                                                        inner.response.rect,
+                                                    )
+                                                } else {
+                                                    if self
+                                                        .index
+                                                        .canonical_wall_drag_display
+                                                        .is_some()
+                                                    {
+                                                        let slot_h = self
+                                                            .index
+                                                            .canonical_card_heights
+                                                            .height(&id)
+                                                            .unwrap_or(
+                                                                card.min_height,
+                                                            );
+                                                        let slot_rect =
+                                                            egui::Rect::from_min_size(
+                                                                egui::pos2(
+                                                                    row_left
+                                                                        + col as f32
+                                                                            * (card_w
+                                                                                + 12.0),
+                                                                    row_top,
+                                                                ),
+                                                                egui::vec2(
+                                                                    card_w, slot_h,
+                                                                ),
+                                                            );
+                                                        if let Some(display) = self
+                                                            .index
+                                                            .canonical_wall_drag_display
+                                                            .as_mut()
+                                                        {
+                                                            let _ = display
+                                                                .anim
+                                                                .offset(
+                                                                    ui.ctx(),
+                                                                    &id,
+                                                                    slot_rect,
+                                                                    drag_now,
+                                                                );
+                                                        }
+                                                    }
+                                                    let resp =
+                                                        self.std_card(ui, card, body);
+                                                    (resp.response.rect, resp.response.rect)
+                                                };
+                                            wall_content_rects.push(layout_rect);
                                             self.index
                                                 .canonical_card_heights
                                                 .record(
                                                     &id,
-                                                    resp.response.rect.height(),
+                                                    painted_rect.height(),
                                                 );
                                             // The drag machine's
                                             // geometry: the card's
@@ -807,10 +1233,10 @@ impl App {
                                                         Some(f)
                                                     }
                                                 },
-                                                resp.response.rect,
+                                                layout_rect,
                                             ));
                                             sec_bottom =
-                                                sec_bottom.max(resp.response.rect.bottom());
+                                                sec_bottom.max(layout_rect.bottom());
                                             // While a wall drag is
                                             // armed, the cards it
                                             // carries wear the
@@ -825,7 +1251,7 @@ impl App {
                                                     p.gate.armed && p.ids.iter().any(|d| d == &id)
                                                 });
                                             if press_armed {
-                                                paint_armed_wash(ui, resp.response.rect);
+                                                paint_armed_wash(ui, painted_rect);
                                             }
                                             // The card's gestures are
                                             // the standard card's
@@ -848,7 +1274,7 @@ impl App {
                                             // (line DF4, gap G4).
                                             let card_signals = std_card_signals(
                                                 ui,
-                                                resp.response.rect,
+                                                painted_rect,
                                                 ui.scope_id()
                                                     .with(("canonical-index-card", id.as_str())),
                                                 egui::Sense::click(),
@@ -1376,15 +1802,76 @@ impl App {
                         } else {
                             vec![pid.clone()]
                         };
+                        // The floating body's face, captured
+                        // with the press (drag-float batch):
+                        // the pressed card as the wall paints
+                        // it — its title, its cover version
+                        // (the wall fact's resolved cover,
+                        // first page, standing language
+                        // resolution, exactly the card's own
+                        // StdCard fields) and the tag row's
+                        // actual labels in the row's order:
+                        // the fell-back cover's 缺译 first,
+                        // then the propagated review chip's
+                        // 机翻 / 需复核. Captured once here so
+                        // the float never re-derives a fact
+                        // mid-drag; it rides the display state
+                        // beside the press, with the press's
+                        // exact lifetime.
+                        let face = {
+                            let fact = wall_facts.get(&pid);
+                            let cover = fact
+                                .map(|f| f.cover_version_id.as_str())
+                                .unwrap_or_default();
+                            let entry_vids: &[String] = fact
+                                .map(|f| f.entry_version_ids.as_slice())
+                                .unwrap_or_default();
+                            let mut extra_tags: Vec<String> = Vec::new();
+                            if let Some(source) = self
+                                .propagated_review_source(entry_vids, &pid, "", "")
+                            {
+                                extra_tags.push(
+                                    if source == "machine" {
+                                        tr("机翻")
+                                    } else {
+                                        tr("需复核")
+                                    }
+                                    .to_string(),
+                                );
+                            }
+                            DragFloatFace {
+                                title: title.clone(),
+                                cover: cover.to_string(),
+                                cover_page: 0,
+                                cover_lang: None,
+                                cover_presentation: None,
+                                tags: CardTags {
+                                    missing: fact.is_some_and(|f| f.cover_fell_back)
+                                        && !cover.is_empty(),
+                                    ..CardTags::default()
+                                },
+                                extra_tags,
+                            }
+                        };
+                        self.index.canonical_wall_drag_display =
+                            Some(CanonicalWallDragDisplay {
+                                face: Some(face),
+                                anim: DragShiftAnim::default(),
+                                target: None,
+                                geom_cards: Vec::new(),
+                                geom_blocks: Vec::new(),
+                                geom_placeholders: Vec::new(),
+                                flip_guard: None,
+                            });
                         self.index.canonical_wall_press = Some(IndexPress::new(drag_ids, title, pfolder, pos, prect, now));
                     }
                 }
             }
             self.canonical_wall_drag_resolve(
                 ui,
-                &wall_drag_rects,
-                &wall_block_rects,
-                &wall_empty_rects,
+                &drag_target,
+                &drag_homes,
+                &drag_target_group,
                 &mut actions,
             );
             // While the toolbar search narrows the wall
@@ -1423,9 +1910,23 @@ impl App {
             }
             // The press watch ends with the gesture (the
             // consumers above have already read the press
-            // for this release frame).
+            // for this release frame). While the gesture
+            // stands, this frame's wall geometry becomes
+            // the display state's previous-frame geometry —
+            // the seat resolution's only hit-test input
+            // next frame (drag-float batch), moved, not
+            // cloned, out of the render's own vecs.
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.index.canonical_wall_press = None;
+                self.canonical_wall_drag_display_clear();
+            } else if self.index.canonical_wall_press.is_some() {
+                if let Some(display) =
+                    self.index.canonical_wall_drag_display.as_mut()
+                {
+                    display.geom_cards = wall_drag_rects;
+                    display.geom_blocks = wall_block_rects;
+                    display.geom_placeholders = wall_placeholder_rects;
+                }
             }
             self.index.canonical_wall_facts = wall_facts;
             wall_perf_log("#20", listed_cards, rendered_cards, perf_started);
@@ -1823,35 +2324,189 @@ impl App {
         self.canonical_apply_actions(actions, &indexes, &modules);
     }
 
-    /// The wall drag's drop resolution (line WJ), run
-    /// after the wall render with this frame's card
-    /// geometry — the legacy overview's resolve on the
-    /// shared drag machine: the seam target and its
-    /// painting are drag::drag_seam_target /
-    /// drag::paint_drag_seam, the ghost is
-    /// drag::paint_drag_ghost over drag::drag_ghost_rect
-    /// (the very functions the old wall and #30's resolve
-    /// call). The landing crosses folder groups (user
-    /// ruling 2026-12-21: the right-hand content column
-    /// itself drags across folders — the folder tree's
-    /// filing off the same press stands beside it, not
-    /// instead of it): the seam resolves over every group
-    /// the wall presents, so under a filter anchor only
-    /// the anchor's subtree groups can land, and a group
-    /// the wall does not present never pretends to. The
-    /// one group that presents but never lands is the
-    /// dangling bucket (its folder left the index scope —
-    /// there is no folder to file into; the folder-less
-    /// root is the 未分类 landing). A drop whose whole
-    /// batch already homes in the target group is the
-    /// standing reseat, unchanged; any other drop rehomes
-    /// through canonical_wall_drop_rehome.
+    /// Retire the wall drag's display state with the
+    /// press (drag-float batch): the shift animation is
+    /// cleared explicitly before the state drops, so no
+    /// card keeps a stale offset into the next gesture.
+    /// Called wherever the wall itself retires the press,
+    /// and lazily at the wall's head when a consumer
+    /// outside the wall (the sidebar tree) retired the
+    /// press first.
+    fn canonical_wall_drag_display_clear(&mut self) {
+        if let Some(mut display) =
+            self.index.canonical_wall_drag_display.take()
+        {
+            display.anim.clear();
+        }
+    }
+
+    /// Resolve this frame's placeholder seat for the armed
+    /// wall drag (drag-float batch), before the render:
+    /// (folder, seat-before id), or None when no seat
+    /// stands — the pointer outside the content column
+    /// (over the sidebar, whose filing frame is the
+    /// protagonist there, the ff641604 caliber), over the
+    /// dangling bucket (it presents but never lands: its
+    /// folder left the index scope, and the folder-less
+    /// root is the 未分类 landing), or over no presented
+    /// group at all. The seat semantics are the standing
+    /// drag_seam_target's, unchanged — the hovered card's
+    /// left half seats in front of it, its right half in
+    /// front of its successor, a block's blank appends,
+    /// the wall's edges seat at the nearest block — over
+    /// every group the wall presents, so under a filter
+    /// anchor only the anchor's subtree groups can land
+    /// and a group the wall does not present never
+    /// pretends to.
+    ///
+    /// The hit test reads the PREVIOUS frame's layout
+    /// geometry, never this frame's: the placeholder this
+    /// seat opens shifts the very cards the pointer is
+    /// judged against, and judging against the shifted
+    /// layout in the same frame would let the insertion
+    /// move its own seat. Three disciplines together keep
+    /// the seat from oscillating under a near-stationary
+    /// pointer. First, the previous frame's placeholder
+    /// slots are a keep zone: a pointer standing on the
+    /// opened slots keeps the seat that opened them (the
+    /// slots are not cards and never enter the seam hit
+    /// test, so without this the pointer the insertion
+    /// just covered would fall through to the block's
+    /// append seat and the placeholder would jump to the
+    /// group's end). Second, a seat naming a dragged card
+    /// itself — the pointer over a dragged card standing
+    /// back in its seat while no placeholder stands, or
+    /// the successor rule naming the next dragged card —
+    /// normalizes to the first staying card after it, the
+    /// same physical seat the placeholder opens at. Third,
+    /// flip hysteresis: a seat change records the seat it
+    /// left and the pointer position of the crossing, and
+    /// flipping straight back to that seat within 16px of
+    /// the crossing is refused — the residual cycle (a
+    /// section boundary where the source group's collapse
+    /// and the target group's growth move a different card
+    /// under a stationary pointer, whose half then names
+    /// the old seat) latches instead of flickering, and
+    /// any deliberate move past the band releases it.
+    /// The animation offset never enters any of this: the
+    /// stored geometry is layout rects alone.
+    fn canonical_wall_drag_seat(
+        &mut self,
+        ui: &egui::Ui,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let press = self.index.canonical_wall_press.clone()?;
+        if !press.gate.armed {
+            return None;
+        }
+        let pos = ui
+            .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))?;
+        let landable = |folder: &Option<String>| match folder {
+            None => true,
+            Some(fid) => self
+                .folders
+                .iter()
+                .any(|f| s(f, "id") == *fid && s(f, "scope") == "index"),
+        };
+        let display = self.index.canonical_wall_drag_display.as_mut()?;
+        if !ui.clip_rect().contains(pos) {
+            display.target = None;
+            display.flip_guard = None;
+            return None;
+        }
+        // The flip guard releases once the pointer has
+        // deliberately moved past its band.
+        if let Some((guard_pos, _)) = &display.flip_guard {
+            if pos.distance(*guard_pos) > 16.0 {
+                display.flip_guard = None;
+            }
+        }
+        let candidate = if display
+            .geom_placeholders
+            .iter()
+            .any(|r| r.contains(pos))
+            && display
+                .target
+                .as_ref()
+                .is_some_and(|(folder, _)| landable(folder))
+        {
+            // The keep zone: the pointer stands on the
+            // slots the standing seat opened.
+            display.target.clone()
+        } else {
+            drag_seam_target(&display.geom_cards, &display.geom_blocks, pos, None)
+                .filter(|(folder, _)| landable(folder))
+                .map(|(folder, before)| {
+                    // Normalize a seat naming a dragged
+                    // card to the first staying card after
+                    // it in the same group (None appends).
+                    let before = match before {
+                        Some(bid) if press.ids.iter().any(|d| d == &bid) => display
+                            .geom_cards
+                            .iter()
+                            .skip_while(|(id, _, _)| id != &bid)
+                            .skip(1)
+                            .find(|(id, f, _)| {
+                                *f == folder
+                                    && !press.ids.iter().any(|d| d == id)
+                            })
+                            .map(|(id, _, _)| id.clone()),
+                        other => other,
+                    };
+                    (folder, before)
+                })
+        };
+        let candidate = match (&candidate, &display.target, &display.flip_guard) {
+            (Some(next), Some(standing), Some((_, left)))
+                if next == left && next != standing =>
+            {
+                // The flip straight back inside the band:
+                // hold the standing seat.
+                Some(standing.clone())
+            }
+            _ => candidate,
+        };
+        if candidate != display.target {
+            display.flip_guard = match (&display.target, &candidate) {
+                (Some(left), Some(_)) => Some((pos, left.clone())),
+                _ => None,
+            };
+            display.target = candidate.clone();
+        }
+        candidate
+    }
+
+    /// The wall drag's drop resolution (line WJ; the
+    /// drag-float form, user ruling 2026-12-21), run
+    /// after the wall render: the floating body — the
+    /// pressed card itself, faded, over the shared
+    /// drag_ghost_rect grip and clip clamp the empty-frame
+    /// ghost rode — paints last over the wall, and a
+    /// release lands at the placeholder seat the render
+    /// is showing (`target`, resolved before the render
+    /// by canonical_wall_drag_seat), so the drop is what
+    /// the placeholder promised. No seat standing (the
+    /// pointer over the sidebar — the float does not
+    /// paint there either, the clip check below is the
+    /// ff641604 caliber — or over the dangling bucket)
+    /// lands nothing in the wall; the sidebar filing off
+    /// the same press stands beside this, not instead of
+    /// it. The landing crosses folder groups: a drop
+    /// whose whole batch already homes in the target
+    /// group (`homes`, read off the standing partition
+    /// before the render lifted the dragged cards out of
+    /// the geometry; an id the wall does not present
+    /// cannot prove its home here and takes the rehome
+    /// road, whose fresh read decides) is the standing
+    /// reseat over the target group's presented order
+    /// (`target_group`), a no-op drop making no call; any
+    /// other drop rehomes through
+    /// canonical_wall_drop_rehome.
     fn canonical_wall_drag_resolve(
         &mut self,
         ui: &mut egui::Ui,
-        drag_rects: &[(String, Option<String>, egui::Rect)],
-        block_rects: &[(Option<String>, egui::Rect)],
-        empty_rects: &[(Option<String>, egui::Rect)],
+        target: &Option<(Option<String>, Option<String>)>,
+        homes: &[(String, Option<String>)],
+        target_group: &[String],
         actions: &mut Vec<CanonicalAction>,
     ) {
         let Some(press) = self.index.canonical_wall_press.clone() else {
@@ -1868,72 +2523,47 @@ impl App {
         if !clip.contains(pos) {
             return;
         }
-        let target = drag_seam_target(drag_rects, block_rects, pos, None).filter(
-            |(folder, _)| match folder {
-                None => true,
-                Some(fid) => self
-                    .folders
-                    .iter()
-                    .any(|f| s(f, "id") == *fid && s(f, "scope") == "index"),
-            },
-        );
-        // Seam feedback, in the folder drag's language: a
-        // 2pt accent line in the gap at the seat; an empty
-        // folder's placeholder frame when the seat appends
-        // to it. An empty group with no placeholder (the
-        // armed drag's root header, an empty folder under
-        // a filter anchor) takes the seam line across its
-        // block, the partitioned seam seat's own fallback,
-        // so the landing is never invisible.
-        if let Some((folder, before)) = &target {
-            paint_drag_seam(ui.painter(), drag_rects, empty_rects, clip, folder, before, false);
-            if before.is_none()
-                && !drag_rects.iter().any(|(_, f, _)| f == folder)
-                && !empty_rects.iter().any(|(f, _)| f == folder)
-            {
-                if let Some((_, block)) = block_rects.iter().find(|(f, _)| f == folder) {
-                    let y = block.bottom() - 6.0;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(block.left() + 4.0, y),
-                            egui::pos2(block.right() - 4.0, y),
-                        ],
-                        seam_stroke(),
-                    );
-                }
-            }
-        }
-        // The ghost, painted last so it floats over the
-        // wall.
+        // The floating body, painted last so it floats
+        // over the wall. The face rides the display state
+        // beside the press; it is taken out for the paint
+        // (the painter borrows the whole App for the cover
+        // thumbnail) and put back — a missing face (no
+        // display state standing) falls back to the
+        // standing empty-frame ghost rather than painting
+        // nothing.
         let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
-        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
-        // Perform the drop on release.
+        let face = self
+            .index
+            .canonical_wall_drag_display
+            .as_mut()
+            .and_then(|display| display.face.take());
+        match &face {
+            Some(face) => {
+                self.paint_drag_float(ui, ghost, face, press.ids.len())
+            }
+            None => paint_drag_ghost(ui, ghost, &press.title, press.ids.len()),
+        }
+        if let Some(display) =
+            self.index.canonical_wall_drag_display.as_mut()
+        {
+            display.face = face;
+        }
+        // Perform the drop on release, at the seat the
+        // placeholder is showing.
         if ui.input(|i| i.pointer.any_released()) {
-            if let Some((folder, before)) = target {
-                // The whole batch already homed in the
-                // target group (off this frame's geometry;
-                // an id the wall does not present cannot
-                // prove its home here and takes the rehome
-                // road, whose fresh read decides): the
-                // standing same-group reseat, byte for
-                // byte — the target group's display order
-                // through canonical_wall_reseat_order, a
-                // no-op drop making no call.
+            if let Some((folder, before)) = target.clone() {
                 let all_home = press.ids.iter().all(|id| {
-                    drag_rects
+                    homes
                         .iter()
-                        .find(|(d, _, _)| d == id)
-                        .is_some_and(|(_, f, _)| *f == folder)
+                        .find(|(d, _)| d == id)
+                        .is_some_and(|(_, f)| *f == folder)
                 });
                 if all_home {
-                    let group: Vec<String> = drag_rects
-                        .iter()
-                        .filter(|(_, f, _)| *f == folder)
-                        .map(|(id, _, _)| id.clone())
-                        .collect();
-                    if let Some(order) =
-                        canonical_wall_reseat_order(&group, &press.ids, before.as_deref())
-                    {
+                    if let Some(order) = canonical_wall_reseat_order(
+                        target_group,
+                        &press.ids,
+                        before.as_deref(),
+                    ) {
                         actions.push(CanonicalAction::ReseatIndexes(order));
                     }
                 } else {

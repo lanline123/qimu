@@ -469,6 +469,14 @@ pub(super) struct FolderPress {
     pub(super) gate: LongPressGate,
 }
 
+/// The old drag ghost: a bare accent frame + title (user
+/// ruling 2026-12-21 11:55: 「只有一个卡片框，不优雅」).
+/// RETAINED for faces not yet rewired — they keep painting
+/// exactly this until their line lands. New / rewired
+/// faces paint the card itself, faded and floating, via
+/// `App::paint_drag_float` below, with the placeholder
+/// slot (paint_drag_placeholder) + shift animation
+/// (DragShiftAnim) in the wall. Do not add new callers.
 pub(super) fn paint_drag_ghost(ui: &egui::Ui, ghost: egui::Rect, title: &str, count: usize) {
     paint_drag_ghost_on(&ui.painter(), ghost, title, count);
 }
@@ -2041,5 +2049,609 @@ pub(super) fn gate_housekeep(ui: &egui::Ui, gate: Option<&mut LongPressGate>) ->
             LongPressStep::Cancel => DragSeatStep::Cancel,
             LongPressStep::Arm => DragSeatStep::Arm,
         },
+    }
+}
+
+// ---------------------------------------------------------------------
+// Drag-float seats (user ruling 2026-12-21 11:55): the long-press
+// drag stops being a bare frame — the card itself floats, faded,
+// under the pointer (paint_drag_float), a placeholder slot opens
+// where it will land and the other cards shift aside to make room
+// (drag_placeholder_order + paint_drag_placeholder + DragShiftAnim).
+// One shared seat: a wall only wires its geometry, its dragged set
+// and each card's DragFloatFace; it never hand-rolls the float,
+// the placeholder or the shift easing again.
+//
+// Wiring recipe for a wall (lines B/C/D):
+//   1. While armed, resolve the seat as today (drag_seam_target /
+//      flat_seam_before / deck_drag_target ...) -> (group, before).
+//   2. Render each group in drag_placeholder_order(group_ids,
+//      dragged_ids, before-if-this-is-the-target-group) order:
+//      Some(id) = that card, None = allocate the card-size slot and
+//      paint_drag_placeholder into it. ONLY the target group gets
+//      the placeholder order; the source group (when the target is
+//      another group) renders group-minus-dragged — the dragged
+//      cards themselves are not rendered in the wall at all while
+//      armed (the float carries them), which is what opens the
+//      room the others shift into.
+//   3. Shift animation: keep one DragShiftAnim per wall (App-held
+//      beside the press, or in the wall state). Each frame, for
+//      each rendered card, FIRST allocate its layout slot as usual
+//      (the placeholder order already moved it), THEN ask
+//      `let off = anim.offset(ui.ctx(), &id, layout_rect, now);`
+//      and paint the card translated by `off` — recommended: wrap
+//      the card in a child Ui whose painter is translated, i.e.
+//      allocate the slot, then
+//      `ui.scope_builder(egui::UiBuilder::new().max_rect(layout_rect.translate(off)), |ui| card(ui))`
+//      or, where the card fn takes the wall Ui directly, paint it
+//      into a translated rect and translate its interact rect the
+//      same way. Do NOT feed `off` back into layout / seat
+//      resolution: seats resolve on layout rects, the offset is
+//      paint-only, or the seam chases its own animation. Call
+//      `anim.clear()` when the drag ends (drop or cancel) and when
+//      the wall's identity changes; a card first seen mid-drag
+//      starts at rest (no fly-in from nowhere).
+//   4. Paint the float LAST (topmost), at drag_ghost_rect(pos,
+//      grab, size, clip) with the pressed card's DragFloatFace and
+//      the dragged count. `size` should be the whole card's size;
+//      a cover-only size still paints (cover shrinks to leave the
+//      title row), but the whole card is the ruling's form.
+// ---------------------------------------------------------------------
+
+/// The floating card's face: everything paint_drag_float
+/// needs to paint the pressed card itself, captured at
+/// press time (the press records title/grab/size today;
+/// the face rides beside them). `cover` / `cover_page` /
+/// `cover_lang` / `cover_presentation` carry StdCard's
+/// exact semantics — the float paints through the same
+/// cover seat (cards.rs paint_std_cover_at), never a
+/// second texture path. `tags` is the card's own
+/// CardTags (草稿/语言/页数/缺译 with their status
+/// colours, painted in card_tags' order); `extra_tags`
+/// are the wall's caller chips after them (复核标 and
+/// kin), already localized, painted in the gray pair.
+#[derive(Clone, Default)]
+pub(super) struct DragFloatFace {
+    pub(super) title: String,
+    pub(super) cover: String,
+    pub(super) cover_page: usize,
+    pub(super) cover_lang: Option<String>,
+    pub(super) cover_presentation: Option<String>,
+    pub(super) tags: CardTags,
+    pub(super) extra_tags: Vec<String>,
+}
+
+/// The float's opacity (user ruling 2026-12-21: 减淡悬浮):
+/// the whole card — cover texture, fills, border, title,
+/// pills — at ~0.72. Reached per-colour (cards.rs `faded`
+/// + the cover's texture tint), never Ui::set_opacity:
+/// that mutates the caller's shared Ui and would leak
+/// into whatever the wall paints after the float.
+pub(super) const DRAG_FLOAT_OPACITY: f32 = 0.72;
+
+impl App {
+    /// Paint the dragged card itself, faded and floating,
+    /// at `rect` (the whole card's rect — see the wiring
+    /// recipe above): soft layered shadow, the stack
+    /// outlines + count badge when `count > 1`, card fill,
+    /// the real cover through the shared cover seat,
+    /// title, tag pills, accent border, radius 6. An empty
+    /// cover paints the placeholder ground with the title
+    /// centred in the cover area — never a bare frame.
+    /// Paint-only: allocates nothing, senses nothing; the
+    /// wall paints it last so it rides above the cards it
+    /// passes over. The count badge alone stays opaque —
+    /// it is the one glyph that must read at a glance.
+    pub(super) fn paint_drag_float(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        face: &DragFloatFace,
+        count: usize,
+    ) {
+        let painter = ui.painter();
+        let opacity = DRAG_FLOAT_OPACITY;
+        // Shadow: egui has no blur on a rect, so three
+        // offset rounded rects at falling alpha stand in
+        // for one soft shadow — restrained, straight down.
+        for (dy, alpha) in [(10.0, 0.10), (6.0, 0.12), (3.0, 0.14)] {
+            painter.rect_filled(
+                rect.translate(egui::vec2(0.0, dy)),
+                CARD_RADIUS as f32,
+                faded(egui::Color32::BLACK, alpha),
+            );
+        }
+        // Stack: one or two same-shape outlines peeking out
+        // behind the top card (4px / 8px up-right), fainter
+        // than the card itself.
+        if count > 1 {
+            for i in (1..=count.saturating_sub(1).min(2)).rev() {
+                let off = 4.0 * i as f32;
+                let behind = rect.translate(egui::vec2(off, -off));
+                painter.rect_filled(
+                    behind,
+                    CARD_RADIUS as f32,
+                    faded(palette_color(CARD_BG), opacity * 0.55),
+                );
+                painter.rect_stroke(
+                    behind,
+                    CARD_RADIUS as f32,
+                    egui::Stroke::new(
+                        CARD_STROKE_W,
+                        faded(palette_color(CARD_BORDER), opacity),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        // The card body.
+        painter.rect_filled(
+            rect,
+            CARD_RADIUS as f32,
+            faded(palette_color(CARD_BG), opacity),
+        );
+        // Cover: the standard card's 16:9 slot, shrunk
+        // only when the rect is too short to leave a title
+        // row under it (a cover-only press size).
+        let cover_h = (rect.width() * 9.0 / 16.0)
+            .min((rect.height() - 46.0).max(rect.height() * 0.45))
+            .max(0.0);
+        let cover_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), cover_h));
+        self.paint_std_cover_at(
+            ui,
+            cover_rect,
+            &face.cover,
+            face.cover_page,
+            face.cover_lang.as_deref(),
+            face.cover_presentation.as_deref(),
+            opacity,
+            Some(&face.title),
+        );
+        let painter = ui.painter();
+        // Title: the standard card's 13px strong title,
+        // one line, clipped to the card's inner width.
+        let title_y = rect.top() + cover_h + 11.0;
+        let inner_left = rect.left() + 12.0;
+        let inner_right = rect.right() - 12.0;
+        if title_y + 16.0 <= rect.bottom() && inner_right > inner_left {
+            let color = faded(palette_color(TEXT_MAIN), opacity);
+            let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+            let g = painter.layout_no_wrap(face.title.clone(), font, color);
+            painter
+                .with_clip_rect(painter.clip_rect().intersect(egui::Rect::from_min_max(
+                    egui::pos2(inner_left, title_y),
+                    egui::pos2(inner_right, rect.bottom()),
+                )))
+                .galley(egui::pos2(inner_left, title_y), g, color);
+        }
+        // Tag pills: the standard card's chip form (11px
+        // text, 2px/7px padding, 4px radius, 20px tall),
+        // card_tags' order and status colours, then the
+        // wall's extra chips in the gray pair; one row,
+        // stopping at the card edge rather than painting
+        // a cut pill.
+        let tags_y = title_y + 22.0;
+        if tags_y + 20.0 <= rect.bottom() - 4.0 {
+            let gray = (palette_color(CHIP_GRAY_FG), palette_color(CHIP_GRAY_BG));
+            let mut pills: Vec<(String, egui::Color32, egui::Color32)> = Vec::new();
+            let t = &face.tags;
+            if t.draft && t.show_draft {
+                pills.push((
+                    tr("草稿").to_string(),
+                    palette_color(CHIP_ORANGE_FG),
+                    palette_color(CHIP_ORANGE_BG),
+                ));
+            }
+            if !t.lang_pages.is_empty() {
+                for (lang, count) in &t.lang_pages {
+                    pills.push((lang_display_name(lang), gray.0, gray.1));
+                    if t.show_pages {
+                        if let Some(n) = count {
+                            pills.push((
+                                craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
+                                gray.0,
+                                gray.1,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                if !t.language.is_empty() {
+                    pills.push((lang_display_name(&t.language), gray.0, gray.1));
+                }
+                if t.show_pages {
+                    if let Some(n) = t.pages {
+                        if n > 0 {
+                            pills.push((
+                                craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
+                                gray.0,
+                                gray.1,
+                            ));
+                        }
+                    }
+                }
+            }
+            if t.missing {
+                pills.push((tr("缺译").to_string(), egui::Color32::WHITE, CHIP_RED_BG));
+            }
+            for tag in &face.extra_tags {
+                pills.push((tag.clone(), gray.0, gray.1));
+            }
+            let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+            let mut x = inner_left;
+            for (tag, fg0, bg0) in &pills {
+                let fg = faded(*fg0, opacity);
+                let g = painter.layout_no_wrap(tag.clone(), font.clone(), fg);
+                let w = g.size().x + 14.0;
+                if x + w > inner_right {
+                    break;
+                }
+                let pill = egui::Rect::from_min_size(egui::pos2(x, tags_y), egui::vec2(w, 20.0));
+                painter.rect_filled(pill, 4.0, faded(*bg0, opacity));
+                painter.galley(
+                    egui::pos2(pill.min.x + 7.0, pill.center().y - g.size().y / 2.0),
+                    g,
+                    fg,
+                );
+                x += w + 8.0;
+            }
+        }
+        // Border last, over the cover's flush edges: the
+        // accent at float opacity, the standing 1.5px.
+        painter.rect_stroke(
+            rect,
+            CARD_RADIUS as f32,
+            egui::Stroke::new(CARD_STROKE_W, faded(ACCENT, opacity)),
+            egui::StrokeKind::Inside,
+        );
+        // Count badge: accent disc + white N at the top
+        // right corner, opaque (see the fn doc).
+        if count > 1 {
+            let center = rect.right_top() + egui::vec2(-2.0, -2.0);
+            let radius = if count < 10 { 11.0 } else { 13.0 };
+            painter.circle_filled(center, radius, ACCENT);
+            let font = egui::FontId::new(11.5, egui::FontFamily::Proportional);
+            let g = painter.layout_no_wrap(
+                count.to_string(),
+                font,
+                egui::Color32::WHITE,
+            );
+            painter.galley(
+                center - g.size() / 2.0,
+                g,
+                egui::Color32::WHITE,
+            );
+        }
+    }
+}
+
+/// The placeholder slot a dragged card will land in: the
+/// card's own size and radius, a faint hover ground and a
+/// dashed accent border — the seat reads as "the card
+/// goes here" from the empty slot itself, so no text
+/// rides it (a 「放这里」 label would shout over the wall
+/// the user is aiming across). Paint-only; the wall
+/// allocates the slot in the placeholder order and paints
+/// this into the allocated rect.
+pub(super) fn paint_drag_placeholder(ui: &mut egui::Ui, rect: egui::Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CARD_RADIUS as f32,
+        faded(palette_color(HOVER_BG), 0.6),
+    );
+    dashed_card_border(
+        painter,
+        rect,
+        CARD_RADIUS as f32,
+        faded(ACCENT, 0.55),
+        CARD_STROKE_W,
+    );
+}
+
+/// The display order of one group while a drag hovers it:
+/// the dragged cards removed, then `dragged.len()`
+/// placeholder slots (None) inserted in front of `before`
+/// (None = the group's end) — the room the wall opens for
+/// the landing, in the order it renders. `before` naming
+/// a dragged card itself, or no card of the group, lands
+/// the placeholders at the group's end (the seam resolve
+/// can name the dragged card's own successor seat; the
+/// end is the honest reading of a seat that no longer
+/// stands in the group). Call this for the TARGET group
+/// only: the source group, when the target is elsewhere,
+/// renders group-minus-dragged with no placeholders (see
+/// the wiring recipe above) — one call cannot tell
+/// "append here" from "the target is another group", and
+/// the wall knows which group it resolved.
+pub(super) fn drag_placeholder_order(
+    group: &[String],
+    dragged: &[String],
+    before: Option<&str>,
+) -> Vec<Option<String>> {
+    let rest: Vec<&String> = group
+        .iter()
+        .filter(|id| !dragged.iter().any(|d| d == *id))
+        .collect();
+    let at = match before {
+        Some(bid) if !dragged.iter().any(|d| d == bid) => rest
+            .iter()
+            .position(|id| id.as_str() == bid)
+            .unwrap_or(rest.len()),
+        _ => rest.len(),
+    };
+    let mut out: Vec<Option<String>> =
+        rest[..at].iter().map(|id| Some((*id).clone())).collect();
+    out.extend(std::iter::repeat_with(|| None).take(dragged.len()));
+    out.extend(rest[at..].iter().map(|id| Some((*id).clone())));
+    out
+}
+
+/// How long a shifted card takes to slide into its new
+/// slot: ~150ms, ease-out — quick enough to track the
+/// pointer's seat changes, slow enough to read as cards
+/// making room rather than teleporting.
+pub(super) const DRAG_SHIFT_SECS: f64 = 0.150;
+
+/// The shift easing, pure: ease-out cubic over t in
+/// [0, 1] (clamped) — fast off the mark, settling into
+/// the slot. egui's animate_value_with_time was not used:
+/// it keys on an Id and eases a scalar toward a target,
+/// while a shift is a 2D slide that must retarget
+/// mid-flight from wherever the card currently stands
+/// (the seat can change again inside 150ms); owning the
+/// from/to/start triple is the smaller, exact mechanism.
+pub(super) fn drag_shift_ease(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (1.0 - (1.0 - t).powi(3)) as f32
+}
+
+/// The paint offset of a card sliding from `from` to `to`
+/// (layout positions), `start`ed at `start`, read at
+/// `now`, pure: at/before the start the card still stands
+/// at `from` (offset = from - to), at/after
+/// start + DRAG_SHIFT_SECS it has arrived (offset zero),
+/// between, the eased remainder.
+pub(super) fn drag_shift_offset_at(
+    from: egui::Pos2,
+    to: egui::Pos2,
+    start: f64,
+    now: f64,
+) -> egui::Vec2 {
+    if now >= start + DRAG_SHIFT_SECS {
+        return egui::Vec2::ZERO;
+    }
+    let t = if now <= start {
+        0.0
+    } else {
+        (now - start) / DRAG_SHIFT_SECS
+    };
+    (from - to) * (1.0 - drag_shift_ease(t))
+}
+
+/// The shift-animation seat: remembers each card's layout
+/// position, and when the placeholder order moves a card
+/// to a new layout rect, slides its painting from where
+/// it stood to the new slot over DRAG_SHIFT_SECS. One
+/// per wall; `clear` on drag end / wall change. See the
+/// wiring recipe at the top of this section for how a
+/// wall applies the returned offset (paint-only, never
+/// fed back into layout or seat resolution).
+#[derive(Clone, Default)]
+pub(super) struct DragShiftAnim {
+    cards: std::collections::HashMap<String, ShiftSlide>,
+}
+
+#[derive(Clone, Copy)]
+struct ShiftSlide {
+    from: egui::Pos2,
+    to: egui::Pos2,
+    start: f64,
+}
+
+impl DragShiftAnim {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget every card: the next sighting of each card
+    /// starts at rest in its layout slot.
+    pub(super) fn clear(&mut self) {
+        self.cards.clear();
+    }
+
+    /// The temp-data seat for faces that keep no anim
+    /// state of their own (the dragfloat.rs walls): one
+    /// shared anim rides egui temp data; ids are the
+    /// faces' card ids, unique per wall in practice, and
+    /// a stale entry only ever starts a card at rest.
+    pub(super) fn offset_temp(
+        ctx: &egui::Context,
+        id: &str,
+        layout_rect: egui::Rect,
+        now: f64,
+    ) -> egui::Vec2 {
+        let key = egui::Id::new("drag-shift-anim");
+        let mut anim = ctx
+            .data_mut(|d| d.get_temp::<DragShiftAnim>(key))
+            .unwrap_or_default();
+        let off = anim.offset(ctx, id, layout_rect, now);
+        ctx.data_mut(|d| d.insert_temp(key, anim));
+        off
+    }
+
+    /// The paint offset for card `id` whose layout rect
+    /// this frame is `layout_rect`, read at `now` (the
+    /// frame time, ui.input(|i| i.time)). First sighting
+    /// and an unmoved card return zero. A layout move
+    /// starts a slide from the card's current visual
+    /// position — mid-slide included, so a seat change
+    /// inside the 150ms retargets smoothly instead of
+    /// snapping back to the slide's origin. While any
+    /// slide this call touches is running, a repaint is
+    /// requested so the slide plays out without pointer
+    /// movement.
+    pub(super) fn offset(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        layout_rect: egui::Rect,
+        now: f64,
+    ) -> egui::Vec2 {
+        let target = layout_rect.min;
+        let slide = self.cards.entry(id.to_string()).or_insert(ShiftSlide {
+            from: target,
+            to: target,
+            start: now,
+        });
+        if slide.to.distance(target) > 0.5 {
+            // Retarget from where the card visually stands
+            // right now, not from the old slide's origin.
+            let visual = slide.to + drag_shift_offset_at(slide.from, slide.to, slide.start, now);
+            slide.from = visual;
+            slide.to = target;
+            slide.start = now;
+        }
+        let off = drag_shift_offset_at(slide.from, slide.to, slide.start, now);
+        if off != egui::Vec2::ZERO {
+            ctx.request_repaint();
+        } else {
+            // Arrived: stand at rest so a later move slides
+            // from the slot, not from a stale origin.
+            slide.from = slide.to;
+        }
+        off
+    }
+}
+
+#[cfg(test)]
+mod drag_float_tests {
+    use super::*;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn order(v: &[Option<&str>]) -> Vec<Option<String>> {
+        v.iter().map(|o| o.map(|s| s.to_string())).collect()
+    }
+
+    #[test]
+    fn placeholder_order_single_drag_forward_and_back() {
+        let group = ids(&["a", "b", "c", "d"]);
+        // Dragging b in front of d: b leaves its slot, the
+        // placeholder opens before d, c shifts back.
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["b"]), Some("d")),
+            order(&[Some("a"), Some("c"), None, Some("d")])
+        );
+        // Dragging c in front of a: placeholder at the head.
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["c"]), Some("a")),
+            order(&[None, Some("a"), Some("b"), Some("d")])
+        );
+        // Hovering its own successor seat: the placeholder
+        // stands where the card already stood.
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["b"]), Some("c")),
+            order(&[Some("a"), None, Some("c"), Some("d")])
+        );
+    }
+
+    #[test]
+    fn placeholder_order_multi_drag_opens_one_slot_each() {
+        let group = ids(&["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["b", "d"]), Some("e")),
+            order(&[Some("a"), Some("c"), None, None, Some("e")])
+        );
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["b", "d"]), None),
+            order(&[Some("a"), Some("c"), Some("e"), None, None])
+        );
+    }
+
+    #[test]
+    fn placeholder_order_cross_group_target_and_source() {
+        // Target group: the dragged cards are not members,
+        // the placeholders still open at the seat.
+        let target = ids(&["x", "y", "z"]);
+        assert_eq!(
+            drag_placeholder_order(&target, &ids(&["b", "d"]), Some("y")),
+            order(&[Some("x"), None, None, Some("y"), Some("z")])
+        );
+        assert_eq!(
+            drag_placeholder_order(&target, &ids(&["b"]), None),
+            order(&[Some("x"), Some("y"), Some("z"), None])
+        );
+        // Source group while the target is elsewhere: the
+        // wall renders group-minus-dragged only (the
+        // documented caller pattern) — no placeholder is
+        // opened in a group the drag has left.
+        let source = ids(&["a", "b", "c", "d"]);
+        let dragged = ids(&["b", "d"]);
+        let rendered: Vec<&String> = source
+            .iter()
+            .filter(|id| !dragged.contains(id))
+            .collect();
+        assert_eq!(rendered, vec![&"a".to_string(), &"c".to_string()]);
+    }
+
+    #[test]
+    fn placeholder_order_before_missing_or_dragged_lands_at_end() {
+        let group = ids(&["a", "b", "c"]);
+        // before names no card of the group.
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["b"]), Some("zz")),
+            order(&[Some("a"), Some("c"), None])
+        );
+        // before names the dragged card itself.
+        assert_eq!(
+            drag_placeholder_order(&group, &ids(&["b"]), Some("b")),
+            order(&[Some("a"), Some("c"), None])
+        );
+        // No drag: the group renders as itself.
+        assert_eq!(
+            drag_placeholder_order(&group, &[], Some("b")),
+            order(&[Some("a"), Some("b"), Some("c")])
+        );
+    }
+
+    #[test]
+    fn shift_ease_endpoints_midpoint_and_clamp() {
+        assert_eq!(drag_shift_ease(0.0), 0.0);
+        assert_eq!(drag_shift_ease(1.0), 1.0);
+        // Ease-out cubic midpoint: 1 - 0.5^3.
+        assert!((drag_shift_ease(0.5) - 0.875).abs() < 1e-6);
+        assert_eq!(drag_shift_ease(-1.0), 0.0);
+        assert_eq!(drag_shift_ease(2.0), 1.0);
+    }
+
+    #[test]
+    fn shift_offset_start_midpoint_timeout() {
+        let from = egui::pos2(0.0, 0.0);
+        let to = egui::pos2(120.0, 0.0);
+        // At (and before) the start: still standing at from.
+        assert_eq!(
+            drag_shift_offset_at(from, to, 10.0, 10.0),
+            egui::vec2(-120.0, 0.0)
+        );
+        assert_eq!(
+            drag_shift_offset_at(from, to, 10.0, 9.0),
+            egui::vec2(-120.0, 0.0)
+        );
+        // Midpoint of the 150ms: 87.5% of the way there.
+        let mid = drag_shift_offset_at(from, to, 10.0, 10.0 + DRAG_SHIFT_SECS / 2.0);
+        assert!((mid.x - (-15.0)).abs() < 1e-3, "mid offset {mid:?}");
+        assert_eq!(mid.y, 0.0);
+        // At and past the timeout: arrived, zero offset.
+        assert_eq!(
+            drag_shift_offset_at(from, to, 10.0, 10.0 + DRAG_SHIFT_SECS),
+            egui::Vec2::ZERO
+        );
+        assert_eq!(
+            drag_shift_offset_at(from, to, 10.0, 11.0),
+            egui::Vec2::ZERO
+        );
     }
 }

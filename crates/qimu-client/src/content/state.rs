@@ -100,6 +100,16 @@ pub(crate) struct ContentState {
     /// start, spent by the drop resolve in the same render,
     /// cleared on release.
     pub(crate) module_card_drag: Option<ModuleCardDrag>,
+    /// The armed drag's floating face + placeholder seat
+    /// (drag-float batch 2026-12-21): created at the same
+    /// press that seats `module_card_drag`, cleared with
+    /// it on release / cancel / Escape. Kept beside the
+    /// seat rather than inside it — CardDragSeat is the
+    /// shared drag machine's type (drag.rs) and carries
+    /// no face; this wall's face, home group, shown
+    /// placeholder seat and shift animation are this
+    /// wall's own state with the drag's exact lifetime.
+    pub(crate) module_drag_float: Option<ModuleDragFloat>,
     /// The #30 wall's module list cache (perf batch
     /// 2026-12-12): (change stamp, requested language,
     /// modules) as last read by the wall render. The
@@ -162,6 +172,7 @@ impl Default for ContentState {
             module_delete_confirm: None,
             merge_review: None,
             module_card_drag: None,
+            module_drag_float: None,
             module_wall_cache: None,
             module_sections_cache: None,
             module_folder_menu_cache: None,
@@ -191,6 +202,45 @@ pub(crate) struct ModuleCardDrag {
     /// six-capability convergence put every card wall
     /// on the one seat.
     pub(crate) seat: CardDragSeat,
+}
+
+/// The placeholder seat a #30 drag currently shows in
+/// its home group (drag-float batch 2026-12-21).
+/// `Unset` stands between the press and the arm (and
+/// for a batch whose cards span folders, which never
+/// placeholders — cross-folder filing stays the
+/// sidebar tree's seat); `Shown(before)` inserts the
+/// placeholder slots in front of `before` (None = the
+/// group's end) and removes the dragged cards from
+/// the display order; `Withdrawn` is the pointer
+/// standing outside the home landing (another group,
+/// the sidebar, off the wall) — the dragged cards
+/// stand back in place with their armed wash and no
+/// placeholder shows.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum ModuleDragPlaceholder {
+    Unset,
+    Shown(Option<String>),
+    Withdrawn,
+}
+
+/// One #30 drag's floating-face state, beside
+/// ModuleCardDrag (see `module_drag_float`): the
+/// pressed card's face for the translucent float, the
+/// batch's home folder when every dragged card shares
+/// one (None = the batch spans folders, so no
+/// placeholder and no wall landing, exactly the
+/// standing same-group rule), the placeholder seat
+/// the wall currently shows, the pointer position
+/// that seat was established at (the anti-oscillation
+/// hysteresis anchor — see wall.rs's resolve), and
+/// the yield animation the shifted cards ride.
+pub(crate) struct ModuleDragFloat {
+    pub(crate) face: DragFloatFace,
+    pub(crate) home: Option<Option<String>>,
+    pub(crate) placeholder: ModuleDragPlaceholder,
+    pub(crate) seat_pos: Option<egui::Pos2>,
+    pub(crate) shift: DragShiftAnim,
 }
 
 /// Content frames: the maintenance wall (prototype wallView) and

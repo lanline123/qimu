@@ -214,6 +214,68 @@ impl App {
         // PAINTED card lands exactly on the content box's
         // right edge — the title row's own line.
         let body_w = ui.available_width() - 10.0;
+        // The placeholder order (drag-float batch, user
+        // ruling 2026-12-21): while an entry drag stands
+        // armed, the dragged entries leave the list and a
+        // placeholder slot stands at the seat the pointer
+        // indicates; the other entries shift on the shared
+        // shift animation (their slot heights read the
+        // previous frame's rects — entry cards are
+        // variable-height). The seam strips keep their
+        // rhythm around every display slot.
+        let entry_dragged_ids: Vec<String> = self
+            .index
+            .canonical_entry_press
+            .as_ref()
+            .filter(|p| p.gate.armed)
+            .map(|p| {
+                p.positions
+                    .iter()
+                    .filter_map(|pos| entry_order.get(*pos).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entry_rect_key = format!("entry-rects:{index_id}:{branch}");
+        let entry_active_key = format!("entry-order:{index_id}:{branch}");
+        let entry_display: Vec<Option<usize>> = if entry_dragged_ids.is_empty() {
+            (0..cards.len()).map(Some).collect()
+        } else {
+            match dragfloat_begin(
+                ui,
+                &entry_rect_key,
+                &entry_active_key,
+                &entry_order,
+                &entry_dragged_ids,
+                true,
+            ) {
+                Some(slots) => slots
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().map(|id| {
+                            entry_order
+                                .iter()
+                                .position(|r| r == id)
+                                .unwrap_or(0)
+                        })
+                    })
+                    .collect(),
+                None => (0..cards.len()).map(Some).collect(),
+            }
+        };
+        let entry_placeholder_active =
+            entry_display.iter().any(|slot| slot.is_none());
+        let entry_prev_heights: std::collections::HashMap<String, f32> =
+            dragfloat_prev(ui, &entry_rect_key)
+                .rects
+                .into_iter()
+                .map(|(id, rect)| (id, rect.height()))
+                .collect();
+        let entry_display_id = |slot: &Option<usize>| -> Option<String> {
+            match slot {
+                Some(i) => entry_order.get(*i).cloned(),
+                None => entry_dragged_ids.first().cloned(),
+            }
+        };
         egui::ScrollArea::vertical()
             .id_salt("canonical-entry-list")
             // Right reserve (the original detail faces'
@@ -239,27 +301,99 @@ impl App {
                     ui,
                     &list_id,
                     None,
-                    cards.first().map(|c| canonical_entry_id(&c.stored)),
+                    entry_display.first().and_then(entry_display_id),
                     actions,
                 );
                 entry_seam_rects.push(seam_rect);
-                for i in 0..cards.len() {
+                for (display_at, display_slot) in
+                    entry_display.iter().enumerate()
+                {
+                    let Some(i) = *display_slot else {
+                        // The placeholder slot at the pressed
+                        // card's height (a batch collapses
+                        // to the one slot), then the trailing
+                        // seam in the standing rhythm.
+                        let height = self
+                            .index
+                            .canonical_entry_press
+                            .as_ref()
+                            .map(|p| p.size.y)
+                            .unwrap_or(220.0);
+                        let rect = dragfloat_placeholder_slot(
+                            ui,
+                            egui::vec2(body_w, height),
+                        );
+                        let at = self
+                            .index
+                            .canonical_entry_press
+                            .as_ref()
+                            .map(|p| p.pos)
+                            .unwrap_or(0);
+                        entry_card_rects.push((at, rect));
+                        ui.add_space(4.0);
+                        let seam_rect = self.canonical_seam_ui(
+                            ui,
+                            &list_id,
+                            entry_dragged_ids.first().cloned(),
+                            entry_display
+                                .get(display_at + 1)
+                                .and_then(entry_display_id),
+                            actions,
+                        );
+                        entry_seam_rects.push(seam_rect);
+                        ui.add_space(4.0);
+                        continue;
+                    };
                     let card = &cards[i];
                     let entry_id = canonical_entry_id(&card.stored);
                     let is_active_card = matches!(
                         self.page_ref.target.current(),
                         crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
                     );
-                    let (card_rect, blocked_rects) = self.canonical_entry_card_ui(
-                        ui,
-                        i,
-                        card,
-                        &stored_entries,
-                        card_inner_width,
-                        entry_drag_armed,
-                        actions,
-                    );
-                    entry_card_rects.push((i, card_rect));
+                    let (layout_rect, card_rect, blocked_rects) =
+                        if entry_placeholder_active {
+                            // Shifted on the shared animation
+                            // into its display slot; the
+                            // layout rect is the geometry
+                            // every collection reads.
+                            let height = entry_prev_heights
+                                .get(&entry_id)
+                                .copied()
+                                .unwrap_or(220.0);
+                            let this = &mut *self;
+                            let actions_ref = &mut *actions;
+                            let (layout, inner) = dragfloat_slot(
+                                ui,
+                                egui::vec2(body_w, height),
+                                &entry_id,
+                                |ui| {
+                                    this.canonical_entry_card_ui(
+                                        ui,
+                                        i,
+                                        card,
+                                        &stored_entries,
+                                        card_inner_width,
+                                        entry_drag_armed,
+                                        actions_ref,
+                                    )
+                                },
+                            );
+                            let (painted, blocked) = inner;
+                            (layout, painted, blocked)
+                        } else {
+                            let (rect, blocked) =
+                                self.canonical_entry_card_ui(
+                                    ui,
+                                    i,
+                                    card,
+                                    &stored_entries,
+                                    card_inner_width,
+                                    entry_drag_armed,
+                                    actions,
+                                );
+                            (rect, rect, blocked)
+                        };
+                    entry_card_rects.push((i, layout_rect));
                     // While the drag is armed its card is
                     // dimmed out of the wall (the original
                     // wall's painting).
@@ -459,9 +593,9 @@ impl App {
                         ui,
                         &list_id,
                         Some(entry_id),
-                        cards
-                            .get(i + 1)
-                            .map(|c| canonical_entry_id(&c.stored)),
+                        entry_display
+                            .get(display_at + 1)
+                            .and_then(entry_display_id),
                         actions,
                     );
                     entry_seam_rects.push(seam_rect);
@@ -479,6 +613,18 @@ impl App {
                     }
                 }
             });
+        // Leave the layout rects for the next frame's
+        // placeholder seat (drag-float batch).
+        dragfloat_store_rects(
+            ui,
+            &entry_rect_key,
+            entry_card_rects
+                .iter()
+                .filter_map(|(pos, rect)| {
+                    entry_order.get(*pos).map(|id| (id.clone(), *rect))
+                })
+                .collect(),
+        );
         // A fresh primary press on a card starts the entry
         // drag's long-press watch (created after the
         // render, from real-built card geometry — the
@@ -541,19 +687,83 @@ impl App {
                 if let Some(pos) =
                     ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
                 {
-                    let target = canonical_entry_drag_target(&entry_card_rects, pos);
-                    if let Some(seam) = entry_seam_rects.get(target) {
-                        // The active seam is the insert
-                        // affordance itself, lit — dragging
-                        // and clicking share one exact
-                        // insertion line (the original wall's
-                        // painting).
-                        paint_insert_affordance(ui, *seam, true);
-                    }
+                    // The placeholder seat is the drop
+                    // (drag-float batch); no placeholder
+                    // keeps the lit seam at the drag target.
+                    let standing = dragfloat_active_before_for(
+                        ui,
+                        &entry_active_key,
+                        &entry_dragged_ids,
+                    );
+                    let target = match &standing {
+                        Some(before) => before
+                            .as_ref()
+                            .and_then(|id| {
+                                entry_order.iter().position(|r| r == id)
+                            })
+                            .unwrap_or(entry_order.len()),
+                        None => {
+                            let target = canonical_entry_drag_target(
+                                &entry_card_rects,
+                                pos,
+                            );
+                            if let Some(seam) = entry_seam_rects.get(target) {
+                                // The active seam is the insert
+                                // affordance itself, lit —
+                                // dragging and clicking share
+                                // one exact insertion line (the
+                                // original wall's painting).
+                                paint_insert_affordance(ui, *seam, true);
+                            }
+                            target
+                        }
+                    };
+                    // The entry card itself floats: its
+                    // resolved version's cover, title and
+                    // tags, at standard-card width — the
+                    // entry card's own wide form would
+                    // paint its cover slot across the whole
+                    // list width. Grip scales with the rect.
                     let clip = ui.clip_rect();
-                    let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
-                    paint_drag_ghost(ui, ghost, &press.title, press.positions.len());
+                    if clip.contains(pos) {
+                        let card = cards.get(press.pos);
+                        let face = drag_float_face(
+                            press.title.clone(),
+                            card.map(|c| c.resolved_version_id.clone())
+                                .unwrap_or_default(),
+                            0,
+                            None,
+                            None,
+                            CardTags {
+                                draft: card
+                                    .is_some_and(|c| c.version_number.is_empty()),
+                                pages: card
+                                    .map(|c| c.page_count as i64)
+                                    .filter(|n| *n > 0),
+                                missing: card
+                                    .is_some_and(|c| c.missing_translation),
+                                ..Default::default()
+                            },
+                        );
+                        let width = press.size.x.min(320.0);
+                        let size = egui::vec2(
+                            width,
+                            width * 9.0 / 16.0 + CARD_BODY_H,
+                        );
+                        let grab = egui::vec2(
+                            press.grab.x * size.x / press.size.x.max(1.0),
+                            press.grab.y * size.y / press.size.y.max(1.0),
+                        );
+                        let rect = drag_ghost_rect(pos, grab, size, clip);
+                        self.paint_drag_float(
+                            ui,
+                            rect,
+                            &face,
+                            press.positions.len(),
+                        );
+                    }
                     if ui.input(|i| i.pointer.any_released()) {
+                        dragfloat_clear(ui, &entry_active_key);
                         // The batch reseats as one block;
                         // a no-change landing stays silent
                         // in the handler (tail line A).

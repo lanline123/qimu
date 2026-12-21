@@ -24,6 +24,7 @@ mod control;
 mod deck_bar;
 mod direct_show;
 mod drag;
+mod dragfloat;
 mod drop_import;
 mod error_text;
 mod ext_open;
@@ -130,6 +131,7 @@ use unit_text::{desc_line, lang_code_of, lang_display_name, page_desc, page_note
 use content_light::{light_pages_of, LightCtx, LightPage, LightState};
 use deck_bar::*;
 use drag::*;
+use dragfloat::*;
 use ext_open::*;
 use fonts::*;
 use index_controls::swap_lang_row;

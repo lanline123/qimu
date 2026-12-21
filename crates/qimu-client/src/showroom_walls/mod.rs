@@ -965,7 +965,155 @@ impl App {
     /// a live press. Mirrors content_wall's card-press
     /// discipline (App::card_press).
     pub(super) fn deck_drag_housekeep(&mut self, ui: &mut egui::Ui) {
-        folder_drag_housekeep(ui, &mut self.showroom.deck_press);
+        // The folder-drag housekeeping's own discipline
+        // (gate, payload keep-warm, Escape mirror, release
+        // retire), with the card itself floating in place
+        // of the shared empty-frame ghost (drag-float
+        // batch, user ruling 2026-12-21). The shared
+        // folder_drag_housekeep paints that ghost
+        // unconditionally, so this face runs the same
+        // steps itself; the float paints only while the
+        // pointer stands inside the wall clip — over the
+        // sidebar tree it would cover the folder row's
+        // dashed drop frame, which is the feedback that
+        // matters there.
+        if gate_housekeep(
+            ui,
+            self.showroom.deck_press.as_mut().map(|p| &mut p.gate),
+        ) == DragSeatStep::Cancel
+        {
+            self.showroom.deck_press = None;
+        }
+        if let Some(press) = self.showroom.deck_press.clone() {
+            if press.gate.armed {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    DeckFolderDrag {
+                        ids: press.ids.clone(),
+                        library: press.library,
+                    },
+                );
+            }
+        }
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            self.showroom.deck_press = None;
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.showroom.deck_press = None;
+        }
+    }
+
+    /// The dragged showroom card's face for the float:
+    /// the cover / presentation / tags the wall card
+    /// itself presents, read off the same sources the
+    /// card fns read (library_cover covers the live list
+    /// and the local rows; an unlanded canonical demo
+    /// paints through its presentation channel).
+    fn sr_drag_face(&self, id: &str, title: &str) -> DragFloatFace {
+        let item = self
+            .find_showroom_item(id)
+            .or_else(|| {
+                self.inbox
+                    .iter()
+                    .find(|x| s(x, "item_id") == id)
+                    .cloned()
+            })
+            .or_else(|| self.group_space_item(id));
+        let (cover, cover_fb) = self.library_cover(id);
+        let presentation = item
+            .as_ref()
+            .is_some_and(|it| {
+                showroom_is_canon(it)
+                    || s(it, "item_kind") == "showroom"
+            })
+            .then(|| id.to_string())
+            .filter(|_| !self.showroom_is_local(id));
+        let pages = item
+            .as_ref()
+            .and_then(|it| showroom_card_pages(it))
+            .filter(|n| *n > 0);
+        drag_float_face(
+            title.to_string(),
+            cover.clone(),
+            0,
+            None,
+            presentation,
+            CardTags {
+                pages,
+                missing: cover_fb && !cover.is_empty(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The folder-drag presses' floats, painted after
+    /// the wall render (showroom_wall's tail) so the
+    /// cards never cover the floating card.
+    pub(super) fn sr_paint_press_floats(&mut self, ui: &egui::Ui) {
+        if let Some(press) = self
+            .showroom
+            .deck_press
+            .clone()
+            .filter(|p| p.gate.armed)
+        {
+            self.sr_paint_drag_float(
+                ui,
+                &press.ids,
+                &press.title,
+                press.grab,
+                press.size,
+            );
+        }
+        if let Some(press) = self
+            .showroom
+            .inbox_press
+            .clone()
+            .filter(|p| p.gate.armed)
+        {
+            self.sr_paint_drag_float(
+                ui,
+                &press.ids,
+                &press.title,
+                press.grab,
+                press.size,
+            );
+        }
+    }
+
+    /// Paint the dragged card floating under the pointer
+    /// (drag-float batch): the press rect is the card's
+    /// cover, so the float stands at the whole card's
+    /// size — cover plus the one body height — with the
+    /// press's own grip. Nothing paints while the
+    /// pointer stands outside the wall clip (the sidebar
+    /// tree's drop frame stays uncovered there).
+    fn sr_paint_drag_float(
+        &mut self,
+        ui: &egui::Ui,
+        ids: &[String],
+        title: &str,
+        grab: egui::Vec2,
+        cover_size: egui::Vec2,
+    ) {
+        let Some(pos) =
+            ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let size = egui::vec2(
+            cover_size.x,
+            cover_size.x * 9.0 / 16.0 + CARD_BODY_H,
+        );
+        let rect = drag_ghost_rect(pos, grab, size, clip);
+        let face = self.sr_drag_face(ids.first().map(String::as_str).unwrap_or(""), title);
+        self.paint_drag_float(ui, rect, &face, ids.len());
     }
 
     /// The cover version of a live item: the first
@@ -1075,12 +1223,156 @@ impl App {
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
         let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
-        for row in items.chunks(columns) {
-            ui.horizontal_top(|ui| {
-                for item in row {
-                    card(self, ui, item, (width - 2.0).max(1.0));
+        let card_w = (width - 2.0).max(1.0);
+        // The placeholder grid (drag-float batch, user
+        // ruling 2026-12-21): while an order drag stands
+        // armed on a card of this group, the group renders
+        // in placeholder order — the dragged batch leaves
+        // the wall, a placeholder slot stands at the seat
+        // the pointer indicates, and the other cards shift
+        // aside on the shared shift animation. The seat
+        // reads the previous frame's layout rects (stored
+        // below on every render); the landing reads the
+        // standing seat back (order_resolve_*), so the
+        // drop is exactly the placeholder shown. A group
+        // the batch does not stand in — another folder
+        // section, the favorites beside the local decks —
+        // renders as it always has: the reorder never
+        // leaves its home group, and neither does the
+        // placeholder.
+        let press = self
+            .showroom
+            .order_press
+            .as_ref()
+            .filter(|p| p.gate.armed)
+            .cloned();
+        let dragged: Vec<String> =
+            press.as_ref().map(|p| p.ids.clone()).unwrap_or_default();
+        // The group's id space: the merged stamp where it
+        // stands, item_id on the share-shaped walls, the
+        // row id elsewhere — while a drag stands, the
+        // space the dragged ids actually answer to wins,
+        // so a group whose rows carry both ids (the inbox
+        // record and its item) still seats its placeholder.
+        let group_ids: Vec<String> = if !dragged.is_empty() {
+            [
+                items.iter().map(Self::sr_entry_sel_id).collect::<Vec<_>>(),
+                items.iter().map(|i| s(i, "item_id")).collect::<Vec<_>>(),
+                items.iter().map(|i| s(i, "id")).collect::<Vec<_>>(),
+            ]
+            .into_iter()
+            .max_by_key(|ids| {
+                ids.iter().filter(|id| dragged.contains(id)).count()
+            })
+            .unwrap_or_default()
+        } else if matches!(self.showroom.zone.as_str(), "inbox" | "groups")
+            || items
+                .iter()
+                .all(|i| !s(i, "item_id").is_empty() && s(i, "id").is_empty())
+        {
+            items.iter().map(|i| s(i, "item_id")).collect()
+        } else {
+            items
+                .iter()
+                .map(|i| {
+                    let id = Self::sr_entry_sel_id(i);
+                    if id.is_empty() {
+                        s(i, "item_id")
+                    } else {
+                        id
+                    }
+                })
+                .collect()
+        };
+        let rect_key = format!(
+            "showroom-rects:{}:{}",
+            self.showroom.zone,
+            group_ids.first().cloned().unwrap_or_default()
+        );
+        let slots = press.as_ref().and_then(|press| {
+            // The favorites list seats only in the
+            // favorites group: a local deck whose id
+            // happens to equal a favorited item_id must
+            // not grow a second placeholder below.
+            if press.list == "favorites"
+                && !items
+                    .iter()
+                    .any(|i| dragged.contains(&s(i, "item_id")))
+            {
+                return None;
+            }
+            dragfloat_begin(
+                ui,
+                &rect_key,
+                &format!("showroom-order:{}", press.list),
+                &group_ids,
+                &dragged,
+                false,
+            )
+        });
+        let frame_start = self.showroom.frame_rects.len();
+        match slots {
+            Some(slots) => {
+                let by_id: std::collections::HashMap<&str, &Value> = group_ids
+                    .iter()
+                    .map(String::as_str)
+                    .zip(items.iter())
+                    .collect();
+                let card_h = card_w * 9.0 / 16.0 + CARD_BODY_H;
+                let mut layout: Vec<(String, egui::Rect)> = Vec::new();
+                for row in slots.chunks(columns.max(1)) {
+                    ui.horizontal_top(|ui| {
+                        for slot in row {
+                            match slot {
+                                Some(id) => {
+                                    if let Some(item) = by_id.get(id.as_str()) {
+                                        let this = &mut *self;
+                                        let card_fn = &mut card;
+                                        let (rect, _) = dragfloat_slot(
+                                            ui,
+                                            egui::vec2(card_w, card_h),
+                                            id,
+                                            |ui| card_fn(this, ui, item, card_w),
+                                        );
+                                        layout.push((id.clone(), rect));
+                                    }
+                                }
+                                None => {
+                                    let rect = dragfloat_placeholder_slot(
+                                        ui,
+                                        egui::vec2(card_w, card_h),
+                                    );
+                                    self.showroom.frame_rects.push(rect);
+                                    if let Some(first) = dragged.first() {
+                                        layout.push((first.clone(), rect));
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
-            });
+                dragfloat_store_rects(ui, &rect_key, layout);
+            }
+            None => {
+                for row in items.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        for item in row {
+                            card(self, ui, item, card_w);
+                        }
+                    });
+                }
+                // Leave the layout rects for the frame a
+                // drag arms on this group.
+                let rects: Vec<egui::Rect> =
+                    self.showroom.frame_rects[frame_start..].to_vec();
+                if rects.len() == items.len() {
+                    dragfloat_store_rects(
+                        ui,
+                        &rect_key,
+                        group_ids.into_iter().zip(rects).collect(),
+                    );
+                }
+            }
         }
         ui.spacing_mut().item_spacing = prev_spacing;
     }
@@ -1673,11 +1965,51 @@ impl App {
         let Some(press) = self.showroom.order_press.clone() else {
             return;
         };
-        if press.list != list {
+        if press.list != list || !press.gate.armed {
             return;
         }
-        let ghost = self.order_ghost_free();
-        if let Some(before) = flat_drag_resolve(ui, &press.seat(), rects, ghost) {
+        // The placeholder seat is the drop (drag-float
+        // batch): the wall already shows where the batch
+        // lands, so the release lands that seat — inside
+        // the wall clip only, exactly the flat resolve's
+        // own boundary (a release over the sidebar files
+        // through the tree or cancels, never reseats).
+        // The float rides here unless a sibling folder
+        // press already paints it.
+        let active_key = format!("showroom-order:{list}");
+        if let Some(before) = dragfloat_active_before_for(ui, &active_key, &press.ids) {
+            if self.order_ghost_free() {
+                self.sr_paint_drag_float(
+                    ui,
+                    &press.ids,
+                    &press.title,
+                    press.grab,
+                    press.size,
+                );
+            }
+            let inside = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .is_some_and(|pos| ui.clip_rect().contains(pos));
+            if inside && ui.input(|i| i.pointer.any_released()) {
+                dragfloat_clear(ui, &active_key);
+                self.order_land(&press, before);
+            }
+            return;
+        }
+        // No placeholder stood (the batch's group is not
+        // on this render — a search hid it): the shared
+        // flat resolve keeps its seam, ghost-free, and
+        // the float stands in for the ghost.
+        if self.order_ghost_free() {
+            self.sr_paint_drag_float(
+                ui,
+                &press.ids,
+                &press.title,
+                press.grab,
+                press.size,
+            );
+        }
+        if let Some(before) = flat_drag_resolve(ui, &press.seat(), rects, false) {
             self.order_land(&press, before);
         }
     }
@@ -1697,12 +2029,45 @@ impl App {
         let Some(press) = self.showroom.order_press.clone() else {
             return;
         };
-        if press.list != list {
+        if press.list != list || !press.gate.armed {
             return;
         }
-        let ghost = self.order_ghost_free();
+        // The placeholder seat is the drop, as on the flat
+        // walls: it stands in the batch's home group only
+        // (showroom_cards seats it there), so the
+        // partitioned restriction — a reorder never
+        // refiles — is the placeholder's own shape now.
+        let active_key = format!("showroom-order:{list}");
+        if let Some(before) = dragfloat_active_before_for(ui, &active_key, &press.ids) {
+            if self.order_ghost_free() {
+                self.sr_paint_drag_float(
+                    ui,
+                    &press.ids,
+                    &press.title,
+                    press.grab,
+                    press.size,
+                );
+            }
+            let inside = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .is_some_and(|pos| ui.clip_rect().contains(pos));
+            if inside && ui.input(|i| i.pointer.any_released()) {
+                dragfloat_clear(ui, &active_key);
+                self.order_land(&press, before);
+            }
+            return;
+        }
+        if self.order_ghost_free() {
+            self.sr_paint_drag_float(
+                ui,
+                &press.ids,
+                &press.title,
+                press.grab,
+                press.size,
+            );
+        }
         if let Some(before) =
-            partitioned_drag_resolve(ui, &press.seat(), cards, blocks, &[], home, ghost)
+            partitioned_drag_resolve(ui, &press.seat(), cards, blocks, &[], home, false)
         {
             self.order_land(&press, before);
         }
@@ -1934,7 +2299,36 @@ impl App {
     /// press. Mirrors the deck drag's housekeeping
     /// (App::deck_drag_housekeep), one payload over.
     pub(super) fn inbox_drag_housekeep(&mut self, ui: &mut egui::Ui) {
-        folder_drag_housekeep(ui, &mut self.showroom.inbox_press);
+        // The deck housekeeping's discipline on the inbox
+        // press (drag-float batch): gate, payload
+        // keep-warm, the card itself floating inside the
+        // wall clip, Escape mirror, release retire.
+        if gate_housekeep(
+            ui,
+            self.showroom.inbox_press.as_mut().map(|p| &mut p.gate),
+        ) == DragSeatStep::Cancel
+        {
+            self.showroom.inbox_press = None;
+        }
+        if let Some(press) = self.showroom.inbox_press.clone() {
+            if press.gate.armed {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    InboxFolderDrag {
+                        ids: press.ids.clone(),
+                    },
+                );
+            }
+        }
+        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            self.showroom.inbox_press = None;
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.showroom.inbox_press = None;
+        }
     }
 
     /// An inbox share's folder assignment (the inbox tree's

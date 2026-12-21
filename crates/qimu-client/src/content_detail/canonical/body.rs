@@ -222,11 +222,80 @@ impl App {
                     .collect();
             let version_id = version.id.clone();
             let (_, page_cell_w) = showroom_columns_for_width(wall_w, 280.0);
+            // The placeholder order (drag-float batch, user
+            // ruling 2026-12-21): while a page drag stands
+            // armed, the dragged references leave the wall
+            // and a placeholder slot stands at the seat the
+            // pointer indicates; the other cards take their
+            // shifted places in the display order. The
+            // shift animation does not ride here — the card
+            // body is one inline loop over the mutable
+            // snapshot, and wrapping it in a translated
+            // scope is a borrow refactor of the whole loop;
+            // the placeholder and the float carry the
+            // ruling's shape, the glide is the declared
+            // remainder. A page drag over the version wall
+            // below keeps its placeholder at the last seat
+            // (the seat only follows the pointer over this
+            // wall's geometry).
+            let page_dragged: Vec<String> = cu
+                .page_drag
+                .as_ref()
+                .filter(|d| d.seat.armed())
+                .map(|d| d.seat.ids.clone())
+                .unwrap_or_default();
+            let page_rect_key = format!("canon31-page-rects:{version_id}");
+            let page_active_key = format!("canon31-page-order:{version_id}");
+            let page_slots: Vec<Option<usize>> = if page_dragged.is_empty() {
+                (0..cu.pages.len()).map(Some).collect()
+            } else {
+                match dragfloat_begin(
+                    ui,
+                    &page_rect_key,
+                    &page_active_key,
+                    &refs,
+                    &page_dragged,
+                    false,
+                ) {
+                    Some(slots) => slots
+                        .iter()
+                        .map(|slot| {
+                            slot.as_ref().map(|id| {
+                                refs.iter()
+                                    .position(|r| r == id)
+                                    .unwrap_or(0)
+                            })
+                        })
+                        .collect(),
+                    None => (0..cu.pages.len()).map(Some).collect(),
+                }
+            };
             let prev_spacing = ui.spacing().item_spacing;
             ui.spacing_mut().item_spacing =
                 egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
             ui.horizontal_wrapped(|ui| {
-                for slot in 0..cu.pages.len() {
+                for display_slot in page_slots.clone() {
+                    let Some(slot) = display_slot else {
+                        // The placeholder slot at the card's
+                        // size; its rect rides page_rects
+                        // under the first dragged slot, the
+                        // seat computation's stable hover.
+                        let rect = dragfloat_placeholder_slot(
+                            ui,
+                            egui::vec2(
+                                page_cell_w,
+                                page_cell_w * 9.0 / 16.0 + CARD_BODY_H,
+                            ),
+                        );
+                        let at = page_dragged
+                            .first()
+                            .and_then(|id| {
+                                refs.iter().position(|r| r == id)
+                            })
+                            .unwrap_or(0);
+                        page_rects.push((at, rect));
+                        continue;
+                    };
                     // The card's fields, extracted before
                     // any cu mutation in this iteration
                     // (perf P2 index loop).
@@ -749,6 +818,18 @@ impl App {
                 }
             });
             ui.spacing_mut().item_spacing = prev_spacing;
+            // Leave the layout rects for the next frame's
+            // placeholder seat (drag-float batch).
+            dragfloat_store_rects(
+                ui,
+                &page_rect_key,
+                page_rects
+                    .iter()
+                    .filter_map(|(slot, rect)| {
+                        refs.get(*slot).map(|id| (id.clone(), *rect))
+                    })
+                    .collect(),
+            );
             // The page drag's resolve (line WK): the shared
             // drag machine's feedback layer and the drop,
             // resolved after the grid when every page rect is
@@ -777,63 +858,59 @@ impl App {
                         .map(|(_, r)| pos.y <= r.bottom() + CARD_GRID_GAP)
                         .unwrap_or(false);
                     if in_band {
-                        let target = deck_drag_target(&page_rects, pos);
-                        {
-                            // The seam marks where the
-                            // dragged card lands: in front
-                            // of the card under the pointer
-                            // (it takes that card's place),
-                            // or behind the last card below
-                            // the wall.
-                            paint_grid_seam(
-                                ui.painter(),
-                                &page_rects,
-                                target,
-                                ui.clip_rect(),
-                                false,
-                            );
-                            if released {
-                                // Batch reseat (S5): the whole
-                                // dragged set lands as one
-                                // block at the seam.
-                                let before_id = refs[target.min(refs.len())..]
+                        // The placeholder seat is the drop
+                        // (drag-float batch): the wall shows
+                        // where the batch lands, the release
+                        // lands that seat. No placeholder
+                        // (the batch off this render) keeps
+                        // the shared seam at the deck target.
+                        let standing = dragfloat_active_before_for(
+                            ui,
+                            &page_active_key,
+                            &drag.seat.ids,
+                        );
+                        let before_id = match &standing {
+                            Some(before) => before.clone(),
+                            None => {
+                                let target =
+                                    deck_drag_target(&page_rects, pos);
+                                paint_grid_seam(
+                                    ui.painter(),
+                                    &page_rects,
+                                    target,
+                                    ui.clip_rect(),
+                                    false,
+                                );
+                                refs[target.min(refs.len())..]
                                     .iter()
-                                    .find(|r| !drag.seat.ids.iter().any(|d| d == *r))
-                                    .cloned();
-                                if let Some(ids) = batch_reseat_order(
-                                    &refs,
-                                    &drag.seat.ids,
-                                    before_id.as_deref(),
-                                ) {
-                                    acts.push(
-                                        CanonicalAct::ReorderPages {
-                                            version_id: version_id
-                                                .clone(),
-                                            language: cu
-                                                .pages_language
-                                                .clone(),
-                                            ordered_reference_ids: ids,
-                                        },
-                                    );
-                                }
+                                    .find(|r| {
+                                        !drag.seat.ids.iter().any(|d| d == *r)
+                                    })
+                                    .cloned()
+                            }
+                        };
+                        if released {
+                            dragfloat_clear(ui, &page_active_key);
+                            // Batch reseat (S5): the whole
+                            // dragged set lands as one block
+                            // at the seat.
+                            if let Some(ids) = batch_reseat_order(
+                                &refs,
+                                &drag.seat.ids,
+                                before_id.as_deref(),
+                            ) {
+                                acts.push(CanonicalAct::ReorderPages {
+                                    version_id: version_id.clone(),
+                                    language: cu.pages_language.clone(),
+                                    ordered_reference_ids: ids,
+                                });
                             }
                         }
                     }
-                    let ghost = drag_ghost_rect(
-                        pos,
-                        drag.seat.grab,
-                        drag.seat.size,
-                        ui.ctx().content_rect(),
-                    );
-                    paint_drag_ghost_on(
-                        &ui.ctx().layer_painter(egui::LayerId::new(
-                            egui::Order::Foreground,
-                            egui::Id::new("canon-page-drag-ghost"),
-                        )),
-                        ghost,
-                        &drag.seat.title,
-                        drag.seat.ids.len(),
-                    );
+                    // The float itself paints after the
+                    // version wall below (drag-float batch):
+                    // painted here, the version cards would
+                    // cover it on the trip down to them.
                 }
             }
             // The insertion-seam seat (user rulings
@@ -1005,11 +1082,86 @@ impl App {
             }
         }
         let (_, version_cell_w) = showroom_columns_for_width(wall_w, 280.0);
+        // The placeholder order (drag-float batch): while
+        // a version drag stands armed on a seam seat, the
+        // dragged card leaves the wall and a placeholder
+        // stands where it will land. Over another card's
+        // CENTRE the placeholder stands down and the wall
+        // renders whole — the centre is the merge drop,
+        // and shifting its card away under the pointer
+        // would spend the merge semantics the ruling
+        // keeps. The shift animation does not ride here
+        // for the page wall's reason (one inline loop over
+        // the mutable snapshot).
+        let version_dragged: Vec<String> = cu
+            .version_drag
+            .as_ref()
+            .filter(|d| d.seat.armed())
+            .map(|d| vec![d.id.clone()])
+            .unwrap_or_default();
+        let version_rect_key =
+            format!("canon31-version-rects:{}", s(&cu.module, "id"));
+        let version_active_key =
+            format!("canon31-version-order:{}", s(&cu.module, "id"));
+        let version_centre_hover = if version_dragged.is_empty() {
+            false
+        } else {
+            let prev_rects: Vec<(String, egui::Rect)> = order
+                .iter()
+                .filter_map(|id| {
+                    cu.version_card_rects.get(id).map(|r| (id.clone(), *r))
+                })
+                .collect();
+            ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .is_some_and(|pos| {
+                    centre_drop_target(&prev_rects, pos, &version_dragged)
+                        != CardDropTarget::Seam
+                })
+        };
+        let version_slots: Vec<Option<usize>> =
+            if version_dragged.is_empty() || version_centre_hover {
+                (0..cu.versions.len()).map(Some).collect()
+            } else {
+                match dragfloat_begin(
+                    ui,
+                    &version_rect_key,
+                    &version_active_key,
+                    &order,
+                    &version_dragged,
+                    false,
+                ) {
+                    Some(slots) => slots
+                        .iter()
+                        .map(|slot| {
+                            slot.as_ref().map(|id| {
+                                order
+                                    .iter()
+                                    .position(|r| r == id)
+                                    .unwrap_or(0)
+                            })
+                        })
+                        .collect(),
+                    None => (0..cu.versions.len()).map(Some).collect(),
+                }
+            };
+        let mut version_placeholder_rect: Option<egui::Rect> = None;
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing =
             egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
         ui.horizontal_wrapped(|ui| {
-            for idx in 0..cu.versions.len() {
+            for display_idx in version_slots.clone() {
+                let Some(idx) = display_idx else {
+                    version_placeholder_rect = Some(
+                        dragfloat_placeholder_slot(
+                            ui,
+                            egui::vec2(
+                                version_cell_w,
+                                version_cell_w * 9.0 / 16.0 + CARD_BODY_H,
+                            ),
+                        ),
+                    );
+                    continue;
+                };
                 rendered_cards += 1;
                 // The card's fields, extracted before any
                 // cu mutation in this iteration (perf P2
@@ -1728,6 +1880,35 @@ impl App {
                 }
             }
         });
+        // Leave the layout rects for the next frame's
+        // placeholder seat (drag-float batch): display
+        // order, the placeholder under the dragged id.
+        {
+            let mut layout: Vec<(String, egui::Rect)> = Vec::new();
+            for slot in &version_slots {
+                match slot {
+                    Some(idx) => {
+                        if let (Some(id), Some(rect)) = (
+                            order.get(*idx),
+                            order
+                                .get(*idx)
+                                .and_then(|id| cu.version_card_rects.get(id)),
+                        ) {
+                            layout.push((id.clone(), *rect));
+                        }
+                    }
+                    None => {
+                        if let (Some(id), Some(rect)) = (
+                            version_dragged.first(),
+                            version_placeholder_rect,
+                        ) {
+                            layout.push((id.clone(), rect));
+                        }
+                    }
+                }
+            }
+            dragfloat_store_rects(ui, &version_rect_key, layout);
+        }
         // Prune the gesture rects of versions that left
         // the wall (line YA).
         cu.version_card_rects
@@ -1754,9 +1935,34 @@ impl App {
                 .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
                 .map(|pos| centre_drop_target(&rects, pos, &drag.seat.ids));
             if centre == Some(CardDropTarget::Seam) {
-                if let Some(before) =
-                    flat_drag_resolve(ui, &drag.seat, &rects, false)
-                {
+                // The placeholder seat is the drop
+                // (drag-float batch); no placeholder (the
+                // centre hover stood it down, or the batch
+                // off this render) keeps the shared flat
+                // seam, ghost-free.
+                let drop_before = match dragfloat_active_before_for(
+                    ui,
+                    &version_active_key,
+                    std::slice::from_ref(&drag.id),
+                ) {
+                    Some(before) => {
+                        let inside = ui
+                            .input(|i| {
+                                i.pointer
+                                    .interact_pos()
+                                    .or_else(|| i.pointer.hover_pos())
+                            })
+                            .is_some_and(|pos| ui.clip_rect().contains(pos));
+                        if inside && ui.input(|i| i.pointer.any_released()) {
+                            dragfloat_clear(ui, &version_active_key);
+                            Some(before)
+                        } else {
+                            None
+                        }
+                    }
+                    None => flat_drag_resolve(ui, &drag.seat, &rects, false),
+                };
+                if let Some(before) = drop_before {
                     if let Some(new_order) = batch_reseat_order(
                         &order,
                         std::slice::from_ref(&drag.id),
@@ -1817,30 +2023,102 @@ impl App {
                 &mut self.page_ref.target,
             );
         }
-        // The version drag's ghost (line WK): the shared
-        // transparent title ghost on the Foreground layer —
-        // the layer the page drag's ghost rides above.
+        // The page card's float, deferred past the
+        // version wall so its cards never cover it on the
+        // trip down (drag-float batch).
+        if let Some(drag) = cu.page_drag.as_ref().filter(|d| d.seat.armed()).cloned() {
+            if let Some(pos) = ui.input(|i| {
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+            }) {
+                if ui.clip_rect().contains(pos) {
+                    let cover_page = cu
+                        .pages
+                        .iter()
+                        .position(|pg| pg.reference_id == drag.id)
+                        .unwrap_or(0);
+                    let face = drag_float_face(
+                        drag.seat.title.clone(),
+                        cu.selected()
+                            .map(|v| v.id.clone())
+                            .unwrap_or_default(),
+                        cover_page,
+                        None,
+                        None,
+                        CardTags {
+                            language: cu.pages_language.clone(),
+                            missing: cu.pages_fallback,
+                            ..Default::default()
+                        },
+                    );
+                    let rect = drag_ghost_rect(
+                        pos,
+                        drag.seat.grab,
+                        drag.seat.size,
+                        ui.clip_rect(),
+                    );
+                    self.paint_drag_float(ui, rect, &face, drag.seat.ids.len());
+                }
+            }
+        }
+        // The version card itself floats (drag-float
+        // batch, user ruling 2026-12-21): its first-page
+        // cover, title and merged tags as the wall card
+        // presents them. The shared float paints on this
+        // ui — no Foreground-layer form in the contract —
+        // so over the sidebar it stands down.
         if let Some(drag) = cu.version_drag.as_ref().filter(|d| d.seat.armed()).cloned() {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 cu.version_drag = None;
             } else if let Some(pos) = ui.input(|i| {
                 i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
             }) {
-                let ghost = drag_ghost_rect(
-                    pos,
-                    drag.seat.grab,
-                    drag.seat.size,
-                    ui.ctx().content_rect(),
-                );
-                paint_drag_ghost_on(
-                    &ui.ctx().layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
-                        egui::Id::new("canon-version-drag-ghost"),
-                    )),
-                    ghost,
-                    &drag.seat.title,
-                    1,
-                );
+                if ui.clip_rect().contains(pos) {
+                    let tags = cu
+                        .versions
+                        .iter()
+                        .find(|v| v.id == drag.id)
+                        .map(|version| {
+                            let mut tags = CardTags {
+                                draft: !version.is_formal(),
+                                missing: !presented_lang.is_empty()
+                                    && !version
+                                        .languages
+                                        .iter()
+                                        .any(|l| l.language == presented_lang),
+                                show_pages: false,
+                                ..Default::default()
+                            };
+                            let mut groups: Vec<&CanonicalLanguage> =
+                                version.languages.iter().collect();
+                            groups.sort_by(|a, b| a.language.cmp(&b.language));
+                            for l in groups {
+                                let count = version
+                                    .page_counts
+                                    .iter()
+                                    .find(|(lang, _)| lang == &l.language)
+                                    .map(|(_, count)| *count as i64);
+                                tags.lang_pages
+                                    .push((l.language.clone(), count));
+                            }
+                            tags
+                        })
+                        .unwrap_or_default();
+                    let face = drag_float_face(
+                        drag.seat.title.clone(),
+                        drag.id.clone(),
+                        0,
+                        None,
+                        None,
+                        tags,
+                    );
+                    let rect = drag_ghost_rect(
+                        pos,
+                        drag.seat.grab,
+                        drag.seat.size,
+                        ui.clip_rect(),
+                    );
+                    self.paint_drag_float(ui, rect, &face, 1);
+                }
             }
         }
         if ui.input(|i| i.pointer.any_released()) {

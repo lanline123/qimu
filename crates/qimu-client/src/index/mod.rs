@@ -846,6 +846,40 @@ pub(super) struct CanonicalWallFact {
     pub(super) cover_fell_back: bool,
 }
 
+/// The #20 wall drag's display state (drag-float batch,
+/// user ruling 2026-12-21: the long-press drag floats the
+/// card itself, faded, and the wall makes room — the
+/// dragged cards leave their seats, placeholder slots open
+/// at the landing seat, and the cards between shift over).
+/// It lives beside the wall press with exactly the press's
+/// lifetime — created when the press is created, retired
+/// wherever the press is retired (the workspace clears it
+/// lazily when a consumer outside the wall, the sidebar
+/// tree, retired the press first) — because the press type
+/// itself is the shared drag seat's and carries none of
+/// this face's display facts. `face` is the pressed card's
+/// captured face for the floating body; `anim` is the
+/// shared shift animation the shifted cards ride; `target`
+/// is the standing placeholder seat (folder, seat-before
+/// id) the render is showing, resolved off the PREVIOUS
+/// frame's geometry (`geom_*`, the last wall render's card
+/// / block / empty-placeholder / placeholder-slot rects)
+/// so the placeholder's own insertion never feeds the hit
+/// test that placed it; `flip_guard` is the anti-oscillation
+/// hysteresis (the pointer position and the seat a target
+/// change just left — flipping straight back to that seat
+/// within a few pixels of the crossing is refused, so a
+/// stationary pointer can never cycle the placeholder).
+pub(super) struct CanonicalWallDragDisplay {
+    pub(super) face: Option<DragFloatFace>,
+    pub(super) anim: DragShiftAnim,
+    pub(super) target: Option<(Option<String>, Option<String>)>,
+    pub(super) geom_cards: Vec<(String, Option<String>, egui::Rect)>,
+    pub(super) geom_blocks: Vec<(Option<String>, egui::Rect)>,
+    pub(super) geom_placeholders: Vec<egui::Rect>,
+    pub(super) flip_guard: Option<(egui::Pos2, (Option<String>, Option<String>))>,
+}
+
 pub(super) struct IndexState {
     // Line E canonical surface state (#20.1.1 on the new
     // foundation). The surface reads and commits through the
@@ -1074,6 +1108,12 @@ pub(super) struct IndexState {
     /// target) — on the shared LongPressGate, exactly the
     /// legacy overview's shape, restored to this face.
     pub(super) canonical_wall_press: Option<IndexPress>,
+    /// The wall drag's display state (drag-float batch):
+    /// the floating face, the shift animation, the standing
+    /// placeholder seat and the previous frame's wall
+    /// geometry, with the press's exact lifetime (see
+    /// CanonicalWallDragDisplay).
+    pub(super) canonical_wall_drag_display: Option<CanonicalWallDragDisplay>,
     /// The entry card drag's press on the working face
     /// (line WJ): the shared EntryPress over the same gate.
     /// Its drop is a full-order commit through the entries
@@ -1136,6 +1176,7 @@ impl Default for IndexState {
             canonical_wall_facts_stamp: None,
             canonical_card_heights: CardHeightCache::default(),
             canonical_wall_press: None,
+            canonical_wall_drag_display: None,
             canonical_entry_press: None,
             canonical_entry_anchor: None,
             canonical_entry_multi: Vec::new(),
@@ -1187,6 +1228,9 @@ impl IndexState {
         // press names cards of the set the rebuild retires,
         // so both retire with it.
         self.canonical_wall_press = None;
+        if let Some(mut display) = self.canonical_wall_drag_display.take() {
+            display.anim.clear();
+        }
         self.canonical_entry_press = None;
         // The entry multi-selection is selection state
         // over the retired display set on the same ground

@@ -530,11 +530,24 @@ impl App {
                     .zip(fav_rects.iter().cloned())
                     .collect();
                 self.order_resolve_flat(ui, "favorites", &fav_order_rects);
+                // The home section reads off the sections
+                // themselves, not the collected rects:
+                // while the placeholder stands the dragged
+                // cards leave the render, so the rect zip
+                // no longer names them (drag-float batch).
                 let home = self.showroom.order_press.as_ref().and_then(|press| {
-                    local_cards
-                        .iter()
-                        .find(|(id, _, _)| press.ids.iter().any(|t| t == id))
-                        .map(|(_, folder, _)| folder.clone())
+                    local_sections.iter().find_map(|sec| {
+                        sec.rows
+                            .iter()
+                            .any(|row| press.ids.iter().any(|t| t == &s(row, "id")))
+                            .then(|| {
+                                if sec.key.is_empty() {
+                                    None
+                                } else {
+                                    Some(sec.key.clone())
+                                }
+                            })
+                    })
                 });
                 if let Some(home) = home {
                     self.order_resolve_partitioned(

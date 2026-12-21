@@ -111,24 +111,19 @@ impl App {
         }
         if self.showroom.zone == "all" {
             self.uni_wall(ui);
-            return;
-        }
-        if self.showroom.zone == "org" {
+        } else if self.showroom.zone == "org" {
             self.org_view(ui);
-            return;
-        }
-        if self.showroom.zone == "library" {
+        } else if self.showroom.zone == "library" {
             self.library_view(ui);
-            return;
-        }
-        if self.showroom.zone == "inbox" {
+        } else if self.showroom.zone == "inbox" {
             self.inbox_view(ui);
-            return;
-        }
-        if self.showroom.zone == "groups" {
+        } else if self.showroom.zone == "groups" {
             self.groups_view(ui);
-            return;
         }
+        // The folder-drag float paints after the wall
+        // (drag-float batch): painted in the housekeeping
+        // at the wall's head, the cards would cover it.
+        self.sr_paint_press_floats(ui);
     }
 
     /// The server-list wall in its folder form (the org
@@ -267,11 +262,23 @@ impl App {
                 // the wall reseats within the batch's home
                 // folder group, landing on the merged
                 // wall's seat list (showroom:org).
+                // The home group reads off the groups
+                // themselves, not the collected rects:
+                // while the placeholder stands the dragged
+                // cards leave the render, so the rect zip
+                // no longer names them (drag-float batch).
                 let home = self.showroom.order_press.as_ref().and_then(|press| {
-                    order_cards
-                        .iter()
-                        .find(|(id, _, _)| press.ids.iter().any(|t| t == id))
-                        .map(|(_, folder, _)| folder.clone())
+                    groups.iter().find_map(|(fid, _, _, _, list)| {
+                        list.iter()
+                            .any(|item| press.ids.iter().any(|t| t == &s(item, "id")))
+                            .then(|| {
+                                if fid.is_empty() {
+                                    None
+                                } else {
+                                    Some(fid.clone())
+                                }
+                            })
+                    })
                 });
                 if let Some(home) = home {
                     self.order_resolve_partitioned(

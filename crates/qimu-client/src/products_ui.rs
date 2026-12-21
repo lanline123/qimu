@@ -1195,12 +1195,135 @@ impl App {
                             let prev_spacing = ui.spacing().item_spacing;
                             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                             let sec_start = self.products.frame_rects.len();
-                            for row in group.chunks(columns.max(1)) {
-                                ui.horizontal_top(|ui| {
-                                    for p in row {
-                                        self.pd_product_card(ui, p, width, &order);
+                            // The placeholder grid (drag-float
+                            // batch, user ruling 2026-12-21):
+                            // the dragged batch leaves its home
+                            // folder section, a placeholder slot
+                            // stands at the seat the pointer
+                            // indicates, the other cards shift
+                            // aside. Other sections render as
+                            // always — the reorder never leaves
+                            // its home section.
+                            let group_ids: Vec<String> =
+                                group.iter().map(|p| s(p, "id")).collect();
+                            let rect_key = format!(
+                                "products-rects:{}",
+                                gfid.clone().unwrap_or_default()
+                            );
+                            let dragged: Vec<String> = self
+                                .products
+                                .drag_press
+                                .as_ref()
+                                .filter(|seat| seat.armed())
+                                .map(|seat| seat.ids.clone())
+                                .unwrap_or_default();
+                            let slots = if dragged.is_empty() {
+                                None
+                            } else {
+                                dragfloat_begin(
+                                    ui,
+                                    &rect_key,
+                                    "products-order",
+                                    &group_ids,
+                                    &dragged,
+                                    false,
+                                )
+                            };
+                            match slots {
+                                Some(slots) => {
+                                    let by_id: std::collections::HashMap<
+                                        &str,
+                                        &Value,
+                                    > = group_ids
+                                        .iter()
+                                        .map(String::as_str)
+                                        .zip(group.iter())
+                                        .collect();
+                                    let card_h =
+                                        width * 9.0 / 16.0 + CARD_BODY_H;
+                                    let mut layout: Vec<(String, egui::Rect)> =
+                                        Vec::new();
+                                    for row in slots.chunks(columns.max(1)) {
+                                        ui.horizontal_top(|ui| {
+                                            for slot in row {
+                                                match slot {
+                                                    Some(id) => {
+                                                        if let Some(prod) =
+                                                            by_id.get(id.as_str())
+                                                        {
+                                                            let this = &mut *self;
+                                                            let (rect, _) =
+                                                                dragfloat_slot(
+                                                                    ui,
+                                                                    egui::vec2(
+                                                                        width, card_h,
+                                                                    ),
+                                                                    id,
+                                                                    |ui| {
+                                                                        this.pd_product_card(
+                                                                            ui, prod,
+                                                                            width,
+                                                                            &order,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            layout.push((
+                                                                id.clone(),
+                                                                rect,
+                                                            ));
+                                                        }
+                                                    }
+                                                    None => {
+                                                        let rect =
+                                                            dragfloat_placeholder_slot(
+                                                                ui,
+                                                                egui::vec2(
+                                                                    width, card_h,
+                                                                ),
+                                                            );
+                                                        self.products
+                                                            .frame_rects
+                                                            .push(rect);
+                                                        if let Some(first) =
+                                                            dragged.first()
+                                                        {
+                                                            layout.push((
+                                                                first.clone(),
+                                                                rect,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
                                     }
-                                });
+                                    dragfloat_store_rects(ui, &rect_key, layout);
+                                }
+                                None => {
+                                    for row in group.chunks(columns.max(1)) {
+                                        ui.horizontal_top(|ui| {
+                                            for p in row {
+                                                self.pd_product_card(
+                                                    ui, p, width, &order,
+                                                );
+                                            }
+                                        });
+                                    }
+                                    let rects: Vec<egui::Rect> = self
+                                        .products
+                                        .frame_rects[sec_start..]
+                                        .to_vec();
+                                    if rects.len() == group.len() {
+                                        dragfloat_store_rects(
+                                            ui,
+                                            &rect_key,
+                                            group_ids
+                                                .into_iter()
+                                                .zip(rects)
+                                                .collect(),
+                                        );
+                                    }
+                                }
                             }
                             ui.spacing_mut().item_spacing = prev_spacing;
                             for (prod, rect) in group
@@ -1258,21 +1381,77 @@ impl App {
                         // folder section, landed through
                         // the unified reorder seat (own
                         // data, the sort column rewrites).
-                        if let Some(seat) = self.products.drag_press.clone() {
-                            let home = seam_cards
-                                .iter()
-                                .find(|(id, _, _)| seat.ids.iter().any(|t| t == id))
-                                .map(|(_, folder, _)| folder.clone());
+                        if let Some(seat) =
+                            self.products.drag_press.clone().filter(|s| s.armed())
+                        {
+                            // The home section reads off the
+                            // groups, not the rect zip: while
+                            // the placeholder stands the dragged
+                            // cards leave the render (drag-float
+                            // batch).
+                            let home = groups.iter().find_map(
+                                |(gfid, _, _, _, group)| {
+                                    group
+                                        .iter()
+                                        .any(|p| {
+                                            seat.ids
+                                                .iter()
+                                                .any(|t| t == &s(p, "id"))
+                                        })
+                                        .then(|| gfid.clone())
+                                },
+                            );
                             if let Some(home) = home {
-                                if let Some(before) = partitioned_drag_resolve(
-                                    ui,
-                                    &seat,
-                                    &seam_cards,
-                                    &seam_blocks,
-                                    &seam_empty,
-                                    &home,
-                                    true,
-                                ) {
+                                // The placeholder seat is the
+                                // drop; the float is the card
+                                // itself. No placeholder (the
+                                // batch's section off this
+                                // render) keeps the shared
+                                // partitioned seam, ghost-free.
+                                self.pd_paint_product_float(ui, &seat);
+                                let drop_before =
+                                    match dragfloat_active_before_for(
+                                        ui,
+                                        "products-order",
+                                        &seat.ids,
+                                    ) {
+                                        Some(before) => {
+                                            let inside = ui
+                                                .input(|i| {
+                                                    i.pointer
+                                                        .interact_pos()
+                                                        .or_else(|| {
+                                                            i.pointer.hover_pos()
+                                                        })
+                                                })
+                                                .is_some_and(|pos| {
+                                                    ui.clip_rect().contains(pos)
+                                                });
+                                            if inside
+                                                && ui.input(|i| {
+                                                    i.pointer.any_released()
+                                                })
+                                            {
+                                                dragfloat_clear(
+                                                    ui,
+                                                    "products-order",
+                                                );
+                                                Some(before)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        None => partitioned_drag_resolve(
+                                            ui,
+                                            &seat,
+                                            &seam_cards,
+                                            &seam_blocks,
+                                            &seam_empty,
+                                            &home,
+                                            false,
+                                        ),
+                                    };
+                                if let Some(before) = drop_before {
                                     // The full display order
                                     // (personal seats over the
                                     // catalog order), so the
@@ -1649,6 +1828,127 @@ impl App {
     /// cloud tag (never an origin chip), and its body carries
     /// the cache action row in the showroom deck card's
     /// posture.
+    /// The dragged product card floating under the
+    /// pointer (drag-float batch, user ruling
+    /// 2026-12-21): the card's own cover / title / 缺译
+    /// tag as the wall card presents them, at the press's
+    /// whole-card size and grip. Nothing paints outside
+    /// the wall clip.
+    fn pd_paint_product_float(&mut self, ui: &egui::Ui, seat: &CardDragSeat) {
+        let Some(pos) =
+            ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let (cover, missing) = seat
+            .ids
+            .first()
+            .and_then(|id| {
+                self.products
+                    .items
+                    .iter()
+                    .find(|p| &s(p, "id") == id)
+                    .map(|p| {
+                        let pair = self.pd_cover_of(p);
+                        (
+                            pair.vid.clone(),
+                            pair.fell_back && !pair.vid.is_empty(),
+                        )
+                    })
+            })
+            .unwrap_or_default();
+        let face = drag_float_face(
+            seat.title.clone(),
+            cover,
+            0,
+            None,
+            None,
+            CardTags {
+                missing,
+                ..Default::default()
+            },
+        );
+        let rect = drag_ghost_rect(pos, seat.grab, seat.size, clip);
+        self.paint_drag_float(ui, rect, &face, seat.ids.len());
+    }
+
+    /// The dragged material card floating under the
+    /// pointer (drag-float batch): the cover the material
+    /// card presents — a photo's own image, a ppt
+    /// reference's presented cover version — and its
+    /// title. Kinds with no cover concept (pdf / video /
+    /// word / excel / model3d / intro / link wear an icon
+    /// on the card) float with the empty cover ground and
+    /// the title, the card's own face minus its icon.
+    /// Nothing paints outside the wall clip, so the
+    /// material tree's drop rows stay uncovered.
+    fn pd_paint_material_float(
+        &mut self,
+        ui: &egui::Ui,
+        st: &mut ProductDetailState,
+        materials: &[Value],
+        seat: &CardDragSeat,
+    ) {
+        let Some(pos) =
+            ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let cover = seat
+            .ids
+            .first()
+            .and_then(|id| materials.iter().find(|m| &s(m, "id") == id))
+            .map(|m| {
+                let m = m.clone();
+                match s(&m, "kind").as_str() {
+                    "photo" => qimu_core::store_misc::product_photo_cover_ref(
+                        &s(&m, "path"),
+                    )
+                    .unwrap_or_default(),
+                    "ppt" => {
+                        let pos = materials
+                            .iter()
+                            .position(|x| s(x, "id") == s(&m, "id"))
+                            .unwrap_or(0);
+                        let presented = if st.view_lang.is_some() {
+                            st.lang_present
+                                .as_ref()
+                                .and_then(|list| list.get(pos))
+                                .map(|p| p.cover_vid.clone())
+                                .filter(|v| !v.is_empty())
+                        } else {
+                            None
+                        };
+                        presented.unwrap_or_else(|| {
+                            self.pd_canon_present(st, &m)
+                                .map(|v| s(&v, "cover_vid"))
+                                .unwrap_or_default()
+                        })
+                    }
+                    _ => String::new(),
+                }
+            })
+            .unwrap_or_default();
+        let face = drag_float_face(
+            seat.title.clone(),
+            cover,
+            0,
+            None,
+            None,
+            CardTags::default(),
+        );
+        let rect = drag_ghost_rect(pos, seat.grab, seat.size, clip);
+        self.paint_drag_float(ui, rect, &face, seat.ids.len());
+    }
+
     fn pd_product_card(&mut self, ui: &mut egui::Ui, p: &Value, width: f32, order: &[String]) {
         let id = s(p, "id");
         let name = s(p, "name");
@@ -3428,16 +3728,120 @@ impl App {
                 let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
                 let prev_spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                for row in rows.chunks(columns.max(1)) {
-                    ui.horizontal_top(|ui| {
-                        for m in row {
-                            let pos = materials
+                // The placeholder grid (drag-float batch):
+                // the dragged batch leaves its home folder
+                // section, a placeholder slot stands at the
+                // seat, the other cards shift aside. The
+                // tree rows keep their filing drop — the
+                // placeholder never leaves the home section,
+                // exactly the partitioned resolve's rule.
+                let group_ids: Vec<String> =
+                    rows.iter().map(|m| s(m, "id")).collect();
+                let rect_key = format!("materials-rects:{pid}:{fid}");
+                let active_key = format!("materials-order:{pid}");
+                let dragged: Vec<String> = st
+                    .mat_press
+                    .as_ref()
+                    .filter(|seat| seat.armed())
+                    .map(|seat| seat.ids.clone())
+                    .unwrap_or_default();
+                let slots = if dragged.is_empty() || !editable {
+                    None
+                } else {
+                    dragfloat_begin(
+                        ui,
+                        &rect_key,
+                        &active_key,
+                        &group_ids,
+                        &dragged,
+                        false,
+                    )
+                };
+                match slots {
+                    Some(slots) => {
+                        let by_id: std::collections::HashMap<&str, &Value> =
+                            group_ids
                                 .iter()
-                                .position(|x| s(x, "id") == s(m, "id"))
-                                .unwrap_or(0);
-                            self.pd_material_card(ui, st, m, editable, pos, width, &mat_order);
+                                .map(String::as_str)
+                                .zip(rows.iter())
+                                .collect();
+                        let card_h = width * 9.0 / 16.0 + CARD_BODY_H;
+                        let mut layout: Vec<(String, egui::Rect)> = Vec::new();
+                        for row in slots.chunks(columns.max(1)) {
+                            ui.horizontal_top(|ui| {
+                                for slot in row {
+                                    match slot {
+                                        Some(id) => {
+                                            if let Some(m) = by_id.get(id.as_str()) {
+                                                let pos = materials
+                                                    .iter()
+                                                    .position(|x| {
+                                                        s(x, "id") == s(m, "id")
+                                                    })
+                                                    .unwrap_or(0);
+                                                let this = &mut *self;
+                                                let st_ref = &mut *st;
+                                                let (rect, _) = dragfloat_slot(
+                                                    ui,
+                                                    egui::vec2(width, card_h),
+                                                    id,
+                                                    |ui| {
+                                                        this.pd_material_card(
+                                                            ui, st_ref, m,
+                                                            editable, pos, width,
+                                                            &mat_order,
+                                                        )
+                                                    },
+                                                );
+                                                layout.push((id.clone(), rect));
+                                            }
+                                        }
+                                        None => {
+                                            let rect =
+                                                dragfloat_placeholder_slot(
+                                                    ui,
+                                                    egui::vec2(width, card_h),
+                                                );
+                                            if let Some(first) = dragged.first() {
+                                                layout.push((
+                                                    first.clone(),
+                                                    rect,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                         }
-                    });
+                        dragfloat_store_rects(ui, &rect_key, layout);
+                    }
+                    None => {
+                        for row in rows.chunks(columns.max(1)) {
+                            ui.horizontal_top(|ui| {
+                                for m in row {
+                                    let pos = materials
+                                        .iter()
+                                        .position(|x| s(x, "id") == s(m, "id"))
+                                        .unwrap_or(0);
+                                    self.pd_material_card(
+                                        ui, st, m, editable, pos, width,
+                                        &mat_order,
+                                    );
+                                }
+                            });
+                        }
+                        // Leave the layout rects for the
+                        // frame a drag arms here.
+                        let rects: Vec<(String, egui::Rect)> = group_ids
+                            .iter()
+                            .filter_map(|id| {
+                                st.mat_rects.get(id).map(|r| (id.clone(), *r))
+                            })
+                            .collect();
+                        if rects.len() == group_ids.len() {
+                            dragfloat_store_rects(ui, &rect_key, rects);
+                        }
+                    }
                 }
                 ui.spacing_mut().item_spacing = prev_spacing;
                 ui.add_space(8.0);
@@ -3509,20 +3913,79 @@ impl App {
                     // end is a seat now, not only a
                     // card's front).
                     if let Some(seat) = st.mat_press.clone() {
-                        let home = mat_cards
-                            .iter()
-                            .find(|(id, _, _)| seat.ids.iter().any(|t| t == id))
-                            .map(|(_, folder, _)| folder.clone());
+                        // The home section reads off the
+                        // sections, not the rect map: while
+                        // the placeholder stands the dragged
+                        // cards leave the render (drag-float
+                        // batch).
+                        let home = sections.iter().find_map(
+                            |(fid, _, _, rows)| {
+                                rows.iter()
+                                    .any(|m| {
+                                        seat.ids.iter().any(|t| t == &s(m, "id"))
+                                    })
+                                    .then(|| {
+                                        if fid.is_empty() {
+                                            None
+                                        } else {
+                                            Some(fid.clone())
+                                        }
+                                    })
+                            },
+                        );
                         if let Some(home) = home {
-                            if let Some(before) = partitioned_drag_resolve(
-                                ui,
-                                &seat,
-                                &mat_cards,
-                                &mat_blocks,
-                                &[],
-                                &home,
-                                true,
-                            ) {
+                            // The placeholder seat is the
+                            // drop; the float is the card
+                            // itself, inside the wall clip
+                            // only (the tree's drop rows stay
+                            // uncovered). No placeholder keeps
+                            // the shared partitioned seam,
+                            // ghost-free.
+                            self.pd_paint_material_float(
+                                ui, st, &materials, &seat,
+                            );
+                            let active_key =
+                                format!("materials-order:{pid}");
+                            let drop_before =
+                                match dragfloat_active_before_for(
+                                    ui,
+                                    &active_key,
+                                    &seat.ids,
+                                ) {
+                                    Some(before) => {
+                                        let inside = ui
+                                            .input(|i| {
+                                                i.pointer
+                                                    .interact_pos()
+                                                    .or_else(|| {
+                                                        i.pointer.hover_pos()
+                                                    })
+                                            })
+                                            .is_some_and(|pos| {
+                                                ui.clip_rect().contains(pos)
+                                            });
+                                        if inside
+                                            && ui.input(|i| {
+                                                i.pointer.any_released()
+                                            })
+                                        {
+                                            dragfloat_clear(ui, &active_key);
+                                            Some(before)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => partitioned_drag_resolve(
+                                        ui,
+                                        &seat,
+                                        &mat_cards,
+                                        &mat_blocks,
+                                        &[],
+                                        &home,
+                                        false,
+                                    ),
+                                };
+                            if let Some(before) = drop_before {
                                 let current: Vec<String> =
                                     materials.iter().map(|m| s(m, "id")).collect();
                                 if self.reorder(

@@ -944,6 +944,20 @@ impl App {
         } else {
             self.content.module_card_drag.clone()
         };
+        // The drag's floating face + placeholder state,
+        // taken out for the render exactly as the seat is
+        // cloned above (it is not Clone-shaped state: the
+        // shift animation rides inside). A session
+        // suspends it with the drag; the store-back below
+        // clears it whenever the drag does not survive
+        // the frame, so its lifetime is the drag's.
+        let mut drag_float = self.content.module_drag_float.take();
+        if self.build_index.is_some() || self.insert_pick.is_some() {
+            if let Some(float) = &mut drag_float {
+                float.shift.clear();
+            }
+            drag_float = None;
+        }
         // The seat's housekeeping (line B): a press that
         // moves off or lifts before the 0.25s rest cancels
         // without ever becoming a drag (a click, a scroll
@@ -952,6 +966,38 @@ impl App {
         if let Some(drag) = &mut drag_source {
             if matches!(drag.seat.gate.update(ui.ctx()), LongPressStep::Cancel) {
                 drag_source = None;
+            }
+        }
+        // The arm frame seats the placeholder where the
+        // dragged cards already stand (in front of the
+        // first non-dragged card after the batch), so the
+        // wall does not jump when the float lifts: the
+        // dragged cards leave the display order and the
+        // placeholder slots take their exact places. A
+        // batch spanning folders (home None) never
+        // placeholders — its wall landing does not exist
+        // under the standing same-group rule.
+        if let (Some(drag), Some(float)) = (&drag_source, &mut drag_float) {
+            if drag.seat.armed()
+                && matches!(float.placeholder, ModuleDragPlaceholder::Unset)
+            {
+                if let Some(home) = &float.home {
+                    if let Some(sec) = sections
+                        .iter()
+                        .find(|sec| module_section_folder(sec) == *home)
+                    {
+                        let group: Vec<String> =
+                            sec.rows.iter().map(|row| s(row, "id")).collect();
+                        float.placeholder = ModuleDragPlaceholder::Shown(
+                            drag_float_initial_before(&group, &drag.seat.ids),
+                        );
+                        float.seat_pos = ui.input(|i| {
+                            i.pointer
+                                .interact_pos()
+                                .or_else(|| i.pointer.hover_pos())
+                        });
+                    }
+                }
             }
         }
         let released = ui.input(|i| i.pointer.any_released());
@@ -1023,6 +1069,20 @@ impl App {
         // closing resolve, the folder tree's row-rects
         // discipline.
         let mut card_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
+        // The drag resolve's BASE geometry (drag-float
+        // batch): every card's rect in the order it would
+        // stand in without the placeholder shift — the
+        // home group's cards mapped onto the grid slots
+        // in original order, every other group as
+        // rendered. The seat candidate resolves against
+        // this, never against the shifted display rects,
+        // so inserting the placeholder cannot move the
+        // geometry the pointer is judged by (the
+        // self-excitation loop: placeholder shifts cards,
+        // shifted cards move the seat, the seat moves
+        // the placeholder). Collected only while a drag
+        // is armed; empty otherwise.
+        let mut base_card_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
         let mut block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
         let mut empty_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
         let mut ctx = ModuleWallRenderCtx {
@@ -1036,10 +1096,12 @@ impl App {
             lang_options: &lang_options,
             released,
             drag_source: &mut drag_source,
+            drag_float: &mut drag_float,
             display_order: &mut display_order,
             acts: &mut acts,
             blank_clear: &mut blank_clear,
             card_rects: &mut card_rects,
+            base_card_rects: &mut base_card_rects,
             block_rects: &mut block_rects,
             empty_rects: &mut empty_rects,
         };
@@ -1076,8 +1138,21 @@ impl App {
         }
 
         // The drag state outlives the render only while the
-        // drag does.
-        self.content.module_card_drag = if released { None } else { drag_source };
+        // drag does. The floating face / placeholder /
+        // shift animation share that exact lifetime: a
+        // release, a gate cancel, an Escape (the body
+        // clears the seat) or a session all retire them
+        // here, animation state cleared on the way out.
+        let drag_alive = !released && drag_source.is_some();
+        self.content.module_card_drag = if drag_alive { drag_source } else { None };
+        self.content.module_drag_float = if drag_alive {
+            drag_float
+        } else {
+            if let Some(float) = &mut drag_float {
+                float.shift.clear();
+            }
+            None
+        };
 
         // (In a build session a blank click clears nothing:
         // the picks are the session's own state, and the
@@ -2039,6 +2114,43 @@ impl App {
         // and the moment the session ends, every gesture
         // below is the standing one again, byte for byte.
         let in_session = self.build_index.is_some() || self.insert_pick.is_some();
+        // The armed drag's snapshot for this render
+        // (drag-float batch): the dragged set, its home
+        // folder and the placeholder seat the previous
+        // frame's resolve settled — the grid below
+        // renders exactly that seat, and the resolve at
+        // the body's foot only ever settles the NEXT
+        // frame's seat (a release lands on the seat
+        // shown, never on a same-frame recomputation).
+        // Snapshotted owned because the card render
+        // borrows the float state mutably for the shift
+        // animation while it reads these.
+        let drag_armed_ids: Option<Vec<String>> = ctx
+            .drag_source
+            .as_ref()
+            .filter(|drag| drag.seat.armed())
+            .map(|drag| drag.seat.ids.clone());
+        let drag_home: Option<Option<String>> = if drag_armed_ids.is_some() {
+            ctx.drag_float.as_ref().and_then(|float| float.home.clone())
+        } else {
+            None
+        };
+        let drag_shown_seat: Option<Option<String>> = if drag_armed_ids.is_some() {
+            match ctx.drag_float.as_ref().map(|float| &float.placeholder) {
+                Some(ModuleDragPlaceholder::Shown(before)) => Some(before.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // A placeholder slot stands at the pressed card's
+        // height (the seat's size), so the yield keeps
+        // the row rhythm the dragged card left.
+        let placeholder_h = ctx
+            .drag_source
+            .as_ref()
+            .map(|drag| drag.seat.size.y)
+            .unwrap_or(0.0);
         // The wall's viewport width, measured OUTSIDE the
         // scroll area (user report 2026-12-11: entering
         // #30 through 重选页面, a folder's cards ran off
@@ -2222,13 +2334,94 @@ impl App {
                                     ctx.acts.push(ModuleWallAct::EmptyImport(sec.key.clone()));
                                 }
                             }
+                            // The section's display slots
+                            // (drag-float batch): plain rows
+                            // everywhere except the armed
+                            // drag's home group while its
+                            // placeholder seat shows — there
+                            // the dragged cards leave the
+                            // display order and one
+                            // placeholder slot per dragged
+                            // card stands at the seat, the
+                            // rest yielding behind it
+                            // (drag_placeholder_order, the
+                            // shared seat's order). The slot
+                            // count equals the group count,
+                            // so the grid's rows and the
+                            // sections below keep their
+                            // geometry; display_order still
+                            // records the group's ORIGINAL
+                            // order whole (the drop's
+                            // no-op simulation and the
+                            // selection range read it), and
+                            // the home slot rects are kept
+                            // for the resolve's base
+                            // geometry. A placeholder order
+                            // that does not name this group
+                            // exactly falls back to the
+                            // plain rows — never a partial
+                            // wall.
+                            let is_drag_home = drag_armed_ids.is_some()
+                                && drag_home.as_ref() == Some(&sec_folder);
+                            let group_ids: Vec<String> = if is_drag_home {
+                                sec.rows.iter().map(|row| s(row, "id")).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut placeholder_live = false;
+                            let slots: Vec<Option<&Value>> = match (
+                                is_drag_home,
+                                &drag_shown_seat,
+                                &drag_armed_ids,
+                            ) {
+                                (true, Some(before), Some(ids)) => {
+                                    let order = drag_placeholder_order(
+                                        &group_ids,
+                                        ids,
+                                        before.as_deref(),
+                                    );
+                                    let by_id: std::collections::HashMap<&str, &Value> =
+                                        sec.rows
+                                            .iter()
+                                            .map(|row| {
+                                                (
+                                                    row.get("id")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or(""),
+                                                    row,
+                                                )
+                                            })
+                                            .collect();
+                                    let named = order.iter().all(|slot| {
+                                        slot.as_ref()
+                                            .is_none_or(|id| by_id.contains_key(id.as_str()))
+                                    });
+                                    if named && order.len() == group_ids.len() {
+                                        placeholder_live = true;
+                                        ctx.display_order
+                                            .extend(group_ids.iter().cloned());
+                                        order
+                                            .iter()
+                                            .map(|slot| {
+                                                slot.as_ref().and_then(|id| {
+                                                    by_id.get(id.as_str()).copied()
+                                                })
+                                            })
+                                            .collect()
+                                    } else {
+                                        sec.rows.iter().map(Some).collect()
+                                    }
+                                }
+                                _ => sec.rows.iter().map(Some).collect(),
+                            };
+                            let mut home_slot_rects: Vec<egui::Rect> = Vec::new();
                             if !sec.rows.is_empty() {
                                 // The standard-card grid (showroom_columns'
                                 // streaming count at the 280 minimum, std_card
                                 // bodies — the #20 wall's posture, line UC).
                                 let prev_spacing = ui.spacing().item_spacing;
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                for row in sec.rows.chunks(columns) {
+                                for row in slots.chunks(columns) {
                                     // Row virtualization (perf
                                     // P2): a row wholly outside
                                     // the viewport + overscan,
@@ -2251,12 +2444,28 @@ impl App {
                                     let skip_h = if virt {
                                         let mut h = 0.0f32;
                                         let mut measured = true;
-                                        for module in row {
-                                            match self
-                                                .content
-                                                .module_card_heights
-                                                .height(&s(module, "id"))
-                                            {
+                                        for slot in row {
+                                            // A placeholder slot's
+                                            // height is known by
+                                            // construction (the
+                                            // pressed card's), so
+                                            // a virtualized row
+                                            // carrying one skips
+                                            // exactly like a
+                                            // measured card row —
+                                            // its slot rect is
+                                            // synthesized below
+                                            // and the base
+                                            // geometry reads the
+                                            // same either way.
+                                            let slot_h = match slot {
+                                                Some(module) => self
+                                                    .content
+                                                    .module_card_heights
+                                                    .height(&s(module, "id")),
+                                                None => Some(placeholder_h),
+                                            };
+                                            match slot_h {
                                                 Some(ch) => h = h.max(ch),
                                                 None => {
                                                     measured = false;
@@ -2280,16 +2489,17 @@ impl App {
                                             egui::vec2(wall_w, row_h),
                                             egui::Sense::hover(),
                                         );
-                                        for (col, module) in
+                                        for (col, slot) in
                                             row.iter().enumerate()
                                         {
-                                            let id = s(module, "id");
-                                            ctx.display_order.push(id.clone());
-                                            let ch = self
-                                                .content
-                                                .module_card_heights
-                                                .height(&id)
-                                                .unwrap_or(row_h);
+                                            let ch = match slot {
+                                                Some(module) => self
+                                                    .content
+                                                    .module_card_heights
+                                                    .height(&s(module, "id"))
+                                                    .unwrap_or(row_h),
+                                                None => placeholder_h,
+                                            };
                                             let rect =
                                                 egui::Rect::from_min_size(
                                                     egui::pos2(
@@ -2301,9 +2511,16 @@ impl App {
                                                     egui::vec2(card_w, ch),
                                                 );
                                             content_rects.push(rect);
-                                            ctx.card_rects.push((
-                                                id,
-                                                {
+                                            if is_drag_home {
+                                                home_slot_rects.push(rect);
+                                            }
+                                            if let Some(module) = slot {
+                                                let id = s(module, "id");
+                                                if !placeholder_live {
+                                                    ctx.display_order
+                                                        .push(id.clone());
+                                                }
+                                                let folder = {
                                                     let f =
                                                         s(module, "folder_id");
                                                     if f.is_empty() {
@@ -2311,16 +2528,58 @@ impl App {
                                                     } else {
                                                         Some(f)
                                                     }
-                                                },
-                                                rect,
-                                            ));
+                                                };
+                                                if drag_armed_ids.is_some()
+                                                    && !is_drag_home
+                                                {
+                                                    ctx.base_card_rects.push((
+                                                        id.clone(),
+                                                        folder.clone(),
+                                                        rect,
+                                                    ));
+                                                }
+                                                ctx.card_rects
+                                                    .push((id, folder, rect));
+                                            }
                                         }
                                         continue;
                                     }
+                                    let row_left = ui.cursor().left();
                                     ui.horizontal_top(|ui| {
-                                        for module in row {
+                                        for (col, slot) in row.iter().enumerate() {
+                                            // A placeholder slot:
+                                            // the yielded space
+                                            // itself, at the
+                                            // pressed card's
+                                            // height, painted by
+                                            // the shared seat.
+                                            // It takes no gesture
+                                            // and no display-order
+                                            // entry (the group's
+                                            // original order was
+                                            // recorded whole at
+                                            // the section head).
+                                            let Some(module) = slot else {
+                                                let (rect, _) = ui
+                                                    .allocate_exact_size(
+                                                        egui::vec2(
+                                                            card_w,
+                                                            placeholder_h,
+                                                        ),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                paint_drag_placeholder(ui, rect);
+                                                content_rects.push(rect);
+                                                if is_drag_home {
+                                                    home_slot_rects.push(rect);
+                                                }
+                                                continue;
+                                            };
+                                            let module = *module;
                                             let id = s(module, "id");
-                                            ctx.display_order.push(id.clone());
+                                            if !placeholder_live {
+                                                ctx.display_order.push(id.clone());
+                                            }
                                             rendered_cards += 1;
                                             // In a build session the
                                             // card's selected face is
@@ -2565,8 +2824,108 @@ impl App {
                                                 .and_then(Value::as_u64)
                                                 .unwrap_or(0);
                                             let created = fmt_time(i(module, "created_ms"));
+                                            // The card's layout
+                                            // slot and, while a
+                                            // drag is armed, its
+                                            // yield-animation
+                                            // offset (drag-float
+                                            // batch): the shared
+                                            // DragShiftAnim tracks
+                                            // each card's layout
+                                            // rect and answers the
+                                            // decaying delta from
+                                            // where it stood, so a
+                                            // card the placeholder
+                                            // pushes aside glides
+                                            // (~150ms, the seat's
+                                            // own timing) instead
+                                            // of jumping. The card
+                                            // paints in a child Ui
+                                            // at layout+offset —
+                                            // clip restored to the
+                                            // wall's, so the glide
+                                            // crosses neighbouring
+                                            // slots freely — while
+                                            // the parent allocates
+                                            // the layout slot
+                                            // itself: row geometry,
+                                            // card_rects and the
+                                            // base geometry all
+                                            // read the unshifted
+                                            // slot, never the
+                                            // painted position.
+                                            // Virtualized rows do
+                                            // not call offset (they
+                                            // paint nothing); a
+                                            // card scrolling back
+                                            // into view re-enters
+                                            // through the seat's
+                                            // own first-sight
+                                            // handling.
+                                            let layout_rect = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    row_left
+                                                        + col as f32
+                                                            * (card_w + 12.0),
+                                                    row_top,
+                                                ),
+                                                egui::vec2(
+                                                    card_w,
+                                                    self.content
+                                                        .module_card_heights
+                                                        .height(&id)
+                                                        .unwrap_or(
+                                                            card_w * 9.0 / 16.0
+                                                                + CARD_BODY_H,
+                                                        ),
+                                                ),
+                                            );
+                                            let shift_offset =
+                                                if drag_armed_ids.is_some() {
+                                                    let now =
+                                                        ui.input(|i| i.time);
+                                                    ctx.drag_float
+                                                        .as_mut()
+                                                        .map(|float| {
+                                                            float.shift.offset(
+                                                                ui.ctx(),
+                                                                &id,
+                                                                layout_rect,
+                                                                now,
+                                                            )
+                                                        })
+                                                        .unwrap_or(egui::Vec2::ZERO)
+                                                } else {
+                                                    egui::Vec2::ZERO
+                                                };
+                                            if shift_offset != egui::Vec2::ZERO {
+                                                ui.ctx().request_repaint();
+                                            }
+                                            let mut shifted_ui;
+                                            let card_ui: &mut egui::Ui =
+                                                if drag_armed_ids.is_some() {
+                                                    shifted_ui = ui.new_child(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(
+                                                                layout_rect
+                                                                    .translate(
+                                                                        shift_offset,
+                                                                    ),
+                                                            )
+                                                            .layout(
+                                                                egui::Layout::top_down(
+                                                                    egui::Align::Min,
+                                                                ),
+                                                            ),
+                                                    );
+                                                    shifted_ui
+                                                        .set_clip_rect(ui.clip_rect());
+                                                    &mut shifted_ui
+                                                } else {
+                                                    &mut *ui
+                                                };
                                             let resp = self.std_card(
-                                                ui,
+                                                card_ui,
                                                 StdCard {
                                                     width: card_w,
                                                     min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
@@ -2661,7 +3020,45 @@ impl App {
                                                     ),
                                                 );
                                             }
-                                            content_rects.push(resp.response.rect);
+                                            // The parent allocates
+                                            // the layout slot the
+                                            // child Ui painted
+                                            // beside (armed-drag
+                                            // frames only; the
+                                            // standing render
+                                            // allocated through
+                                            // std_card itself).
+                                            if drag_armed_ids.is_some() {
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(
+                                                        card_w,
+                                                        resp.response
+                                                            .rect
+                                                            .height(),
+                                                    ),
+                                                    egui::Sense::hover(),
+                                                );
+                                            }
+                                            // Geometry bookkeeping
+                                            // reads the LAYOUT slot
+                                            // (actual height, slot
+                                            // position), never the
+                                            // animation-shifted
+                                            // painted rect.
+                                            let layout_rect =
+                                                egui::Rect::from_min_size(
+                                                    layout_rect.min,
+                                                    egui::vec2(
+                                                        card_w,
+                                                        resp.response
+                                                            .rect
+                                                            .height(),
+                                                    ),
+                                                );
+                                            content_rects.push(layout_rect);
+                                            if is_drag_home {
+                                                home_slot_rects.push(layout_rect);
+                                            }
                                             // Measured height for
                                             // row virtualization
                                             // (perf P2).
@@ -2676,17 +3073,27 @@ impl App {
                                             // card's rect with its
                                             // home folder, in display
                                             // order.
+                                            let card_folder = {
+                                                let f = s(module, "folder_id");
+                                                if f.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(f)
+                                                }
+                                            };
+                                            if drag_armed_ids.is_some()
+                                                && !is_drag_home
+                                            {
+                                                ctx.base_card_rects.push((
+                                                    id.clone(),
+                                                    card_folder.clone(),
+                                                    layout_rect,
+                                                ));
+                                            }
                                             ctx.card_rects.push((
                                                 id.clone(),
-                                                {
-                                                    let f = s(module, "folder_id");
-                                                    if f.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(f)
-                                                    }
-                                                },
-                                                resp.response.rect,
+                                                card_folder,
+                                                layout_rect,
                                             ));
                                             // The whole card senses click and
                                             // drag through the standard
@@ -2793,6 +3200,88 @@ impl App {
                                                     } else {
                                                         vec![id.clone()]
                                                     };
+                                                    // The floating face
+                                                    // is captured at
+                                                    // the press, from
+                                                    // the pressed
+                                                    // card's own face
+                                                    // data (drag-float
+                                                    // batch): name,
+                                                    // the cover version
+                                                    // the card presents
+                                                    // (page 0, the
+                                                    // standing cover
+                                                    // resolution — this
+                                                    // wall names no
+                                                    // cover language or
+                                                    // presentation),
+                                                    // and the card's
+                                                    // tag row as
+                                                    // rendered. The
+                                                    // home group stands
+                                                    // only when every
+                                                    // dragged card
+                                                    // shares the pressed
+                                                    // card's folder; a
+                                                    // cross-folder batch
+                                                    // gets no
+                                                    // placeholder and no
+                                                    // wall landing (the
+                                                    // standing
+                                                    // same-group rule),
+                                                    // only the float
+                                                    // and the sidebar
+                                                    // tree.
+                                                    let pressed_folder =
+                                                        s(module, "folder_id");
+                                                    let same_folder =
+                                                        ids.iter().all(|mid| {
+                                                            ctx.sections
+                                                                .iter()
+                                                                .flat_map(|sec| {
+                                                                    sec.rows.iter()
+                                                                })
+                                                                .find(|row| {
+                                                                    s(row, "id")
+                                                                        == *mid
+                                                                })
+                                                                .is_some_and(|row| {
+                                                                    s(row, "folder_id")
+                                                                        == pressed_folder
+                                                                })
+                                                        });
+                                                    *ctx.drag_float =
+                                                        Some(ModuleDragFloat {
+                                                            face: DragFloatFace {
+                                                                title: name.clone(),
+                                                                cover: cover.clone(),
+                                                                cover_page: 0,
+                                                                cover_lang: None,
+                                                                cover_presentation:
+                                                                    None,
+                                                                tags: tags.clone(),
+                                                                extra_tags: Vec::new(),
+                                                            },
+                                                            home: if same_folder {
+                                                                Some(
+                                                                    if pressed_folder
+                                                                        .is_empty()
+                                                                    {
+                                                                        None
+                                                                    } else {
+                                                                        Some(
+                                                                            pressed_folder,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            } else {
+                                                                None
+                                                            },
+                                                            placeholder:
+                                                                ModuleDragPlaceholder::Unset,
+                                                            seat_pos: None,
+                                                            shift: DragShiftAnim::default(),
+                                                        });
                                                     *ctx.drag_source =
                                                         Some(ModuleCardDrag {
                                                             seat: CardDragSeat::new(
@@ -3256,6 +3745,41 @@ impl App {
                                 }
                                 ui.spacing_mut().item_spacing = prev_spacing;
                             }
+                            // The home group's base
+                            // geometry (drag-float batch):
+                            // the group's cards in ORIGINAL
+                            // order mapped onto this frame's
+                            // grid slots in slot order — the
+                            // geometry the seat candidate is
+                            // judged by, unchanged by where
+                            // the placeholder currently
+                            // stands. A card's own measured
+                            // height rides its base rect
+                            // when known; the slot's height
+                            // stands in otherwise. Pushed
+                            // at the section's own place in
+                            // the wall order, before the
+                            // next section's cards.
+                            if is_drag_home {
+                                for (id, slot_rect) in group_ids
+                                    .iter()
+                                    .zip(home_slot_rects.iter())
+                                {
+                                    let h = self
+                                        .content
+                                        .module_card_heights
+                                        .height(id)
+                                        .unwrap_or_else(|| slot_rect.height());
+                                    ctx.base_card_rects.push((
+                                        id.clone(),
+                                        sec_folder.clone(),
+                                        egui::Rect::from_min_size(
+                                            slot_rect.min,
+                                            egui::vec2(card_w, h),
+                                        ),
+                                    ));
+                                }
+                            }
                             ui.add_space(4.0);
                             // The section's block rect for
                             // the drag resolve (line WK):
@@ -3274,10 +3798,21 @@ impl App {
                         }
                     });
             });
-        // A drop on the wall only picks an ordering seam.
+        // A drop on the wall only picks an ordering seat
+        // inside the dragged batch's home group.
         if let Some(drag) = ctx.drag_source.clone().filter(|d| d.seat.armed()) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Escape cancels whole: seat, placeholder
+                // and animation retire together and the
+                // next render stands the cards back in
+                // their original places (nothing was ever
+                // written — the placeholder is display
+                // order only).
                 *ctx.drag_source = None;
+                if let Some(float) = ctx.drag_float.as_mut() {
+                    float.shift.clear();
+                }
+                *ctx.drag_float = None;
             } else {
                 if !ctx.released {
                     egui::DragAndDrop::set_payload(
@@ -3287,73 +3822,186 @@ impl App {
                         },
                     );
                 }
-                if let Some(pos) = ui.input(|i| {
+                let pos = ui.input(|i| {
                     i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
-                }) {
-                    // The #20 wall's posture (user ruling
-                    // 2026-12-21: #20's drag style is the
-                    // correct one): the seam and the ghost
-                    // live inside the content column only.
-                    // Once the pointer enters the fixed
-                    // sidebar, the folder tree's dashed onto
-                    // frame is the sole feedback — the ghost
-                    // must not follow over it, the wall must
-                    // not paint a seam for a sidebar hover,
-                    // and a release over a non-target sidebar
-                    // row must not reseat on the wall. The
-                    // payload above stays set, so the tree
-                    // still consumes a folder drop.
-                    let clip = ui.clip_rect();
-                    if clip.contains(pos) {
-                    let target = drag_seam_target(ctx.card_rects, ctx.block_rects, pos, None)
-                        .filter(|(folder, _)| drag.seat.ids.iter().all(|id| {
-                            ctx.sections.iter().flat_map(|section| &section.rows)
-                                .find(|row| s(row, "id") == *id)
-                                .is_some_and(|row| s(row, "folder_id") == folder.as_deref().unwrap_or(""))
-                        }));
-                    // Seam feedback, in the folder drag's
-                    // language: a 2pt accent line in the gap
-                    // at the seat (the shared
-                    // drag::paint_drag_seam).
-                    if let Some((folder, before)) = &target {
-                        paint_drag_seam(
-                            ui.painter(),
-                            ctx.card_rects,
-                            ctx.empty_rects,
-                            ui.clip_rect(),
-                            folder,
-                            before,
-                            false,
-                        );
-                    }
-                    // The ghost, painted last so it floats
-                    // over the wall — the folder ghost's
-                    // language: transparent, accent outline
-                    // and text only, wearing the pressed
-                    // card's size and grip, clamped to the
-                    // content column like the #20 wall's
-                    // (never the screen: over the sidebar
-                    // the onto frame stands alone).
-                    let ghost = drag_ghost_rect(
-                        pos,
-                        drag.seat.grab,
-                        drag.seat.size,
-                        clip,
-                    );
-                    paint_drag_ghost(
-                        ui,
-                        ghost,
-                        &drag.seat.title,
-                        drag.seat.ids.len(),
-                    );
-                    if ctx.released {
-                        // Commit exactly the insertion point shown during the drag.
-                        if let Some((folder, before)) = target {
-                            ctx.acts.push(ModuleWallAct::DropSeat(
-                                drag.seat.ids.clone(), folder, before,
-                            ));
+                });
+                // The #20 wall's posture (user ruling
+                // 2026-12-21: #20's drag style is the
+                // correct one): the float and the
+                // placeholder live inside the content
+                // column only. Once the pointer enters
+                // the fixed sidebar, the folder tree's
+                // dashed onto frame is the sole feedback
+                // — the float must not follow over it,
+                // the placeholder withdraws (the dragged
+                // cards stand back in place, washed),
+                // and a release over a non-target
+                // sidebar row must not reseat on the
+                // wall. The payload above stays set, so
+                // the tree still consumes a folder drop.
+                let clip = ui.clip_rect();
+                match pos.filter(|pos| clip.contains(*pos)) {
+                    None => {
+                        // Sidebar / off-wall / no pointer:
+                        // withdraw immediately, no
+                        // hysteresis — the clip boundary
+                        // does not move when the
+                        // placeholder does, so this edge
+                        // cannot oscillate.
+                        if let Some(float) = ctx.drag_float.as_mut() {
+                            float.placeholder = ModuleDragPlaceholder::Withdrawn;
+                            float.seat_pos = None;
                         }
                     }
+                    Some(pos) => {
+                        // The seat candidate, by the
+                        // standing semantics
+                        // (drag_seam_target + the
+                        // same-group filter: a landing
+                        // outside the batch's folder is
+                        // no landing) but judged on the
+                        // BASE geometry — the cards'
+                        // unshifted slots — never on the
+                        // placeholder-shifted display
+                        // rects. Inserting the
+                        // placeholder therefore cannot
+                        // move the geometry the pointer
+                        // is judged by; the one feedback
+                        // path left (row heights and
+                        // section feet shifting under a
+                        // stationary pointer) is damped
+                        // by the hysteresis in
+                        // drag_float_next_placeholder.
+                        let home_group: Vec<String> = ctx
+                            .drag_float
+                            .as_ref()
+                            .and_then(|float| float.home.clone())
+                            .and_then(|home| {
+                                ctx.sections
+                                    .iter()
+                                    .find(|sec| module_section_folder(sec) == home)
+                                    .map(|sec| {
+                                        sec.rows
+                                            .iter()
+                                            .map(|row| s(row, "id"))
+                                            .collect()
+                                    })
+                            })
+                            .unwrap_or_default();
+                        let candidate = drag_seam_target(
+                            ctx.base_card_rects,
+                            ctx.block_rects,
+                            pos,
+                            None,
+                        )
+                        .filter(|(folder, _)| {
+                            drag.seat.ids.iter().all(|id| {
+                                ctx.sections
+                                    .iter()
+                                    .flat_map(|section| &section.rows)
+                                    .find(|row| s(row, "id") == *id)
+                                    .is_some_and(|row| {
+                                        s(row, "folder_id")
+                                            == folder.as_deref().unwrap_or("")
+                                    })
+                            })
+                        })
+                        .map(|(folder, before)| {
+                            (
+                                folder,
+                                drag_float_normalize_before(
+                                    &home_group,
+                                    &drag.seat.ids,
+                                    before,
+                                ),
+                            )
+                        });
+                        if ctx.released {
+                            // Land exactly where the
+                            // placeholder stands this
+                            // frame, provided the pointer
+                            // still stands on a home
+                            // landing (a release over
+                            // another group drops nothing,
+                            // as before). The candidate
+                            // is only the fallback for a
+                            // same-frame jump back into
+                            // the group, where no
+                            // placeholder was shown yet —
+                            // the standing drop, unchanged.
+                            let shown = match ctx
+                                .drag_float
+                                .as_ref()
+                                .map(|float| &float.placeholder)
+                            {
+                                Some(ModuleDragPlaceholder::Shown(before)) => {
+                                    Some(before.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some((folder, before)) = candidate {
+                                let before = shown.unwrap_or(before);
+                                ctx.acts.push(ModuleWallAct::DropSeat(
+                                    drag.seat.ids.clone(),
+                                    folder,
+                                    before,
+                                ));
+                            }
+                        } else if let Some(float) = ctx.drag_float.as_mut() {
+                            // Settle NEXT frame's seat.
+                            // The placeholder is the seat
+                            // feedback now; the seam line
+                            // retires on this wall (one
+                            // indicator, and the line's
+                            // shifted geometry could only
+                            // disagree with the slots).
+                            let (placeholder, seat_pos) =
+                                drag_float_next_placeholder(
+                                    &float.placeholder,
+                                    float.seat_pos,
+                                    candidate.map(|(_, before)| before),
+                                    pos,
+                                );
+                            float.placeholder = placeholder;
+                            float.seat_pos = seat_pos;
+                        }
+                        // The float, painted last so it
+                        // rides over the wall: the pressed
+                        // card itself, translucent (user
+                        // ruling 2026-12-21), wearing the
+                        // pressed card's size and grip,
+                        // clamped to the content column
+                        // like the #20 wall's (never the
+                        // screen: over the sidebar the
+                        // onto frame stands alone). The
+                        // empty-box ghost stands only as
+                        // the no-face fallback, which the
+                        // press capture makes unreachable
+                        // in the standing flow.
+                        let ghost = drag_ghost_rect(
+                            pos,
+                            drag.seat.grab,
+                            drag.seat.size,
+                            clip,
+                        );
+                        match ctx.drag_float.as_ref() {
+                            Some(float) => {
+                                self.paint_drag_float(
+                                    ui,
+                                    ghost,
+                                    &float.face,
+                                    drag.seat.ids.len(),
+                                );
+                            }
+                            None => {
+                                paint_drag_ghost(
+                                    ui,
+                                    ghost,
+                                    &drag.seat.title,
+                                    drag.seat.ids.len(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3385,10 +4033,18 @@ struct ModuleWallRenderCtx<'a> {
     lang_options: &'a [(String, String)],
     released: bool,
     drag_source: &'a mut Option<ModuleCardDrag>,
+    /// The drag's floating face / placeholder seat /
+    /// shift animation (drag-float batch), beside the
+    /// seat with the same lifetime.
+    drag_float: &'a mut Option<ModuleDragFloat>,
     display_order: &'a mut Vec<String>,
     acts: &'a mut Vec<ModuleWallAct>,
     blank_clear: &'a mut bool,
     card_rects: &'a mut Vec<(String, Option<String>, egui::Rect)>,
+    /// Base (unshifted) card geometry for the drag
+    /// resolve's seat candidate — see the workspace's
+    /// declaration. Armed-drag frames only.
+    base_card_rects: &'a mut Vec<(String, Option<String>, egui::Rect)>,
     block_rects: &'a mut Vec<(Option<String>, egui::Rect)>,
     empty_rects: &'a mut Vec<(Option<String>, egui::Rect)>,
 }
@@ -3510,4 +4166,217 @@ fn module_wall_sections(
             });
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// The #30 drag-float seat helpers (drag-float batch 2026-12-21):
+// pure seat arithmetic for the placeholder, kept out of the
+// render so the anti-oscillation rule is testable on its own.
+// ---------------------------------------------------------------------------
+
+/// A section's folder in the drag machine's shape (None =
+/// the folder-less root group) — the one reading the
+/// section render, the arm-frame seat and the resolve
+/// share.
+fn module_section_folder(sec: &ModuleSection) -> Option<String> {
+    if sec.key == "__root__" {
+        None
+    } else {
+        Some(sec.key.clone())
+    }
+}
+
+/// The placeholder seat the arm frame shows: in front of
+/// the first non-dragged card at or after the batch's
+/// first card, so the placeholder slots stand exactly
+/// where a contiguous batch stood and the wall does not
+/// jump when the float lifts. A batch ending the group
+/// seats at the group's end (None).
+fn drag_float_initial_before(group: &[String], dragged: &[String]) -> Option<String> {
+    group
+        .iter()
+        .skip_while(|id| !dragged.contains(id))
+        .find(|id| !dragged.contains(id))
+        .cloned()
+}
+
+/// Normalize a seam candidate's `before` for the
+/// placeholder: a seat in front of one of the dragged
+/// cards themselves is the seat in front of the next
+/// non-dragged card after it (the batch landing back
+/// where it stands), never a placeholder order the
+/// shared seat would have to guess at. Every other
+/// candidate passes through untouched.
+fn drag_float_normalize_before(
+    group: &[String],
+    dragged: &[String],
+    before: Option<String>,
+) -> Option<String> {
+    match before {
+        Some(b) if dragged.contains(&b) => group
+            .iter()
+            .skip_while(|id| *id != &b)
+            .find(|id| !dragged.contains(id))
+            .cloned(),
+        other => other,
+    }
+}
+
+/// How far the pointer must travel from the position a
+/// placeholder state was established at before a
+/// different candidate replaces it. The seat candidate
+/// already resolves on base (unshifted) geometry, so
+/// the placeholder cannot move its own judgement
+/// geometry; what remains is second-order feedback —
+/// placeholder insertion regroups rows, row heights
+/// and section feet shift by a few points, and a
+/// pointer resting on that boundary could flip the
+/// candidate back and forth frame to frame. The
+/// hysteresis makes a geometry-only flip inert: the
+/// state changes only once the pointer itself has
+/// moved this far, and a release inside the dead zone
+/// lands on the seat shown.
+const DRAG_FLOAT_HYSTERESIS: f32 = 8.0;
+
+/// Settle the next placeholder state from this frame's
+/// candidate: `candidate` is Some(before) on a home
+/// landing, None where the pointer stands on no home
+/// landing inside the content column (another group).
+/// Returns the state and its hysteresis anchor. While
+/// the candidate agrees with the shown seat the anchor
+/// follows the pointer; while it disagrees the anchor
+/// stands where the state was established, so the
+/// travel that accepts the new state is measured from
+/// the boundary crossing, not accumulated drift.
+fn drag_float_next_placeholder(
+    current: &ModuleDragPlaceholder,
+    seat_pos: Option<egui::Pos2>,
+    candidate: Option<Option<String>>,
+    pos: egui::Pos2,
+) -> (ModuleDragPlaceholder, Option<egui::Pos2>) {
+    let held = seat_pos.is_some_and(|anchor| pos.distance(anchor) < DRAG_FLOAT_HYSTERESIS);
+    match candidate {
+        Some(before) => match current {
+            ModuleDragPlaceholder::Shown(shown) if *shown == before => {
+                (ModuleDragPlaceholder::Shown(before), Some(pos))
+            }
+            ModuleDragPlaceholder::Shown(_) | ModuleDragPlaceholder::Withdrawn
+                if held =>
+            {
+                (current.clone(), seat_pos)
+            }
+            _ => (ModuleDragPlaceholder::Shown(before), Some(pos)),
+        },
+        None => match current {
+            ModuleDragPlaceholder::Shown(_) if held => (current.clone(), seat_pos),
+            ModuleDragPlaceholder::Withdrawn => {
+                (ModuleDragPlaceholder::Withdrawn, seat_pos)
+            }
+            _ => (ModuleDragPlaceholder::Withdrawn, Some(pos)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod drag_float_tests {
+    use super::*;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn initial_seat_stands_where_the_batch_stood() {
+        let group = ids(&["a", "b", "c", "d"]);
+        assert_eq!(
+            drag_float_initial_before(&group, &ids(&["b"])),
+            Some("c".to_string())
+        );
+        assert_eq!(
+            drag_float_initial_before(&group, &ids(&["b", "c"])),
+            Some("d".to_string())
+        );
+        assert_eq!(drag_float_initial_before(&group, &ids(&["d"])), None);
+        assert_eq!(drag_float_initial_before(&group, &group), None);
+    }
+
+    #[test]
+    fn seat_in_front_of_a_dragged_card_normalizes_forward() {
+        let group = ids(&["a", "b", "c", "d"]);
+        assert_eq!(
+            drag_float_normalize_before(&group, &ids(&["b", "c"]), Some("b".into())),
+            Some("d".to_string())
+        );
+        assert_eq!(
+            drag_float_normalize_before(&group, &ids(&["c", "d"]), Some("d".into())),
+            None
+        );
+        assert_eq!(
+            drag_float_normalize_before(&group, &ids(&["b"]), Some("d".into())),
+            Some("d".to_string())
+        );
+        assert_eq!(
+            drag_float_normalize_before(&group, &ids(&["b"]), None),
+            None
+        );
+    }
+
+    #[test]
+    fn geometry_flip_under_a_resting_pointer_is_inert() {
+        // Seat established at x=100; the candidate flips
+        // (row-height feedback) while the pointer rests
+        // within the dead zone: the shown seat stands.
+        let shown = ModuleDragPlaceholder::Shown(Some("c".into()));
+        let anchor = Some(egui::pos2(100.0, 50.0));
+        let (next, next_anchor) = drag_float_next_placeholder(
+            &shown,
+            anchor,
+            Some(Some("d".into())),
+            egui::pos2(104.0, 50.0),
+        );
+        assert_eq!(next, shown);
+        assert_eq!(next_anchor, anchor);
+        // The pointer itself travels past the dead zone:
+        // the new seat is accepted and re-anchored.
+        let (next, next_anchor) = drag_float_next_placeholder(
+            &shown,
+            anchor,
+            Some(Some("d".into())),
+            egui::pos2(112.0, 50.0),
+        );
+        assert_eq!(next, ModuleDragPlaceholder::Shown(Some("d".into())));
+        assert_eq!(next_anchor, Some(egui::pos2(112.0, 50.0)));
+    }
+
+    #[test]
+    fn withdraw_and_reshow_share_the_dead_zone() {
+        let shown = ModuleDragPlaceholder::Shown(Some("c".into()));
+        let anchor = Some(egui::pos2(100.0, 50.0));
+        // Drifting onto the neighbouring group inside
+        // the dead zone does not withdraw the seat.
+        let (next, _) =
+            drag_float_next_placeholder(&shown, anchor, None, egui::pos2(105.0, 50.0));
+        assert_eq!(next, shown);
+        // Travelling there withdraws and anchors there.
+        let (next, next_anchor) =
+            drag_float_next_placeholder(&shown, anchor, None, egui::pos2(120.0, 50.0));
+        assert_eq!(next, ModuleDragPlaceholder::Withdrawn);
+        assert_eq!(next_anchor, Some(egui::pos2(120.0, 50.0)));
+        // Bouncing straight back at the boundary does
+        // not re-show until the pointer travels again.
+        let (next, _) = drag_float_next_placeholder(
+            &ModuleDragPlaceholder::Withdrawn,
+            next_anchor,
+            Some(Some("c".into())),
+            egui::pos2(118.0, 50.0),
+        );
+        assert_eq!(next, ModuleDragPlaceholder::Withdrawn);
+        let (next, _) = drag_float_next_placeholder(
+            &ModuleDragPlaceholder::Withdrawn,
+            next_anchor,
+            Some(Some("c".into())),
+            egui::pos2(108.0, 50.0),
+        );
+        assert_eq!(next, ModuleDragPlaceholder::Shown(Some("c".into())));
+    }
 }

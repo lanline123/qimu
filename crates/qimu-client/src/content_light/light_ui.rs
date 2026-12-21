@@ -1353,10 +1353,89 @@ impl App {
                                             let mut slots: Vec<(usize, egui::Rect)> =
                                                 Vec::new();
                                             let mut slot_ids: Vec<String> = Vec::new();
-                                            for (slot, page) in
-                                                group_pages.iter().enumerate()
+                                            // The placeholder order
+                                            // (drag-float batch, user
+                                            // ruling 2026-12-21): in
+                                            // the dragged cards' home
+                                            // group the batch leaves
+                                            // the rail and a
+                                            // placeholder slot stands
+                                            // at the seat; the other
+                                            // cards shift in display
+                                            // order (no shift glide —
+                                            // the card body is one
+                                            // inline loop, the #31
+                                            // walls' declared
+                                            // remainder). A cross-group
+                                            // drag keeps the target
+                                            // group's seam line: the
+                                            // placeholder stays home,
+                                            // so the source never
+                                            // collapses under a move
+                                            // that may still cancel.
+                                            let rail_dragged: Vec<String> = light
+                                                .rail_drag
+                                                .as_ref()
+                                                .filter(|d| {
+                                                    d.seat.armed()
+                                                        && d.from_code
+                                                            == module.code
+                                                })
+                                                .map(|d| d.seat.ids.clone())
+                                                .unwrap_or_default();
+                                            let group_ids: Vec<String> =
+                                                group_pages
+                                                    .iter()
+                                                    .map(|pg| {
+                                                        pg.reference_id.clone()
+                                                    })
+                                                    .collect();
+                                            let rail_rect_key = format!(
+                                                "light-rail-rects:{}",
+                                                module.code
+                                            );
+                                            let display_slots: Vec<
+                                                Option<usize>,
+                                            > = if rail_dragged.is_empty() {
+                                                (0..group_pages.len())
+                                                    .map(Some)
+                                                    .collect()
+                                            } else {
+                                                match dragfloat_begin(
+                                                    ui,
+                                                    &rail_rect_key,
+                                                    "light-rail-order",
+                                                    &group_ids,
+                                                    &rail_dragged,
+                                                    true,
+                                                ) {
+                                                    Some(slots) => slots
+                                                        .iter()
+                                                        .map(|slot| {
+                                                            slot.as_ref().map(
+                                                                |id| {
+                                                                    group_ids
+                                                                        .iter()
+                                                                        .position(
+                                                                            |r| {
+                                                                                r == id
+                                                                            },
+                                                                        )
+                                                                        .unwrap_or(0)
+                                                                },
+                                                            )
+                                                        })
+                                                        .collect(),
+                                                    None => (0..group_pages
+                                                        .len())
+                                                        .map(Some)
+                                                        .collect(),
+                                                }
+                                            };
+                                            for (display_at, display_slot) in
+                                                display_slots.iter().enumerate()
                                             {
-                                                if slot > 0 {
+                                                if display_at > 0 {
                                                     // Card gap 12 with
                                                     // item_spacing (the
                                                     // grid walls' gap, so
@@ -1364,6 +1443,47 @@ impl App {
                                                     // hit band matches).
                                                     ui.add_space(7.0);
                                                 }
+                                                let Some(slot) = *display_slot
+                                                else {
+                                                    let height = light
+                                                        .rail_drag
+                                                        .as_ref()
+                                                        .map(|d| d.seat.size.y)
+                                                        .unwrap_or(
+                                                            (side_width - 2.0)
+                                                                * 9.0
+                                                                / 16.0
+                                                                + CARD_BODY_H,
+                                                        );
+                                                    let rect =
+                                                        dragfloat_placeholder_slot(
+                                                            ui,
+                                                            egui::vec2(
+                                                                side_width - 2.0,
+                                                                height,
+                                                            ),
+                                                        );
+                                                    let at = rail_dragged
+                                                        .first()
+                                                        .and_then(|id| {
+                                                            group_ids
+                                                                .iter()
+                                                                .position(|r| {
+                                                                    r == id
+                                                                })
+                                                        })
+                                                        .unwrap_or(0);
+                                                    slots.push((at, rect));
+                                                    if let Some(first) =
+                                                        rail_dragged.first()
+                                                    {
+                                                        slot_ids
+                                                            .push(first.clone());
+                                                    }
+                                                    rail_content.push(rect);
+                                                    continue;
+                                                };
+                                                let page = &group_pages[slot];
                                                 // The standard card itself
                                                 // (user ruling 2026-12-03):
                                                 // the rail's module cards
@@ -1704,6 +1824,24 @@ impl App {
                                                     &mut self.page_ref.target,
                                                 );
                                             }
+                                            // Leave the layout
+                                            // rects for the next
+                                            // frame's placeholder
+                                            // seat (drag-float
+                                            // batch).
+                                            dragfloat_store_rects(
+                                                ui,
+                                                &rail_rect_key,
+                                                slot_ids
+                                                    .iter()
+                                                    .cloned()
+                                                    .zip(
+                                                        slots
+                                                            .iter()
+                                                            .map(|(_, r)| *r),
+                                                    )
+                                                    .collect(),
+                                            );
                                             let section_bottom = slots
                                                 .last()
                                                 .map(|(_, r)| r.bottom())
@@ -1878,7 +2016,20 @@ impl App {
                                                     ],
                                                     seam_stroke(),
                                                 );
-                                            } else {
+                                            } else if !(code == &drag.from_code
+                                                && dragfloat_active_before_for(
+                                                    ui,
+                                                    "light-rail-order",
+                                                    &drag.seat.ids,
+                                                )
+                                                .is_some())
+                                            {
+                                                // Same-group, the
+                                                // placeholder slot is
+                                                // the seat (drag-float
+                                                // batch); cross-group
+                                                // keeps the seam line
+                                                // in the target group.
                                                 paint_column_seam(
                                                     ui.painter(),
                                                     slots,
@@ -1893,23 +2044,79 @@ impl App {
                                                     // only this group's
                                                     // dragged ids reseat
                                                     // here, as one block.
+                                                    // The group's own
+                                                    // order, not the
+                                                    // rendered slot ids:
+                                                    // while the
+                                                    // placeholder stands
+                                                    // the dragged cards
+                                                    // leave the render
+                                                    // (drag-float batch).
+                                                    let orig_ids: Vec<String> =
+                                                        light
+                                                            .canon_groups
+                                                            .iter()
+                                                            .find(|g| {
+                                                                lang_code_of(
+                                                                    &g.language,
+                                                                ) == *code
+                                                            })
+                                                            .map(|g| {
+                                                                g.pages
+                                                                    .iter()
+                                                                    .map(|pg| {
+                                                                        pg.reference_id
+                                                                            .clone()
+                                                                    })
+                                                                    .collect()
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                ids.clone()
+                                                            });
                                                     let here: Vec<String> = drag
                                                         .seat
                                                         .ids
                                                         .iter()
-                                                        .filter(|r| ids.contains(r))
+                                                        .filter(|r| {
+                                                            orig_ids.contains(r)
+                                                        })
                                                         .cloned()
                                                         .collect();
-                                                    let before_id = ids
-                                                        [seam.min(ids.len())..]
-                                                        .iter()
-                                                        .find(|r| {
-                                                            !here.iter().any(|d| d == *r)
-                                                        })
-                                                        .cloned();
+                                                    // The placeholder
+                                                    // seat is the drop;
+                                                    // no placeholder
+                                                    // keeps the seam's
+                                                    // own before.
+                                                    let before_id =
+                                                        match dragfloat_active_before_for(
+                                                            ui,
+                                                            "light-rail-order",
+                                                            &drag.seat.ids,
+                                                        ) {
+                                                            Some(before) => {
+                                                                dragfloat_clear(
+                                                                    ui,
+                                                                    "light-rail-order",
+                                                                );
+                                                                before
+                                                            }
+                                                            None => orig_ids
+                                                                [seam.min(
+                                                                    orig_ids.len(),
+                                                                )..]
+                                                                .iter()
+                                                                .find(|r| {
+                                                                    !here
+                                                                        .iter()
+                                                                        .any(|d| {
+                                                                            d == *r
+                                                                        })
+                                                                })
+                                                                .cloned(),
+                                                        };
                                                     if let Some(order) =
                                                         batch_reseat_order(
-                                                            ids,
+                                                            &orig_ids,
                                                             &here,
                                                             before_id.as_deref(),
                                                         )
@@ -1963,24 +2170,63 @@ impl App {
                                         }
                                         if released {
                                             light.rail_drag = None;
-                                        } else {
-                                            let ghost = drag_ghost_rect(
+                                        } else if clip.contains(pos) {
+                                            // The card itself
+                                            // floats (drag-float
+                                            // batch): the bound
+                                            // page as cover, in
+                                            // its language group,
+                                            // title as pressed.
+                                            let (cover, cover_page) = modules
+                                                .iter()
+                                                .find(|m| {
+                                                    m.code == drag.from_code
+                                                })
+                                                .and_then(|m| {
+                                                    m.target.as_ref().map(|t| {
+                                                        s(&t.version, "id")
+                                                    })
+                                                })
+                                                .map(|vid| {
+                                                    let slot = light
+                                                        .canon_groups
+                                                        .iter()
+                                                        .find(|g| {
+                                                            lang_code_of(
+                                                                &g.language,
+                                                            ) == drag.from_code
+                                                        })
+                                                        .and_then(|g| {
+                                                            g.pages
+                                                                .iter()
+                                                                .position(|pg| {
+                                                                    pg.reference_id
+                                                                        == drag
+                                                                            .reference_id
+                                                                })
+                                                        })
+                                                        .unwrap_or(0);
+                                                    (vid, slot)
+                                                })
+                                                .unwrap_or_default();
+                                            let face = drag_float_face(
+                                                drag.seat.title.clone(),
+                                                cover,
+                                                cover_page,
+                                                Some(drag.from_code.clone()),
+                                                None,
+                                                CardTags::default(),
+                                            );
+                                            let rect = drag_ghost_rect(
                                                 pos,
                                                 drag.seat.grab,
                                                 drag.seat.size,
-                                                ui.ctx().content_rect(),
+                                                clip,
                                             );
-                                            paint_drag_ghost_on(
-                                                &ui.ctx().layer_painter(
-                                                    egui::LayerId::new(
-                                                        egui::Order::Foreground,
-                                                        egui::Id::new(
-                                                            "light-rail-drag-ghost",
-                                                        ),
-                                                    ),
-                                                ),
-                                                ghost,
-                                                &drag.seat.title,
+                                            self.paint_drag_float(
+                                                ui,
+                                                rect,
+                                                &face,
                                                 drag.seat.ids.len(),
                                             );
                                         }

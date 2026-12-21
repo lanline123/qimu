@@ -530,13 +530,46 @@ pub(super) fn paint_tex_rounded(
     rect: egui::Rect,
     corner_radius: egui::CornerRadius,
 ) {
-    paint_tex_rounded_uv(
+    paint_tex_rounded_tinted(painter, tex, rect, corner_radius, egui::Color32::WHITE);
+}
+
+/// paint_tex_rounded with a tint (drag-float batch,
+/// 2026-12-21): the RectShape fill IS the texture tint, so
+/// a translucent tint genuinely fades the cover pixels —
+/// the same mechanism paint_page_drag_ghost's alpha-205
+/// `Painter::image` tint rides, in the rounded form. This
+/// is how the drag float reaches its ~0.72 opacity on the
+/// cover; `Ui::set_opacity` is NOT used (it would mutate
+/// the caller's shared Ui and leak into whatever the wall
+/// paints next on it).
+pub(super) fn paint_tex_rounded_tinted(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: egui::Rect,
+    corner_radius: egui::CornerRadius,
+    tint: egui::Color32,
+) {
+    paint_tex_rounded_uv_tinted(
         painter,
         tex,
         rect,
         corner_radius,
         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        tint,
     );
+}
+
+/// A palette colour at `opacity` (drag-float batch): the
+/// per-colour alpha half of the float's fading — fills,
+/// strokes and text galleys all paint through this, the
+/// cover texture through paint_tex_rounded_tinted's tint,
+/// so the whole card fades as one without touching the
+/// caller's Ui opacity. gamma_multiply on a premultiplied
+/// colour scales rgb and alpha together, which is exactly
+/// a fade toward transparent (the armed/cut wash's own
+/// technique, one seat over).
+pub(super) fn faded(color: egui::Color32, opacity: f32) -> egui::Color32 {
+    color.gamma_multiply(opacity.clamp(0.0, 1.0))
 }
 
 /// paint_tex_rounded with a named UV window (the product
@@ -549,9 +582,22 @@ pub(super) fn paint_tex_rounded_uv(
     corner_radius: egui::CornerRadius,
     uv: egui::Rect,
 ) {
+    paint_tex_rounded_uv_tinted(painter, tex, rect, corner_radius, uv, egui::Color32::WHITE);
+}
+
+/// paint_tex_rounded_uv with a tint (see
+/// paint_tex_rounded_tinted): the one textured-RectShape
+/// construction, tinted or not.
+pub(super) fn paint_tex_rounded_uv_tinted(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: egui::Rect,
+    corner_radius: egui::CornerRadius,
+    uv: egui::Rect,
+    tint: egui::Color32,
+) {
     painter.add(
-        egui::epaint::RectShape::filled(rect, corner_radius, egui::Color32::WHITE)
-            .with_texture(tex, uv),
+        egui::epaint::RectShape::filled(rect, corner_radius, tint).with_texture(tex, uv),
     );
 }
 
@@ -710,12 +756,46 @@ impl App {
         // Reserve layout for every card, but only request textures for
         // the visible rows and one row ahead/behind the viewport.
         if !ui.clip_rect().expand(h + CARD_BODY_H).intersects(rect) { return; }
+        self.paint_std_cover_at(ui, rect, cover, page, lang, presentation, 1.0, None);
+    }
+
+    /// The cover slot painted into a caller-named rect, no
+    /// allocation (drag-float batch, 2026-12-21): the one
+    /// texture path behind std_card_cover_lang, extracted
+    /// so the drag float (drag.rs `paint_drag_float`) can
+    /// paint the very same cover — presentation thumb,
+    /// `img:` product image cover-cropped, version thumb,
+    /// placeholder ground + page label — at the pointer,
+    /// at `opacity`, without a second texture logic. `rect`
+    /// is the whole cover slot (the frame-flush rect); the
+    /// stroke inset (cover_top_rect) is applied here, as
+    /// the allocated form always did. No viewport culling:
+    /// the allocated form culls before calling; a float
+    /// must paint wherever the pointer stands.
+    /// `placeholder_title`: when no cover texture stands
+    /// and the cover names nothing (empty cover) the placeholder
+    /// ground carries this title centred instead of
+    /// standing blank — the float's no-empty-frame rule;
+    /// the standing card passes None and keeps its plain
+    /// ground / page label exactly as before.
+    pub(super) fn paint_std_cover_at(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        cover: &str,
+        page: usize,
+        lang: Option<&str>,
+        presentation: Option<&str>,
+        opacity: f32,
+        placeholder_title: Option<&str>,
+    ) {
         let inner = cover_top_rect(rect);
         let painter = ui.painter();
+        let tint = faded(egui::Color32::WHITE, opacity);
         if let Some(item_id) = presentation {
             let lang = self.pref_lang();
             if let Some(tex) = self.presentation_thumb(item_id, page, &lang) {
-                paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
+                paint_tex_rounded_tinted(painter, tex.id(), inner, COVER_TOP_RADIUS, tint);
                 return;
             }
         } else if let Some(hash) = cover.strip_prefix("img:") {
@@ -727,25 +807,61 @@ impl App {
             if let Some(tex) = self.product_image_thumb(hash) {
                 let [tw, th] = tex.size();
                 let uv = cover_crop_uv(tw as f32, th as f32, inner);
-                paint_tex_rounded_uv(painter, tex.id(), inner, COVER_TOP_RADIUS, uv);
+                paint_tex_rounded_uv_tinted(
+                    painter,
+                    tex.id(),
+                    inner,
+                    COVER_TOP_RADIUS,
+                    uv,
+                    tint,
+                );
                 return;
             }
-            painter.rect_filled(inner, COVER_TOP_RADIUS, palette_color(HOVER_BG));
+            painter.rect_filled(
+                inner,
+                COVER_TOP_RADIUS,
+                faded(palette_color(HOVER_BG), opacity),
+            );
             return;
         } else if !cover.is_empty() {
             if let Some(tex) = self.thumb_lang(cover, page, lang) {
-                paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
+                paint_tex_rounded_tinted(painter, tex.id(), inner, COVER_TOP_RADIUS, tint);
                 return;
             }
         }
-        painter.rect_filled(inner, COVER_TOP_RADIUS, palette_color(HOVER_BG));
-        if !cover.is_empty() {
+        painter.rect_filled(
+            inner,
+            COVER_TOP_RADIUS,
+            faded(palette_color(HOVER_BG), opacity),
+        );
+        if cover.is_empty() {
+            if let Some(title) = placeholder_title {
+                if !title.is_empty() {
+                    let color = faded(palette_color(TEXT_WEAK), opacity);
+                    let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+                    let g = painter.layout(
+                        title.to_string(),
+                        font,
+                        color,
+                        (inner.width() - 24.0).max(24.0),
+                    );
+                    let pos = egui::pos2(
+                        inner.center().x - g.size().x / 2.0,
+                        inner.center().y - g.size().y / 2.0,
+                    );
+                    painter
+                        .with_clip_rect(painter.clip_rect().intersect(inner))
+                        .galley(pos, g, color);
+                }
+            }
+        } else if !cover.is_empty() {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let page_no = (page + 1).to_string();
+            let color = faded(palette_color(TEXT_WEAK), opacity);
             let g = painter.layout_no_wrap(
                 craft_i18n::fmt(tr("第 {n} 页"), &[("n", page_no.as_str())]),
                 font,
-                palette_color(TEXT_WEAK),
+                color,
             );
             painter.galley(
                 egui::pos2(
@@ -753,7 +869,7 @@ impl App {
                     inner.center().y - g.size().y / 2.0,
                 ),
                 g,
-                palette_color(TEXT_WEAK),
+                color,
             );
         }
     }
