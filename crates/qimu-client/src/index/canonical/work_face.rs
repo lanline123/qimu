@@ -573,6 +573,14 @@ impl App {
                                     .iter()
                                     .map(|c| canonical_entry_id(&c.stored))
                                     .collect();
+                                // Seam located from the card
+                                // menu: the entry selection
+                                // yields, exactly as the
+                                // ActivateSeam action clears
+                                // it -- card and seam never
+                                // stand lit together.
+                                self.index.canonical_entry_anchor = None;
+                                self.index.canonical_entry_multi.clear();
                                 locate_seam_before(
                                     &mut self.page_ref.target,
                                     list_id.clone(),

@@ -1529,13 +1529,29 @@ impl App {
                         Some(json!({
                             "name": name, "description": "",
                             "group_id": self.content.import_group,
-                            "folder_id": folder_id
+                            "folder_id": folder_id.clone()
                         })),
                     ) {
                         Ok(v) => {
                             let id = v.get("module").map(|m| s(m, "id")).unwrap_or_default();
                             self.content.module_new_name.clear();
                             if !id.is_empty() {
+                                // The paste landing's
+                                // caliber, one card wide:
+                                // the landed batch becomes
+                                // the wall selection and
+                                // tops the target, so the
+                                // new card replaces any lit
+                                // seam / stale multi instead
+                                // of standing lit beside
+                                // them.
+                                self.content.module_multi.clear();
+                                self.page_ref.target.activate_card(
+                                    crate::page_ref_state::ListId::module_wall(
+                                        &folder_id,
+                                    ),
+                                    id.clone(),
+                                );
                                 self.content.module_selected_id = Some(id);
                             }
                             self.msg = "模块已创建".to_string();

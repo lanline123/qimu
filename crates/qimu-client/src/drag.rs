@@ -1376,8 +1376,16 @@ fn partitioned_click_target(
         }
         return drag_seam_target(cards, blocks, rect.clamp(pos), Some(folder));
     }
+    // An empty group with no placeholder frame seats its
+    // append seam over its whole block (header included):
+    // shrinking it to a strip at the block's foot made a
+    // click on the group header's upper half read as
+    // blank floor and clear the selection instead of
+    // locating the seam (library / product-materials
+    // walls pass no empty rects). A face that hangs a
+    // placeholder keeps that frame as the seat.
     let empty_hit = empty_rects.iter().find(|(f, _)| f == folder)
-        .map_or(pos.y >= block.bottom() - 18.0, |(_, r)| r.contains(pos));
+        .map_or(true, |(_, r)| r.contains(pos));
     empty_hit.then(|| (folder.clone(), None))
 }
 
@@ -1902,6 +1910,22 @@ mod seat_tests {
         assert_eq!(at(96.0), Some((None, Some("b".to_string()))));
         assert_eq!(at(188.0), Some((None, None)));
         assert_eq!(at(300.0), None);
+    }
+
+    #[test]
+    fn partitioned_empty_group_seats_over_whole_block() {
+        let block = egui::Rect::from_min_size(
+            egui::pos2(0.0, 10.0), egui::vec2(400.0, 80.0),
+        );
+        let blocks = [(None, block)];
+        // Header top and block foot alike locate append.
+        for y in [12.0, 50.0, 88.0] {
+            assert_eq!(
+                partitioned_click_target(&[], &blocks, &[], egui::pos2(50.0, y)),
+                Some((None, None)),
+                "y={y}"
+            );
+        }
     }
 
     #[test]

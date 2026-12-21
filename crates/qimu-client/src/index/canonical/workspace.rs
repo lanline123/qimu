@@ -1352,21 +1352,34 @@ impl App {
                                                 && card_signals
                                                     .response
                                                     .secondary_clicked()
-                                                && wall_selected_id.as_deref()
-                                                    != Some(id.as_str())
-                                                && !wall_multi.contains(&id)
                                             {
+                                                // Activation is
+                                                // unconditional
+                                                // (library local
+                                                // card caliber):
+                                                // right-clicking
+                                                // an already-
+                                                // selected card
+                                                // still tops a
+                                                // lit seam; only
+                                                // the selection
+                                                // reset is gated.
                                                 self.page_ref.target.activate_card(
                                                     crate::page_ref_state::ListId::index_wall(if sec.key == "__root__" { "" } else { &sec.key }),
                                                     id.clone(),
                                                 );
-                                                actions.push(
-                                                    CanonicalAction::WallSelectIndex {
-                                                        id: id.clone(),
-                                                        mods: egui::Modifiers::NONE,
-                                                        order: wall_order(),
-                                                    },
-                                                );
+                                                if wall_selected_id.as_deref()
+                                                    != Some(id.as_str())
+                                                    && !wall_multi.contains(&id)
+                                                {
+                                                    actions.push(
+                                                        CanonicalAction::WallSelectIndex {
+                                                            id: id.clone(),
+                                                            mods: egui::Modifiers::NONE,
+                                                            order: wall_order(),
+                                                        },
+                                                    );
+                                                }
                                             }
                                             if !card_drag_armed {
                                                 // The six-ability

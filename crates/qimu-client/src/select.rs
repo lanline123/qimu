@@ -164,7 +164,20 @@ pub(super) fn selection_remove(
 pub(super) fn wall_click_points(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Pos2)> {
     // egui clears press_origin on release. Keep the press across frames
     // and read the actual button positions even for a single-frame click.
+    // The release event itself is the click: no duration gate (egui's
+    // primary_clicked() carries a 0.8s cap, which made a slow press on a
+    // seam / blank floor silently do nothing). Travel still gates, and
+    // the walls' own armed-drag guards keep a long-press drag's release
+    // from landing here.
     let key = ui.scope_id().with("wall-primary-origin");
+    // Several consumers read the same click in one frame (the seam seat
+    // first, the blank test behind it), but the stored origin must die
+    // with its release or a later release whose press this wall never
+    // saw would pair with the stale origin. The consumed pair is cached
+    // under the release frame's time + position for those same-frame
+    // re-reads; any fresh press clears the cache.
+    let pair_key = ui.scope_id().with("wall-primary-pair");
+    let now = ui.input(|i| i.time);
     let (press, release) = ui.input(|i| {
         let mut press = None;
         let mut release = None;
@@ -177,18 +190,60 @@ pub(super) fn wall_click_points(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Pos2
             } = event {
                 if *pressed {
                     press = Some(*pos);
-                } else if i.pointer.primary_clicked() {
+                } else {
                     release = Some(*pos);
                 }
             }
         }
         (press, release)
     });
-    if let Some(pos) = press {
-        ui.data_mut(|d| d.insert_temp(key, pos));
+    // A press only counts where this wall could take it: on its own
+    // layer, inside its clip. A press elsewhere clears any stored
+    // origin instead of leaving it to pair with a foreign release.
+    let press_here = |pos: egui::Pos2| {
+        ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            && ui.clip_rect().contains(pos)
+    };
+    let Some(release) = release else {
+        if let Some(pos) = press {
+            ui.data_mut(|d| {
+                d.remove_temp::<(f64, egui::Pos2, egui::Pos2)>(pair_key);
+                if press_here(pos) {
+                    d.insert_temp(key, pos);
+                } else {
+                    d.remove_temp::<egui::Pos2>(key);
+                }
+            });
+        }
+        return None;
+    };
+    if let Some((at, origin, cached)) =
+        ui.data_mut(|d| d.get_temp::<(f64, egui::Pos2, egui::Pos2)>(pair_key))
+    {
+        if at == now && cached == release {
+            return wall_click_pair(ui, origin, release);
+        }
     }
-    let release = release?;
-    let origin = ui.data_mut(|d| d.get_temp::<egui::Pos2>(key))?;
+    let origin = match press {
+        // Press and release in one frame: the press is the origin,
+        // judged here and never stored.
+        Some(pos) => press_here(pos).then_some(pos),
+        None => ui.data_mut(|d| d.remove_temp::<egui::Pos2>(key)),
+    };
+    // Whatever the outcome, this release consumes the origin.
+    ui.data_mut(|d| d.remove_temp::<egui::Pos2>(key));
+    let origin = origin?;
+    ui.data_mut(|d| d.insert_temp(pair_key, (now, origin, release)));
+    wall_click_pair(ui, origin, release)
+}
+
+/// The release half's own gates, shared by the first read and the
+/// same-frame cached re-reads of `wall_click_points`.
+fn wall_click_pair(
+    ui: &egui::Ui,
+    origin: egui::Pos2,
+    release: egui::Pos2,
+) -> Option<(egui::Pos2, egui::Pos2)> {
     if ui.ctx().layer_id_at(release) != Some(ui.layer_id()) {
         return None;
     }
@@ -205,7 +260,11 @@ pub(super) fn wall_click_points(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Pos2
 /// A grid embedded between other controls owns only its own rows.
 pub(super) fn grid_blank_click(ui: &egui::Ui, slots: &[(usize, egui::Rect)]) -> bool {
     let (Some((_, first)), Some((_, last))) = (slots.first(), slots.last()) else {
-        return false;
+        // An empty wall is all blank floor: a click inside
+        // the clip (wall_click_points' own layer/clip/travel
+        // gates) clears like any blank click. The x bound
+        // question for populated walls is untouched.
+        return wall_click_points(ui).is_some();
     };
     wall_click_points(ui).is_some_and(|(start, end)| {
         [start, end].iter().all(|pos| {
@@ -275,6 +334,48 @@ mod tests {
         assert_eq!(effective_selection(&anchor, &multi), vec!["a"]);
         assert!(!selection_contains(&anchor, &multi, "b"));
         assert!(selection_contains(&anchor, &multi, "a"));
+    }
+
+    #[test]
+    fn slow_click_counts_and_origin_dies_with_release() {
+        // A press held past egui's 0.8s click cap still
+        // lands; the same release re-read in its frame
+        // answers again (seam seat + blank test), but a
+        // later release with no press this wall saw pairs
+        // with nothing.
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(50.0, 50.0);
+        let frame = |time: f64, pressed: Option<bool>| egui::RawInput {
+            time: Some(time),
+            events: pressed
+                .map(|pressed| {
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ]
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(frame(0.0, Some(true)), |ui| {
+            assert_eq!(wall_click_points(ui), None);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(frame(2.0, Some(false)), |ui| {
+            assert_eq!(wall_click_points(ui), Some((pos, pos)));
+            assert_eq!(wall_click_points(ui), Some((pos, pos)));
+            assert!(grid_blank_click(ui, &[]));
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(frame(3.0, Some(false)), |ui| {
+            assert_eq!(wall_click_points(ui), None);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

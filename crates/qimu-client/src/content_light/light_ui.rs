@@ -1693,23 +1693,34 @@ impl App {
                                                 // greys unless the
                                                 // clipboard holds
                                                 // pages.
-                                                if !card_selected
-                                                    && signals
-                                                        .response
-                                                        .secondary_clicked()
+                                                if signals
+                                                    .response
+                                                    .secondary_clicked()
                                                 {
-                                                    light.rail_anchor = Some(
-                                                        page.reference_id
-                                                            .clone(),
-                                                    );
-                                                    light.rail_selected =
-                                                        vec![page
-                                                            .reference_id
-                                                            .clone()];
+                                                    // Activation
+                                                    // unconditional
+                                                    // (library
+                                                    // local card
+                                                    // caliber);
+                                                    // selection
+                                                    // reset only
+                                                    // when the
+                                                    // card was
+                                                    // unselected.
                                                     self.page_ref.target.activate_card(
                                                         Self::light_rail_list_id(&target_id, &module.code),
                                                         page.reference_id.clone(),
                                                     );
+                                                    if !card_selected {
+                                                        light.rail_anchor = Some(
+                                                            page.reference_id
+                                                                .clone(),
+                                                        );
+                                                        light.rail_selected =
+                                                            vec![page
+                                                                .reference_id
+                                                                .clone()];
+                                                    }
                                                 }
                                                 let mut rail_nodes =
                                                     six_ability_nodes(

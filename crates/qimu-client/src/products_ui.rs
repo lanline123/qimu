@@ -2282,18 +2282,23 @@ impl App {
             } else {
                 self.products.multi.contains(&id)
             };
-            if !is_selected && signals.response.secondary_clicked() {
+            if signals.response.secondary_clicked() {
+                // Activation unconditional (library local
+                // card caliber); selection reset only when
+                // the card was unselected.
                 self.page_ref.target.activate_card(
                     crate::page_ref_state::ListId::product_wall(&s(p, "folder_id")),
                     id.clone(),
                 );
-                apply_wall_select(
-                    &mut self.products.selected,
-                    &mut self.products.multi,
-                    order,
-                    &id,
-                    egui::Modifiers::NONE,
-                );
+                if !is_selected {
+                    apply_wall_select(
+                        &mut self.products.selected,
+                        &mut self.products.multi,
+                        order,
+                        &id,
+                        egui::Modifiers::NONE,
+                    );
+                }
             }
         }
         nodes.extend(seam_menu_nodes(
@@ -5120,13 +5125,18 @@ impl App {
             // dragged material released over this card
             // reorders in front of it through the unified
             // landing (line S8: own data, sort rewrite).
-            if !selected && signals.response.secondary_clicked() {
+            if signals.response.secondary_clicked() {
+                // Activation unconditional (library local
+                // card caliber); selection reset only when
+                // the card was unselected.
                 self.page_ref.target.activate_card(
                     crate::page_ref_state::ListId::product_materials(&pid, &s(m, "folder_id")),
                     mid.clone(),
                 );
-                st.mat_selected = Some(mid.clone());
-                st.mat_multi.clear();
+                if !selected {
+                    st.mat_selected = Some(mid.clone());
+                    st.mat_multi.clear();
+                }
             }
             // (The reorder drop resolves after the wall
             // render in pd_detail -- line B; the per-card

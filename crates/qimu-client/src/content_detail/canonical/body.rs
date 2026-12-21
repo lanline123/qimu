@@ -478,7 +478,7 @@ impl App {
                         // The page-entity editor is the
                         // right-click 编辑… item below,
                         // not this seat.
-                        page_open = Some((reference_id.clone(), slot));
+                        page_open = Some((reference_id.clone(), slot, signals.enter));
                     } else if signals.select {
                         ref_toggles.push(reference_id.clone());
                     }
@@ -938,7 +938,19 @@ impl App {
                 self.page_ref.target.clear();
                 cu.selected_refs.clear();
                 ui.ctx().request_repaint();
-            } else if let Some((rid, slot)) = page_open {
+            } else if let Some((rid, slot, enter)) = page_open {
+                // Opening syncs the selection to the opened
+                // card: Enter reaches a focused card that
+                // may stand unselected, and the target must
+                // not point at an unlit card. Enter takes
+                // the selection whole (one focused card);
+                // a double click keeps the standing set and
+                // only joins the card if it stood outside.
+                if enter {
+                    cu.selected_refs = vec![rid.clone()];
+                } else if !cu.selected_refs.contains(&rid) {
+                    cu.selected_refs.push(rid.clone());
+                }
                 if let Some(list) = cu.page_list_id() {
                     self.page_ref.target.activate_card(list, rid);
                 }
@@ -952,8 +964,24 @@ impl App {
             // rides each click (§3.2).
             for rid in ref_toggles {
                 cu.toggle_ref_selection(&rid);
-                if let Some(list) = cu.page_list_id() {
-                    self.page_ref.target.activate_card(list, rid);
+                if cu.selected_refs.contains(&rid) {
+                    if let Some(list) = cu.page_list_id() {
+                        self.page_ref.target.activate_card(list, rid);
+                    }
+                } else if matches!(
+                    self.page_ref.target.current(),
+                    crate::page_ref_state::ActivationTarget::Card(card)
+                        if card.reference_id == rid
+                            && Some(&card.list) == cu.page_list_id().as_ref()
+                ) {
+                    // Toggled off: the card's outline and
+                    // seam both go dark, so a target still
+                    // naming it would be an invisible
+                    // landing. Clear it; a target standing
+                    // elsewhere (a located seam, another
+                    // selected card) is not this click's
+                    // to move.
+                    self.page_ref.target.clear();
                 }
                 ui.ctx().request_repaint();
             }
@@ -1005,6 +1033,7 @@ impl App {
         let pin_stands = pinned_id.is_some();
         let version_ops_visible = self.shows_advanced(AdvancedEntry::ModuleVersion);
         let merge_visible = self.shows_advanced(AdvancedEntry::BranchMerge);
+        let mut keep_latest_hit = false;
         group_header(ui, tr("版本管理"), None, 0, |ui| {
             // 保持最新是本地库操作：恒显（身份模型
             // 2026-12-20，本地自有库永不被角色隐藏）。
@@ -1019,6 +1048,7 @@ impl App {
             // hover.
             if pin_stands {
                 if ui.button(tr("保持最新")).clicked() {
+                    keep_latest_hit = true;
                     acts.push(CanonicalAct::ClearInUsePin);
                 }
             } else {
@@ -1026,6 +1056,20 @@ impl App {
                     .on_disabled_hover_text(tr("当前已是保持最新"));
             }
         });
+        if keep_latest_hit {
+            // 保持最新 is the 使用 button's mirror: the
+            // derived in-use version takes the card
+            // target and the page multi-selection yields,
+            // so neither a lit seam nor lit pages stand
+            // beside the version it lands on.
+            cu.selected_refs.clear();
+            if let Some(vid) = canonical_in_use_version(&cu.versions, None) {
+                self.page_ref.target.activate_card(
+                    crate::page_ref_state::ListId::versions(&s(&cu.module, "id")),
+                    vid,
+                );
+            }
+        }
         let selected_id = cu.selected_version.clone().unwrap_or_default();
         // The module's in-use version, for the card marks:
         // the pinned version while a pin stands, otherwise
@@ -1420,6 +1464,18 @@ impl App {
                 // the next frame's gesture read (line YA).
                 cu.version_card_rects
                     .insert(vid.clone(), resp.response.rect);
+                if pin_hit || activate_hit {
+                    // 使用 / 在用 take the card target and
+                    // clear the page multi-selection (the
+                    // version card click's caliber): the
+                    // button must not leave a lit seam or
+                    // lit pages beside an unoutlined
+                    // version.
+                    cu.selected_refs.clear();
+                    self.page_ref
+                        .target
+                        .activate_card(version_list.clone(), vid.clone());
+                }
                 if pin_hit {
                     acts.push(CanonicalAct::PinInUse(vid.clone()));
                 }

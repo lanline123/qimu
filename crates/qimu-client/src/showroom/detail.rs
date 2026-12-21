@@ -550,6 +550,15 @@ impl App {
                         }
                     });
                 }
+                // Set when this frame's release ends a page
+                // drag: the seam seat below must not read
+                // that same release as a gap click (the
+                // resolve takes page_drag first, so the
+                // seat's page_drag.is_none() gate alone
+                // would pass on the release frame and a
+                // long-press micro-drag would clear the
+                // selection as if the seam was clicked).
+                let mut drag_just_ended = false;
                 let pointer = ui.input(|i| i.pointer.interact_pos());
                 let primary_down = ui.input(|i| i.pointer.primary_down());
                 let primary_released = ui.input(|i| i.pointer.primary_released());
@@ -613,6 +622,7 @@ impl App {
                     }
                     if primary_released {
                         if let Some(from) = st.page_drag.take() {
+                            drag_just_ended = true;
                             let target = deck_drag_target(&rects, pos);
                             deck_move_page(st, from, target);
                         }
@@ -633,7 +643,7 @@ impl App {
                 // own deck_drag_target over the collected
                 // rects, inside the wall's band, and never
                 // while a page drag is armed.
-                if st.page_drag.is_none() {
+                if st.page_drag.is_none() && !drag_just_ended {
                     let page_ids: Vec<String> = pages
                         .iter()
                         .map(|pg| format!("{}:{}", pg.version_id, pg.slot))

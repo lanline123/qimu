@@ -446,9 +446,22 @@ impl App {
         // (style convergence, user ruling 2026-12-07
         // 00:08 — the actions move, the button row does
         // not stay).
-        // Right-click selects first (line S6).
-        if !selected && response.secondary_clicked() {
-            self.showroom.select_click(&[], &id, egui::Modifiers::NONE);
+        // Right-click selects first (line S6) and tops
+        // the seam with this card (the library local
+        // card's caliber): activation is unconditional
+        // so a right-click on an already-selected card
+        // still heals a lit seam; the selection itself
+        // only resets when the card was unselected.
+        if response.secondary_clicked() {
+            self.page_ref.target.activate_card(
+                crate::page_ref_state::ListId::showroom_zone(
+                    &self.showroom.zone.clone(),
+                ),
+                id.clone(),
+            );
+            if !selected {
+                self.showroom.select_click(&[], &id, egui::Modifiers::NONE);
+            }
         }
         let mut menu_action: Option<&'static str> = None;
         let mut move_pick: Option<String> = None;

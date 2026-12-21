@@ -344,9 +344,22 @@ impl App {
                 &self.showroom.multi,
                 &id,
             );
-            if !is_selected && signals.response.secondary_clicked() {
-                self.showroom
-                    .select_click(&[], &id, egui::Modifiers::NONE);
+            if signals.response.secondary_clicked() {
+                // Activation unconditional (library local
+                // card caliber): a right-click on an
+                // already-selected card still tops a lit
+                // seam; selection resets only when the
+                // card was unselected.
+                self.page_ref.target.activate_card(
+                    crate::page_ref_state::ListId::showroom_zone(
+                        &self.showroom.zone.clone(),
+                    ),
+                    id.clone(),
+                );
+                if !is_selected {
+                    self.showroom
+                        .select_click(&[], &id, egui::Modifiers::NONE);
+                }
             }
             match card_context_menu(&signals.response, 160.0, &nodes) {
                 // Password gate (tail D): open / save /

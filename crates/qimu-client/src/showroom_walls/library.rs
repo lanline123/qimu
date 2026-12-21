@@ -308,16 +308,21 @@ impl App {
                         // ShowroomFavorites cell). The seam
                         // segment rides at base 10.
                         // Right-click selects first.
-                        if !selected && signals.response.secondary_clicked() {
+                        if signals.response.secondary_clicked() {
+                            // Activation unconditional (the
+                            // local card below); selection
+                            // reset only when unselected.
                             app.page_ref.target.activate_card(
                                 crate::page_ref_state::ListId::showroom_favorites(),
                                 item_id.clone(),
                             );
-                            app.showroom.select_click(
-                                &[],
-                                &item_id,
-                                egui::Modifiers::NONE,
-                            );
+                            if !selected {
+                                app.showroom.select_click(
+                                    &[],
+                                    &item_id,
+                                    egui::Modifiers::NONE,
+                                );
+                            }
                         }
                         let fav_mappable = Self::clip_share_kind_mappable(
                             &s(&e, "item_kind"),
