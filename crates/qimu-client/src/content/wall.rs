@@ -3290,6 +3290,21 @@ impl App {
                 if let Some(pos) = ui.input(|i| {
                     i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
                 }) {
+                    // The #20 wall's posture (user ruling
+                    // 2026-12-21: #20's drag style is the
+                    // correct one): the seam and the ghost
+                    // live inside the content column only.
+                    // Once the pointer enters the fixed
+                    // sidebar, the folder tree's dashed onto
+                    // frame is the sole feedback — the ghost
+                    // must not follow over it, the wall must
+                    // not paint a seam for a sidebar hover,
+                    // and a release over a non-target sidebar
+                    // row must not reseat on the wall. The
+                    // payload above stays set, so the tree
+                    // still consumes a folder drop.
+                    let clip = ui.clip_rect();
+                    if clip.contains(pos) {
                     let target = drag_seam_target(ctx.card_rects, ctx.block_rects, pos, None)
                         .filter(|(folder, _)| drag.seat.ids.iter().all(|id| {
                             ctx.sections.iter().flat_map(|section| &section.rows)
@@ -3316,19 +3331,17 @@ impl App {
                     // language: transparent, accent outline
                     // and text only, wearing the pressed
                     // card's size and grip, clamped to the
-                    // screen so the trip to the sidebar tree
-                    // keeps it.
+                    // content column like the #20 wall's
+                    // (never the screen: over the sidebar
+                    // the onto frame stands alone).
                     let ghost = drag_ghost_rect(
                         pos,
                         drag.seat.grab,
                         drag.seat.size,
-                        ui.ctx().content_rect(),
+                        clip,
                     );
-                    paint_drag_ghost_on(
-                        &ui.ctx().layer_painter(egui::LayerId::new(
-                            egui::Order::Foreground,
-                            egui::Id::new("module-card-drag-ghost"),
-                        )),
+                    paint_drag_ghost(
+                        ui,
                         ghost,
                         &drag.seat.title,
                         drag.seat.ids.len(),
@@ -3340,6 +3353,7 @@ impl App {
                                 drag.seat.ids.clone(), folder, before,
                             ));
                         }
+                    }
                     }
                 }
             }
