@@ -892,6 +892,18 @@ pub(crate) struct ClipboardState {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct ClipboardManager {
     state: Option<ClipboardState>,
+    /// 剪切态视觉的查询集（用户裁定 2026-12-21 11:33：
+    /// 被剪的卡片/行要有样式改变，代表它被剪切了）：当前
+    /// 载荷为 Cut 时的条目身份 ID 集（与 verify_refs 同
+    /// 源，`ClipPayload::item_ids` 的口径），Copy 或空剪
+    /// 贴板时恒空。各面渲染时经 `is_cut` 查这一份唯一真
+    /// 相，不各自存状态；集合在登记时一次建好，每帧每卡
+    /// 只做一次哈希查，不遍历载荷 Vec。生命周期与 state
+    /// 严格同进退：整体替换（改剪/改复制）、Esc、程序性
+    /// 清空、真移动粘贴消费都经下面四个入口同步重建/清
+    /// 空——降级粘贴不消费，剪切态随之保留（与消费口径
+    /// 一致：来源还在、还能再粘，样式就不该消失）。
+    cut_ids: std::collections::HashSet<String>,
 }
 
 impl ClipboardManager {
@@ -907,15 +919,58 @@ impl ClipboardManager {
         self.state.is_none()
     }
 
+    /// 剪切态统一查询（用户裁定 2026-12-21）：身份为
+    /// `id`、类别为 `kind` 的对象是否正躺在剪切载荷里。
+    /// Copy 永不命中（登记复制时查询集即清空）；类别不
+    /// 符不命中（同 ID 的另一类对象不跟着变淡——产品卡
+    /// 与材料卡靠域区分，演示分享卡的索引/产品形态走
+    /// `is_cut_any` 点名多类）；空 ID 永不命中（无身份的
+    /// 卡不许整墙误淡）。O(1)：查登记时建好的集合。
+    pub(crate) fn is_cut(&self, kind: ClipPayloadKind, id: &str) -> bool {
+        !id.is_empty()
+            && matches!(&self.state, Some(s) if s.op == ClipOp::Cut && s.payload.kind() == kind)
+            && self.cut_ids.contains(id)
+    }
+
+    /// `is_cut` 的多类形：一张卡的身份可能以数种类别进
+    /// 载荷的面用（演示墙分享卡：演示/索引/产品三形态同
+    /// 一 item_id，组装时按种类分流——见
+    /// clipboard_dispatch 的 clip_showroom_selection）。
+    pub(crate) fn is_cut_any(&self, kinds: &[ClipPayloadKind], id: &str) -> bool {
+        kinds.iter().any(|kind| self.is_cut(*kind, id))
+    }
+
+    /// 当前剪切载荷的类别（Copy/空时 None）：面渲染入口
+    /// 先问一次、整墙无剪切态时整段跳过查询用。
+    pub(crate) fn cut_kind(&self) -> Option<ClipPayloadKind> {
+        match &self.state {
+            Some(s) if s.op == ClipOp::Cut => Some(s.payload.kind()),
+            _ => None,
+        }
+    }
+
     /// 整体替换的唯一入口（§4.2）：任何新复制/新剪切——不论
-    /// 载荷类别——都经这里成为唯一一份剪贴板。
+    /// 载荷类别——都经这里成为唯一一份剪贴板。剪切态查
+    /// 询集随之整体重建：改剪别的对象、改复制，旧剪切
+    /// 态同帧消失，不留残影。
     fn set(&mut self, op: ClipOp, payload: ClipPayload, source: ListId, verify_refs: Vec<String>) {
+        self.cut_ids = if op == ClipOp::Cut {
+            verify_refs.iter().cloned().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         self.state = Some(ClipboardState {
             op,
             payload,
             source,
             verify_refs,
         });
+    }
+
+    /// 状态与剪切态查询集同进退的唯一清空入口。
+    fn drop_state(&mut self) {
+        self.state = None;
+        self.cut_ids.clear();
     }
 
     /// 新复制：整体替换旧复制或旧剪切（§4.2）。
@@ -972,13 +1027,13 @@ impl ClipboardManager {
     /// Esc：清除当前待处理剪贴板（§4.2/§4.5——降级到 #20 的待
     /// 剪切状态也只由 Esc 取消）。只动剪贴板，不动激活目标。
     pub(crate) fn escape(&mut self) {
-        self.state = None;
+        self.drop_state();
     }
 
     /// 清除剪贴板（与 `escape` 同效，语义入口分开：程序性清空
     /// 用此，用户的 Esc 手势用 `escape`）。
     pub(crate) fn clear(&mut self) {
-        self.state = None;
+        self.drop_state();
     }
 
     /// 粘贴结果对剪贴板的消费（§4.2/§5.2）：只有真正移动成功
@@ -986,7 +1041,7 @@ impl ClipboardManager {
     /// 降级到 #20 成功不消费（§4.5）；失败一律保留（§7.3）。
     pub(crate) fn on_paste_outcome(&mut self, outcome: PasteOutcome) {
         if matches!(outcome, PasteOutcome::CutMoveSucceeded) {
-            self.state = None;
+            self.drop_state();
         }
     }
 }
@@ -1714,5 +1769,76 @@ mod tests {
         assert_eq!(st.op, ClipOp::Copy);
         assert!(st.verify_refs.is_empty());
         assert_eq!(st.payload.item_ids(), ids(&["WXYZ6789"]));
+    }
+
+    #[test]
+    fn cut_state_query_tracks_the_one_clipboard() {
+        // 剪切态视觉（用户裁定 2026-12-21）：查询只认当
+        // 前唯一剪贴板——剪切命中、复制永不命中、类别不
+        // 符不命中、空 ID 不命中；改剪/改复制/Esc/真移
+        // 动消费后旧态立即消失，降级粘贴不消费则保留。
+        let src = ListId::module_wall_whole();
+        let mut c = ClipboardManager::new();
+        assert_eq!(c.cut_kind(), None);
+        assert!(!c.is_cut(ClipPayloadKind::Modules, "m1"));
+
+        c.set_payload(
+            ClipOp::Cut,
+            ClipPayload::Modules(vec![
+                ClipModule { module_id: "m1".into() },
+                ClipModule { module_id: "m2".into() },
+            ]),
+            src.clone(),
+        );
+        assert_eq!(c.cut_kind(), Some(ClipPayloadKind::Modules));
+        assert!(c.is_cut(ClipPayloadKind::Modules, "m1"));
+        assert!(c.is_cut(ClipPayloadKind::Modules, "m2"));
+        assert!(!c.is_cut(ClipPayloadKind::Modules, "m3"));
+        assert!(!c.is_cut(ClipPayloadKind::Indexes, "m1"), "kind must match");
+        assert!(!c.is_cut(ClipPayloadKind::Modules, ""), "empty id never fades");
+        assert!(c.is_cut_any(
+            &[ClipPayloadKind::Presentations, ClipPayloadKind::Modules],
+            "m1"
+        ));
+
+        // 降级粘贴不消费：剪切态保留（来源还在）。
+        c.on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+        assert!(c.is_cut(ClipPayloadKind::Modules, "m1"));
+        // 粘贴失败保留。
+        c.on_paste_outcome(PasteOutcome::Failed);
+        assert!(c.is_cut(ClipPayloadKind::Modules, "m1"));
+
+        // 改复制别的对象：旧剪切态消失，复制永不呈剪切态。
+        c.set_payload(
+            ClipOp::Copy,
+            ClipPayload::Modules(vec![ClipModule { module_id: "m1".into() }]),
+            src.clone(),
+        );
+        assert_eq!(c.cut_kind(), None);
+        assert!(!c.is_cut(ClipPayloadKind::Modules, "m1"));
+
+        // 改剪别的对象：只有新对象呈剪切态。
+        c.set_payload(
+            ClipOp::Cut,
+            ClipPayload::Indexes(vec![ClipIndex {
+                index_id: "i1".into(),
+                branch: "main".into(),
+            }]),
+            src.clone(),
+        );
+        assert!(!c.is_cut(ClipPayloadKind::Modules, "m1"));
+        assert!(c.is_cut(ClipPayloadKind::Indexes, "i1"));
+
+        // Esc 取消：剪切态消失。
+        c.escape();
+        assert_eq!(c.cut_kind(), None);
+        assert!(!c.is_cut(ClipPayloadKind::Indexes, "i1"));
+
+        // 真移动粘贴消费：剪切态消失。页引用走专用
+        // setter 同样登记（reference_id 是身份）。
+        c.set_cut(items(&["r1"]), src);
+        assert!(c.is_cut(ClipPayloadKind::PageRefs, "r1"));
+        c.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+        assert!(!c.is_cut(ClipPayloadKind::PageRefs, "r1"));
     }
 }

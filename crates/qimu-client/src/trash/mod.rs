@@ -1003,6 +1003,7 @@ impl App {
                                 selected: selected.contains(&row.version_id),
                                 scope: None,
                                 variant: CardVariant::Normal,
+                                cut: false,
                             },
                             |_app, ui| {
                                 card_tag_row(
@@ -1175,6 +1176,7 @@ impl App {
                                     selected: module_selected.contains(&row.module_id),
                                     scope: None,
                                     variant: CardVariant::Normal,
+                                    cut: false,
                                 },
                                 |_app, ui| {
                                     card_tag_row(
@@ -1324,6 +1326,7 @@ impl App {
                                         .contains(&row.index_id),
                                     scope: None,
                                     variant: CardVariant::Normal,
+                                    cut: false,
                                 },
                                 |_app, ui| {
                                     card_tag_row(
@@ -1483,6 +1486,7 @@ impl App {
                                         selected: item_selected.contains(&rid),
                                         scope: None,
                                         variant: CardVariant::Normal,
+                                        cut: false,
                                     },
                                     |_app, ui| {
                                         card_tag_row(

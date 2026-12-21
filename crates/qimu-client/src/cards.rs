@@ -148,6 +148,39 @@ pub(super) fn dashed_card_border(
     }
 }
 
+/// 剪切态样式（用户裁定 2026-12-21 11:33：「剪切了，
+/// 对应的文件夹、卡片应该有个样式的改变，代表这个被
+/// 剪切了」；我方新增，资源管理器惯例）：被剪对象整卡
+/// 变淡＋虚线边框待移动，全站一处数值、各面不自创。
+/// 变淡走与拖拽 armed wash 同一技法（APP_BG 洗色盖
+/// 卡）：0.55 洗色后封面/文字约剩 45% 可见度——变淡
+/// 但可辨认。虚线框在洗色之后重画，1.5px 口径不变；
+/// 选中时虚线走选中色 ACCENT（选中与剪切可叠加辨认：
+/// 选中色＋虚线＋变淡同在），未选中走 TEXT_WEAK（比
+/// 常态边框 CARD_BORDER 亮一档，虚线才读得出）。非标
+/// 准卡面（条目卡、LAN 待保存行、最近行）调同一
+/// helper，只传自己的圆角。是否呈剪切态由各面查剪贴
+/// 板唯一真相（ClipboardManager::is_cut），本座位只
+/// 负责画，不存状态。
+pub(super) fn paint_cut_state(ui: &egui::Ui, rect: egui::Rect, radius: f32, selected: bool) {
+    ui.painter().rect_filled(
+        rect,
+        radius,
+        palette_color(APP_BG).gamma_multiply(0.55),
+    );
+    dashed_card_border(
+        ui.painter(),
+        rect,
+        radius,
+        if selected {
+            ACCENT
+        } else {
+            palette_color(TEXT_WEAK)
+        },
+        CARD_STROKE_W,
+    );
+}
+
 /// Small tinted pill for statuses (version policy, excerpt, version no).
 /// Painted manually with an exact-size allocation: a Frame here inherits
 /// whatever layout surrounds it and stretches/wraps unpredictably.
@@ -468,6 +501,11 @@ pub(super) struct StdCard<'a> {
     pub(super) selected: bool,
     pub(super) scope: Option<egui::Color32>,
     pub(super) variant: CardVariant,
+    /// 剪切态（用户裁定 2026-12-21）：本卡正躺在剪切
+    /// 载荷里——整卡变淡＋虚线框（paint_cut_state）。
+    /// 调用方渲染时查 ClipboardManager::is_cut 现填，
+    /// 不缓存；无剪切来源的面（回收站等）恒 false。
+    pub(super) cut: bool,
 }
 
 /// The meta slot of a StdCard: content below the dashed rule.
@@ -728,7 +766,9 @@ impl App {
         card: StdCard<'_>,
         body: impl FnOnce(&mut Self, &mut egui::Ui),
     ) -> egui::InnerResponse<egui::Rect> {
-        standard_card_v(ui, card.selected, card.scope, true, card.variant, |ui| {
+        let cut = card.cut;
+        let selected = card.selected;
+        let resp = standard_card_v(ui, card.selected, card.scope, true, card.variant, |ui| {
             ui.set_width(card.width);
             ui.set_min_height(card.min_height);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -761,7 +801,16 @@ impl App {
                     body(self, ui);
                 });
             cover_rect
-        })
+        });
+        // 剪切态盖在整卡之上（封面＋标题＋标签行一并变
+        // 淡），虚线框随后重画——选中色不被洗色吃掉。
+        // 草稿版本卡的琥珀虚线由调用方在此之后再画
+        // （#31）：草稿＋剪切同在时边框读草稿色、变淡
+        // 读剪切，两信号不互斥。
+        if cut {
+            paint_cut_state(ui, resp.response.rect, CARD_RADIUS as f32, selected);
+        }
+        resp
     }
 }
 

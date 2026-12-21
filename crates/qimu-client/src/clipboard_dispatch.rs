@@ -1444,15 +1444,32 @@ impl App {
                 }
             }
         }
+        let mut reorder_failure: Option<String> = None;
         if !landed.is_empty() {
             // 落缝：目标文件夹组全序重排，落批插在锚卡之后
-            // （无锚落组尾），reorder 路由收全组新序。
-            let mut group: Vec<String> = rows
+            // （无锚落组尾），reorder 路由收全组新序。组序先
+            // 按墙面显示序（主索引优先、seat 序，同
+            // canonical_index_sections 的排序键）排好再插批
+            // ——此前直接用列表读的原始行序写回全组 seat，
+            // 一次粘贴会把目标组既有顺序按读序重排（#20
+            // 线 B）。
+            let main_pairs =
+                crate::index_controls::main_index_pairs(&self.folders);
+            let mut group_rows: Vec<&Value> = rows
                 .iter()
                 .filter(|r| s(r, "folder_id") == folder)
-                .map(|r| s(r, "id"))
-                .filter(|id| !landed.contains(id))
+                .filter(|r| !landed.contains(&s(r, "id")))
                 .collect();
+            group_rows.sort_by_key(|r| {
+                let seat = i(r, "seat");
+                (
+                    !main_pairs.contains(&(folder.clone(), s(r, "id"))),
+                    seat == 0,
+                    seat,
+                )
+            });
+            let mut group: Vec<String> =
+                group_rows.iter().map(|r| s(r, "id")).collect();
             // 落位：缝的后邻居之前 / 卡的后一位 / 回退锚
             // 卡后一位 / 组尾。
             let at = match &landing {
@@ -1477,11 +1494,23 @@ impl App {
             for (k, id) in landed.iter().enumerate() {
                 group.insert(at + k, id.clone());
             }
-            let _ = self.call_work(
+            if let Err(e) = self.call_work(
                 "POST",
                 "/v1/module-indexes/reorder",
                 Some(json!({ "index_ids": group })),
-            );
+            ) {
+                reorder_failure = Some(e);
+            }
+        }
+        // 落批成为墙面选集（#20 线 B）：粘贴后选中落点批，
+        // 反馈与后续动作都对着刚落下的卡；成功时激活目标
+        // 随 outcome 清除后重座到落批末卡之后，复制可多次
+        // 粘贴且每次都落在同一目标组（此前第二次 Ctrl+V
+        // 回退到源选集锚卡，副本落回源文件夹）。
+        if !landed.is_empty() {
+            self.index.canonical_wall_selected_id = landed.last().cloned();
+            self.index.canonical_wall_multi = landed.clone();
+            self.index.canonical_wall_blank_menu = None;
         }
         match (failure, clip.op) {
             (None, ClipOp::Copy) => {
@@ -1499,6 +1528,26 @@ impl App {
                 } else {
                     format!("已落 {} 个，其余失败：{e}（剪贴板保留）", landed.len())
                 };
+            }
+        }
+        if let Some(e) = reorder_failure {
+            // 落夹已成、落位未成：报真状态，不冒充全成。
+            self.msg = format!(
+                "{}；但落位排序失败：{e}（已在目标文件夹，位置未定）",
+                self.msg
+            );
+        } else if !landed.is_empty()
+            && self.page_ref.clipboard.current().is_some_and(|clip| {
+                clip.op == ClipOp::Copy
+            })
+        {
+            // 复制保留剪贴板：重座落点到落批之后供重复粘贴。
+            // 剪切成功已消费剪贴板，不重座（目标已清除）。
+            if let Some(last) = landed.last() {
+                self.page_ref.target.activate_card(
+                    ListId::index_wall(&folder),
+                    last.clone(),
+                );
             }
         }
     }

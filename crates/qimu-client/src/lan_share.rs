@@ -977,6 +977,16 @@ impl App {
             if matches!(&self.lan_drag_press, Some(p) if p.carries(&code)) {
                 paint_armed_wash(ui, row.response.rect);
             }
+            // 剪切态（用户裁定 2026-12-21）：被剪的待保
+            // 存行变淡＋虚线框（共享 helper，行圆角 8）。
+            // LAN 剪切降级为复制、不消费，粘贴后样式随
+            // 剪贴板保留，Esc/改剪才消失——与消费口径一致。
+            if self.page_ref.clipboard.is_cut(
+                crate::page_ref_state::ClipPayloadKind::LanShares,
+                &code,
+            ) {
+                paint_cut_state(ui, row.response.rect, 8.0, false);
+            }
             // The six-ability segment (old-tail T3), the
             // share card's own menu shape: copy/cut
             // register the LAN payload (paste lands on

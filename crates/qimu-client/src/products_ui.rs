@@ -1732,6 +1732,10 @@ impl App {
                 selected,
                 scope: None,
                 variant: CardVariant::Normal,
+                cut: self.page_ref.clipboard.is_cut(
+                    crate::page_ref_state::ClipPayloadKind::Cards(crate::page_ref_state::ClipCardDomain::Product),
+                    &id,
+                ),
             },
             |app, ui| {
                 ui.label(
@@ -4476,6 +4480,10 @@ impl App {
                 selected,
                 scope: None,
                 variant: CardVariant::Normal,
+                cut: self.page_ref.clipboard.is_cut(
+                    crate::page_ref_state::ClipPayloadKind::Cards(crate::page_ref_state::ClipCardDomain::Material),
+                    &mid,
+                ),
             },
             |app, ui| {
                 card_tag_row(ui, &CardTags::default(), |ui| {

@@ -79,6 +79,76 @@
     }
 
     #[test]
+    fn wall_drop_order_seats_the_batch_in_the_target_group() {
+        // User ruling 2026-12-21: the wall drag crosses
+        // folder groups — the batch seats as one block in
+        // the target group at the drop seam, keeping its
+        // relative order wherever its members were homed.
+        let group: Vec<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
+        let batch: Vec<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            canonical_wall_drop_order(&group, &batch, Some("y")),
+            vec![
+                "x".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                "y".to_string(),
+                "z".to_string()
+            ]
+        );
+        // Append seats: the group tail, and an empty group
+        // (the empty folder / empty 未分类 landing).
+        assert_eq!(
+            canonical_wall_drop_order(&group, &batch, None),
+            vec![
+                "x".to_string(),
+                "y".to_string(),
+                "z".to_string(),
+                "a".to_string(),
+                "b".to_string()
+            ]
+        );
+        assert_eq!(
+            canonical_wall_drop_order(&[], &batch, None),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        // A batch partly homed in the target group: the
+        // homed member leaves its old seat and travels
+        // with the block; a seam naming that member seats
+        // the block where it stood.
+        let group: Vec<String> = ["x", "a", "y"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            canonical_wall_drop_order(&group, &batch, Some("a")),
+            vec![
+                "x".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                "y".to_string()
+            ]
+        );
+        assert_eq!(
+            canonical_wall_drop_order(&group, &batch, Some("y")),
+            vec![
+                "x".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                "y".to_string()
+            ]
+        );
+        // A seam card that left the group mid-drag
+        // appends rather than failing the drop.
+        assert_eq!(
+            canonical_wall_drop_order(&group, &batch, Some("gone")),
+            vec![
+                "x".to_string(),
+                "y".to_string(),
+                "a".to_string(),
+                "b".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn wall_splice_order_restores_the_full_group() {
         // Line XW: under the toolbar search the drag's
         // reseat speaks for the presented subset only;

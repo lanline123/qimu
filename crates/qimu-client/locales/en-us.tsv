@@ -864,6 +864,7 @@
 	已加入「{name}」	Added “{name}”
 	内容语言清单中暂无其他语言	No other languages in the content language list yet
 	粘贴到此组	Paste into this group
+	粘贴到此文件夹	Paste into this folder
 	回原位	Return to its group
 	取消剪切	Cancel cut
 	剪切	Cut
@@ -1951,3 +1952,4 @@
 	本地库真实计数；自动更新尚无记录，按 0 计	Real local-library counts; no auto-update records yet, counted as 0
 	本地库真实计数；自动更新自	Real local-library counts; auto-updates recorded since 
 	起记录，此前无数据按 0 计	 ; earlier data is counted as 0
+	已取消剪贴板中的待粘贴内容	Cancelled the pending clipboard contents

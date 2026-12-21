@@ -520,6 +520,17 @@ impl App {
     /// Whether the face in front is the canonical #31 unit
     /// detail (the paste chord's face test).
     pub(crate) fn canonical_unit_face_active(&self) -> bool {
+        // The content stack survives page switches (shell.rs
+        // navigate_to), so the stack top alone does not name
+        // the face in front: off the content page a standing
+        // #31 frame is dormant, and its selection must not
+        // claim another face's chords (#20 line B, user
+        // ruling 2026-12-21: Ctrl+C/X on the index wall
+        // registered the stale #31 page selection instead of
+        // the selected indexes).
+        if self.page != Page::Content {
+            return false;
+        }
         match self.content.stack.top() {
             ContentFrame::Unit(st) => {
                 st.canonical.as_ref().is_some_and(|cu| cu.found)
@@ -535,6 +546,13 @@ impl App {
     pub(crate) fn canonical_clip_source(
         &self,
     ) -> Option<(Vec<ClipItem>, ListId)> {
+        // Face-in-front gate, as canonical_unit_face_active
+        // above: without it the copy/cut chords on every
+        // other page (the #20 wall included) spent a dormant
+        // #31 frame's page selection whenever one stood.
+        if self.page != Page::Content {
+            return None;
+        }
         let ContentFrame::Unit(st) = self.content.stack.top() else {
             return None;
         };

@@ -1218,6 +1218,20 @@ impl App {
                                                 selected: selection_contains(&anchor, &multi, &position.to_string()),
                                                 scope: None,
                                                 variant: CardVariant::Normal,
+                                                cut: match &hit.target {
+                                                    SearchTarget::Module(id) => self
+                                                        .page_ref
+                                                        .clipboard
+                                                        .is_cut(crate::page_ref_state::ClipPayloadKind::Modules, id),
+                                                    SearchTarget::Index(id) => self
+                                                        .page_ref
+                                                        .clipboard
+                                                        .is_cut(crate::page_ref_state::ClipPayloadKind::Indexes, id),
+                                                    SearchTarget::Page { reference_id, .. } => self
+                                                        .page_ref
+                                                        .clipboard
+                                                        .is_cut(crate::page_ref_state::ClipPayloadKind::PageRefs, reference_id),
+                                                },
                                             },
                                             |_app, ui| {
                                                 if !hit.detail.is_empty() {

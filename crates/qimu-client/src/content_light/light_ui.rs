@@ -1412,6 +1412,7 @@ impl App {
                                                         selected: card_selected,
                                                         scope: None,
                                                         variant: CardVariant::Normal,
+                                                        cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::PageRefs, &page.reference_id),
                                                     },
                                                     |_app, ui| {
                                                         if !cand_desc.is_empty() {

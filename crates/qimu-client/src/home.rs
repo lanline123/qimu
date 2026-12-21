@@ -337,6 +337,27 @@ impl App {
             found = true;
             let time = fmt_time(i(&r, "ms"));
             let response = home_recent_row(ui, [&title, &time, kind], true);
+            // 剪切态（用户裁定 2026-12-21）：被剪的最近
+            // 行变淡＋虚线框（共享 helper）；种类与登记
+            // 载荷同口径（clip_register_typed 的三类）。
+            {
+                use crate::page_ref_state::ClipPayloadKind as K;
+                let cut_kind = match s(&r, "kind").as_str() {
+                    "unit" => Some(K::Modules),
+                    "index" => Some(K::Indexes),
+                    "showroom" => Some(K::Presentations),
+                    _ => None,
+                };
+                if let Some(cut_kind) = cut_kind {
+                    if self
+                        .page_ref
+                        .clipboard
+                        .is_cut(cut_kind, &s(&r, "id"))
+                    {
+                        paint_cut_state(ui, response.rect, 6.0, response.has_focus());
+                    }
+                }
+            }
             // Q7: register the focused row as the chords'
             // selection (copy / cut / Delete read it in
             // deck_bar/keys.rs; the widget id is re-checked

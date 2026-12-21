@@ -871,6 +871,17 @@ pub(super) struct IndexState {
     /// the wall's display order. Empty = the anchor alone
     /// is the selection.
     pub(super) canonical_wall_multi: Vec<String>,
+    /// The wall blank-area context menu (#20 line B, user
+    /// ruling 2026-12-21): a right-click on a section's
+    /// header, its empty-folder placeholder, or the blank
+    /// inside its block opens 粘贴到此文件夹 for that
+    /// section's folder — the paste entry an empty folder
+    /// (no card to right-click) never had. (folder_id,
+    /// menu origin); "" is the folder-less group. The
+    /// workspace render owns its whole life: opened by the
+    /// secondary click, closed by its pick, Esc, or a
+    /// primary click outside it.
+    pub(super) canonical_wall_blank_menu: Option<(String, egui::Pos2)>,
     /// The toolbar search's term on this wall (line XW,
     /// user ruling 2026-12-07 09:21): the toolbar run on
     /// the index wall leaves its term here and the wall's
@@ -1089,6 +1100,7 @@ impl Default for IndexState {
             canonical_selected_id: None,
             canonical_wall_selected_id: None,
             canonical_wall_multi: Vec::new(),
+            canonical_wall_blank_menu: None,
             canonical_search: String::new(),
             canonical_branch: "main".to_string(),
             canonical_history: None,

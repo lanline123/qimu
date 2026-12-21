@@ -283,6 +283,33 @@ impl App {
             self.index.canonical_history = None;
             self.index.canonical_pins_open = false;
         }
+        // The index tree click also names the paste landing
+        // (#20 line B, user ruling 2026-12-21): clicking the
+        // target folder — plain click to scroll there, or
+        // double-click to filter there — seats the append
+        // seam of that folder group, so cut/copy → click
+        // target folder → Ctrl+V lands in the clicked
+        // folder. Before this the activation target kept
+        // naming the source card the selection click had
+        // seated, and the paste fell back to the source
+        // folder however the user navigated. The 全部 row
+        // (selected None) names no folder and leaves the
+        // standing target alone.
+        if gestured && domain == TreeDomain::Index {
+            let named = gestures
+                .double_clicked
+                .clone()
+                .or_else(|| selected.clone());
+            if let Some(folder) = named {
+                self.page_ref.target.activate_seam(
+                    crate::page_ref_state::SeamAnchor {
+                        list: crate::page_ref_state::ListId::index_wall(&folder),
+                        before: None,
+                        after: None,
+                    },
+                );
+            }
+        }
         match domain {
             TreeDomain::Content => self.content.folder_filter = selected,
             TreeDomain::Index => {

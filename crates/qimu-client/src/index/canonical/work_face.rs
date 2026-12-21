@@ -276,11 +276,12 @@ impl App {
                     // on every selected card; the active
                     // card's own frame below paints over it
                     // in the same accent.
-                    if selection_contains(
+                    let entry_selected = selection_contains(
                         &self.index.canonical_entry_anchor,
                         &self.index.canonical_entry_multi,
                         &entry_id,
-                    ) {
+                    );
+                    if entry_selected {
                         ui.painter().rect_stroke(
                             card_rect,
                             6.0,
@@ -308,6 +309,22 @@ impl App {
                             6.0,
                             egui::Stroke::new(1.5, ACCENT),
                             egui::StrokeKind::Inside,
+                        );
+                    }
+                    // 剪切态（用户裁定 2026-12-21）：被剪
+                    // 条目整卡变淡＋虚线框，共享 helper
+                    // （cards::paint_cut_state），画在选中/
+                    // 缺译/激活实线框之后——虚线重画选中
+                    // 色，选中与剪切可叠加辨认。
+                    if self.page_ref.clipboard.is_cut(
+                        crate::page_ref_state::ClipPayloadKind::Entries,
+                        &entry_id,
+                    ) {
+                        paint_cut_state(
+                            ui,
+                            card_rect,
+                            CARD_RADIUS as f32,
+                            entry_selected || is_active_card,
                         );
                     }
                     // Card click activation (spec SS3.2):

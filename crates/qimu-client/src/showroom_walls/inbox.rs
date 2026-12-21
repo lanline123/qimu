@@ -72,6 +72,7 @@ impl App {
                 &id,
             ),
             CardVariant::Normal,
+            self.showroom_cut(&id),
             |app, ui| {
                 ui.label(
                     egui::RichText::new(format!(

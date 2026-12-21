@@ -178,6 +178,7 @@ impl App {
                             presentation.as_deref(),
                             selected,
                             CardVariant::Normal,
+                            app.showroom_cut(&item_id),
                             |app, ui| {
                                 let pages = app
                                     .showroom_live
@@ -579,6 +580,7 @@ impl App {
             None,
             selected,
             self.card_mine(&s(e, "submitted_by")),
+            self.showroom_cut(&lid),
             |app, ui| {
                 let pages = showroom_card_pages(e);
                 // The merged tags (user ruling 2026-12-06

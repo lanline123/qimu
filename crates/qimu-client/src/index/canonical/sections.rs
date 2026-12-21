@@ -178,6 +178,54 @@ pub(in crate::index) fn canonical_wall_reseat_order(
     }
 }
 
+/// The cross-folder wall drop's target order (user ruling
+/// 2026-12-21: the #20 wall's right-hand content column
+/// drags across folder groups, not only within one), pure:
+/// the dragged batch — in its own relative order, wherever
+/// its members were homed before — seats as one block in
+/// front of `before` inside the TARGET folder group (None
+/// appends to the group). `group` is the target group's
+/// full display order before the drop; members of the
+/// batch already homed there leave their old seats and
+/// travel with the block. A seam naming a dragged card
+/// already homed in the group seats the block where that
+/// card stood; a seam naming no card of the group (it left
+/// the wall mid-drag) appends. Unlike the same-group
+/// reseat above this never answers None: a cross-folder
+/// drop always writes (the rehome PUTs, then this order
+/// through the reseat route).
+pub(in crate::index) fn canonical_wall_drop_order(
+    group: &[String],
+    dragged: &[String],
+    before: Option<&str>,
+) -> Vec<String> {
+    let mut next: Vec<String> = group
+        .iter()
+        .filter(|id| !dragged.contains(id))
+        .cloned()
+        .collect();
+    let at = match before {
+        Some(b) => match next.iter().position(|id| id == b) {
+            Some(at) => at,
+            None => match group.iter().position(|id| id == b) {
+                // The seam names a dragged card homed in
+                // this group: the block takes the seat
+                // that card held among the cards staying.
+                Some(pos) => group[..pos]
+                    .iter()
+                    .filter(|id| !dragged.contains(id))
+                    .count(),
+                None => next.len(),
+            },
+        },
+        None => next.len(),
+    };
+    for (k, id) in dragged.iter().enumerate() {
+        next.insert(at + k, id.clone());
+    }
+    next
+}
+
 /// Splice a presented subset's new order back into its
 /// folder group's full display order (line XW): the wall
 /// drag's reseat arithmetic runs over the cards the wall

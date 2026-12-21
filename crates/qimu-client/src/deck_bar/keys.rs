@@ -1238,6 +1238,14 @@ impl App {
         if self.folder_press.is_some() {
             return true;
         }
+        // The #20 wall's blank-area paste menu owns Esc
+        // while it stands (workspace.rs closes it in the
+        // render pass; #20 line B).
+        if self.page == Page::Index
+            && self.index.canonical_wall_blank_menu.is_some()
+        {
+            return true;
+        }
         // (The #105 bind session and bind drawer owned Esc
         // here too until both retired with the binding
         // model, line R1.)
@@ -1353,6 +1361,25 @@ impl App {
             return;
         }
         if self.esc_interaction_active() {
+            return;
+        }
+        // Esc cancels the pending clipboard before it
+        // navigates back (spec §4.2/§4.5; cut-state ruling
+        // 2026-12-21): a cut card wears its faded/dashed
+        // state until Esc, a consuming paste, or a re-cut /
+        // re-copy — so Esc's first job while anything is
+        // pending is cancelling that state, on every face.
+        // This seat replaces the two face-local copies
+        // (#20 workspace, #31 body) that only fired where
+        // they stood and lost to this very back key on
+        // drill faces; the gates above keep the standing
+        // priorities — text edit, dialog/overlay, popup and
+        // armed drag each own Esc first, and the clipboard
+        // survives those presses. A second Esc then backs.
+        if !self.page_ref.clipboard.is_empty() {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            self.page_ref.clipboard.escape();
+            self.say(tr("已取消剪贴板中的待粘贴内容"));
             return;
         }
         if self.deckbar_back_label().is_none() {

@@ -342,6 +342,7 @@ impl App {
             presentation.as_deref(),
             selected,
             self.card_mine(&s(item, "submitted_by")),
+            self.showroom_cut(&id),
             |app, ui| {
                 let intro = s(item, "intro");
                 if !intro.is_empty() {

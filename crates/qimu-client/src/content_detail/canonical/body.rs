@@ -27,16 +27,8 @@ impl App {
         }
 
         // Esc cancels the pending clipboard (spec §4.2/
-        // §4.5) — including a version cut registered on
-        // this very wall. Overlays own Esc while any is
-        // open.
-        if self.overlays.is_empty()
-            && !self.page_ref.clipboard.is_empty()
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.page_ref.clipboard.escape();
-            self.say("已取消剪贴板中的待粘贴内容");
-        }
+        // §4.5) at the one app-level seat (deck_bar/keys.rs
+        // deckbar_back_key, cut-state line 2026-12-21).
 
         // The drag seats' housekeeping (line B): a press
         // that moves off or lifts before the 0.25s rest
@@ -305,6 +297,7 @@ impl App {
                             selected: is_selected,
                             scope: None,
                             variant: CardVariant::Normal,
+                            cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::PageRefs, &reference_id),
                         },
                         |_app, ui| {
                             if shared_count > 1 {
@@ -1121,6 +1114,10 @@ impl App {
                         } else {
                             CardVariant::Normal
                         },
+                        cut: self
+                            .page_ref
+                            .clipboard
+                            .is_cut(crate::page_ref_state::ClipPayloadKind::Versions, &vid),
                     },
                     |app, ui| {
                         // The tag row (line YA, user rulings

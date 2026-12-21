@@ -85,25 +85,12 @@ impl App {
 
         let mut actions: Vec<CanonicalAction> = Vec::new();
 
-        // Esc cancels the pending clipboard (spec SS4.2/SS4.5:
-        // a cut state — including one that would downgrade at
-        // #20 — is cancelled by Esc and by nothing else).
-        // Overlays own Esc while any is open, so this face only
-        // answers when the overlay stack is empty. The delete
-        // confirmation owns it too since line US made it a
-        // modal: while it stands, Esc dismisses the dialog
-        // (in the panel draw below) and nothing else answers.
-        if self.overlays.is_empty()
-            && !self.page_ref.clipboard.is_empty()
-            && !matches!(
-                self.index.canonical_index_manage.as_ref().map(|m| m.kind),
-                Some(CanonicalIndexManageKind::Delete)
-            )
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.page_ref.clipboard.escape();
-            self.msg = "已取消剪贴板中的待粘贴内容".to_string();
-        }
+        // Esc cancels the pending clipboard (spec SS4.2/SS4.5)
+        // at the one app-level seat (deck_bar/keys.rs
+        // deckbar_back_key, cut-state line 2026-12-21) —
+        // every face, before Esc-as-back; overlays/dialogs/
+        // popups/armed drags and this wall's blank-area
+        // paste menu still own Esc first there.
 
         // Line DF1: no "back to the legacy wall" exit — this
         // face IS the index page's wall now; leaving the page
@@ -453,6 +440,32 @@ impl App {
                                         .color(palette_color(TEXT_WEAK)),
                                 );
                             }
+                            // The empty folder-less group's
+                            // landing (user ruling 2026-12-21:
+                            // the wall drag crosses folder
+                            // groups, 未分类 included): the
+                            // standing partition heads no
+                            // section for an empty root, so
+                            // while a wall drag is armed — and
+                            // only then, the standing wall
+                            // unchanged — the root group heads
+                            // the wall as a header-only block
+                            // the drop can land on, in the
+                            // shared group header's form. Never
+                            // under a filter anchor: the root
+                            // stands outside its subtree, and
+                            // the wall must not pretend a
+                            // landing it would not make.
+                            if canonical_filter.is_none()
+                                && matches!(&self.index.canonical_wall_press, Some(p) if p.gate.armed)
+                                && !sections.iter().any(|sec| sec.key == "__root__")
+                            {
+                                let root_hdr =
+                                    group_header(ui, "根目录", None, 0, |_| {});
+                                wall_content_rects.push(root_hdr);
+                                wall_block_rects.push((None, root_hdr));
+                                ui.add_space(12.0);
+                            }
                             for (at, sec) in sections.iter().enumerate() {
                                 if at > 0 {
                                     // 8 here plus the 4 after each
@@ -692,6 +705,7 @@ impl App {
                                                     selected,
                                                     scope: None,
                                                     variant: CardVariant::Normal,
+                                                    cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::Indexes, &id),
                                                 },
                                                 |app, ui| {
                                                     // The note rides the
@@ -926,12 +940,14 @@ impl App {
                                             if !card_drag_armed {
                                                 // The six-ability
                                                 // segment (line S6,
-                                                // base 100) carries
-                                                // the delete; copy/
-                                                // cut/paste grey —
-                                                // an index payload
-                                                // has no clipboard
-                                                // landing yet. S4's
+                                                // base 100): copy/cut
+                                                // register the wall
+                                                // selection, paste
+                                                // lands after this
+                                                // card (retargeted at
+                                                // the pick below),
+                                                // delete rides the
+                                                // same segment. S4's
                                                 // seam segment rides
                                                 // at base 10.
                                                 // 菜单节点懒构建（perf P2）：
@@ -1050,13 +1066,70 @@ impl App {
                                                     }
                                                 }
                                                 match pick {
-                                                    Some(n) if n == 100 + SIX_COPY => {
-                                                        self.clip_register_selection(false);
-                                                    }
-                                                    Some(n) if n == 100 + SIX_CUT => {
-                                                        self.clip_register_selection(true);
+                                                    Some(n)
+                                                        if n == 100 + SIX_COPY
+                                                            || n == 100 + SIX_CUT =>
+                                                    {
+                                                        // The right-click
+                                                        // selection queued
+                                                        // on the opening
+                                                        // frame has applied
+                                                        // by the pick frame;
+                                                        // this guard covers
+                                                        // a menu opened any
+                                                        // other way, so the
+                                                        // payload is this
+                                                        // card (or the set
+                                                        // it stands in),
+                                                        // never a stale
+                                                        // selection (#20
+                                                        // line B).
+                                                        if !selection_contains(
+                                                            &self.index
+                                                                .canonical_wall_selected_id,
+                                                            &self.index
+                                                                .canonical_wall_multi,
+                                                            &id,
+                                                        ) {
+                                                            self.index
+                                                                .canonical_wall_selected_id =
+                                                                Some(id.clone());
+                                                            self.index
+                                                                .canonical_wall_multi
+                                                                .clear();
+                                                        }
+                                                        self.clip_register_selection(
+                                                            n == 100 + SIX_CUT,
+                                                        );
                                                     }
                                                     Some(n) if n == 100 + SIX_PASTE => {
+                                                        // Paste names THIS
+                                                        // card's folder and
+                                                        // the seat after it
+                                                        // (#20 line B):
+                                                        // without the
+                                                        // retarget the
+                                                        // dispatch read the
+                                                        // standing activation
+                                                        // target — the
+                                                        // source card the
+                                                        // cut selection had
+                                                        // seated — and the
+                                                        // paste landed back
+                                                        // in the source
+                                                        // folder.
+                                                        self.page_ref
+                                                            .target
+                                                            .activate_card(
+                                                                crate::page_ref_state::ListId::index_wall(
+                                                                    if sec.key == "__root__" {
+                                                                        ""
+                                                                    } else {
+                                                                        &sec.key
+                                                                    },
+                                                                ),
+                                                                id.clone(),
+                                                            );
                                                         self.clip_paste_internal();
                                                     }
                                                     _ => {}
@@ -1126,6 +1199,126 @@ impl App {
             } else {
                 false
             };
+            // The blank-area paste menu (#20 line B, user
+            // ruling 2026-12-21): a right-click anywhere in
+            // a section that is not a card — the group
+            // header, the empty-folder placeholder, the
+            // blank inside the block — opens 粘贴到此文件夹
+            // for that section's folder and seats its append
+            // seam, so an empty folder (no card to
+            // right-click) and a group header are paste
+            // entries in the right content column itself.
+            // Above the first block / below the last, the
+            // nearest section answers (the seam seat's own
+            // edge rule). A card's right-click keeps its
+            // card menu and closes this one.
+            let blank_menu_blocked = self.index.canonical_index_manage.is_some()
+                || self.index.canonical_submission.is_some()
+                || self.index.canonical_pick_open
+                || matches!(&self.index.canonical_wall_press, Some(p) if p.gate.armed);
+            if blank_menu_blocked {
+                self.index.canonical_wall_blank_menu = None;
+            } else if ui.input(|i| {
+                i.pointer.button_clicked(egui::PointerButton::Secondary)
+            }) {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    let on_card =
+                        wall_drag_rects.iter().any(|(_, _, r)| r.contains(pos));
+                    if on_card || !ui.clip_rect().contains(pos) {
+                        self.index.canonical_wall_blank_menu = None;
+                    } else if !wall_block_rects.is_empty() {
+                        let folder = wall_block_rects
+                            .iter()
+                            .find(|(_, r)| r.contains(pos))
+                            .or_else(|| {
+                                wall_block_rects
+                                    .iter()
+                                    .rev()
+                                    .find(|(_, r)| r.top() <= pos.y)
+                            })
+                            .or_else(|| wall_block_rects.first())
+                            .map(|(folder, _)| folder.clone().unwrap_or_default())
+                            .unwrap_or_default();
+                        self.page_ref.target.activate_seam(
+                            crate::page_ref_state::SeamAnchor {
+                                list: crate::page_ref_state::ListId::index_wall(
+                                    &folder,
+                                ),
+                                before: None,
+                                after: None,
+                            },
+                        );
+                        let clip = ui.clip_rect();
+                        self.index.canonical_wall_blank_menu = Some((
+                            folder,
+                            egui::pos2(
+                                pos.x.min(clip.right() - 168.0).max(clip.left()),
+                                pos.y.min(clip.bottom() - 44.0).max(clip.top()),
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some((folder, origin)) =
+                self.index.canonical_wall_blank_menu.clone()
+            {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    || ui.input(|i| i.smooth_scroll_delta.y != 0.0)
+                {
+                    self.index.canonical_wall_blank_menu = None;
+                } else {
+                    let can_paste = self.clip_paste_compatible(
+                        crate::page_ref_state::PasteFace::IndexWall,
+                    );
+                    let mut want_paste = false;
+                    let menu = egui::Area::new(egui::Id::new(
+                        "canonical-wall-blank-menu",
+                    ))
+                    .fixed_pos(origin)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(palette_color(CARD_BG))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                palette_color(CARD_BORDER),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.set_min_width(152.0);
+                                if btn_default_enabled(
+                                    ui,
+                                    can_paste,
+                                    tr("粘贴到此文件夹"),
+                                )
+                                .clicked()
+                                {
+                                    want_paste = true;
+                                }
+                            });
+                    });
+                    if want_paste {
+                        self.index.canonical_wall_blank_menu = None;
+                        self.page_ref.target.activate_seam(
+                            crate::page_ref_state::SeamAnchor {
+                                list: crate::page_ref_state::ListId::index_wall(
+                                    &folder,
+                                ),
+                                before: None,
+                                after: None,
+                            },
+                        );
+                        self.clip_paste_internal();
+                    } else if ui.input(|i| i.pointer.primary_clicked())
+                        && ui
+                            .input(|i| i.pointer.interact_pos())
+                            .is_some_and(|pos| !menu.response.rect.contains(pos))
+                    {
+                        self.index.canonical_wall_blank_menu = None;
+                    }
+                }
+            }
             // The shared wall model (select.rs): a blank
             // click clears the wall selection. It stands
             // down while any face dialog is up — those
@@ -1187,7 +1380,13 @@ impl App {
                     }
                 }
             }
-            self.canonical_wall_drag_resolve(ui, &wall_drag_rects, &wall_block_rects, &mut actions);
+            self.canonical_wall_drag_resolve(
+                ui,
+                &wall_drag_rects,
+                &wall_block_rects,
+                &wall_empty_rects,
+                &mut actions,
+            );
             // While the toolbar search narrows the wall
             // (line XW), the resolve's group is the
             // presented subset of its folder group, but
@@ -1197,7 +1396,9 @@ impl App {
             // the unfiltered partition) before the action
             // is spent. Off-search the resolve already
             // speaks for the whole group and nothing is
-            // spliced.
+            // spliced. A cross-folder drop never rides
+            // this action — its handler reads the target
+            // group's full order off a fresh list itself.
             if !self.index.canonical_search.trim().is_empty() {
                 if let Some(press) = self.index.canonical_wall_press.clone() {
                     let key = press
@@ -1630,17 +1831,27 @@ impl App {
     /// drag::paint_drag_seam, the ghost is
     /// drag::paint_drag_ghost over drag::drag_ghost_rect
     /// (the very functions the old wall and #30's resolve
-    /// call). The one local discipline is the landing:
-    /// the seat is restricted to the pressed card's home
-    /// folder group (a reseat never rehomes — cross-folder
-    /// travel is the folder tree's drag, off the same
-    /// press), and the drop submits the group's FULL new
-    /// order through the reseat route.
+    /// call). The landing crosses folder groups (user
+    /// ruling 2026-12-21: the right-hand content column
+    /// itself drags across folders — the folder tree's
+    /// filing off the same press stands beside it, not
+    /// instead of it): the seam resolves over every group
+    /// the wall presents, so under a filter anchor only
+    /// the anchor's subtree groups can land, and a group
+    /// the wall does not present never pretends to. The
+    /// one group that presents but never lands is the
+    /// dangling bucket (its folder left the index scope —
+    /// there is no folder to file into; the folder-less
+    /// root is the 未分类 landing). A drop whose whole
+    /// batch already homes in the target group is the
+    /// standing reseat, unchanged; any other drop rehomes
+    /// through canonical_wall_drop_rehome.
     fn canonical_wall_drag_resolve(
         &mut self,
         ui: &mut egui::Ui,
         drag_rects: &[(String, Option<String>, egui::Rect)],
         block_rects: &[(Option<String>, egui::Rect)],
+        empty_rects: &[(Option<String>, egui::Rect)],
         actions: &mut Vec<CanonicalAction>,
     ) {
         let Some(press) = self.index.canonical_wall_press.clone() else {
@@ -1657,11 +1868,40 @@ impl App {
         if !clip.contains(pos) {
             return;
         }
-        let target = drag_seam_target(drag_rects, block_rects, pos, Some(&press.folder));
+        let target = drag_seam_target(drag_rects, block_rects, pos, None).filter(
+            |(folder, _)| match folder {
+                None => true,
+                Some(fid) => self
+                    .folders
+                    .iter()
+                    .any(|f| s(f, "id") == *fid && s(f, "scope") == "index"),
+            },
+        );
         // Seam feedback, in the folder drag's language: a
-        // 2pt accent line in the gap at the seat.
+        // 2pt accent line in the gap at the seat; an empty
+        // folder's placeholder frame when the seat appends
+        // to it. An empty group with no placeholder (the
+        // armed drag's root header, an empty folder under
+        // a filter anchor) takes the seam line across its
+        // block, the partitioned seam seat's own fallback,
+        // so the landing is never invisible.
         if let Some((folder, before)) = &target {
-            paint_drag_seam(ui.painter(), drag_rects, &[], clip, folder, before, false);
+            paint_drag_seam(ui.painter(), drag_rects, empty_rects, clip, folder, before, false);
+            if before.is_none()
+                && !drag_rects.iter().any(|(_, f, _)| f == folder)
+                && !empty_rects.iter().any(|(f, _)| f == folder)
+            {
+                if let Some((_, block)) = block_rects.iter().find(|(f, _)| f == folder) {
+                    let y = block.bottom() - 6.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(block.left() + 4.0, y),
+                            egui::pos2(block.right() - 4.0, y),
+                        ],
+                        seam_stroke(),
+                    );
+                }
+            }
         }
         // The ghost, painted last so it floats over the
         // wall.
@@ -1669,31 +1909,35 @@ impl App {
         paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
         // Perform the drop on release.
         if ui.input(|i| i.pointer.any_released()) {
-            if let Some((_, before)) = target {
-                // The home group's display order, off this
-                // frame's own geometry (the rects stand in
-                // render order).
-                let group: Vec<String> = drag_rects
-                    .iter()
-                    .filter(|(_, f, _)| *f == press.folder)
-                    .map(|(id, _, _)| id.clone())
-                    .collect();
-                // A multi-selection can span folder
-                // groups; the in-wall reseat speaks one
-                // group's order, so only the dragged ids
-                // homed in this group reseat — the rest
-                // keep their seats (the folder filing,
-                // by contrast, carries the whole set).
-                let dragged_here: Vec<String> = press
-                    .ids
-                    .iter()
-                    .filter(|id| group.contains(id))
-                    .cloned()
-                    .collect();
-                if let Some(order) =
-                    canonical_wall_reseat_order(&group, &dragged_here, before.as_deref())
-                {
-                    actions.push(CanonicalAction::ReseatIndexes(order));
+            if let Some((folder, before)) = target {
+                // The whole batch already homed in the
+                // target group (off this frame's geometry;
+                // an id the wall does not present cannot
+                // prove its home here and takes the rehome
+                // road, whose fresh read decides): the
+                // standing same-group reseat, byte for
+                // byte — the target group's display order
+                // through canonical_wall_reseat_order, a
+                // no-op drop making no call.
+                let all_home = press.ids.iter().all(|id| {
+                    drag_rects
+                        .iter()
+                        .find(|(d, _, _)| d == id)
+                        .is_some_and(|(_, f, _)| *f == folder)
+                });
+                if all_home {
+                    let group: Vec<String> = drag_rects
+                        .iter()
+                        .filter(|(_, f, _)| *f == folder)
+                        .map(|(id, _, _)| id.clone())
+                        .collect();
+                    if let Some(order) =
+                        canonical_wall_reseat_order(&group, &press.ids, before.as_deref())
+                    {
+                        actions.push(CanonicalAction::ReseatIndexes(order));
+                    }
+                } else {
+                    self.canonical_wall_drop_rehome(press.ids.clone(), folder, before);
                 }
             }
         }
@@ -1753,6 +1997,126 @@ impl App {
             } else {
                 format!("已移动 {moved} 个索引")
             };
+        }
+    }
+
+    /// Landing of a wall index drag inside another folder
+    /// group of the wall itself (user ruling 2026-12-21):
+    /// file every dragged index into the target group —
+    /// the folder-less root (None) is the 未分类 landing —
+    /// then seat the batch at the drop seam through the
+    /// reseat route over the target group's FULL order.
+    /// The writes are the standing ones, in the folder
+    /// tree drop's discipline above: one fresh list read,
+    /// the full (name, folder_id, note) PUT per index that
+    /// actually changes folder, in the batch's relative
+    /// order; a backend failure mid-batch stops the batch
+    /// (no reseat on a half-moved set) and the message
+    /// names how many did move, so the refreshed wall and
+    /// the message agree on the true post-state. Indexes
+    /// already filed in the target group ride as silent
+    /// partners whose seats the reseat still settles. The
+    /// target order reads off the pre-write snapshot's
+    /// partition (canonical_wall_drop_order seats the
+    /// batch whether or not the snapshot already homes it
+    /// there), so a search-narrowed wall still reseats
+    /// the whole group, never the presented subset.
+    fn canonical_wall_drop_rehome(
+        &mut self,
+        ids: Vec<String>,
+        folder: Option<String>,
+        before: Option<String>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(fid) = &folder {
+            let valid = self
+                .folders
+                .iter()
+                .any(|f| s(f, "id") == *fid && s(f, "scope") == "index");
+            if !valid {
+                self.msg = "目标文件夹不存在".to_string();
+                return;
+            }
+        }
+        let target_folder = folder.clone().unwrap_or_default();
+        let indexes = match self.call_work("GET", "/v1/module-indexes", None) {
+            Ok(v) => v
+                .get("indexes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(e) => {
+                self.msg = format!("移动失败：{e}");
+                return;
+            }
+        };
+        let mut moved = 0usize;
+        for id in &ids {
+            let Some(record) = indexes.iter().find(|ix| s(ix, "id") == *id) else {
+                continue;
+            };
+            if s(record, "folder_id") == target_folder {
+                continue;
+            }
+            let body = canonical_index_update_body(
+                &s(record, "name"),
+                &target_folder,
+                &s(record, "note"),
+            );
+            match self.call_work("PUT", &format!("/v1/module-indexes/{id}"), Some(body)) {
+                Ok(_) => moved += 1,
+                Err(e) => {
+                    self.msg = if moved == 0 {
+                        format!("移动失败：{e}")
+                    } else {
+                        format!("已移动 {moved} 个索引后失败：{e}")
+                    };
+                    return;
+                }
+            }
+        }
+        // The target group's full order off the snapshot
+        // partition; an empty root heads no section there
+        // and its group is the empty order the batch
+        // appends to.
+        let priority = self.lang_priority_codes();
+        let sections = canonical_index_sections(&indexes, &self.folders, &priority, None);
+        let key = folder.as_deref().unwrap_or("__root__");
+        let group: Vec<String> = sections
+            .iter()
+            .find(|sec| sec.key == key)
+            .map(|sec| sec.rows.iter().map(|r| s(r, "id")).collect())
+            .unwrap_or_default();
+        // An id the snapshot no longer holds cannot take a
+        // seat (the reseat route refuses the whole list on
+        // an unknown id); it also never moved above.
+        let order: Vec<String> = canonical_wall_drop_order(&group, &ids, before.as_deref())
+            .into_iter()
+            .filter(|id| indexes.iter().any(|ix| s(ix, "id") == *id))
+            .collect();
+        if order.is_empty() || (moved == 0 && order == group) {
+            return;
+        }
+        let body = json!({ "index_ids": order });
+        match self.call_work("POST", "/v1/module-indexes/reorder", Some(body)) {
+            Ok(_) => {
+                self.msg = if moved == 0 {
+                    "已重排索引".to_string()
+                } else if moved == 1 {
+                    "索引已移动".to_string()
+                } else {
+                    format!("已移动 {moved} 个索引")
+                };
+            }
+            Err(e) => {
+                self.msg = if moved == 0 {
+                    format!("重排失败：{e}")
+                } else {
+                    format!("已移动 {moved} 个索引，但重排失败：{e}")
+                };
+            }
         }
     }
 }

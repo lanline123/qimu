@@ -2578,6 +2578,7 @@ impl App {
                                                     selected,
                                                     scope: None,
                                                     variant: CardVariant::Normal,
+                                                    cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::Modules, &id),
                                                 },
                                                 |app, ui| {
                                                     if insert_greyed {

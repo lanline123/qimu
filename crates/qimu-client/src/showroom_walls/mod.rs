@@ -1085,11 +1085,32 @@ impl App {
         ui.spacing_mut().item_spacing = prev_spacing;
     }
 
+    /// 演示墙卡的剪切态判定（用户裁定 2026-12-21）：一
+    /// 张演示墙卡的身份可能以三种载荷进剪贴板——演示本
+    /// 体（Presentations）、分享的索引（Indexes）、分享
+    /// 的产品（Cards Product），组装时按 item_kind 分流
+    /// （clipboard_dispatch::clip_showroom_selection），
+    /// 三者 item_id 同形。故各区卡（本地/收藏/组织/收
+    /// 件/群组/全部）统一经此查，同一对象在任何区都同
+    /// 步变淡；组织演示剪切降级不消费，样式随保留。
+    pub(super) fn showroom_cut(&self, id: &str) -> bool {
+        use crate::page_ref_state::{ClipCardDomain, ClipPayloadKind};
+        self.page_ref.clipboard.is_cut_any(
+            &[
+                ClipPayloadKind::Presentations,
+                ClipPayloadKind::Indexes,
+                ClipPayloadKind::Cards(ClipCardDomain::Product),
+            ],
+            id,
+        )
+    }
+
     /// One showroom wall card. `presentation` names the
     /// canonical presentation an unlanded org demo's cover
     /// paints through (`presentation_thumb`); landed and
     /// local demos pass None and paint the local cover
-    /// version.
+    /// version. `cut` is the cut-state verdict
+    /// (showroom_cut) the caller reads off the clipboard.
     pub(super) fn showroom_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -1099,6 +1120,7 @@ impl App {
         presentation: Option<&str>,
         selected: bool,
         variant: CardVariant,
+        cut: bool,
         body: impl FnOnce(&mut Self, &mut egui::Ui),
     ) -> egui::Rect {
         let resp = self.std_card(
@@ -1120,6 +1142,7 @@ impl App {
                 selected,
                 scope: None,
                 variant,
+                cut,
             },
             body,
         );
