@@ -501,8 +501,13 @@ impl Store {
     /// exact body `POST /v1/submissions` stages and
     /// `land_submission` consumes.
     ///
-    /// An explicit working or historical commit always wins. With no
-    /// explicit choice, use the published board, then the main head.
+    /// The pin board wins (user ruling 2026-12-21): the
+    /// pinned set is the index's formal release, so once a
+    /// board stands the package is always the pinned set —
+    /// an explicit working or historical commit never
+    /// overrides it (re-pin first, then publish the pinned
+    /// set). Only with no board does an explicit commit
+    /// choose the set, and with neither, the main head.
     /// One deliberate difference from the fetch bundle: a
     /// submission carries each resolved version WHOLE —
     /// every language group the version owns, in full —
@@ -541,32 +546,45 @@ impl Store {
         let index = self
             .get_module_index(index_id)?
             .ok_or_else(|| "投稿的索引不存在".to_string())?;
-        let (frozen_commit_id, resolved) = if let Some(id) = commit_id {
-            let commit = self.get_module_index_commit(id)?
+        // A named commit must still belong to this index,
+        // even though a standing pin board overrides it:
+        // a foreign commit is a caller bug, not a choice
+        // the board silently absorbs.
+        if let Some(id) = commit_id {
+            self.get_module_index_commit(id)?
                 .filter(|c| c.index_id == index_id)
                 .ok_or_else(|| "投稿的提交不存在或不属于该索引".to_string())?;
-            (Some(commit.id), self.read_module_index_entries_resolved(id)?)
-        } else {
-            let id = match self.list_module_index_pins(index_id)? {
-                Some(set) => {
-                    if self.index_is_frozen_with_manifest(index_id)? {
-                        let (mut manifest, files) = self.build_canon_presentation_fetch(
-                            index_id, Some(&set.commit_id), None)?;
-                        if let Some(commit) = self.get_module_index_commit(&set.commit_id)? {
-                            manifest.commit.branch = commit.branch;
-                            manifest.commit.message = commit.message;
-                        }
-                        if manifest.commit.entries.is_empty() {
-                            return Err("投稿的索引没有任何条目".into());
-                        }
-                        return Ok((manifest, files));
+        }
+        let (frozen_commit_id, resolved) = match self.list_module_index_pins(index_id)? {
+            Some(set) => {
+                if self.index_is_frozen_with_manifest(index_id)? {
+                    let (mut manifest, files) = self.build_canon_presentation_fetch(
+                        index_id, Some(&set.commit_id), None)?;
+                    if let Some(commit) = self.get_module_index_commit(&set.commit_id)? {
+                        manifest.commit.branch = commit.branch;
+                        manifest.commit.message = commit.message;
                     }
-                    Some(set.commit_id)
+                    if manifest.commit.entries.is_empty() {
+                        return Err("投稿的索引没有任何条目".into());
+                    }
+                    return Ok((manifest, files));
                 }
-                None => self.get_module_index_branch_head(index_id, "main")?,
-            };
-            let rows = self.read_showroom_canon_entries(index_id, id.as_deref(), None)?;
-            (id, rows)
+                let id = Some(set.commit_id);
+                let rows = self.read_showroom_canon_entries(index_id, id.as_deref(), None)?;
+                (id, rows)
+            }
+            None => match commit_id {
+                Some(id) => (
+                    Some(id.to_string()),
+                    self.read_module_index_entries_resolved(id)?,
+                ),
+                None => {
+                    let id = self.get_module_index_branch_head(index_id, "main")?;
+                    let rows =
+                        self.read_showroom_canon_entries(index_id, id.as_deref(), None)?;
+                    (id, rows)
+                }
+            },
         };
         let frozen_commit = match &frozen_commit_id {
             Some(id) => self.get_module_index_commit(id)?,

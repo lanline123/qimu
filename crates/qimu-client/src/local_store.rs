@@ -719,9 +719,11 @@ impl LocalStore {
     /// holds (line XM1, core builder line XM0): the format-2
     /// manifest + page bytes — every language group of every
     /// resolved version — assembled from the index and its
-    /// frozen commit (the pin board first, else the caller's
-    /// commit, else the main-branch head: core's standing
-    /// freeze choice). The client sends the package to the
+    /// frozen commit (the pin board first — a named commit
+    /// never overrides a standing board, user ruling
+    /// 2026-12-21 — else the caller's commit, else the
+    /// main-branch head: core's standing freeze choice).
+    /// The client sends the package to the
     /// server's submission door; building it writes nothing,
     /// here or anywhere.
     pub fn build_module_index_submission_package(

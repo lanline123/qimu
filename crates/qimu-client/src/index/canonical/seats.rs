@@ -333,15 +333,16 @@ impl App {
     /// face, so arming it here opens it over the wall or
     /// the workspace alike. The record read is the same
     /// list read the face's own arming spends. The commit
-    /// choice is the caller's when the caller names one
-    /// (a showroom/picker anchored commit, the detail
-    /// head, an opened history commit) and is preserved
-    /// as the dialog default; only the detail pins face
-    /// defaults to the published board, and a caller that
-    /// names no commit (wall / picker index row) defaults
-    /// to the published board if any, else the head —
-    /// that entry-dependent default is unchanged pending
-    /// a ruling (audit B3). A failed source read is
+    /// choice follows the pin board (user ruling
+    /// 2026-12-21): the pinned set is the index's formal
+    /// release, so while a board stands it is the ONLY
+    /// source offered — a working or historical commit is
+    /// published by re-pinning it first, never by picking
+    /// it here over the board. With no board, the caller's
+    /// named commit (showroom/picker anchor, detail head,
+    /// opened history) is the default and head / history
+    /// stay selectable; a caller naming no commit defaults
+    /// to the head. A failed source read is
     /// recorded in `submission_source_error` and blocks
     /// confirmation instead of silently changing the
     /// default (audit B1/B5).
@@ -367,18 +368,11 @@ impl App {
             let store = local.lock_timed("submission_sources");
             let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
             let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
-            let head = match store.get_module_index_branch_head(index_id, branch) {
-                Ok(head) => head,
-                Err(e) => {
-                    source_errors.push(format!("当前已保存版本读取失败：{e}"));
-                    None
-                }
-            };
-            if let Some(id) = &head {
-                sources.push((Some(id.clone()), format!("当前已保存版本 · {branch} · {id}")));
-            }
             // Some(true) = published board stands, Some(false)
             // = none, None = the read failed (not "no board").
+            // The board is read first: while it stands it is
+            // the only source, and the working-face reads
+            // below are not spent at all.
             let board_read = match store.list_module_index_pins(index_id) {
                 Ok(Some(board)) => {
                     sources.push((None, format!("已发布版本 · {}", board.commit_id)));
@@ -390,26 +384,39 @@ impl App {
                     None
                 }
             };
-            commit_id = submission_default_commit(
-                commit_id,
-                detail && self.index.canonical_pins_open,
-                board_read,
-                head.clone(),
-            );
-            match store.list_module_index_commits(index_id, branch) {
-                Ok(commits) => {
-                    for commit in commits {
-                        if head.as_ref() != Some(&commit.id) {
-                            sources.push((Some(commit.id.clone()), format!("历史版本 · {} · {}", commit.message, commit.id)));
-                        }
+            let head = if board_read == Some(true) {
+                None
+            } else {
+                match store.get_module_index_branch_head(index_id, branch) {
+                    Ok(head) => head,
+                    Err(e) => {
+                        source_errors.push(format!("当前已保存版本读取失败：{e}"));
+                        None
                     }
                 }
-                Err(e) => {
-                    source_errors.push(format!("历史版本读取失败：{e}"));
+            };
+            if board_read != Some(true) {
+                if let Some(id) = &head {
+                    sources.push((Some(id.clone()), format!("当前已保存版本 · {branch} · {id}")));
+                }
+                match store.list_module_index_commits(index_id, branch) {
+                    Ok(commits) => {
+                        for commit in commits {
+                            if head.as_ref() != Some(&commit.id) {
+                                sources.push((Some(commit.id.clone()), format!("历史版本 · {} · {}", commit.message, commit.id)));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        source_errors.push(format!("历史版本读取失败：{e}"));
+                    }
                 }
             }
+            commit_id = submission_default_commit(commit_id, board_read, head.clone());
             // An anchored commit outside this branch's
-            // history still stands as a selectable source.
+            // history still stands as a selectable source
+            // (never over a standing board: the default is
+            // the board there, so nothing inserts).
             if let Some(id) = &commit_id {
                 if !sources.iter().any(|(choice, _)| choice == &commit_id) {
                     sources.insert(0, (Some(id.clone()), format!("选定版本 · {id}")));
@@ -1049,32 +1056,28 @@ impl App {
 }
 
 /// The publish dialog's default source commit (audit
-/// B1/B5). `board_read`: Some(true) a published board
-/// stands, Some(false) none, None the board read failed.
-/// An explicit caller commit (showroom/picker anchor,
-/// detail head, opened history) is preserved; only the
-/// detail pins face defaults to the published board
-/// (None). A caller naming no commit defaults to the
-/// published board if any, else the head — and on a
-/// failed board read it does NOT fall through to the
+/// B1/B5; pin priority user ruling 2026-12-21).
+/// `board_read`: Some(true) a published board stands,
+/// Some(false) none, None the board read failed. A
+/// standing board always wins — the pinned set is the
+/// index's formal release, so even an explicit caller
+/// commit (showroom/picker anchor, detail head, opened
+/// history) defaults to the board (None); publishing a
+/// different commit means re-pinning it first. With no
+/// board the caller's commit is preserved, and a caller
+/// naming none defaults to the head. On a failed board
+/// read an unnamed caller does NOT fall through to the
 /// head: the caller records the read error and blocks
 /// confirmation, so the default never changes silently.
 fn submission_default_commit(
     caller: Option<String>,
-    detail_pins_open: bool,
     board_read: Option<bool>,
     head: Option<String>,
 ) -> Option<String> {
-    if detail_pins_open && board_read == Some(true) {
-        return None;
-    }
-    if caller.is_some() {
-        return caller;
-    }
     match board_read {
         Some(true) => None,
-        Some(false) => head,
-        None => None,
+        Some(false) => caller.or(head),
+        None => caller,
     }
 }
 
@@ -1087,61 +1090,41 @@ mod submission_default_commit_tests {
     }
 
     #[test]
-    fn anchored_commit_survives_a_published_board() {
-        // Showroom / picker presentation row: the anchored
-        // commit is the default even with a board standing.
+    fn published_board_wins_over_every_caller_commit() {
+        // Pin priority (user ruling 2026-12-21): showroom /
+        // picker anchor, opened history and detail head all
+        // default to the board while one stands.
+        for caller in ["anchor", "hist", "head"] {
+            assert_eq!(
+                submission_default_commit(some(caller), Some(true), some("head")),
+                None
+            );
+        }
+        assert_eq!(submission_default_commit(None, Some(true), some("head")), None);
+    }
+
+    #[test]
+    fn without_a_board_the_caller_commit_stands() {
         assert_eq!(
-            submission_default_commit(some("anchor"), false, Some(true), some("head")),
+            submission_default_commit(some("anchor"), Some(false), some("head")),
             some("anchor")
         );
-        // Opened history commit and detail head likewise.
+        // Unnamed caller (wall / picker index row): head.
         assert_eq!(
-            submission_default_commit(some("hist"), false, Some(true), some("head")),
-            some("hist")
-        );
-        assert_eq!(
-            submission_default_commit(some("head"), false, Some(true), some("head")),
+            submission_default_commit(None, Some(false), some("head")),
             some("head")
         );
-    }
-
-    #[test]
-    fn pins_face_defaults_to_the_published_board() {
-        assert_eq!(
-            submission_default_commit(some("head"), true, Some(true), some("head")),
-            None
-        );
-        // No board: the pins face keeps the caller's head.
-        assert_eq!(
-            submission_default_commit(some("head"), true, Some(false), some("head")),
-            some("head")
-        );
-    }
-
-    #[test]
-    fn unnamed_caller_defaults_board_else_head() {
-        // Wall / picker index row (entry-dependent default
-        // unchanged pending a ruling, audit B3).
-        assert_eq!(submission_default_commit(None, false, Some(true), some("head")), None);
-        assert_eq!(
-            submission_default_commit(None, false, Some(false), some("head")),
-            some("head")
-        );
-        assert_eq!(submission_default_commit(None, false, Some(false), None), None);
+        assert_eq!(submission_default_commit(None, Some(false), None), None);
     }
 
     #[test]
     fn failed_board_read_never_falls_through_to_head() {
-        assert_eq!(submission_default_commit(None, false, None, some("head")), None);
+        assert_eq!(submission_default_commit(None, None, some("head")), None);
         // An explicit caller commit is still preserved; the
         // recorded read error blocks confirmation upstream.
         assert_eq!(
-            submission_default_commit(some("anchor"), false, None, some("head")),
+            submission_default_commit(some("anchor"), None, some("head")),
             some("anchor")
-        );
-        assert_eq!(
-            submission_default_commit(some("head"), true, None, some("head")),
-            some("head")
         );
     }
 }
