@@ -359,10 +359,7 @@ pub(crate) async fn upload_product_material_file_h(
 /// funnel (product snapshot line): how a recipient
 /// opens a shared/dispatched product's video, PDF,
 /// Word or 3D material, and how the cache landing
-/// pulls it into the local library. A legacy
-/// path-form row whose file stands on this server is
-/// served from that path; one that names another
-/// machine's disk answers honestly.
+/// pulls it into the local library.
 pub(crate) async fn get_product_material_file_h(
     State(st): State<St>,
     headers: HeaderMap,
@@ -374,30 +371,9 @@ pub(crate) async fn get_product_material_file_h(
     if !qimu_core::store_misc::product_material_is_file_kind(&m.kind) {
         return Err(bad("该材料不是文件材料"));
     }
-    let (file_name, bytes) =
-        match qimu_core::store_misc::product_material_blob_ref(&m.path) {
-            Some((hash, name)) => {
-                (name, store.file_get(&hash).map_err(bad)?)
-            }
-            None => {
-                // Q1: a legacy path-form row names a path
-                // its adder typed — serving it verbatim
-                // read any file the server process can
-                // read. Only paths inside the store root
-                // (canonicalized, so `..` and symlinks
-                // cannot walk out) are served; anything
-                // else answers as not on this server.
-                let confined = legacy_material_path(store.root(), &m.path)
-                    .ok_or_else(|| bad("该材料文件不在服务器上"))?;
-                let name = confined
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "material.bin".to_string());
-                let bytes = std::fs::read(&confined)
-                    .map_err(|_| bad("该材料文件不在服务器上"))?;
-                (name, bytes)
-            }
-        };
+    let (hash, file_name) = qimu_core::store_misc::product_material_blob_ref(&m.path)
+        .ok_or_else(|| bad("文件材料引用无效"))?;
+    let bytes = store.file_get(&hash).map_err(bad)?;
     Ok(Json(json!({
         "file_name": file_name,
         "data_base64": b64e(&bytes),
@@ -462,7 +438,7 @@ pub(crate) struct ProductMaterialReq {
     #[serde(default)]
     title: String,
     #[serde(default)]
-    ref_kind: String, // ppt (new): module_index | module_version; stock rows may still carry deck | index
+    ref_kind: String, // ppt: module_index | module_version | showroom
     #[serde(default)]
     ref_id: String,
     #[serde(default)]
@@ -503,7 +479,7 @@ pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<
         }
         "pdf" | "video" | "word" | "excel" | "model3d" | "photo" => {
             if req.path.trim().is_empty() {
-                return Err(bad("文件材料必须带文件路径"));
+                return Err(bad("请先上传材料文件"));
             }
         }
         "link" => {
@@ -539,16 +515,9 @@ fn validate_material_ref_access(
     user: &UserRec,
     req: &ProductMaterialReq,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    // Q1 fix-forward: a file material added on the server
-    // names its bytes by blob form, or by a legacy path
-    // inside the store root. An adder-typed path anywhere
-    // else on the server filesystem is refused at the
-    // door, so no later seat (file endpoint, snapshot
-    // assembly) can be turned into a read channel.
     if qimu_core::store_misc::product_material_is_file_kind(&req.kind)
         && qimu_core::store_misc::product_material_blob_ref(&req.path)
             .is_none()
-        && legacy_material_path(store.root(), &req.path).is_none()
     {
         return Err(bad(
             "文件材料必须先上传到服务器，不能填写服务器上的文件路径",
@@ -1591,53 +1560,4 @@ pub(crate) async fn set_admin_product_cover_h(
     audited_admin_product_mutation(&store, &user, "product.cover_set", &id, "", || {
         set_product_cover_image(&store, &id, &req)
     })
-}
-
-/// The confined form of a legacy path-form material
-/// path (Q1): core's one seat, shared with the snapshot
-/// assembly so the two can never drift apart.
-fn legacy_material_path(
-    root: &std::path::Path,
-    path: &str,
-) -> Option<std::path::PathBuf> {
-    qimu_core::store_misc::confined_legacy_material_path(root, path)
-}
-
-#[cfg(test)]
-mod q1_material_path_tests {
-    use super::*;
-
-    #[test]
-    fn legacy_paths_are_confined_to_the_store_root() {
-        let base = std::env::temp_dir().join(format!(
-            "qimu-q1-path-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let root = base.join("store");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("inside.bin"), b"in").unwrap();
-        std::fs::write(base.join("outside.bin"), b"out").unwrap();
-        assert!(legacy_material_path(
-            &root,
-            root.join("inside.bin").to_str().unwrap()
-        )
-        .is_some());
-        // A sibling of the root, and a `..` walk out of
-        // it, are both refused.
-        assert!(legacy_material_path(
-            &root,
-            base.join("outside.bin").to_str().unwrap()
-        )
-        .is_none());
-        assert!(legacy_material_path(
-            &root,
-            root.join("../outside.bin").to_str().unwrap()
-        )
-        .is_none());
-        assert!(legacy_material_path(&root, "/etc/hostname").is_none());
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

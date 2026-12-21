@@ -41,22 +41,15 @@ pub(crate) struct PptxExportDialog {
     /// 只剩原图 / 220 / 150 三档（裁定 2026-12-20 第 8 项：
     /// 不允许自定义、取消 96 档）。
     quality: ExportImageQuality,
-    /// 旧偏好是 96 / 自定义时回落原图并在弹窗内明示（不静默改档）。
-    legacy_quality_notice: bool,
 }
 
-/// 导出品质偏好在 client-settings.json 里的键。值域只认
-/// "original" / "220" / "150"；历史写入的 "96" / "custom:<ppi>"
-/// 读到时回落原图并置提示标记，首次（无偏好）默认原图。
 pub(crate) const EXPORT_QUALITY_PREF_KEY: &str = "export_image_quality";
 
-pub(crate) fn parse_export_quality_pref(raw: Option<&str>) -> (ExportImageQuality, bool) {
+fn parse_export_quality_pref(raw: Option<&str>) -> ExportImageQuality {
     match raw {
-        None | Some("original") => (ExportImageQuality::Original, false),
-        Some("220") => (ExportImageQuality::Ppi220, false),
-        Some("150") => (ExportImageQuality::Ppi150, false),
-        // 96 / custom:* / 其它旧值：回落原图，界面可见提示。
-        Some(_) => (ExportImageQuality::Original, true),
+        Some("220") => ExportImageQuality::Ppi220,
+        Some("150") => ExportImageQuality::Ppi150,
+        _ => ExportImageQuality::Original,
     }
 }
 
@@ -68,7 +61,7 @@ fn export_quality_pref_value(quality: ExportImageQuality) -> &'static str {
     }
 }
 
-fn load_export_quality_pref() -> (ExportImageQuality, bool) {
+fn load_export_quality_pref() -> ExportImageQuality {
     let settings = client_settings();
     parse_export_quality_pref(settings[EXPORT_QUALITY_PREF_KEY].as_str())
 }
@@ -87,12 +80,10 @@ pub(crate) fn export_quality_label(quality: ExportImageQuality) -> &'static str 
 
 #[cfg(test)]
 #[test]
-fn export_quality_pref_first_run_original_and_legacy_falls_back_with_notice() {
-    assert_eq!(parse_export_quality_pref(None), (ExportImageQuality::Original, false));
-    assert_eq!(parse_export_quality_pref(Some("220")), (ExportImageQuality::Ppi220, false));
-    assert_eq!(parse_export_quality_pref(Some("150")), (ExportImageQuality::Ppi150, false));
-    assert_eq!(parse_export_quality_pref(Some("96")), (ExportImageQuality::Original, true));
-    assert_eq!(parse_export_quality_pref(Some("custom:180")), (ExportImageQuality::Original, true));
+fn export_quality_preferences() {
+    assert_eq!(parse_export_quality_pref(None), ExportImageQuality::Original);
+    assert_eq!(parse_export_quality_pref(Some("220")), ExportImageQuality::Ppi220);
+    assert_eq!(parse_export_quality_pref(Some("150")), ExportImageQuality::Ppi150);
 }
 
 #[derive(Default)]
@@ -300,12 +291,11 @@ impl App {
             self.msg = tr("导出弹窗已切换到新选择的对象，之前的预估已作废。").to_string();
             return;
         }
-        let (quality, legacy_quality_notice) = load_export_quality_pref();
+        let quality = load_export_quality_pref();
         self.pptx_export = Some(PptxExportDialog {
             target,
             estimate: PptxEstimateUi::default(),
             quality,
-            legacy_quality_notice,
         });
     }
 
@@ -326,16 +316,6 @@ impl App {
             )
             .width(420.0),
             |ui| {
-                if request.legacy_quality_notice {
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "上次的导出档位（96 PPI / 自定义）已取消，本次已回落为原始品质；请选择 220 或 150 PPI，或保持原始品质。",
-                        ))
-                        .strong()
-                        .color(palette_color(CHIP_ORANGE_FG)),
-                    );
-                    ui.add_space(6.0);
-                }
                 // 当前档醒目：选中项加粗 + 顶部当前选择行。
                 ui.label(
                     egui::RichText::new(craft_i18n::fmt(
@@ -365,10 +345,7 @@ impl App {
             },
         );
         if request.quality != quality_before {
-            // 记住上次选择（选档即存，取消弹窗也保留）；旧档
-            // 提示随用户改选消失。换档作废预估并取消在飞作业。
             save_export_quality_pref(request.quality);
-            request.legacy_quality_notice = false;
             if let Some(request_id) = request.estimate.select_quality(request.quality) {
                 self.cancel_pptx_estimate(request_id);
             }

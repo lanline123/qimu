@@ -200,12 +200,7 @@ fn integrity_check_names_and_repairs_dead_ppt_rows() {
 }
 
 #[test]
-fn confined_snapshot_never_ingests_paths_outside_the_store_root() {
-    // Q1 audit fix-forward: on the organization server a
-    // file material row's legacy path is adder-typed text.
-    // The confined snapshot assembly must neither ingest
-    // bytes from outside the store root nor carry the
-    // path string into the manifest recipients receive.
+fn material_rejects_filesystem_paths_before_snapshot() {
     let root = temp_root("snap-confined");
     let outside = root.with_file_name(format!(
         "{}-outside-secret.pdf",
@@ -216,7 +211,7 @@ fn confined_snapshot_never_ingests_paths_outside_the_store_root() {
     let product = store
         .create_product("产品", "", "personal", "alice", None)
         .unwrap();
-    store
+    assert!(store
         .add_product_material(
             &product.id,
             "pdf",
@@ -226,19 +221,8 @@ fn confined_snapshot_never_ingests_paths_outside_the_store_root() {
             outside.to_str().unwrap(),
             "",
         )
-        .unwrap();
-    let (manifest, blobs) = store
-        .product_snapshot_manifest_confined(&product.id)
-        .unwrap()
-        .unwrap();
-    let mats = manifest["materials"].as_array().unwrap();
-    assert_eq!(mats.len(), 1);
-    assert_eq!(mats[0]["path"], "", "outside path must not ride: {manifest}");
-    assert!(blobs.is_empty(), "outside bytes must not ride: {blobs:?}");
-    // The row itself is untouched: confinement is a
-    // server-seat read rule, not a rewrite.
-    let rows = store.list_product_materials(&product.id).unwrap();
-    assert_eq!(rows[0].path, outside.to_str().unwrap());
+        .is_err());
+    assert!(store.list_product_materials(&product.id).unwrap().is_empty());
     drop(store);
     std::fs::remove_file(&outside).unwrap();
     std::fs::remove_dir_all(root).unwrap();

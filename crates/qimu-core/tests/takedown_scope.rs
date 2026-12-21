@@ -73,7 +73,7 @@ fn org(tag: &str) -> (std::path::PathBuf, Org) {
 
 fn live_row(o: &Org, scope: &str) -> String {
     o.store
-        .insert_showroom("演示", "", None, None, &o.member, "live", None, scope)
+        .insert_showroom_canonical("演示", "", "fixture-index", "fixture-commit", &o.member, "live", None, scope)
         .unwrap()
         .id
 }
@@ -147,11 +147,11 @@ fn unapproved_and_private_rows_stay_the_publishers() {
     assert!(can(&o, &o.member, &private));
     let pending = o
         .store
-        .insert_showroom(
+        .insert_showroom_canonical(
             "演示",
             "",
-            None,
-            None,
+            "fixture-index",
+            "fixture-commit",
             &o.member,
             "pending_admin",
             None,

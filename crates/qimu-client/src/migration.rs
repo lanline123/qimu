@@ -300,7 +300,6 @@ pub(super) fn mig_build_package(
                 "name": c.name,
                 "url": c.url,
                 "username": c.username,
-                "anon": c.anon,
             })
         })
         .collect();
@@ -940,7 +939,6 @@ pub(super) fn mig_target_worker(
                         "url": c.get("url").cloned().unwrap_or(json!("")),
                         "username": c.get("username").cloned().unwrap_or(json!("")),
                         "token": Value::Null,
-                        "anon": c.get("anon").cloned().unwrap_or(json!(false)),
                     })
                 })
                 .collect()

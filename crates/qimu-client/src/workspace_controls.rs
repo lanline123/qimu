@@ -321,7 +321,7 @@ impl App {
                 if self.user.is_some() {
                     self.refresh_all();
                 } else {
-                    self.refresh_guest();
+                    self.refresh_local();
                 }
             }
         })
@@ -512,13 +512,13 @@ impl App {
             .active
             .and_then(|index| self.conns.get(index))
             .filter(|conn| {
-                !conn.anon && conn.token.is_some() && conn.status == ConnStatus::Connected
+                conn.token.is_some() && conn.status == ConnStatus::Connected
             })
             .map(|conn| conn.name.clone());
         let name = active_name.unwrap_or_else(|| placeholder.to_string());
         let mut widest: Option<(&str, f32)> = None;
         for conn in self.conns.iter().filter(|conn| {
-            !conn.anon && conn.token.is_some() && conn.status == ConnStatus::Connected
+            conn.token.is_some() && conn.status == ConnStatus::Connected
         }) {
             let width = ui
                 .painter()
@@ -1038,20 +1038,14 @@ impl App {
                 .iter()
                 .enumerate()
                 .map(|(index, conn)| {
-                    let detail = if conn.anon {
-                        format!("{} · 需实名登录", conn.url)
-                    } else if conn.username.is_empty() {
+                    let detail = if conn.username.is_empty() {
                         conn.url.clone()
                     } else {
                         format!("{} · {}", conn.url, conn.username)
                     };
                     let (status, color) = match conn.status {
                         ConnStatus::Connected => ("已连接", palette_color(CHIP_GREEN_FG)),
-                        ConnStatus::Anonymous => ("未登录", palette_color(TEXT_WEAK)),
                         ConnStatus::Failed => ("连接失败", palette_color(ROSE)),
-                        ConnStatus::LoggedOut if conn.anon => {
-                            ("未登录", palette_color(TEXT_WEAK))
-                        }
                         ConnStatus::LoggedOut => ("未登录", palette_color(TEXT_WEAK)),
                     };
                     ServerMenuEntry {

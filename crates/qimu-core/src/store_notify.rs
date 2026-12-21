@@ -562,25 +562,23 @@ impl Store {
     pub fn get_showroom_any(&self, id: &str) -> SResult<Option<ShowroomRec>> {
         self.conn
             .query_row(
-                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom WHERE id=?1",
+                "SELECT id, title, intro, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom WHERE id=?1",
                 params![id],
                 |r| {
                     Ok(ShowroomRec {
                         id: r.get(0)?,
                         title: r.get(1)?,
                         intro: r.get(2)?,
-                        source_index_id: r.get(3)?,
-                        commit_id: r.get(4)?,
-                        submitted_by: r.get(5)?,
-                        state: r.get(6)?,
-                        created_ms: r.get(7)?,
-                        scope: r.get(8)?,
-                        review_note: r.get(9)?,
-                        reviewed_by: r.get(10)?,
-                        reviewed_ms: r.get(11)?,
-                        folder_id: r.get(12)?,
-                        canon_index_id: r.get(13)?,
-                        canon_commit_id: r.get(14)?,
+                        submitted_by: r.get(3)?,
+                        state: r.get(4)?,
+                        created_ms: r.get(5)?,
+                        scope: r.get(6)?,
+                        review_note: r.get(7)?,
+                        reviewed_by: r.get(8)?,
+                        reviewed_ms: r.get(9)?,
+                        folder_id: r.get(10)?,
+                        canon_index_id: r.get(11)?,
+                        canon_commit_id: r.get(12)?,
                     })
                 },
             )
@@ -1568,7 +1566,7 @@ impl Store {
                         .or_else(|| entry.folder_id.clone());
                     self.conn
                         .execute(
-                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, scope=?6, folder_id=?7, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
+                            "UPDATE showroom SET title=?2, intro=?3, canon_index_id=?4, canon_commit_id=?5, scope=?6, folder_id=?7, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
                             params![
                                 entry.id, sub.title, sub.intro, index_id, commit_id,
                                 sub.scope, refresh_folder.as_deref(),

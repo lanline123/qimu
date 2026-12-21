@@ -140,12 +140,7 @@ fn corrupt_or_newer_backup_is_refused_and_current_library_untouched() {
 }
 
 #[test]
-fn open_snapshots_before_dropping_retired_tables() {
-    // Q3: a stock library holding retired old-model tables
-    // (canonical stamp already current, so the canonical
-    // chain takes no backup) must still get a verified
-    // whole-database snapshot before the drop - the dropped
-    // rows remain recoverable from it.
+fn open_leaves_unrelated_tables_untouched() {
     let root = temp_root("q3-preopen");
     {
         let store = Store::open(&root).unwrap();
@@ -162,18 +157,10 @@ fn open_snapshots_before_dropping_retired_tables() {
     let store = Store::open(&root).unwrap();
     assert_eq!(folder_names(&store), vec!["live".to_string()]);
     drop(store);
-    let backups = bak_files(&root, "preopen");
-    assert_eq!(backups.len(), 1, "one pre-open snapshot: {backups:?}");
-    let backup = Connection::open(&backups[0]).unwrap();
-    let legacy: String = backup
-        .query_row("SELECT name FROM units WHERE id='u1'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(legacy, "legacy unit");
-    drop(backup);
-    // A current library opens without owing another backup.
-    let store = Store::open(&root).unwrap();
-    drop(store);
-    assert_eq!(bak_files(&root, "preopen").len(), 1);
+    let db = Connection::open(root.join("qimu.db")).unwrap();
+    let name: String = db.query_row("SELECT name FROM units WHERE id='u1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(name, "legacy unit");
+    drop(db);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

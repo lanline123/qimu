@@ -310,8 +310,7 @@ fn media_cache_limits() -> (i64, i64) {
 
 /// Hourly-throttled cache cleanup, triggered by real exports.
 /// Core seat (A line): `Store::prune_media_derivative_cache(
-/// MediaCachePolicy)` — deletes legacy-tier registrations first,
-/// then TTL-expired, then oldest-first until the registered
+/// MediaCachePolicy)` — deletes expired registrations, then oldest-first until the registered
 /// derivative bytes fit the quota; deleting a registration
 /// releases its GC pin and blob bytes are reclaimed by the
 /// existing GC grace path. A prune failure never blocks export.
@@ -336,8 +335,8 @@ fn maybe_prune_media_cache(store: &Store) {
     match store.prune_media_derivative_cache(policy) {
         Ok(report) if report.removed > 0 => {
             eprintln!(
-                "media derivative cache: pruned {} registrations ({} legacy, {} expired, {} lru; quota {quota} bytes, ttl {ttl_ms} ms)",
-                report.removed, report.removed_legacy, report.removed_expired, report.removed_lru
+                "media derivative cache: pruned {} registrations ({} expired, {} lru; quota {quota} bytes, ttl {ttl_ms} ms)",
+                report.removed, report.removed_expired, report.removed_lru
             );
         }
         Ok(_) => {}

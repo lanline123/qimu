@@ -24,7 +24,6 @@ pub(super) enum Change {
     MyTeams,
     Library,
     SessionProfile,
-    CacheIndex,
     Trash,
     LocalWork,
     OrgAll,
@@ -43,7 +42,6 @@ pub(super) const D_GROUP_SPACES: u32 = 1 << 12;
 pub(super) const D_MY_TEAMS: u32 = 1 << 13;
 pub(super) const D_LIBRARY: u32 = 1 << 14;
 pub(super) const D_SESSION_PROFILE: u32 = 1 << 15;
-pub(super) const D_CACHE_INDEX: u32 = 1 << 16;
 pub(super) const D_TRASH: u32 = 1 << 17;
 pub(super) const D_LOCAL_BITS: u32 = D_FOLDERS | D_GROUPS;
 pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
@@ -54,8 +52,7 @@ pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
     | D_GROUP_SPACES
     | D_MY_TEAMS
     | D_LIBRARY
-    | D_SESSION_PROFILE
-    | D_CACHE_INDEX;
+    | D_SESSION_PROFILE;
 
 /// The dirty set (design §2.1): a UI-thread slice bitset plus
 /// the fine-grained L5 index-id set. Marking is a bit set —
@@ -85,7 +82,6 @@ impl DirtySet {
             Change::MyTeams => self.bits |= D_MY_TEAMS,
             Change::Library => self.bits |= D_LIBRARY,
             Change::SessionProfile => self.bits |= D_SESSION_PROFILE,
-            Change::CacheIndex => self.bits |= D_CACHE_INDEX,
             Change::Trash => self.bits |= D_TRASH,
             Change::LocalWork => {
                 self.bits |= D_LOCAL_BITS;
@@ -771,7 +767,6 @@ impl App {
         // the import-group default, the message mirror re-read).
         if self.conns.is_empty() {
             self.backfill_org_lists_floor();
-            self.reread_cache_index();
             self.default_import_group();
             self.refresh_messages();
             return;
@@ -790,7 +785,6 @@ impl App {
         // and keeps loading either way.)
         if self.org_patrol_blocked() {
             self.backfill_org_lists_floor();
-            self.reread_cache_index();
             self.default_import_group();
             self.refresh_messages();
             return;
@@ -823,7 +817,6 @@ impl App {
                 break;
             }
         }
-        self.reread_cache_index();
         self.default_import_group();
         // Message center: pull the notification stream into
         // the local mirror on the same sweep as the other org
@@ -1017,14 +1010,6 @@ impl App {
             "sweep:library",
             "/v1/library".to_string(),
         );
-    }
-
-    /// The C1 slice: the on-disk cache-bundle index. (The
-    /// staleness reconciliation against the live wall rides the
-    /// O2 re-read, per design §1.2; this slice is the disk read
-    /// itself.)
-    pub(super) fn reread_cache_index(&mut self) {
-        self.cache_entries = load_cache_index();
     }
 
     /// The local leg of the content-language load: the open
@@ -1555,7 +1540,7 @@ impl App {
         // GET keeps the old value and still clears the bit — the
         // legacy sweep's semantics; the next related event
         // re-reads.
-        let org_order: [(u32, &str, fn(&mut App)); 10] = [
+        let org_order: [(u32, &str, fn(&mut App)); 9] = [
             (D_SHOWROOM_LIVE, "O2", App::reread_showroom_live),
             (D_ORG_TREE, "O1", App::reread_org_tree),
             (D_REVIEW_QUEUE, "O4", App::reread_review_queue),
@@ -1565,7 +1550,6 @@ impl App {
             (D_MY_TEAMS, "O9", App::reread_my_teams),
             (D_LIBRARY, "O10", App::reread_library),
             (D_SESSION_PROFILE, "O11", App::reread_session_profile),
-            (D_CACHE_INDEX, "C1", App::reread_cache_index),
         ];
         // Dead-server backoff (2026-12-02 freeze fix): while
         // the cooldown runs (or a probe is in flight / just
@@ -1573,14 +1557,13 @@ impl App {
         // their dirty bits — a reachable probe verdict
         // re-marks OrgAll, and an answered user call clears
         // the cooldown, after which the kept bits drain as
-        // usual. The cache-index slice is a local disk read
-        // and still runs. (Before this gate the org group
+        // usual. (Before this gate the org group
         // consulted neither the latch nor any backoff: every
         // marked slice paid a full dead-server knock inside
         // the frame, ~2s apiece against a dead loopback.)
         let org_blocked = self.org_patrol_blocked();
         for (bit, label, reread) in org_order {
-            if org_blocked && bit != D_CACHE_INDEX {
+            if org_blocked {
                 continue;
             }
             if self.dirty.has(bit) {

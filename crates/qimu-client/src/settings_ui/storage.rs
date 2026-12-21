@@ -26,99 +26,9 @@ pub(crate) fn cache_policy_label(mode: &str) -> &'static str {
     }
 }
 
-pub(crate) fn can_enable_auto_cache(policy: &Value) -> bool {
-    cache_policy_mode(policy) != "forbid"
-}
-
 impl App {
     pub(crate) fn settings_offline_cache(&mut self, ui: &mut egui::Ui) {
-        settings_card(ui, |ui| {
-            section_title(
-                ui,
-                "我的离线缓存",
-                "旧版离线缓存的清理与已用容量；收藏跟随组织来源，离线使用请保存独立本地副本。",
-            );
-            let policy_mode = cache_policy_mode(&self.cache_policy);
-            let allow_auto = can_enable_auto_cache(&self.cache_policy);
-
-            let cap_mb = self
-                .cache_policy
-                .get("max_mb")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(500);
-            let used_bytes: i64 = self.cache_entries.iter().map(|e| i(e, "bytes")).sum();
-            let used_mb = used_bytes as f64 / 1_048_576.0;
-            let pct = if cap_mb > 0 {
-                (used_bytes as f64 / (cap_mb as f64 * 1024.0 * 1024.0)).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "管理员策略：{}",
-                        cache_policy_label(policy_mode)
-                    ))
-                    .size(12.5)
-                    .color(palette_color(TEXT_WEAK)),
-                );
-                badge(
-                    ui,
-                    &format!("上限 {} MB", cap_mb),
-                    if policy_mode == "forbid" {
-                        BadgeTone::Bad
-                    } else {
-                        BadgeTone::Info
-                    },
-                );
-            });
-            ui.add_space(8.0);
-            let bar_w = ui.available_width().min(560.0);
-            let (track, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(track, 4.0, palette_color(HOVER_BG));
-            if pct > 0.0 {
-                let fill_rect =
-                    egui::Rect::from_min_size(track.min, egui::vec2(track.width() * pct, 8.0));
-                ui.painter().rect_filled(fill_rect, 4.0, ACCENT);
-            }
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "已缓存 {} 条 · 本地已用 {:.1} MB / 上限 {} MB",
-                    self.cache_entries.len(),
-                    used_mb,
-                    cap_mb
-                ))
-                .size(12.0)
-                .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
-                .color(palette_color(TEXT_WEAK)),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("收藏跟随组织来源。离线使用请复制为本地演示，副本独立保存。此处仅清理旧版缓存。");
-                if !self.cache_entries.is_empty() && btn_danger(ui, tr("清理旧版缓存")).clicked()
-                {
-                    let keys: Vec<String> =
-                        self.cache_entries.iter().map(|e| s(e, "key")).collect();
-                    for k in keys {
-                        self.remove_cache(&k);
-                    }
-                    self.say("已清理旧版演示缓存");
-                }
-            });
-            if !allow_auto {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(tr("管理员已禁止本地离线缓存，无法开启自动缓存。"))
-                        .size(11.5)
-                        .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
-                        .color(palette_color(ROSE)),
-                );
-            }
-        });
-
+        ui.label(format!("管理员策略：{}", cache_policy_label(cache_policy_mode(&self.cache_policy))));
         ui.add_space(12.0);
         settings_card(ui, |ui| {
             self.cache_path_ui(ui);
@@ -284,7 +194,7 @@ impl App {
         });
     }
 
-    /// 缓存路径（本机设置）、本地库诊断、数据目录搬迁与旧库处置。
+    /// 本机缓存路径设置。
     pub(crate) fn cache_path_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
             section_title_text("缓存路径（本机设置）"),
@@ -292,7 +202,7 @@ impl App {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "离线缓存的加密快照保存在这个目录，装在本机的所有账号共用；与管理员下发的缓存策略无关。",
+                "本机缓存目录用于保存缩略图和临时文件。需要离线使用的演示，请保存为本地副本。",
             )
             .size(11.5)
             .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
@@ -303,9 +213,8 @@ impl App {
         let total_bytes: u64 = dir_manifest(&effective).iter().map(|(_, n)| n).sum();
         ui.label(
             egui::RichText::new(format!(
-                "当前生效：{} · {} 条缓存 · {:.1} MB",
+                "当前生效：{} · {:.1} MB",
                 effective.display(),
-                self.cache_entries.len(),
                 total_bytes as f64 / 1_048_576.0
             ))
             .size(11.5)
@@ -344,7 +253,6 @@ impl App {
                     match std::fs::create_dir_all(&p) {
                         Ok(()) => {
                             save_client_settings(json!({ "cache_dir": p.to_string_lossy() }));
-                            self.cache_entries = load_cache_index();
                             self.msg = "缓存路径已保存，新缓存将写入新目录".into();
                         }
                         Err(e) => self.msg = format!("缓存路径不可用：{e}"),
@@ -354,7 +262,6 @@ impl App {
             if ui.button("恢复默认").clicked() {
                 save_client_settings(json!({ "cache_dir": Value::Null }));
                 self.cache_dir_input = default_cache_dir().to_string_lossy().into_owned();
-                self.cache_entries = load_cache_index();
                 self.msg = "缓存路径已恢复默认".into();
             }
         });
@@ -418,11 +325,8 @@ impl App {
         let resolution = local_store::library_resolution();
         let origin_note = match resolution.origin {
             local_store::LibraryOrigin::Bootstrap => "来自配置文件",
-            local_store::LibraryOrigin::LegacySetting => "来自既有设置",
-            local_store::LibraryOrigin::Env => "来自环境变量 QIMU_DATA_DIR",
+            local_store::LibraryOrigin::Env => "来自环境变量 QIMU_CLIENT_DATA_DIR",
             local_store::LibraryOrigin::Standard => "标准目录",
-            local_store::LibraryOrigin::Migrated => "本次启动由旧版库搬迁而来",
-            local_store::LibraryOrigin::FallbackSource => "旧库搬迁未成，暂按原目录使用",
         };
         let current_root = self
             .local
@@ -555,35 +459,6 @@ impl App {
                 self.apply_data_dir_change(local_store::standard_library_dir());
             }
         });
-        ui.add_space(12.0);
-        ui.label(
-            mini_title_text("旧库处置（升级搬迁后）"),
-        );
-        ui.add_space(4.0);
-        let policy = local_store::read_bootstrap().policy();
-        ui.horizontal(|ui| {
-            for (val, label) in [
-                (local_store::OldLibraryPolicy::Ask, "询问"),
-                (local_store::OldLibraryPolicy::Delete, "删除"),
-                (local_store::OldLibraryPolicy::Keep, "不删除"),
-            ] {
-                if ui.radio(policy == val, label).clicked() && policy != val {
-                    let mut b = local_store::read_bootstrap();
-                    b.old_library_policy = Some(val);
-                    local_store::write_bootstrap(&b);
-                    self.msg = format!("旧库处置已设为「{label}」");
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(
-                "升级时旧库被搬到标准目录、且新库核对通过并启用之后，怎么处置原来的旧库：「询问」每次弹窗问你（默认）；「删除」直接删；「不删除」一直保留。搬迁未成功时旧库就是正在使用的库，任何设置下都不会删。",
-            )
-            .size(11.5)
-            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
-            .color(palette_color(TEXT_WEAK)),
-        );
     }
 
     pub(crate) fn apply_data_dir_change(&mut self, target: std::path::PathBuf) {

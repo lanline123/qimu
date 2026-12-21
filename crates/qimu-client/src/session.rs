@@ -368,7 +368,6 @@ impl App {
                             username: self.username.clone(),
                             token: self.token.clone(),
                             status: ConnStatus::Connected,
-                            anon: false,
                             api_version: None,
                             caps: None,
                             min_client_api: None,
@@ -385,7 +384,7 @@ impl App {
                 // A fresh identity was just established: reset the
                 // account context before loading this account's
                 // surfaces, so nothing of a previous identity
-                // (another user, another server, a legacy guest record)
+                // (another user or server)
                 // survives the login.
                 self.clear_account_state();
                 self.refresh_all();
@@ -395,14 +394,11 @@ impl App {
         }
     }
 
-    /// True when the active connection is a named (real-name)
-    /// session — identity decisions key on the connection's
-    /// anon flag plus its live status, the same pair
-    /// `anon_active` reads from the other side.
+    /// Only a connected account can issue organization requests.
     pub(super) fn named_session_active(&self) -> bool {
         self.active
             .and_then(|i| self.conns.get(i))
-            .is_some_and(|c| !c.anon && c.status == ConnStatus::Connected)
+            .is_some_and(|c| c.status == ConnStatus::Connected)
     }
 
     pub(super) fn persist_conns(&self) {
@@ -434,12 +430,6 @@ impl App {
                 self.server = c.url.clone();
                 self.username = c.username.clone();
                 // Only a named session mirrors its user token.
-                // A legacy anonymous (guest) record mirrors
-                // nothing: guest browsing was revoked
-                // (2026-12-20 01:38), so an unlogged client
-                // holds no credential and makes no server
-                // access. Identity decisions never key on this
-                // field — the connection's anon flag is the key.
                 self.token = if c.status == ConnStatus::Connected {
                     c.token.clone()
                 } else {
@@ -461,20 +451,6 @@ impl App {
             let c = self.conns.get(i)?;
             (c.url.clone(), c.token.clone())
         };
-        if self.conns[i].anon {
-            // Legacy anonymous (guest) record: guest browsing
-            // was revoked (user ruling 2026-12-20 01:38 — a
-            // guest cannot access the server or see any of
-            // its content). Validation therefore knocks on
-            // nothing: no showroom probe, no guest re-issue,
-            // no /health capture. The record honestly reads
-            // as logged out and any stored guest token is
-            // dropped; seeing organization content takes a
-            // named login.
-            self.conns[i].token = None;
-            self.conns[i].status = ConnStatus::LoggedOut;
-            return None;
-        }
         let out = match token {
             None => {
                 self.conns[i].status = ConnStatus::LoggedOut;
@@ -561,16 +537,6 @@ impl App {
         if self.conns[i].status == ConnStatus::Connected {
             self.msg = format!("已切换到服务器 {}", self.conns[i].name);
             self.refresh_all();
-        } else if self.conns[i].status == ConnStatus::Anonymous {
-            // Defensive only: validate_conn no longer leaves
-            // a legacy guest record in this state. Even if
-            // one stands here, it is not a session — no
-            // server access, local floor only.
-            self.msg = format!(
-                "服务器 {} 尚未登录：未登录无法访问服务器，组织内容登录后可见",
-                self.conns[i].name
-            );
-            self.refresh_guest();
         } else if self.conns[i].status == ConnStatus::Failed {
             // A failed revalidation must not be silent (audit
             // L2): the previous identity's object is already
@@ -585,7 +551,6 @@ impl App {
                 "服务器 {} 尚未登录：未登录无法访问服务器，组织内容登录后可见",
                 self.conns[i].name
             ));
-            self.refresh_guest();
         }
         // G2 contract: a session that comes back flagged
         // must-change raises the forced change dialog.
@@ -631,10 +596,10 @@ impl App {
             .get("active_server")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let meta: Vec<(String, bool, bool)> = self
+        let meta: Vec<(String, bool)> = self
             .conns
             .iter()
-            .map(|c| (c.url.clone(), c.anon, c.token.is_some()))
+            .map(|c| (c.url.clone(), c.token.is_some()))
             .collect();
         let (pick, validate) = restore_plan(&meta, saved.as_deref());
         if let Some(i) = validate {
@@ -650,30 +615,7 @@ impl App {
                 refresh_all_ran = true;
             }
         }
-        if self.token.is_none() || self.anon_active() {
-            self.refresh_guest();
-        }
-        // Startup local load (2026-11-25 rescan fix): the
-        // working lists (folders / groups / units / indexes)
-        // are this machine's own data and must be loaded at
-        // startup whatever the connection restore decided.
-        // Until now they loaded only as a side effect of
-        // refresh_all, which this function calls solely when
-        // the picked connection validated as Connected; on the
-        // unlogged / failed outcomes only refresh_guest ran
-        // (the local cache-index floor — never the
-        // local lists), so a first launch after a reinstall
-        // showed empty walls over a full local library until
-        // the first write op's trailing refresh_all happened
-        // to load them. refresh_local is idempotent (four
-        // local reads plus the per-index detail pass). Perf
-        // P1: on the Connected path refresh_all above just
-        // ran it and nothing since (the guest refresh is an
-        // async submit or a cache-index reload) writes the
-        // local lists, so the duplicate pass is skipped
-        // there; on every other path this is the load
-        // itself (or, with App::new's first-frame preload,
-        // a freshness re-read after the validation waits).
+        // Load local data even when no named session was restored.
         if self.local.is_some() && !refresh_all_ran {
             self.refresh_local();
         }
@@ -788,7 +730,6 @@ impl App {
                             username,
                             token,
                             status: ConnStatus::Connected,
-                            anon: false,
                             api_version: None,
                             caps: None,
                             min_client_api: None,
@@ -831,10 +772,6 @@ impl App {
         let Some(conn) = self.conns.get(i) else {
             return;
         };
-        // A legacy guest record disconnects locally only:
-        // its stored guest token must never knock again
-        // (guest browsing revoked, 2026-12-20 01:38).
-        if !conn.anon {
             if let Some(token) = conn.token.as_deref() {
                 // P4 sync whitelist: fire-and-forget logout POST
                 // on the connection being dropped (short timeout,
@@ -848,7 +785,6 @@ impl App {
                     true,
                 );
             }
-        }
         let name = conn.name.clone();
         if let Some(conn) = self.conns.get_mut(i) {
             conn.token = None;
@@ -875,7 +811,7 @@ impl App {
         let Some(c) = self.conns.get(i) else {
             return;
         };
-        if c.anon {
+        if c.token.is_none() {
             self.msg = "关闭服务器需要以管理员身份登录该服务器（当前未登录该服务器）".into();
             return;
         }
@@ -987,7 +923,6 @@ impl App {
         // identity's server data (it must not linger on screen)
         // and floor on the local offline cache.
         self.clear_account_state();
-        self.refresh_guest();
     }
 
     /// Session expiry landing (Q2 audit 2026-12-19): a 401
@@ -1015,26 +950,11 @@ impl App {
         self.clear_account_state();
         self.persist_conns();
         self.msg = "登录已过期，已停止访问服务器，请重新登录".into();
-        self.refresh_guest();
     }
 
-    /// Identity gate for organization actions. Standalone /
-    /// local use never trips it: with a named session, or
-    /// with no legacy guest record active (the local
-    /// standalone form), every action proceeds ungated —
-    /// local functions need no account, full stop, and the
-    /// knock gates refuse any server access while unlogged.
-    /// A legacy guest record standing active is the one
-    /// shape that used to browse read-only; guest browsing
-    /// was revoked (user ruling 2026-12-20 01:38), so
-    /// write-class organization actions there explain that
-    /// organization content takes a named login and open
-    /// the login popup instead of dying at the server with
-    /// a bare 401. Closing the popup leaves page and
-    /// context untouched; nothing is retried automatically
-    /// after login.
+    /// Local work uses need_identity_local. Organization actions require login.
     pub(super) fn need_identity(&mut self, action: &str) -> bool {
-        if !self.anon_active() {
+        if self.named_session_active() && self.user.is_some() {
             return true;
         }
         self.msg = format!(
@@ -1042,35 +962,6 @@ impl App {
         );
         self.login_open = true;
         false
-    }
-
-    /// True when the active connection is a legacy anonymous
-    /// (guest) record. It is NOT a session: guest browsing
-    /// was revoked (2026-12-20 01:38), the record carries no
-    /// credential, knocks on nothing and shows no
-    /// organization content. Keyed on the connection's anon
-    /// flag alone, whatever status the record stands in.
-    pub(super) fn anon_active(&self) -> bool {
-        self.active
-            .and_then(|i| self.conns.get(i))
-            .map(|c| c.anon)
-            .unwrap_or(false)
-    }
-
-    /// The unlogged floor (user ruling 2026-12-20 01:38,
-    /// revoking the guest browse of earlier that night):
-    /// while not logged in — guest / anonymous included —
-    /// the client accesses no server and sees none of its
-    /// content. This refresh therefore knocks on nothing
-    /// (no /v1/showroom, no guest issuance, no probe): it
-    /// only reloads the local offline-cache index, whose
-    /// entries remain removable in the cache manager; the
-    /// wall itself stands on the local library's rows.
-    /// Named-session data loads through refresh_all instead.
-    /// The install-statistics handshake (stats_hello.rs) is
-    /// the sole standing exception and does not ride here.
-    pub(super) fn refresh_guest(&mut self) {
-        self.cache_entries = load_cache_index();
     }
 
     /// Account-context reset — THE single point every identity
@@ -1274,7 +1165,6 @@ impl App {
             // local library regardless of account and is left
             // running.
             self.importing = None;
-            self.import_open_units.clear();
             self.import_gen += 1;
             // A seam import-insert ticket (line ZA) names
             // the killed import: it retires with it, so no
@@ -1724,19 +1614,9 @@ impl App {
     }
 }
 
-/// Startup restore plan (zero-access rule, Q2 audit
-/// 2026-12-19): given the saved connections as
-/// (url, anon, has_token) and the remembered active
-/// server url, decide which connection becomes active
-/// and which ONE may be validated against its server.
-/// Validation is lawful only for the remembered active
-/// connection when it is a named session with a token
-/// (the user staying logged in). Legacy guest records,
-/// logged-out and non-active connections are never probed
-/// at startup — guest browsing is revoked (2026-12-20
-/// 01:38). Pure, so the rule is testable without a server.
+/// At startup only validate the selected server with an existing token.
 pub(super) fn restore_plan(
-    conns: &[(String, bool, bool)],
+    conns: &[(String, bool)],
     saved_active: Option<&str>,
 ) -> (Option<usize>, Option<usize>) {
     if conns.is_empty() {
@@ -1745,9 +1625,9 @@ pub(super) fn restore_plan(
     let pick = saved_active
         .and_then(|u| conns.iter().position(|c| c.0 == u))
         .unwrap_or(0);
-    let (_, anon, has_token) = &conns[pick];
+    let (_, has_token) = &conns[pick];
     let remembered = saved_active == Some(conns[pick].0.as_str());
-    let validate = if remembered && !anon && *has_token {
+    let validate = if remembered && *has_token {
         Some(pick)
     } else {
         None
@@ -1759,16 +1639,16 @@ pub(super) fn restore_plan(
 mod q2_restore_tests {
     use super::restore_plan;
 
-    fn meta(rows: &[(&str, bool, bool)]) -> Vec<(String, bool, bool)> {
+    fn meta(rows: &[(&str, bool)]) -> Vec<(String, bool)> {
         rows.iter()
-            .map(|(u, a, t)| (u.to_string(), *a, *t))
+            .map(|(u, t)| (u.to_string(), *t))
             .collect()
     }
 
     #[test]
     fn only_remembered_named_session_validates_at_startup() {
         // Remembered named session with a token: validate it.
-        let conns = meta(&[("http://a:8730", false, true), ("http://b:8730", false, true)]);
+        let conns = meta(&[("http://a:8730", true), ("http://b:8730", true)]);
         assert_eq!(
             restore_plan(&conns, Some("http://a:8730")),
             (Some(0), Some(0))
@@ -1778,22 +1658,15 @@ mod q2_restore_tests {
             restore_plan(&conns, Some("http://b:8730")),
             (Some(1), Some(1))
         );
-        // Remembered legacy guest record: picked for display,
-        // never probed (no guest session exists to re-issue).
-        let conns = meta(&[("http://a:8730", true, true)]);
-        assert_eq!(
-            restore_plan(&conns, Some("http://a:8730")),
-            (Some(0), None)
-        );
         // Remembered but logged out (no token): no probe.
-        let conns = meta(&[("http://a:8730", false, false)]);
+        let conns = meta(&[("http://a:8730", false)]);
         assert_eq!(
             restore_plan(&conns, Some("http://a:8730")),
             (Some(0), None)
         );
         // Nothing remembered: first connection stands active
         // for display, but nothing is validated.
-        let conns = meta(&[("http://a:8730", false, true)]);
+        let conns = meta(&[("http://a:8730", true)]);
         assert_eq!(restore_plan(&conns, None), (Some(0), None));
         // Empty: nothing.
         assert_eq!(restore_plan(&[], Some("http://a:8730")), (None, None));

@@ -21,11 +21,11 @@ fn english_rename_leaves_chinese_name_untouched() {
     let root = temp_root("en-rename");
     let store = Store::open(&root).unwrap();
     let item = store
-        .insert_showroom(
+        .insert_showroom_canonical(
             "中文演示名",
             "",
-            None,
-            None,
+            "fixture-index",
+            "fixture-commit",
             "tester",
             "live",
             None,
@@ -75,11 +75,11 @@ fn first_language_rename_syncs_base_column() {
     let root = temp_root("first-sync");
     let store = Store::open(&root).unwrap();
     let item = store
-        .insert_showroom(
+        .insert_showroom_canonical(
             "中文演示名",
             "",
-            None,
-            None,
+            "fixture-index",
+            "fixture-commit",
             "tester",
             "live",
             None,

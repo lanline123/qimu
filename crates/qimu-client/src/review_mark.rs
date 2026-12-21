@@ -529,22 +529,7 @@ impl App {
                 }
             }
         }
-        if let Some(rows) = item["resolved_entries"].as_array() {
-            for row in rows {
-                let vid = s(&row["resolved"], "id");
-                if !vid.is_empty() && !vids.contains(&vid) {
-                    vids.push(vid);
-                }
-            }
-        }
-        let index_id = {
-            let canon = s(item, "canon_index_id");
-            if canon.is_empty() {
-                s(item, "source_index_id")
-            } else {
-                canon
-            }
-        };
+        let index_id = s(item, "canon_index_id");
         self.propagated_review_source(&vids, &index_id, &s(item, "id"), "")
     }
 }

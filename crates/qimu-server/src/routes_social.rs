@@ -1558,7 +1558,7 @@ pub(crate) async fn create_share(
     // for every target kind; a source that presents no
     // pages simply leaves the share reference-only.
     let mut has_snapshot = false;
-    match store.share_snapshot_bytes_confined(&req.item_kind, &req.item_id) {
+    match store.share_snapshot_bytes(&req.item_kind, &req.item_id) {
         Ok(Some(bytes)) => match store.put_pptx(&bytes) {
             Ok(file_hash) => {
                 let fingerprint = store.share_source_fingerprint(&req.item_kind, &req.item_id);
@@ -1686,7 +1686,7 @@ pub(crate) fn refresh_share_snapshot_changed(
     if stored == fingerprint {
         return (share.clone(), false);
     }
-    let bytes = match store.share_snapshot_bytes_confined(item_kind, item_id) {
+    let bytes = match store.share_snapshot_bytes(item_kind, item_id) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return (share.clone(), false),
         Err(e) => {
@@ -2734,47 +2734,21 @@ pub(crate) fn refresh_link_share(
     (fresh.or(Some(share)), changed)
 }
 
-/// The device keys behind this request (old-tail T6,
-/// user ruling 2026-12-20): the business deviceId the
-/// session logged in from, read back from the session
-/// row, plus the statistics installId beside it for
-/// one-time legacy adoption of cursors recorded before
-/// deviceId existed. The installId itself never keys
-/// business state any more. A session without a
-/// deviceId (older client, CLI, standalone owner)
-/// reads as the empty device, the legacy shared
-/// bucket. Per-device delivery cursors key on the
-/// deviceId, so one machine of an account claiming a
-/// share's new package never consumes it for the
-/// account's other machines.
-pub(crate) fn device_keys_of(store: &Store, headers: &HeaderMap) -> (String, String) {
-    let Some(token) = bearer_token(headers) else {
-        return (String::new(), String::new());
-    };
-    match store.session_by_token(&token) {
-        Ok(Some(s)) => (
-            s.device_id.unwrap_or_default(),
-            s.install_id.unwrap_or_default(),
-        ),
-        _ => (String::new(), String::new()),
-    }
-}
-
+/// Per-device progress is independent of the statistics installation identifier.
 pub(crate) fn device_id_of(store: &Store, headers: &HeaderMap) -> String {
-    device_keys_of(store, headers).0
+    bearer_token(headers)
+        .and_then(|token| store.session_by_token(&token).ok().flatten())
+        .and_then(|session| session.device_id)
+        .unwrap_or_default()
 }
 
-/// This device's delivery cursor, adopting a legacy
-/// installId-keyed cursor once on first sight (user
-/// ruling 2026-12-20).
 pub(crate) fn link_delivered_of(
     store: &Store,
     headers: &HeaderMap,
     token_hash: &str,
     user_id: &str,
 ) -> qimu_core::store::SResult<Option<String>> {
-    let (device_id, legacy) = device_keys_of(store, headers);
-    store.adopt_legacy_link_delivery(token_hash, user_id, &device_id, &legacy)
+    store.link_claim_delivered(token_hash, user_id, &device_id_of(store, headers))
 }
 
 /// Resolve a true link to its summary (DESIGN §2): the
@@ -3082,7 +3056,7 @@ pub(crate) fn showroom_export_material(
     (StatusCode, Json<Value>),
 > {
     let Some(canon_index_id) = &item.canon_index_id else {
-        return Err(bad("该演示为旧版条目，已随旧锚退役，无法导出"));
+        return Err(bad("演示缺少发布索引，无法导出"));
     };
     // Explicit material, decided in this lock
     // (fix-forward 310cc53b A-D4): entry resolution
@@ -4518,60 +4492,6 @@ mod share_route_tests {
         )
         .await
         .is_err());
-    }
-
-    /// User ruling 2026-12-20: a delivery cursor a
-    /// pre-deviceId client recorded under its installId
-    /// is adopted once into the deviceId row — the
-    /// upgraded machine is not re-offered the package
-    /// it already landed, the legacy row is gone, and
-    /// a second adoption is a no-op. Another device of
-    /// the same account still starts from an empty
-    /// cursor and claims for itself.
-    #[tokio::test]
-    async fn legacy_install_cursor_adopts_into_device_id() {
-        let (st, _group, _root_token, _bob_token, _carol_token, bob_id, _index_id, _item_id) =
-            fixture("device-adopt");
-        let store = st.store.lock().unwrap();
-        // Pre-upgrade state: cursor keyed by installId.
-        store
-            .claim_link_share_record("hash-adopt", &bob_id, "inst-legacy", "fh-1")
-            .unwrap();
-        // First sight under the new deviceId adopts it.
-        let adopted = store
-            .adopt_legacy_link_delivery("hash-adopt", &bob_id, "dev-new", "inst-legacy")
-            .unwrap();
-        assert_eq!(adopted.as_deref(), Some("fh-1"));
-        assert_eq!(
-            store
-                .link_claim_delivered("hash-adopt", &bob_id, "dev-new")
-                .unwrap()
-                .as_deref(),
-            Some("fh-1")
-        );
-        // Legacy row removed; adoption is idempotent.
-        assert_eq!(
-            store
-                .link_claim_delivered("hash-adopt", &bob_id, "inst-legacy")
-                .unwrap()
-                .as_deref(),
-            Some("")
-        );
-        assert_eq!(
-            store
-                .adopt_legacy_link_delivery("hash-adopt", &bob_id, "dev-new", "inst-legacy")
-                .unwrap()
-                .as_deref(),
-            Some("fh-1")
-        );
-        // A second device never inherits the cursor.
-        assert_eq!(
-            store
-                .adopt_legacy_link_delivery("hash-adopt", &bob_id, "dev-other", "inst-other")
-                .unwrap()
-                .as_deref(),
-            Some("")
-        );
     }
 
     /// Q1 permission-revalidation sweep: unpublished

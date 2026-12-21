@@ -4,7 +4,7 @@
 //! Judged on the final DB state:
 //!
 //! - the selector source lists ONLY live, canon-anchored
-//!   demos (pending / down / legacy never list) and the
+//!   demos (pending / down never list) and the
 //!   add gate refuses every non-live target;
 //! - the material row is a reference, not a copy: it
 //!   carries only (ref_kind, ref_id), and its page
@@ -115,19 +115,6 @@ fn published_demo_material_references_follows_and_invalidates() {
             "org_public",
         )
         .unwrap();
-    let legacy = store
-        .insert_showroom(
-            "旧版演示",
-            "",
-            None,
-            None,
-            "u1",
-            "live",
-            None,
-            "org_public",
-        )
-        .unwrap();
-
     // Selector: only the published canonical demo lists.
     let listed = store.list_published_showroom_for_material().unwrap();
     assert_eq!(
@@ -135,9 +122,9 @@ fn published_demo_material_references_follows_and_invalidates() {
         vec![live.id.clone()],
         "selector lists published demos only"
     );
-    // Add gate: every non-live / legacy / missing target refused.
+    // Add gate: every non-live / missing target refused.
     assert!(store.validate_showroom_material_ref(&live.id).is_ok());
-    for bad in [&pending.id, &down.id, &legacy.id] {
+    for bad in [&pending.id, &down.id] {
         assert!(store.validate_showroom_material_ref(bad).is_err(), "{bad}");
     }
     assert!(store.validate_showroom_material_ref("shr-missing").is_err());

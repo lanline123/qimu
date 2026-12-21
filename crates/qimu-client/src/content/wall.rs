@@ -96,7 +96,9 @@ impl App {
                     // comes back (direction B: only the click
                     // made while the wall shows may scroll it).
                     self.content.scroll_intent = None;
-                    self.content_cache_body(ui);
+                    body_frame().show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.cache_path_ui(ui));
+                    });
                 } else {
                     self.module_workspace_ui(ui);
                 }

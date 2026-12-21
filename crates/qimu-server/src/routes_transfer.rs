@@ -508,21 +508,15 @@ pub(crate) async fn create_transfer(
 fn source_still_valid(
     st: &St,
     headers: &HeaderMap,
-    user: &Option<UserRec>,
+    user: &UserRec,
     meta: &TransferMeta,
 ) -> Result<bool, String> {
     if meta.source_kind.is_empty() {
-        return Ok(user
-            .as_ref()
-            .map(|u| u.id == meta.owner)
-            .unwrap_or(false));
+        return Ok(user.id == meta.owner);
     }
     let store = st.store.lock().unwrap();
     match meta.source_kind.as_str() {
         "share" => {
-            let Some(user) = user else {
-                return Ok(false);
-            };
             if user.disabled {
                 return Ok(false);
             }
@@ -558,9 +552,6 @@ fn source_still_valid(
             share_item_still_valid(&store, user, &share)
         }
         "link_share" => {
-            let Some(user) = user else {
-                return Ok(false);
-            };
             if user.disabled {
                 return Ok(false);
             }
@@ -581,19 +572,7 @@ fn source_still_valid(
             if item.canon_index_id.is_none() {
                 return Ok(false);
             }
-            match user {
-                // Guests never receive transfer bundles
-                // (ruling 2026-12-20 01:38: zero logged-out
-                // access; the None arm is retained
-                // narrowing, unreachable via auth_opt).
-                None => Ok(false),
-                Some(u) => {
-                    if u.disabled {
-                        return Ok(false);
-                    }
-                    store.showroom_item_access(u, &item)
-                }
-            }
+            Ok(!user.disabled && store.showroom_item_access(user, &item)?)
         }
         _ => Ok(false),
     }
@@ -607,14 +586,10 @@ fn transfer_for_read(
     headers: &HeaderMap,
     id: &str,
 ) -> Result<(std::path::PathBuf, TransferMeta), (StatusCode, Json<Value>)> {
-    let user = auth_opt(st, headers)?;
+    let user = auth(st, headers)?;
     let dir = transfer_dir(st, id).ok_or_else(not_found)?;
     let meta = load_meta(&dir).ok_or_else(not_found)?;
-    let allowed = match &user {
-        Some(u) => meta.owner == u.id,
-        None => false,
-    };
-    if !allowed {
+    if meta.owner != user.id {
         return Err(not_found());
     }
     if meta_expired(&meta, qimu_core::auth::now_ms()) {

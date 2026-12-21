@@ -919,17 +919,10 @@ impl App {
                         ConnStatus::Connected => ("已连接", palette_color(CHIP_GREEN_FG)),
                         ConnStatus::Failed => ("连接失败", palette_color(ROSE)),
                         ConnStatus::LoggedOut => ("未登录", palette_color(TEXT_WEAK)),
-                        ConnStatus::Anonymous => {
-                            ("未登录", palette_color(TEXT_WEAK))
-                        }
                     };
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(if c.anon {
-                                format!("{} · 需实名登录", c.url)
-                            } else {
-                                format!("{} · {}", c.url, c.username)
-                            })
+                            egui::RichText::new(format!("{} · {}", c.url, c.username))
                             .size(11.5)
                             .color(palette_color(TEXT_WEAK)),
                         );

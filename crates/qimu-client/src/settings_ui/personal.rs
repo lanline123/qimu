@@ -168,7 +168,7 @@ impl App {
                 // no source for it (the server's auth gate
                 // refuses guests), so the picker only renders
                 // for a real signed-in account.
-                if self.user.is_some() && !self.anon_active() && self.role() != "member" {
+                if self.user.is_some() && self.role() != "member" {
                     let label = if self.settings.contact_picker_open {
                         "收起公司通讯录"
                     } else {
@@ -589,8 +589,7 @@ impl App {
                 "修改登录密码",
                 "修改当前账号密码；修改成功后会自动退出其他设备上的登录会话。",
             );
-            let anon = self.anon_active();
-            if anon {
+            if !self.named_session_active() {
                 ui.label(
                     egui::RichText::new(tr("未登录：登录组织账号后才能设置或修改密码。"))
                         .size(12.0)

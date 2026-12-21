@@ -4,12 +4,8 @@ use super::*;
 
 
 
-/// The legacy per-user qimu home: `~/.qimu` (HOME, falling back
-/// to USERPROFILE). Still the root on non-Windows platforms,
-/// the fallback on Windows machines without a D: drive, and the
-/// place pre-D-drive installs keep their data until the one-time
-/// migration in `resolve_data_root` moves it.
-fn legacy_qimu_home() -> std::path::PathBuf {
+/// Per-user default on platforms without a dedicated data volume.
+fn user_data_home() -> std::path::PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".into());
@@ -29,7 +25,7 @@ pub(super) fn dir_has_content(dir: &std::path::Path) -> bool {
 /// `D:\QimuData` whenever a D: drive exists. An established root
 /// (one that already holds data) is adopted as-is; a fresh one
 /// must pass the writability probe — a D: drive that cannot be
-/// written degrades to the legacy home instead of failing.
+/// written degrades to the user home instead of failing.
 /// `None` off Windows or without a usable D: drive.
 #[cfg(target_os = "windows")]
 fn preferred_data_root() -> Option<std::path::PathBuf> {
@@ -111,20 +107,20 @@ fn copy_data_root(old: &std::path::Path, new: &std::path::Path) -> std::io::Resu
 }
 
 /// The one-time move of the whole data root (Windows, user
-/// ruling 2026-12-02): copy the legacy home into the new root,
+/// ruling 2026-12-02): copy the user home into the new root,
 /// verify the copy (full path+size manifest, plus — when the
 /// standard library travels with the root — a probe of the
 /// copied library against the source's counts), then rename
-/// the legacy home aside as a dated backup. Any failure reports
+/// the user home aside as a dated backup. Any failure reports
 /// Err: the caller drops the partial copy and keeps using the
-/// legacy home, so a half-moved root can never strand the data.
+/// user home, so a half-moved root can never strand the data.
 /// The old home is renamed aside only when nothing else lives
 /// in it: a `server-data` directory there belongs to the
 /// standalone server's own fallback root (its resolution is
 /// independent of the client's), and renaming the home would
 /// move the server's data out from under it — in that case the
 /// old home stays in place, untouched, as the backup.
-fn migrate_data_root(old: &std::path::Path, new: &std::path::Path) -> Result<String, String> {
+fn move_to_custom_root(old: &std::path::Path, new: &std::path::Path) -> Result<String, String> {
     copy_data_root(old, new).map_err(|e| format!("复制失败：{e}"))?;
     let skip = |rel: &str| {
         let rel = rel.replace('\\', "/");
@@ -165,7 +161,7 @@ fn migrate_data_root(old: &std::path::Path, new: &std::path::Path) -> Result<Str
             }
         }
     }
-    // Verified: rename the legacy home aside as a dated backup.
+    // Verified: rename the user home aside as a dated backup.
     let mut note = format!(
         "数据目录已从 {} 迁移到 {}（内容核对通过）",
         old.display(),
@@ -196,14 +192,14 @@ fn migrate_data_root(old: &std::path::Path, new: &std::path::Path) -> Result<Str
 /// pointer cannot live inside the root it governs:
 /// client-settings.json and bootstrap.json are both root
 /// residents, read only after the root is fixed. So it sits in
-/// a small file of its own beside the legacy home —
+/// a small file of its own beside the user home —
 /// `<home>/.qimu-data-root.json`, a path that is a pure formula
 /// of HOME/USERPROFILE, readable before any resolution runs,
 /// and untouched by the root migration (which renames only
 /// `.qimu` itself, never its siblings).
 fn custom_root_pointer_path() -> std::path::PathBuf {
-    let legacy = legacy_qimu_home();
-    match legacy.parent() {
+    let default_root = user_data_home();
+    match default_root.parent() {
         Some(home) => home.join(".qimu-data-root.json"),
         None => std::path::PathBuf::from(".qimu-data-root.json"),
     }
@@ -260,26 +256,13 @@ fn custom_root_usable(dir: &std::path::Path) -> bool {
     }
 }
 
-/// Adopt the user-custom root, when one is registered. The
-/// default migration never moves a custom root away: an
-/// established custom root (one holding data) is used as-is;
-/// an empty one receives the data through the same verified
-/// one-time migration the D: root uses, from whichever root
-/// the default chain would have adopted (the data's current
-/// home), and a failed move keeps the data's current root for
-/// this launch and retries at the next. `None` means the
-/// custom root is unusable (a file, nested inside another
-/// root or containing it, or not creatable): the caller falls
-/// through to the default resolution with the reason in
-/// DATA_ROOT_NOTE — a bad pointer must never strand the data.
+/// Only an explicit directory selection may move data from the active default.
 fn adopt_custom_root(
-    legacy: &std::path::Path,
+    default_root: &std::path::Path,
     custom: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    if custom == legacy {
-        // Pinned to the legacy home itself (the user's way to
-        // stay put): that IS the resolution.
-        return Some(legacy.to_path_buf());
+    if custom == default_root {
+        return Some(default_root.to_path_buf());
     }
     if dir_has_content(custom) {
         let _ = DATA_ROOT_NOTE.set(Some(format!(
@@ -288,11 +271,11 @@ fn adopt_custom_root(
         )));
         return Some(custom.to_path_buf());
     }
-    if custom.starts_with(legacy) || legacy.starts_with(custom) {
+    if custom.starts_with(default_root) || default_root.starts_with(custom) {
         let _ = DATA_ROOT_NOTE.set(Some(format!(
             "自定义数据目录 {} 与原目录 {} 互相嵌套，已忽略自定义设置，继续按默认规则解析",
             custom.display(),
-            legacy.display()
+            default_root.display()
         )));
         return None;
     }
@@ -303,25 +286,10 @@ fn adopt_custom_root(
         )));
         return None;
     }
-    // The custom root is empty: the data's current home is the
-    // root the default chain would adopt — the D: root when it
-    // holds data, else the legacy home when it does.
-    let source = match preferred_data_root() {
-        Some(d) if d != custom && dir_has_content(&d) => Some(d),
-        _ if dir_has_content(legacy) => Some(legacy.to_path_buf()),
-        _ => None,
-    };
+    let source = dir_has_content(default_root).then(|| default_root.to_path_buf());
     match source {
         Some(src) => {
-            if custom.starts_with(&src) || src.starts_with(custom) {
-                let _ = DATA_ROOT_NOTE.set(Some(format!(
-                    "自定义数据目录 {} 与当前数据目录 {} 互相嵌套，已忽略自定义设置，继续按默认规则解析",
-                    custom.display(),
-                    src.display()
-                )));
-                return None;
-            }
-            match migrate_data_root(&src, custom) {
+            match move_to_custom_root(&src, custom) {
                 Ok(note) => {
                     eprintln!("[qimu] {note}");
                     let _ = DATA_ROOT_NOTE.set(Some(note));
@@ -332,7 +300,6 @@ fn adopt_custom_root(
                         // A concurrent launch completed the move.
                         return Some(custom.to_path_buf());
                     }
-                    // Same failure contract as the D: move:
                     // drop the partial copy, keep the data's
                     // current root, retry at the next launch.
                     let _ = std::fs::remove_dir_all(custom);
@@ -374,78 +341,12 @@ fn adopt_custom_root(
 static DATA_ROOT_NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn resolve_data_root() -> std::path::PathBuf {
-    let legacy = legacy_qimu_home();
-    // A user-custom root outranks every default (user ruling
-    // 2026-12-02): it is consulted first, and the chain below
-    // runs only when no custom root is registered or the
-    // registered one is unusable.
-    if let Some(custom) = custom_data_root() {
-        if let Some(root) = adopt_custom_root(&legacy, &custom) {
-            return root;
-        }
-    }
-    let Some(new_root) = preferred_data_root() else {
-        return legacy;
-    };
-    if new_root == legacy || dir_has_content(&new_root) {
-        // An established new root (or no move at all): adopt
-        // it; an existing root is never merged into.
-        return new_root;
-    }
-    if !dir_has_content(&legacy) {
-        // Fresh install: start on the new root directly.
-        let _ = DATA_ROOT_NOTE.set(Some(format!(
-            "数据目录：{}（新安装，默认根目录）",
-            new_root.display()
-        )));
-        return new_root;
-    }
-    match migrate_data_root(&legacy, &new_root) {
-        Ok(note) => {
-            eprintln!("[qimu] {note}");
-            let _ = DATA_ROOT_NOTE.set(Some(note));
-            new_root
-        }
-        Err(e) => {
-            // Another process may have completed the move
-            // meanwhile (its rename took the legacy home away):
-            // adopt the new root rather than "falling back" to
-            // a home that no longer exists.
-            if !legacy.exists() && dir_has_content(&new_root) {
-                return new_root;
-            }
-            // Never strand the data: drop the partial copy and
-            // keep using the legacy home; the next launch
-            // retries the move.
-            let _ = std::fs::remove_dir_all(&new_root);
-            let note = format!(
-                "数据目录迁移到 {} 失败（{e}），本次继续使用原目录 {}，数据未做任何改动",
-                new_root.display(),
-                legacy.display()
-            );
-            eprintln!("[qimu] {note}");
-            let _ = DATA_ROOT_NOTE.set(Some(note));
-            legacy
-        }
-    }
+    let default = preferred_data_root().unwrap_or_else(user_data_home);
+    custom_data_root()
+        .and_then(|custom| adopt_custom_root(&default, &custom))
+        .unwrap_or(default)
 }
 
-/// Local per-machine state lives under the data root: the saved
-/// server connections (servers.json), small client settings
-/// (client-settings.json), the bootstrap config, the standard
-/// library directory, the logs and the temporary caches —
-/// unless the user moves a piece (the library via the bootstrap
-/// config, the offline cache via its own setting). The root
-/// itself is resolved once per process, in this order (user
-/// rulings 2026-12-02): a user-custom root registered in
-/// settings (the pointer beside the legacy home, see
-/// `custom_data_root`) wins over every default; otherwise, on
-/// Windows, `D:\QimuData` when a D: drive exists (data does
-/// not belong on the system disk — that default governs only
-/// where a first install lands), with a one-time verified
-/// migration of the legacy `~/.qimu` home; everywhere else —
-/// and on Windows machines without a D: drive — it stays the
-/// legacy home.
 pub(super) fn qimu_home() -> std::path::PathBuf {
     static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let root = ROOT.get_or_init(resolve_data_root).clone();
@@ -645,19 +546,9 @@ pub(super) fn platform_cache_resolved() -> Option<std::path::PathBuf> {
     PLATFORM_DEFAULT.get_or_init(platform_cache_default).clone()
 }
 
-/// Offline cache (§3.17): adopted snapshots live in the cache directory
-/// with a small JSON index — usable with no server at all. The directory
-/// is a local setting: a user-configured path always wins; the default
-/// prefers a platform location off the system disk (Windows: `D:\Qimu`,
-/// macOS: a writable non-system volume) and otherwise falls back to a
-/// `cache` folder beside the client executable (the install dir); the
-/// user can move it in 设置.
+/// Default location for thumbnails and temporary files.
 pub(super) fn default_cache_dir() -> std::path::PathBuf {
     platform_cache_resolved().unwrap_or_else(|| exe_dir().join("cache"))
-}
-
-pub(super) fn legacy_cache_dir() -> std::path::PathBuf {
-    qimu_home().join("cache")
 }
 
 pub(super) fn cache_dir() -> std::path::PathBuf {
@@ -708,84 +599,6 @@ pub(super) fn dir_manifest(root: &std::path::Path) -> Vec<(String, u64)> {
     out.sort();
     out
 }
-
-/// One-time move of the pre-config era cache (~/.qimu/cache) to the new
-/// default location (beside the executable). Only when the user has not
-/// configured a path themselves. If the copy cannot be verified, the old
-/// directory is kept and pinned as the configured path — nothing is lost.
-pub(super) fn migrate_cache_dir_once() {
-    if client_settings()
-        .get("cache_dir")
-        .and_then(|v| v.as_str())
-        .is_some()
-    {
-        return;
-    }
-    let legacy = legacy_cache_dir();
-    let target = default_cache_dir();
-    if legacy == target || !legacy.is_dir() {
-        return;
-    }
-    let has_content = std::fs::read_dir(&legacy)
-        .map(|mut d| d.next().is_some())
-        .unwrap_or(false);
-    if !has_content || target.join("index.json").exists() {
-        return;
-    }
-    let copied = copy_dir_recursive(&legacy, &target)
-        .map(|_| dir_manifest(&legacy) == dir_manifest(&target))
-        .unwrap_or(false);
-    if copied {
-        let _ = std::fs::remove_dir_all(&legacy);
-    } else {
-        save_client_settings(json!({ "cache_dir": legacy.to_string_lossy() }));
-    }
-}
-
-pub(super) fn load_cache_index() -> Vec<Value> {
-    // Audit2 X10 (light): same treatment as client_settings — a
-    // corrupt cache index still falls back to empty, but not
-    // silently (the encrypted files it orphaned are the symptom
-    // the user would otherwise report as "cache vanished").
-    let path = cache_dir().join("index.json");
-    match std::fs::read_to_string(&path) {
-        Ok(t) => serde_json::from_str::<Value>(&t)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_else(|| {
-                startup_log("cache index.json unreadable; starting with an empty cache index");
-                Vec::new()
-            }),
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Fingerprint of a showroom item's pinned formal version: its
-/// pinned commit plus the ordered version ids its entries
-/// resolve to. A cached bundle records the fingerprint of the
-/// formal version it captured; when a fresh live list shows a
-/// different one, the bundle no longer matches the formal
-/// version (pin audit N3). FNV-1a 64 — a change detector, not a
-/// security digest: it only has to notice a re-pin, never to
-/// resist forgery.
-pub(super) fn pin_fingerprint(commit_id: &str, version_ids: &[String]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for b in bytes {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(commit_id.as_bytes());
-    mix(&[0xff]);
-    for id in version_ids {
-        mix(id.as_bytes());
-        mix(&[0xfe]);
-    }
-    format!("{h:016x}")
-}
-
-
 
 /// Plaza folder assignments (user ruling 2026-11-25, option (a)):
 /// a showroom item carries its OWN folder home in the plaza
@@ -1017,10 +830,6 @@ pub(super) fn save_light_note_closed(closed: bool) {
 }
 
 
-pub(super) fn load_cache_auto() -> bool {
-    client_settings()["auto_cache"].as_bool().unwrap_or(false)
-}
-
 pub(super) fn load_my_contacts() -> Vec<String> {
     client_settings()["my_contacts"]
         .as_array()
@@ -1103,18 +912,3 @@ pub(super) fn load_uni_wall_seats() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Persist the cache index. Returns false when the write failed
-/// (audit2 E-M4: callers used to report "已缓存" unconditionally —
-/// the entry then vanished on restart and its encrypted file
-/// became an orphan).
-pub(super) fn save_cache_index(entries: &[Value]) -> bool {
-    let dir = cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    craft_atomic::atomic_write(
-        &dir.join("index.json"),
-        serde_json::to_string_pretty(&json!(entries))
-            .unwrap_or_default()
-            .as_bytes(),
-    )
-    .is_ok()
-}

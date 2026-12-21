@@ -18,7 +18,6 @@ mod wall_data;
 mod meta;
 mod open;
 mod wall;
-mod cache;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。
 pub(super) use state::*;

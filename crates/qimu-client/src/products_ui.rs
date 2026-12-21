@@ -2075,12 +2075,7 @@ impl App {
     /// canonical index material opens the canonical index
     /// face, a canonical version material the canonical
     /// module face, a PDF the system default application,
-    /// a link the browser. The legacy deck / index targets
-    /// are retired (line R7b, ruling D5): their rows no
-    /// longer open anywhere.
-    /// The on-disk file one file material opens from:
-    /// the legacy path itself, or the blob materialized
-    /// under the cache dir with its original name
+    /// a link the browser. Files are materialized under the cache directory
     /// (product snapshot line). Blob bytes come from
     /// this library when it holds them; a server-held
     /// product's blob is pulled once through the
@@ -2099,7 +2094,7 @@ impl App {
         let Some((hash, file_name)) =
             qimu_core::store_misc::product_material_blob_ref(&path)
         else {
-            return Ok(std::path::PathBuf::from(path));
+            return Err("材料文件引用无效".into());
         };
         let bytes = match self
             .local
@@ -2240,7 +2235,7 @@ impl App {
                     }
                 }
                 // Q8：已下线的旧材料行点击不再毫无反应。
-                _ => self.msg = "该材料为旧格式，已无法打开".into(),
+                _ => self.msg = "无效的演示材料引用".into(),
             },
             // File materials open with the system default
             // program (video / Word / 3D model included —
@@ -2248,8 +2243,7 @@ impl App {
             // 2026-12-13). A blob-form row materializes
             // from the blob store first (product snapshot
             // line), so a shared, dispatched or saved
-            // product's files open on this machine; the
-            // legacy path form opens where it stands.
+            // product can open on this machine.
             "pdf" => match self.pd_material_file(st, m) {
                 Ok(path) => {
                     let title = s(m, "title");
@@ -5980,11 +5974,6 @@ impl App {
                             ) {
                                 continue;
                             }
-                            // Only blob-form rows can arrive;
-                            // a legacy path row stands in the
-                            // integrity check after landing
-                            // (the A4 posture) instead of
-                            // blocking the whole update.
                             let Some((hash, _)) =
                                 qimu_core::store_misc::product_material_blob_ref(
                                     &s(m, "path"),

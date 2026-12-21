@@ -19,11 +19,7 @@
 use super::*;
 use qimu_core::store_media::MediaTier;
 
-/// ppi 档位：只剩 220 / 150 两档压缩档（加原图共三档口径，
-/// 裁定 2026-12-20 第 8 项：不允许自定义、取消 96 档）。
-/// JPEG 质量由核心按档绑定（220→q85 / 150→q80），本页不另设
-/// 质量档。历史登记里的 96 / custom 档只在状态列如实标注
-/// 「旧档位」，不再是可选档。
+/// 可选压缩档位，JPEG 质量由核心统一设置。
 pub(super) const MEDIA_TIERS: [(&str, &str); 2] = [
     ("220", "220 高清"),
     ("150", "150 标准"),
@@ -33,15 +29,7 @@ fn media_tier_label(key: &str) -> String {
     match key {
         "220" => "220 PPI".to_string(),
         "150" => "150 PPI".to_string(),
-        // 历史登记（96 / custom:<ppi>）：如实显示并标注旧档位，
-        // 不提供选择入口。
-        other => match MediaTier::parse(other) {
-            Some(tier) => craft_i18n::fmt(
-                tr("{ppi} PPI（旧档位）"),
-                &[("ppi", &tier.ppi().to_string())],
-            ),
-            None => other.to_string(),
-        },
+        _ => tr("未知品质").to_string(),
     }
 }
 

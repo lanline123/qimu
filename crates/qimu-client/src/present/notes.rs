@@ -115,79 +115,20 @@ impl App {
         st.order_locked = true;
     }
 
-    /// Build the 备注视图 payload for a multi-select
-    /// temporary sequence (a Pages target): the flattened
-    /// pages ARE the selection — taken over as the target
-    /// resolution built them, never re-resolved. The save
-    /// base and the row titles come from the version
-    /// payloads the client already holds (held_ctx — the
-    /// thumbnails view's context collection, the same
-    /// per-version extraction version_scripts_map
-    /// performs): a page whose version is not held stays
-    /// read-only in its row, exactly the uncovered rule of
-    /// the deck chain. Builds WITHOUT touching the notes
-    /// slot.
+    /// Temporary selections without a canonical note source are read-only.
     pub(crate) fn build_pages_notes(
         &self,
         title: &str,
         pages: &[ShowroomPage],
         canon_host: Option<CanonViewHost>,
     ) -> SrPresentState {
-        let ctx = self.held_ctx(pages);
-        let mut scripts: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for (_, version) in ctx.values() {
-            let vid = s(version, "id");
-            if vid.is_empty() || scripts.contains_key(&vid) {
-                continue;
-            }
-            let total = i(version, "page_count").max(0) as usize;
-            let mut arr: Vec<String> = version["scripts"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|v| v.as_str().unwrap_or_default().to_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            arr.resize(total, String::new());
-            scripts.insert(vid, arr);
-        }
-        let titles = pages
-            .iter()
-            .map(|p| {
-                ctx.get(&p.version_id)
-                    .and_then(|(_, v)| v["pages"].get(p.slot))
-                    .map(|pg| s(pg, "title"))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let edits = pages.iter().map(|p| p.note.clone()).collect();
-        SrPresentState {
-            item: json!({ "title": title }),
-            pages: pages.to_vec(),
-            titles,
-            scripts,
-            edits,
-            editing: None,
-            edit_focus: false,
-            edit_failed: None,
-            note_tracks: std::collections::HashMap::new(),
-            canon_notes: std::collections::HashMap::new(),
-            page_press: None,
-            page_drag: None,
-            order_locked: false,
-            script_on: true,
-            saved_once: false,
-            home: self.page,
-            host: NotesHost::Plain,
-            title: title.to_string(),
-            view_key: format!("pages:{title}"),
-            index_id: String::new(),
-            branch: String::new(),
-            view_order: None,
+        self.build_canonical_pages_notes(
+            title,
+            pages,
+            vec![String::new(); pages.len()],
+            std::collections::HashMap::new(),
             canon_host,
-        }
+        )
     }
 
     /// Build the 备注视图 payload for the canonical #31

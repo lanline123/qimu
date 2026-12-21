@@ -180,13 +180,7 @@ pub(crate) async fn list_showroom(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    // Named sessions only (user ruling 2026-12-20 01:38,
-    // revoking guest browsing): auth_opt refuses guest tokens
-    // and tokenless requests; the own-submissions widening
-    // for non-super users applies to authenticated users. The
-    // None arm below (guest-visible filtering + payload
-    // stripping) is retained narrowing, unreachable here.
-    let user = auth_opt(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     // Two-gate chain (relay-model DESIGN §2.3): `pending` on
     // the wire names the CALLER's queue — the admin gate
@@ -195,46 +189,43 @@ pub(crate) async fn list_showroom(
     // keep the word unmapped; the access filter below
     // limits them to their own rows either way.
     let state_owned: Option<String> =
-        match (q.get("state").map(|s| s.as_str()), user.as_ref()) {
-            (Some("pending"), Some(u)) if u.role == "super" => {
+        match (q.get("state").map(|s| s.as_str()), &user) {
+            (Some("pending"), u) if u.role == "super" => {
                 Some("pending_admin".to_string())
             }
-            (Some("pending"), Some(u)) if u.role == "dept_admin" => {
+            (Some("pending"), u) if u.role == "dept_admin" => {
                 Some("pending_dept".to_string())
             }
             (s, _) => s.map(|x| x.to_string()),
         };
     let state = state_owned.as_deref();
     let mut items = store.list_showroom(state).map_err(bad)?;
-    match &user {
-        None => items.retain(|item| store.guest_item_visible(item)),
-        Some(u) if u.role != "super" => {
-            // Department-gate queue + handled records for a
-            // head: their gate's pending rows and the rows
-            // carrying their decisions stay visible even
-            // where the scope-derived access would not
-            // reach them — the head reviews FOR the
-            // department; the scope filter guards wall
-            // consumption, not the review queue.
-            let decided: std::collections::HashSet<String> =
-                if u.role == "dept_admin" {
-                    store
-                        .decided_subject_ids(&u.id, "showroom")
-                        .unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-            items.retain(|item| {
-                store.showroom_item_access(u, item).unwrap_or(false)
-                    || (u.role == "dept_admin"
-                        && ((item.state == "pending_dept"
-                            && store
-                                .can_review_dept_gate(u, &item.submitted_by)
-                                .unwrap_or(false))
-                            || decided.contains(&item.id)))
-            });
-        }
-        _ => {}
+    if user.role != "super" {
+        let u = &user;
+        // Department-gate queue + handled records for a
+        // head: their gate's pending rows and the rows
+        // carrying their decisions stay visible even
+        // where the scope-derived access would not
+        // reach them — the head reviews FOR the
+        // department; the scope filter guards wall
+        // consumption, not the review queue.
+        let decided: std::collections::HashSet<String> =
+            if u.role == "dept_admin" {
+                store
+                    .decided_subject_ids(&u.id, "showroom")
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+        items.retain(|item| {
+            store.showroom_item_access(u, item).unwrap_or(false)
+                || (u.role == "dept_admin"
+                    && ((item.state == "pending_dept"
+                        && store
+                            .can_review_dept_gate(u, &item.submitted_by)
+                            .unwrap_or(false))
+                        || decided.contains(&item.id)))
+        });
     }
     // Wire presentation of the submitter: rows store the stable
     // user id in submitted_by (ownership checks compare ids);
@@ -246,83 +237,30 @@ pub(crate) async fn list_showroom(
         .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
         .unwrap_or_default();
     drop(store);
-    // The list face's language presentation (wall
-    // language-follow fix point 3): `lang` names the caller's
-    // global content-language preference head — it steers
-    // the canonical entries' presentation below (the legacy
-    // pinned-rows presentation it once drove was retired
-    // with the pin stack, line R6).
-    let present = q
-        .get("lang")
-        .map(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|lang| {
-            (
-                lang,
-                q.get("top")
-                    .map(|s| s.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(lang),
-            )
-        });
-    let guest = user.is_none();
+    let present = q.get("lang").map(String::as_str).filter(|lang| !lang.is_empty());
     let items = items
         .into_iter()
         .map(|item| {
-            // Legacy-anchored items no longer resolve entries
-            // here (line R6): the legacy resolution chain was
-            // retired with the pin stack, so a legacy row
-            // presents an empty entry list; canonical items
-            // present through `canon_entries` below.
-            let entries: Vec<Value> = Vec::new();
             let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
             {
                 let store = st.store.lock().unwrap();
                 value = payload_with_names(&store, "showroom", &item.id, value);
             }
-            if guest {
-                // Public face only (retained narrowing from
-                // 527e4f6e): no review stamps, internal
-                // anchors or user ids.
-                if let Some(obj) = value.as_object_mut() {
-                    for key in [
-                        "review_note",
-                        "reviewed_by",
-                        "reviewed_ms",
-                        "source_index_id",
-                        "commit_id",
-                        "folder_id",
-                    ] {
-                        obj.remove(key);
-                    }
-                }
-            } else {
-                value["submitted_by_id"] = json!(item.submitted_by.clone());
-                // Same id→name presentation for the reviewer
-                // stamp (chain rows store the reviewer's id).
-                if let Some(name) = submitter_names.get(&item.reviewed_by) {
-                    value["reviewed_by"] = json!(name);
-                }
+            value["submitted_by_id"] = json!(item.submitted_by.clone());
+            // Same id→name presentation for the reviewer
+            // stamp (chain rows store the reviewer's id).
+            if let Some(name) = submitter_names.get(&item.reviewed_by) {
+                value["reviewed_by"] = json!(name);
             }
             if let Some(name) = submitter_names.get(&item.submitted_by) {
                 value["submitted_by"] = json!(name);
             }
-            value["resolved_entries"] = json!(entries);
-            // Canonical anchor (line SR1-a): a canon-anchored
-            // item presents through the index's pin board +
-            // unified resolution chain — the same read the
-            // #20.1.3 published face serves, in the caller's
-            // presented language when one was named (the
-            // chain's own base-language order covers the
-            // fallback, so the legacy `top` parameter has no
-            // canonical counterpart). Legacy items carry no
-            // `canon_entries` key at all.
             if let Some(canon_index_id) = &item.canon_index_id {
                 let store = st.store.lock().unwrap();
                 if let Ok(canon_entries) = store.read_showroom_canon_entries(
                     canon_index_id,
                     item.canon_commit_id.as_deref(),
-                    present.map(|(lang, _)| lang),
+                    present,
                 ) {
                     value["canon_entries"] = json!(canon_entries);
                 }

@@ -28,9 +28,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub use crate::library_discovery::{
-    Bootstrap, DeferredCandidate, LibraryCounts, LibraryOrigin, LibraryResolution,
-    OldLibraryPolicy, PendingRelocate, RescueOffer, bootstrap_path, candidate_library_dirs,
-    library_dir, library_resolution, probe_library, read_bootstrap, relocate_library,
+    LibraryOrigin, PendingRelocate, bootstrap_path,
+    library_dir, library_resolution, probe_library, read_bootstrap,
     standard_library_dir, take_relocate_notice, write_bootstrap,
 };
 use crate::local_dispatch::{missing_placeholders, payload_with_name_map, personal_values};
@@ -376,11 +375,7 @@ impl LocalStore {
     /// shaping is mirrored field for field: bare record and
     /// `submitted_by_id` alongside the display name, so the
     /// deck face consumes these items exactly like
-    /// organization items. (Legacy rows' `resolved_entries`
-    /// stood resolved through the item's publish pins until
-    /// line R6 retired that chain; they now carry an empty
-    /// list, and canon-anchored rows present through
-    /// `canon_entries`.) All states are returned (this is the
+    /// organization items. All states are returned (this is the
     /// owner's own library; the state field drives the card's
     /// status label, and the trash overlay in `list_showroom`
     /// already hides trashed rows).
@@ -406,20 +401,12 @@ impl LocalStore {
         items
             .into_iter()
             .map(|item| {
-                // Legacy-anchored rows no longer resolve
-                // entries (line R6): the pinned resolution
-                // chain was retired with the pin stack, so a
-                // legacy row presents an empty entry list;
-                // canon-anchored rows present through
-                // `canon_entries` below.
-                let entries: Vec<Value> = Vec::new();
                 let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
                 value = payload_with_name_map(name_maps.get(&item.id), value);
                 value["submitted_by_id"] = json!(item.submitted_by.clone());
                 if let Some(name) = submitter_names.get(&item.submitted_by) {
                     value["submitted_by"] = json!(name);
                 }
-                value["resolved_entries"] = json!(entries);
                 // Canonical anchor (line SR1-a/SR1-b): the
                 // server list handler's mirror — a
                 // canon-anchored row presents through the
@@ -1372,13 +1359,7 @@ impl LocalStore {
     /// the deck bytes and the deck's page count.
     ///
     /// `None` when the item is not in this library at all
-    /// (or carries no anchor of either kind) — the deck is
-    /// not local and the caller keeps the server path.
-    /// `Some(Err)` is a local verdict on local data: a
-    /// legacy-anchored item still resident in this library
-    /// is refused outright (the legacy format is retired,
-    /// the server's own verdict on the same item), never
-    /// assembled through the old commit chain.
+    /// or has no published index.
     pub fn assemble_showroom_deck(
         &self,
         item_id: &str,
@@ -1508,13 +1489,7 @@ impl LocalStore {
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
-        let idx_id = match (&item.canon_index_id, &item.source_index_id) {
-            (Some(id), _) => id.clone(),
-            (None, Some(_)) => {
-                return Some(Err("旧格式演示已下线，无法导出".to_string()));
-            }
-            (None, None) => return None,
-        };
+        let idx_id = item.canon_index_id.clone()?;
         let t0 = std::time::Instant::now();
         // Perf line P7 (lock segmentation, mirroring the
         // server export funnel's snapshot/finish split): the

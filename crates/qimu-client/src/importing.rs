@@ -13,20 +13,11 @@ fn claim_import(stage: &std::sync::atomic::AtomicU8, tx: &std::sync::mpsc::Sende
 }
 
 
-/// Events from the import worker thread. `Opened` was the staged
-/// import's (line ⑤) intermediate beat: stage 1 landed every
-/// page as a one-page unit, so the UI refreshed and showed the
-/// deck while grouping still ran on the worker. Its only
-/// sender (the staged import thread) was retired with the LAN
-/// share save's canonical migration (line I-1b); the variant
-/// and its drain arm stay until the legacy import UI state
-/// around them (import_open_units and its refresh machinery)
-/// is excised with the rest of the legacy import surface.
+/// Events from the import worker.
 /// `Done` is every live flow's terminal beat — exactly one
 /// per import, Ok the success wording the caller's flow
 /// computed from the import payload, Err the failure wording.
 pub(super) enum ImportEvent {
-    Opened(u64, String, Vec<String>),
     /// Terminal beat: the completion message plus the
     /// modules the import landed into (line VI) — the drain
     /// filters the after-import suspected-duplicate hint by

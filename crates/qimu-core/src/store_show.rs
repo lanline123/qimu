@@ -188,65 +188,7 @@ impl Store {
             .map_err(db_err)
     }
 
-    pub fn insert_showroom(
-        &self,
-        title: &str,
-        intro: &str,
-        source_index_id: Option<&str>,
-        commit_id: Option<&str>,
-        submitted_by: &str,
-        state: &str,
-        folder_id: Option<&str>,
-        scope: &str,
-    ) -> SResult<ShowroomRec> {
-        let id = new_id("shr");
-        let rec = ShowroomRec {
-            id: id.clone(),
-            title: title.into(),
-            intro: intro.into(),
-            source_index_id: source_index_id.map(|s| s.to_string()),
-            commit_id: commit_id.map(|s| s.to_string()),
-            submitted_by: submitted_by.into(),
-            state: state.into(),
-            created_ms: now_ms(),
-            scope: scope.to_string(),
-            folder_id: folder_id.map(|s| s.to_string()),
-            review_note: String::new(),
-            reviewed_by: String::new(),
-            reviewed_ms: 0,
-            canon_index_id: None,
-            canon_commit_id: None,
-        };
-        self.conn
-            .execute(
-                "INSERT INTO showroom(id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, folder_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
-                    rec.id,
-                    rec.title,
-                    rec.intro,
-                    rec.source_index_id,
-                    rec.commit_id,
-                    rec.submitted_by,
-                    rec.state,
-                    rec.created_ms,
-                    rec.scope,
-                    rec.folder_id
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(rec)
-    }
-
-    /// Insert a showroom item anchored on a canonical module
-    /// index (line SR1-a): the item publishes the index commit
-    /// frozen in `canon_commit_id`, and its presentation reads
-    /// the index's canonical pin board through the unified
-    /// resolution chain — the legacy source/commit pair stays
-    /// empty and NO legacy `showroom_pins` rows are written
-    /// (the canonical counterpart is `module_index_pins`, set
-    /// by the caller through `Store::set_module_index_pins`).
-    /// The two anchor kinds are mutually exclusive by
-    /// construction: a row carries one or neither, never both.
+    /// Publish the module index at a fixed commit.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_showroom_canonical(
         &self,
@@ -264,8 +206,6 @@ impl Store {
             id: id.clone(),
             title: title.into(),
             intro: intro.into(),
-            source_index_id: None,
-            commit_id: None,
             submitted_by: submitted_by.into(),
             state: state.into(),
             created_ms: now_ms(),
@@ -279,13 +219,11 @@ impl Store {
         };
         self.conn
             .execute(
-                "INSERT INTO showroom(id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, folder_id, canon_index_id, canon_commit_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO showroom(id, title, intro, submitted_by, state, created_ms, scope, folder_id, canon_index_id, canon_commit_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     rec.id,
                     rec.title,
                     rec.intro,
-                    rec.source_index_id,
-                    rec.commit_id,
                     rec.submitted_by,
                     rec.state,
                     rec.created_ms,
@@ -369,11 +307,7 @@ impl Store {
     /// the standing row's anchor in place instead of
     /// duplicating it, the title follows the index's current
     /// name, and the caller re-freezes the pin board against
-    /// the new commit. The legacy `commit_id` column is never
-    /// touched here, and a row without a canonical anchor is
-    /// refused outright: the two anchor kinds stay mutually
-    /// exclusive, so a legacy row can never gain a canonical
-    /// anchor through the re-push path (or vice versa).
+    /// the new commit.
     pub fn update_showroom_canon_anchor(
         &self,
         id: &str,
@@ -410,7 +344,7 @@ impl Store {
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom ORDER BY created_ms DESC")
+            .prepare("SELECT id, title, intro, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom ORDER BY created_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -418,18 +352,16 @@ impl Store {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     intro: r.get(2)?,
-                    source_index_id: r.get(3)?,
-                    commit_id: r.get(4)?,
-                    submitted_by: r.get(5)?,
-                    state: r.get(6)?,
-                    created_ms: r.get(7)?,
-                    scope: r.get(8)?,
-                    review_note: r.get(9)?,
-                    reviewed_by: r.get(10)?,
-                    reviewed_ms: r.get(11)?,
-                    folder_id: r.get(12)?,
-                    canon_index_id: r.get(13)?,
-                    canon_commit_id: r.get(14)?,
+                    submitted_by: r.get(3)?,
+                    state: r.get(4)?,
+                    created_ms: r.get(5)?,
+                    scope: r.get(6)?,
+                    review_note: r.get(7)?,
+                    reviewed_by: r.get(8)?,
+                    reviewed_ms: r.get(9)?,
+                    folder_id: r.get(10)?,
+                    canon_index_id: r.get(11)?,
+                    canon_commit_id: r.get(12)?,
                 })
             })
             .map_err(db_err)?

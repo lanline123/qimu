@@ -528,8 +528,6 @@ pub struct ShowroomRec {
     pub id: String,
     pub title: String,
     pub intro: String,
-    pub source_index_id: Option<String>,
-    pub commit_id: Option<String>,
     pub submitted_by: String,
     pub state: String, // pending | live | rejected
     pub created_ms: i64,
@@ -555,13 +553,7 @@ pub struct ShowroomRec {
     /// those under 「未分类」.
     #[serde(default)]
     pub folder_id: Option<String>,
-    /// Canonical anchor (line SR1-a): the module index this
-    /// item publishes, when the item was pushed from a
-    /// canonical index. Rows carrying it present through the
-    /// canonical pin board + unified resolution chain; the
-    /// legacy `source_index_id` / `commit_id` pair stays empty
-    /// for them, and legacy rows keep this pair empty. New
-    /// publishes write exactly one anchor kind.
+    /// Module index published by this item.
     #[serde(default)]
     pub canon_index_id: Option<String>,
     /// The module-index commit the canonical anchor froze at
@@ -632,11 +624,6 @@ pub(crate) fn default_publish_strategy() -> String {
     crate::module_model::PublishStrategy::Latest.as_str().to_string()
 }
 
-/// Whether an anonymous (guest) session may read content carrying
-/// this scope. Only the explicit org_public tier — a guest's
-/// visible set is never derived from any position in the org tree
-/// (DESIGN §2.3: the root-node reading would dissolve every
-/// scoped tier).
 /// Total byte size of a directory tree (0 when the path does not
 /// exist). Used by the submission staging quota: the staging
 /// directories are the staged truth, so usage is measured on disk
@@ -671,15 +658,7 @@ pub fn share_expired(share: &serde_json::Value) -> bool {
     exp > 0 && now_ms() >= exp
 }
 
-pub fn scope_allows_guest(scope: &str) -> bool {
-    scope == SCOPE_ORG_PUBLIC
-}
-
-/// Session lifetimes (org-model DESIGN §4.2; user-ruled
-/// 2026-11-23): guest sessions live 24h from issue (the client
-/// silently re-issues); named sessions expire after 30 days
-/// idle, sliding — activity pushes the window forward.
-pub const GUEST_TTL_MS: i64 = 24 * 3600 * 1000;
+/// Named sessions expire after 30 idle days.
 pub const USER_IDLE_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 pub(crate) const SESSION_TOUCH_MS: i64 = 60 * 1000;
 
@@ -1118,14 +1097,10 @@ pub struct CanonSubmissionPage {
 /// time and never re-asserted afterwards.
 pub const LANDING_GROUP_NAME: &str = "演示厅落地";
 
-/// One row of the sessions table (org-model G1): named user
-/// sessions and anonymous guest sessions share the table and the
-/// opaque-token form; `kind` is the only distinction, and a guest
-/// row's user_id is NULL — never a fake user row, which would
-/// poison every authorization walk over the users table (§4.2).
+/// One authenticated user session.
 #[derive(Debug, Clone)]
 pub struct SessionRec {
-    pub kind: String, // user | guest
+    pub kind: String,
     pub user_id: Option<String>,
     pub client_ip: Option<String>,
     pub created_ms: i64,
@@ -1133,11 +1108,7 @@ pub struct SessionRec {
     /// The installation this session logged in from, when
     /// the client carried its install fields (contract
     /// §4.2). Statistics only (user ruling 2026-12-20):
-    /// never a business identity. Its one remaining
-    /// business-adjacent read is legacy adoption — a
-    /// delivery cursor recorded under this value by a
-    /// pre-deviceId client is claimed once into the
-    /// deviceId row and then forgotten.
+    /// never a business identity.
     pub install_id: Option<String>,
     /// The business device id this session logged in
     /// from (user ruling 2026-12-20), minted separately
@@ -1211,7 +1182,7 @@ CREATE TABLE IF NOT EXISTS departments(id TEXT PRIMARY KEY, name TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, dept_id TEXT, role TEXT NOT NULL DEFAULT 'member', disabled INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS user_depts(user_id TEXT NOT NULL, dept_id TEXT NOT NULL, PRIMARY KEY(user_id, dept_id));
 CREATE TABLE IF NOT EXISTS org_audit(id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT, device_id TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT, device_id TEXT);
 CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', dept_id TEXT, owner_id TEXT);
 CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
@@ -1219,8 +1190,8 @@ CREATE TABLE IF NOT EXISTS version_review_marks(version_id TEXT PRIMARY KEY, sou
 CREATE TABLE IF NOT EXISTS object_review_marks(kind TEXT NOT NULL, object_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind, object_id));
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT);
-CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending_admin', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT, review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending_admin', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '', folder_id TEXT, folder_name TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT 'org_public', publish_strategy TEXT NOT NULL DEFAULT 'latest', source_server TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL, gate TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', versions_json TEXT NOT NULL DEFAULT '[]', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
 CREATE TABLE IF NOT EXISTS custom_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -1230,8 +1201,12 @@ CREATE TABLE IF NOT EXISTS share_claims(share_id TEXT NOT NULL, user_id TEXT NOT
 CREATE TABLE IF NOT EXISTS share_dismissals(share_id TEXT NOT NULL, user_id TEXT NOT NULL, dismissed_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
 CREATE TABLE IF NOT EXISTS share_unlocks(share_id TEXT NOT NULL, user_id TEXT NOT NULL, unlocked_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
 CREATE TABLE IF NOT EXISTS link_shares(token_hash TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'deck', note TEXT NOT NULL DEFAULT '', from_user TEXT NOT NULL, file_hash TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0, password_hash TEXT NOT NULL DEFAULT '', source_kind TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS link_share_claims(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, delivered_hash TEXT NOT NULL DEFAULT '', PRIMARY KEY(token_hash, user_id));
+CREATE TABLE IF NOT EXISTS link_share_claims(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, PRIMARY KEY(token_hash, user_id));
 CREATE TABLE IF NOT EXISTS link_share_deliveries(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '', delivered_hash TEXT NOT NULL DEFAULT '', delivered_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token_hash, user_id, device_id));
+CREATE TRIGGER IF NOT EXISTS link_share_cleanup AFTER DELETE ON link_shares BEGIN
+    DELETE FROM link_share_deliveries WHERE token_hash=OLD.token_hash;
+    DELETE FROM link_share_claims WHERE token_hash=OLD.token_hash;
+END;
 CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL, share_id TEXT NOT NULL DEFAULT '', snapshot_hash TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -1260,94 +1235,6 @@ CREATE TABLE IF NOT EXISTS param_bindings(id TEXT PRIMARY KEY, param_id TEXT NOT
 CREATE INDEX IF NOT EXISTS idx_param_bindings_param ON param_bindings(param_id);
 ";
 
-/// Retired old-model tables dropped on open (see Store::open).
-/// Named once so the pre-open migration detector and the drop
-/// itself can never drift apart (Q3).
-pub(crate) const RETIRED_TABLES: [&str; 20] = [
-    "assemblies", "showroom_pins", "pending_imports", "version_tags",
-    "version_renumbers", "product_folders", "unit_publications", "units",
-    "renditions", "versions", "version_use_sel", "version_lang_mounts",
-    "indexes_tbl", "index_branches", "index_commits", "index_tags",
-    "page_bindings", "pages", "page_aliases", "page_variants",
-];
-
-/// Additive columns for databases created before they existed
-/// (see Store::open). Named once for the same reason (Q3):
-/// the detector that decides whether a pre-migration backup is
-/// owed reads exactly the list the migration applies.
-pub(crate) const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
-    ("media_inplace_log", "keep_source", "INTEGER NOT NULL DEFAULT 1"),
-    ("exports", "deck_id", "TEXT NOT NULL DEFAULT ''"),
-    ("exports", "manifest_json", "TEXT NOT NULL DEFAULT ''"),
-    ("folders", "main_index_id", "TEXT"),
-    ("folders", "scope", "TEXT NOT NULL DEFAULT ''"),
-    ("folders", "color", "TEXT"),
-    ("folders", "note", "TEXT NOT NULL DEFAULT ''"),
-    ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
-    ("folders", "owner_id", "TEXT"),
-    ("showroom", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-    ("sessions", "kind", "TEXT NOT NULL DEFAULT 'user'"),
-    ("sessions", "client_ip", "TEXT"),
-    ("sessions", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0"),
-    ("sessions", "install_id", "TEXT"),
-    ("sessions", "device_id", "TEXT"),
-    ("showroom", "review_note", "TEXT NOT NULL DEFAULT ''"),
-    ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
-    ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),
-    ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
-    ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
-    ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
-    // Share architecture (user ruling 2026-12-15): optional
-    // acquisition password (hash only), the server-held
-    // snapshot package of a group share (content-addressed
-    // file hash + the source fingerprint it was assembled
-    // from, the follow-latest change detector), and the last
-    // follow-update stamp. Link shares carry the same
-    // password seat plus their source identity, so their
-    // server package can follow the source's latest; a
-    // library entry saved from a share remembers which share
-    // it follows and the snapshot hash it last saw.
-    ("shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("shares", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("shares", "snapshot_name", "TEXT NOT NULL DEFAULT ''"),
-    ("shares", "snapshot_ms", "INTEGER NOT NULL DEFAULT 0"),
-    ("shares", "snapshot_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-    ("shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
-    ("link_shares", "password_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("link_shares", "source_kind", "TEXT NOT NULL DEFAULT ''"),
-    ("link_shares", "source_id", "TEXT NOT NULL DEFAULT ''"),
-    ("link_shares", "source_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-    ("link_shares", "updated_ms", "INTEGER NOT NULL DEFAULT 0"),
-    ("library_entries", "share_id", "TEXT NOT NULL DEFAULT ''"),
-    ("library_entries", "snapshot_hash", "TEXT NOT NULL DEFAULT ''"),
-    // Share tail D (2026-12-15): a link claimer remembers
-    // the package hash last delivered to them, so a
-    // follow-latest update can be claimed by identity alone
-    // (no link re-paste) exactly once per new package.
-    ("link_share_claims", "delivered_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
-    ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
-    // Product intro material text (2026-12-13): additive
-    // column on the non-canonical materials table, stock
-    // rows read ''.
-    ("product_materials", "body", "TEXT NOT NULL DEFAULT ''"),
-    ("product_materials", "folder_id", "TEXT NOT NULL DEFAULT ''"),
-    ("showroom", "folder_id", "TEXT"),
-    ("showroom", "canon_index_id", "TEXT"),
-    ("showroom", "canon_commit_id", "TEXT"),
-    ("folders", "dept_id", "TEXT"),
-    ("submissions", "folder_id", "TEXT"),
-    ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
-    ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-    // Publish strategy (line B2): additive column,
-    // stock rows read the default tier 'latest'.
-    ("submissions", "publish_strategy", "TEXT NOT NULL DEFAULT 'latest'"),
-    // Line B3 source mapping: the source server a
-    // package's modules came from ('' = submitter's
-    // local library). Additive; stock rows read ''.
-    ("submissions", "source_server", "TEXT NOT NULL DEFAULT ''"),
-];
-
 fn table_exists(conn: &Connection, table: &str) -> SResult<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -1356,96 +1243,6 @@ fn table_exists(conn: &Connection, table: &str) -> SResult<bool> {
     )
     .map(|n| n != 0)
     .map_err(db_err)
-}
-
-fn table_columns(conn: &Connection, table: &str) -> SResult<Vec<String>> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(db_err)?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(db_err)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
-}
-
-/// Whether opening this database will run a non-canonical
-/// migration step: a retired-table drop, the sessions rebuild,
-/// an additive column, or the pending-state rename. The
-/// canonical chain is deliberately not counted here - it
-/// takes and verifies its own pre-migration backup inside
-/// `module_model::install`. Everything else used to run
-/// unprotected: a stock library whose canonical stamp was
-/// already current but which still held retired tables lost
-/// them on open with no backup anywhere (Q3 audit).
-fn pending_open_migration(conn: &Connection) -> SResult<bool> {
-    // Perf P1 (cold start): this probe runs on every open
-    // of a non-empty library, and the per-item form paid
-    // a sqlite_master query per retired table (20), then
-    // an existence query plus a PRAGMA table_info per
-    // additive column (44 x 2). The table-name set loads
-    // once and each table's column list is cached, so
-    // the same predicates answer from ~16 queries. The
-    // verdicts (and error propagation) are unchanged.
-    let existing: std::collections::HashSet<String> = {
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(db_err)?;
-        rows.collect::<Result<_, _>>().map_err(db_err)?
-    };
-    let mut columns_cache: std::collections::HashMap<&str, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut cached_columns = |table: &'static str| -> SResult<Vec<String>> {
-        if let Some(cols) = columns_cache.get(table) {
-            return Ok(cols.clone());
-        }
-        let cols = table_columns(conn, table)?;
-        columns_cache.insert(table, cols.clone());
-        Ok(cols)
-    };
-    for table in RETIRED_TABLES {
-        if existing.contains(table) {
-            return Ok(true);
-        }
-    }
-    if existing.contains("sessions") {
-        let notnull: i64 = conn
-            .query_row(
-                "SELECT \"notnull\" FROM pragma_table_info('sessions') WHERE name='user_id'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if notnull == 1 {
-            return Ok(true);
-        }
-    }
-    for (table, col, _) in ADDITIVE_COLUMNS {
-        if existing.contains(*table)
-            && !cached_columns(table)?.iter().any(|c| c == col)
-        {
-            return Ok(true);
-        }
-    }
-    for table in ["submissions", "showroom"] {
-        if existing.contains(table)
-            && cached_columns(table)?.iter().any(|c| c == "state")
-        {
-            let pending: i64 = conn
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE state='pending'"),
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            if pending > 0 {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// Whole-database snapshot next to `db_path`, named
@@ -1533,185 +1330,9 @@ impl Store {
         // commits are the accepted cost.
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(db_err)?;
-        // Pre-migration whole-database backup (Q3; user
-        // ruling 2026-12-07: incremental migration only,
-        // whole-library backup before migrating). The
-        // canonical chain backs itself up inside install,
-        // but the retired-table drop, sessions rebuild,
-        // additive columns and state rename below ran with
-        // no snapshot at all - and the drop's errors were
-        // swallowed. Now: if any of those steps is pending
-        // on a non-empty database file, snapshot first
-        // (verified restorable) and abort the open when the
-        // snapshot cannot be taken. A current library owes
-        // nothing and opens without a backup, as before.
-        let db_path = root.join("qimu.db");
-        let db_nonempty = std::fs::metadata(&db_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-        if db_nonempty && pending_open_migration(&conn)? {
-            let backup = snapshot_database_file(&conn, &db_path, "preopen")
-                .map_err(|e| {
-                    format!(
-                        "迁移前整库备份失败，已中止打开（原库未改动）：{e}"
-                    )
-                })?;
-            eprintln!(
-                "[qimu] pre-migration backup written: {}",
-                backup.display()
-            );
-        }
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         crate::module_model::install(&conn).map_err(db_err)?;
 
-        // Every non-canonical migration step below runs in
-        // ONE transaction (Q3): the retired-table drop, the
-        // sessions rebuild, the additive columns and the
-        // pending-state rename commit together or roll back
-        // together, so a failure mid-open can no longer leave
-        // a half-migrated library (dropped tables beside
-        // un-added columns) for the next open to guess at.
-        // The verified pre-open snapshot above is the second
-        // line of defence. Errors propagate - the drop used
-        // to be fired with `let _ =`, so a failed DROP was
-        // indistinguishable from a completed one.
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let migrated = (|| -> SResult<()> {
-            // Retired old-model tables, one-time DROP (batch
-            // 7, user ruling D10, 2026-12-06; version_tags
-            // and version_renumbers joined in retire batch 1,
-            // 2026-12-12; unit_publications in retire batch
-            // 3; the thirteen old object tables in retire
-            // batch 5 slice 4, once their last store faces
-            // were deleted): their CREATE statements are gone
-            // from the schema above, so fresh libraries never
-            // build them; stock libraries lose them here,
-            // after the pre-open snapshot. DROP TABLE IF
-            // EXISTS keeps the segment idempotent - after the
-            // first open it is a permanent no-op. exports
-            // stays: its ledger disposition is still
-            // undecided, so neither its CREATE nor its rows
-            // are touched here.
-            // Perf P1 (cold start): one existence probe
-            // stands in for the twenty DROP statements
-            // when none of the retired tables remain (the
-            // standing state after the first migrated
-            // open); the loop runs verbatim whenever any
-            // does.
-            let retired_names = RETIRED_TABLES
-                .iter()
-                .map(|t| format!("'{t}'"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let retired_present: bool = tx
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ({retired_names}))"
-                    ),
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|n| n != 0)
-                .map_err(db_err)?;
-            if retired_present {
-                for table in RETIRED_TABLES {
-                    tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
-                        .map_err(db_err)?;
-                }
-            }
-            // Sessions rebuild (org-model G1): guest sessions
-            // carry a NULL user_id, which the original
-            // `user_id TEXT NOT NULL` shape forbids, so a
-            // pre-G1 sessions table is rebuilt in the new
-            // shape. Rows are preserved as kind='user';
-            // last_seen_ms starts at the migration moment, so
-            // no existing login is cut off by the new 30-day
-            // idle expiry the day it lands - the window
-            // simply starts at upgrade. Column set matches
-            // the current SCHEMA shape exactly (install_id
-            // included), so a rebuilt table needs no additive
-            // pass afterwards.
-            let user_id_notnull: i64 = tx
-                .query_row(
-                    "SELECT \"notnull\" FROM pragma_table_info('sessions') WHERE name='user_id'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if user_id_notnull == 1 {
-                tx.execute_batch(
-                    "DROP TABLE IF EXISTS sessions_new; CREATE TABLE sessions_new(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT, device_id TEXT);",
-                )
-                .map_err(db_err)?;
-                tx.execute(
-                    "INSERT INTO sessions_new(token, user_id, created_ms, kind, client_ip, last_seen_ms) SELECT token, user_id, created_ms, 'user', NULL, ?1 FROM sessions",
-                    params![now_ms()],
-                )
-                .map_err(db_err)?;
-                tx.execute_batch(
-                    "DROP TABLE sessions; ALTER TABLE sessions_new RENAME TO sessions;",
-                )
-                .map_err(db_err)?;
-            }
-            // Additive columns for databases created before
-            // they existed: ADD COLUMN only, never a rebuild
-            // that could drop a column, and only where the
-            // column is actually missing. Perf P1: each
-            // table's column list is read once and cached
-            // for the loop (44 columns over 12 tables used
-            // to re-run PRAGMA table_info per column on
-            // every open); a column added here joins its
-            // table's cached list.
-            let mut additive_columns_cache: std::collections::HashMap<
-                &str,
-                Vec<String>,
-            > = std::collections::HashMap::new();
-            for (table, col, decl) in ADDITIVE_COLUMNS {
-                let columns = match additive_columns_cache.get(table) {
-                    Some(cols) => cols.clone(),
-                    None => {
-                        let cols = table_columns(&tx, table)?;
-                        additive_columns_cache.insert(table, cols.clone());
-                        cols
-                    }
-                };
-                if !columns.iter().any(|c| c == col) {
-                    tx.execute_batch(&format!(
-                        "ALTER TABLE {table} ADD COLUMN {col} {decl}"
-                    ))
-                    .map_err(db_err)?;
-                    if let Some(cols) = additive_columns_cache.get_mut(table) {
-                        cols.push(col.to_string());
-                    }
-                }
-            }
-            // Two-gate review chain (relay-model DESIGN
-            // 2.3): the single historical `pending` state
-            // word splits into pending_dept / pending_admin.
-            // Every stock row in `pending` was waiting on a
-            // super admin - which is exactly the admin gate -
-            // so the rename is lossless: no row changes
-            // queue, reviewer or meaning. Idempotent:
-            // renamed rows no longer match.
-            tx.execute(
-                "UPDATE submissions SET state='pending_admin' WHERE state='pending'",
-                [],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "UPDATE showroom SET state='pending_admin' WHERE state='pending'",
-                [],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })();
-        match migrated {
-            Ok(()) => tx.commit().map_err(db_err)?,
-            Err(e) => {
-                let _ = tx.rollback();
-                return Err(e);
-            }
-        }
         // Perf line P7 (local-library lock/query): secondary
         // indexes for the local faces' standing lookups, each
         // verified against a live WHERE/ORDER BY in core —
@@ -1724,15 +1345,7 @@ impl Store {
         // fragment_media by media hash (the PK leads with
         // fragment_hash, so media-side lookups scanned),
         // shares by code and by item, showroom by canonical
-        // anchor. The batch sits AFTER the column migrations
-        // above on purpose: shares.code, library_entries.
-        // share_id and showroom.canon_index_id are
-        // migration-added columns, so indexing them inside
-        // SCHEMA would fail the open of a stock library whose
-        // tables predate those columns. IF NOT EXISTS keeps
-        // every later open a no-op; no schema-version bump,
-        // no row touched (the p7_ prefix keeps these names
-        // clear of the search line's indexes).
+        // anchor.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS p7_folders_parent ON folders(parent_id);
              CREATE INDEX IF NOT EXISTS p7_product_materials_product ON product_materials(product_id, sort, created_ms);
@@ -2258,87 +1871,7 @@ mod retired_table_guard_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn open_drops_retired_old_model_tables_from_stock_libraries() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "qimu-r14-stock-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        {
-            let conn = Connection::open(root.join("qimu.db")).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
-                 INSERT INTO assemblies VALUES('a1', 'u1', 'legacy', '[]', 1);
-                 CREATE TABLE showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
-                 INSERT INTO showroom_pins VALUES('s1', 0, 'v1', 'c1');
-                 CREATE TABLE pending_imports(id TEXT PRIMARY KEY, payload TEXT NOT NULL DEFAULT '');
-                 INSERT INTO pending_imports VALUES('p1', '{}');
-                 CREATE TABLE version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
-                 INSERT INTO version_tags VALUES('t1', 'v1', 'free', 'x', 'fits', 'u1');
-                 CREATE TABLE version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
-                 INSERT INTO version_renumbers VALUES('r1', 'v1', '1.0.0', '2.0.0', '', '', 1);
-                 CREATE TABLE product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
-                 INSERT INTO product_folders VALUES('prf_a', 'x', 'u1', 'personal', 1, 10);
-                 CREATE TABLE unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '');
-                 INSERT INTO unit_publications VALUES('up1', 'u1', 'org_public');
-                 CREATE TABLE units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', created_ms INTEGER NOT NULL);
-                 INSERT INTO units VALUES('u1', 'legacy unit', NULL, 'g1', 'tester', 'zh', 1);
-                 CREATE TABLE renditions(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, form TEXT NOT NULL, lang TEXT NOT NULL);
-                 INSERT INTO renditions VALUES('rd1', 'u1', 'ppt', 'zh');
-                 CREATE TABLE versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT NULL, semver TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL, basis_revision INTEGER NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, published_ms INTEGER NOT NULL DEFAULT 0, fragment_hash TEXT NOT NULL, page_count INTEGER NOT NULL, pages_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'normal', lang TEXT NOT NULL DEFAULT '');
-                 INSERT INTO versions VALUES('v1', 'rd1', '1.0.0', 1, 0, 0, 1, 'tester', 1, 1, 'h1', 1, '[]', 'normal', 'zh');
-                 CREATE TABLE version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
-                 INSERT INTO version_use_sel VALUES('u1', 'rd1', 'v1');
-                 CREATE TABLE version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(unit_id, version_id, lang));
-                 INSERT INTO version_lang_mounts VALUES('u1', 'v1', 'en', 'mounted');
-                 CREATE TABLE indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, created_ms INTEGER NOT NULL);
-                 INSERT INTO indexes_tbl VALUES('i1', 'legacy index', NULL, 'g1', 'tester', 1);
-                 CREATE TABLE index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, PRIMARY KEY(index_id, name));
-                 INSERT INTO index_branches VALUES('i1', 'main', 'c1');
-                 CREATE TABLE index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
-                 INSERT INTO index_commits VALUES('c1', 'i1', 'main', 'tester', 'legacy', 1, '[]');
-                 CREATE TABLE index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL);
-                 INSERT INTO index_tags VALUES('tg1', 'i1', 'main', 'v1', 'c1');
-                 CREATE TABLE page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL);
-                 INSERT INTO page_bindings VALUES('pb1', 'u1', 'v1', 0, 'v1', 0, 'tester', 1);
-                 CREATE TABLE pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL);
-                 INSERT INTO pages VALUES('pg1', 'fp1', 'h1');
-                 CREATE TABLE page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL);
-                 INSERT INTO page_aliases VALUES('pg-old', 'pg1', 'tester', 1);
-                 CREATE TABLE page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, created_ms INTEGER NOT NULL);
-                 INSERT INTO page_variants VALUES('pv1', 'pg1', 'fp2', 'h2', 1);",
-            )
-            .unwrap();
-        }
-        let table_count = |store: &Store| -> i64 {
-            store
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assemblies', 'showroom_pins', 'pending_imports', 'version_tags', 'version_renumbers', 'product_folders', 'unit_publications', 'units', 'renditions', 'versions', 'version_use_sel', 'version_lang_mounts', 'indexes_tbl', 'index_branches', 'index_commits', 'index_tags', 'page_bindings', 'pages', 'page_aliases', 'page_variants')",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        let store = Store::open(&root).unwrap();
-        assert_eq!(table_count(&store), 0, "stock tables must be dropped");
-        // The store is fully usable after the drop.
-        store
-            .create_folder("r14-check", None, "showroom", None)
-            .unwrap();
-        drop(store);
-        // Idempotent: reopening changes nothing and errors
-        // on nothing.
-        let store = Store::open(&root).unwrap();
-        assert_eq!(table_count(&store), 0);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
+
 }
 
 /// SHA-256 of an in-memory byte string, lowercase hex — the same
@@ -2429,10 +1962,10 @@ mod product_tests {
         assert_eq!(p.folder_id.as_deref(), Some(folder.id.as_str()));
 
         let m1 = store
-            .add_product_material(&p.id, "ppt", "产品演示", "index", "idx1", "", "")
+            .add_product_material(&p.id, "ppt", "产品演示", "module_index", "idx1", "", "")
             .unwrap();
         let _m2 = store
-            .add_product_material(&p.id, "pdf", "规格书", "", "", "/tmp/spec.pdf", "")
+            .add_product_material(&p.id, "pdf", "规格书", "", "", &crate::store_misc::product_material_blob_path(&store.file_put(b"pdf").unwrap(), "spec.pdf"), "")
             .unwrap();
         let _m3 = store
             .add_product_material(&p.id, "link", "官网", "", "", "", "https://example.com")
@@ -2569,10 +2102,6 @@ mod product_tests {
             .create_product_material_folder(&p.id, "", "资料")
             .unwrap()
             .id;
-        // A blob-form video, a legacy path-form PDF this
-        // machine can read, a link, an intro, and a
-        // canonical PPT reference with no resolvable
-        // pages (the deck leg simply stands empty).
         let video_hash = store.file_put(b"video-bytes").unwrap();
         let video = store
             .add_product_material(
@@ -2589,8 +2118,6 @@ mod product_tests {
             )
             .unwrap();
         store.move_product_material(&video.id, &folder_id).unwrap();
-        let pdf_path = root.join("spec.pdf");
-        std::fs::write(&pdf_path, b"pdf-bytes").unwrap();
         let pdf = store
             .add_product_material(
                 &p.id,
@@ -2598,7 +2125,7 @@ mod product_tests {
                 "规格书",
                 "",
                 "",
-                &pdf_path.display().to_string(),
+                &crate::store_misc::product_material_blob_path(&store.file_put(b"pdf-bytes").unwrap(), "spec.pdf"),
                 "",
             )
             .unwrap();
@@ -2629,8 +2156,6 @@ mod product_tests {
         assert_eq!(manifest["format"], "qimu-product-snapshot");
         assert_eq!(manifest["materials"].as_array().unwrap().len(), 5);
         assert!(blobs.contains(&video_hash));
-        // The legacy PDF was ingested and its row
-        // rewritten to the blob form.
         let pdf_row = store.get_product_material(&pdf.id).unwrap();
         let (pdf_hash, pdf_name) =
             crate::store_misc::product_material_blob_ref(&pdf_row.path)
@@ -2735,8 +2260,6 @@ mod product_tests {
                 "",
             )
             .unwrap();
-        let xls_path = root.join("legacy.xls");
-        std::fs::write(&xls_path, b"xls-bytes").unwrap();
         let xls = store
             .add_product_material(
                 &p.id,
@@ -2744,7 +2267,7 @@ mod product_tests {
                 "旧参数表",
                 "",
                 "",
-                &xls_path.display().to_string(),
+                &crate::store_misc::product_material_blob_path(&store.file_put(b"xls-bytes").unwrap(), "legacy.xls"),
                 "",
             )
             .unwrap();
@@ -2757,9 +2280,6 @@ mod product_tests {
             crate::store_misc::product_material_display_path(&xlsx.path),
             "params.xlsx"
         );
-        // Snapshot manifest carries both Excel blobs; the
-        // legacy .xls row is ingested and rewritten to
-        // the blob form like every file material.
         let (manifest, blobs) =
             store.product_snapshot_manifest(&p.id).unwrap().unwrap();
         assert!(blobs.contains(&xlsx_hash));

@@ -289,15 +289,7 @@ fn peer_is_loopback(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// Resolve the session behind the Authorization header:
-/// Ok(Some(user)) for a named session; Ok(None) when there is no
-/// header, or the header carries a valid *guest* session
-/// (stock tokens from before guest browsing was revoked,
-/// ruling 2026-12-20 01:38 — every content door refuses the
-/// None arm, see auth_opt / auth_allow_pending); Err(401) when
-/// a header is present but the session is unknown or expired —
-/// a stale token surfaces as 401 instead of silently
-/// downgrading (entry-fix ruling, kept).
+/// Only requests without a bearer token may use the standalone owner mapping.
 fn session_user(
     st: &St,
     headers: &HeaderMap,
@@ -312,7 +304,7 @@ fn session_user(
                 .user_by_id(&uid)
                 .map(Some)
                 .map_err(|e| err(StatusCode::UNAUTHORIZED, e)),
-            None => Ok(None),
+            None => Err(err(StatusCode::UNAUTHORIZED, "未登录")),
         },
         _ => Err(err(
             StatusCode::UNAUTHORIZED,
@@ -358,47 +350,7 @@ fn auth_allow_pending(st: &St, headers: &HeaderMap) -> Result<UserRec, (StatusCo
     if let Some(user) = session_user(st, headers)? {
         return Ok(user);
     }
-    if bearer_token(headers).is_none() {
-        if let Some(owner) = standalone_owner(st, headers) {
-            return Ok(owner);
-        }
-        return Err(err(StatusCode::UNAUTHORIZED, "未登录"));
-    }
-    // A valid guest session was presented at a named-identity
-    // door: guests get zero server content (ruling 2026-12-20
-    // 01:38, revoking guest browsing) — named login only.
-    Err(err(StatusCode::UNAUTHORIZED, "该操作需要实名登录"))
-}
-
-/// Named-identity gate for the faces that briefly carried a
-/// guest read surface (showroom list, presentations
-/// list/detail/thumb, cache-policy, transfer download).
-/// User ruling 2026-12-20 01:38 revoked guest browsing
-/// (527e4f6e): a logged-out client — anonymous or holding a
-/// stock guest token — sees no server content at all; the
-/// install-statistics handshake is the only exception.
-/// Returns Some(user) for a valid named session, and for the
-/// standalone tokenless-loopback owner mapping (the user's
-/// own data plane, not a guest). Never returns None: a guest
-/// token (the only way session_user yields None with a
-/// bearer present — an invalid token already 401s there) and
-/// a tokenless request are both refused. The Option in the
-/// signature, and the downstream None arms it feeds (guest
-/// payload stripping, guest-visible filtering, transfer
-/// None-refusal), stay as defense-in-depth narrowing from
-/// 527e4f6e, unreachable through this gate.
-fn auth_opt(st: &St, headers: &HeaderMap) -> Result<Option<UserRec>, (StatusCode, Json<Value>)> {
-    match session_user(st, headers)? {
-        Some(user) => Ok(Some(user)),
-        None => match standalone_owner(st, headers) {
-            Some(owner) => Ok(Some(owner)),
-            None if bearer_token(headers).is_some() => Err(err(
-                StatusCode::UNAUTHORIZED,
-                "游客无法访问服务器内容，请实名登录",
-            )),
-            None => Err(err(StatusCode::UNAUTHORIZED, "未登录")),
-        },
-    }
+    standalone_owner(st, headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))
 }
 
 fn need_cap(
@@ -802,7 +754,6 @@ async fn run_server() {
         .route("/update/:tag/:name", get(update_asset))
         .route("/v1/auth/login", post(login))
         .route("/v1/client/hello", post(client_hello))
-        .route("/v1/auth/guest", post(guest_auth))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me))
         .route("/v1/me/password", post(change_password))

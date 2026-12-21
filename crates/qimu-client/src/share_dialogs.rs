@@ -766,7 +766,7 @@ impl App {
         title: String,
         meta: String,
     ) {
-        let server_ready = self.org_online() && !self.anon_active();
+        let server_ready = self.org_online();
         let server_subject = subject.server_share_kind().is_some();
         let mut state = ShareDialogState {
             item_id,

@@ -5,16 +5,7 @@ use crate::auth::{new_id, now_ms};
 use crate::store::*;
 use rusqlite::params;
 
-/// The canonical product material reference kinds for
-/// ppt materials (line SR2-a): `module_index` (ref_id =
-/// a canonical module index id) and `module_version`
-/// (ref_id = a canonical module version id), beside the
-/// legacy forms `deck` (ref_id = a showroom entry id)
-/// and `index` (ref_id = a legacy index id). The
-/// materials table is an open (ref_kind, ref_id) shape,
-/// so the canonical forms need no schema change; legacy
-/// rows are never rewritten or migrated, and every
-/// reader keeps recognizing all four forms.
+/// Supported PPT material references.
 pub const PRODUCT_REF_MODULE_INDEX: &str = "module_index";
 pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
 /// A published showroom item referenced directly as a
@@ -34,12 +25,7 @@ pub const PRODUCT_REF_SHOWROOM: &str = "showroom";
 /// `blob:<sha256>:<file_name>` once the file's bytes
 /// stand in the content-addressed store — the same
 /// posture the cover image's `img:<hash>` already
-/// takes. A plain filesystem path is the legacy form:
-/// it still opens on the machine that wrote it, and a
-/// snapshot assembly that can read it ingests it into
-/// the blob store and rewrites the row. Link materials
-/// keep their URL verbatim and intro materials their
-/// body; neither ever becomes a blob.
+/// takes. Links and notes keep their URL and text.
 pub fn product_material_is_file_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -98,30 +84,11 @@ pub fn product_material_blob_path(hash: &str, file_name: &str) -> String {
     format!("blob:{hash}:{name}")
 }
 
-/// The confined form of a legacy path-form material path:
-/// the canonicalized path when it stays inside the
-/// canonicalized store root, else None. The one seat both
-/// the server's material-file endpoint and the server
-/// snapshot assembly read (Q1 audit fix-forward: confining
-/// only the file endpoint left the snapshot manifest
-/// ingesting any server-readable path a material row
-/// named, and handing the bytes to share recipients).
-pub fn confined_legacy_material_path(
-    root: &std::path::Path,
-    path: &str,
-) -> Option<std::path::PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let candidate = std::path::Path::new(path).canonicalize().ok()?;
-    candidate.starts_with(&root).then_some(candidate)
-}
-
-/// What a file material's card shows as its standing
-/// name: the original file name for the blob form,
-/// the path itself for the legacy form.
+/// Original file name of a stored material.
 pub fn product_material_display_path(path: &str) -> String {
     match product_material_blob_ref(path) {
         Some((_, name)) => name,
-        None => path.to_string(),
+        None => String::new(),
     }
 }
 
@@ -206,7 +173,7 @@ pub struct ProductMaterialPresentation {
     /// the referenced demo's standing status — "live"
     /// while it presents, otherwise the reason it does
     /// not ("down" / "pending_dept" / "pending_admin" /
-    /// "rejected" / "missing" / "legacy_anchor"). Empty
+    /// "rejected" / "missing"). Empty
     /// for the other canonical forms. The faces wear
     /// any non-live value as the 引用已失效 hint.
     pub ref_status: String,
@@ -373,6 +340,10 @@ impl Store {
         product: &ProductRec,
         materials: &[ProductMaterialRec],
     ) -> SResult<ProductRec> {
+        if materials.iter().any(|m| product_material_is_file_kind(&m.kind)
+            && product_material_blob_ref(&m.path).is_none()) {
+            return Err("产品材料文件引用无效".into());
+        }
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
@@ -648,6 +619,12 @@ impl Store {
         url: &str,
         body: &str,
     ) -> SResult<ProductMaterialRec> {
+        if product_material_is_file_kind(kind) && product_material_blob_ref(path).is_none() {
+            return Err("请先上传材料文件".into());
+        }
+        if kind == "ppt" && !matches!(ref_kind, PRODUCT_REF_MODULE_INDEX | PRODUCT_REF_MODULE_VERSION | PRODUCT_REF_SHOWROOM) {
+            return Err("无效的演示材料引用".into());
+        }
         let id = new_id("prm");
         let sort: i64 = self
             .conn
@@ -679,18 +656,13 @@ impl Store {
     /// lists and the add gates accept. A trashed or
     /// absent row is "missing" (list_showroom's trash
     /// overlay is the read, so a trashed demo never
-    /// presents); a live row without a canonical anchor
-    /// is "legacy_anchor" (its presentation chain was
-    /// retired, it cannot be referenced anew); any
-    /// other state stands verbatim ("down" /
-    /// "pending_dept" / "pending_admin" / "rejected").
+    /// presents).
     pub fn showroom_material_ref_status(&self, showroom_id: &str) -> SResult<&'static str> {
         let Some(item) = self.get_showroom(showroom_id)? else {
             return Ok("missing");
         };
         Ok(match item.state.as_str() {
             "live" if item.canon_index_id.is_some() => "live",
-            "live" => "legacy_anchor",
             "down" => "down",
             "pending_dept" => "pending_dept",
             "pending_admin" => "pending_admin",
@@ -710,7 +682,6 @@ impl Store {
         match self.showroom_material_ref_status(showroom_id)? {
             "live" => Ok(()),
             "missing" => Err("所选演示不存在或已删除".into()),
-            "legacy_anchor" => Err("所选演示不是新版索引发布，不能作为产品材料".into()),
             _ => Err("只能添加已发布的演示".into()),
         }
     }
@@ -1363,46 +1334,10 @@ impl Store {
     /// standing snapshot deck, unchanged) as a blob, so
     /// the PPT content stands even when the source is
     /// gone. File materials (video / PDF / Word / Excel / 3D)
-    /// ride as blobs: a blob-form row contributes its
-    /// hash when the bytes stand in this store, and a
-    /// legacy path-form row whose file this machine can
-    /// read is ingested on the spot (the row itself is
-    /// rewritten to the blob form, so the next snapshot
-    /// is already portable); a legacy file this machine
-    /// cannot read keeps its path in the manifest and
-    /// simply has no blob — the receiving side shows
-    /// the material and its open fails honestly rather
-    /// than the material vanishing. Link URLs and intro
-    /// bodies ride verbatim. The cover image blob rides
-    /// too when it stands here. Returns the manifest
-    /// and the blob hashes it references (deck first).
+    /// travel as content-addressed blobs. Never read a file path supplied by a material.
     pub fn product_snapshot_manifest(
         &self,
         product_id: &str,
-    ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
-        self.product_snapshot_manifest_inner(product_id, false)
-    }
-
-    /// The server-side snapshot assembly: a legacy
-    /// path-form file material is ingested only when its
-    /// path stays inside this store's root, and a path
-    /// outside the root neither travels as bytes nor as a
-    /// path string (the manifest row's path is blanked).
-    /// On the owner's own machine the plain form above
-    /// ingests the user's own file, as designed; on the
-    /// organization server the row's path is adder-typed
-    /// text and must never name a server file (Q1).
-    pub fn product_snapshot_manifest_confined(
-        &self,
-        product_id: &str,
-    ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
-        self.product_snapshot_manifest_inner(product_id, true)
-    }
-
-    fn product_snapshot_manifest_inner(
-        &self,
-        product_id: &str,
-        confine_legacy_paths: bool,
     ) -> SResult<Option<(serde_json::Value, Vec<String>)>> {
         let Ok(product) = self.get_product(product_id) else {
             return Ok(None);
@@ -1472,42 +1407,10 @@ impl Store {
                 }
             }
             if product_material_is_file_kind(&m.kind) {
-                match product_material_blob_ref(&m.path) {
-                    Some((hash, _)) => {
-                        if self.file_get(&hash).is_ok() {
-                            push_blob(&mut blobs, &hash);
-                        }
-                    }
-                    None if !m.path.is_empty() => {
-                        // Q1: on the server seat a legacy
-                        // path outside the store root is
-                        // not read at all, and its string
-                        // does not ride the manifest either.
-                        let readable = if confine_legacy_paths {
-                            confined_legacy_material_path(
-                                &self.root,
-                                &m.path,
-                            )
-                        } else {
-                            Some(std::path::PathBuf::from(&m.path))
-                        };
-                        match readable {
-                            None => path = String::new(),
-                            Some(legacy) => {
-                        if let Ok(bytes) = std::fs::read(&legacy) {
-                            let hash = self.file_put(&bytes)?;
-                            path = product_material_blob_path(&hash, &m.path);
-                            let _ = self.conn.execute(
-                                "UPDATE product_materials SET path=?2 WHERE id=?1",
-                                params![m.id, path],
-                            );
-                            push_blob(&mut blobs, &hash);
-                        }
-                            }
-                        }
-                    }
-                    None => {}
-                }
+                let (hash, _) = product_material_blob_ref(&m.path)
+                    .ok_or_else(|| "材料文件引用无效".to_string())?;
+                self.file_get(&hash)?;
+                push_blob(&mut blobs, &hash);
             }
             material_rows.push(serde_json::json!({
                 "kind": m.kind,
@@ -1857,17 +1760,7 @@ impl Store {
                                 ));
                             }
                         }
-                        None => {
-                            if m.path.is_empty()
-                                || !std::path::Path::new(&m.path)
-                                    .exists()
-                            {
-                                issues.push(issue(
-                                    "材料文件路径在本机不存在",
-                                    false,
-                                ));
-                            }
-                        }
+                        None => issues.push(issue("材料文件引用无效", false)),
                     }
                 }
                 "link" => {
@@ -1960,6 +1853,16 @@ impl Store {
     ) -> SResult<ProductRec> {
         if manifest["format"].as_str() != Some("qimu-product-snapshot") {
             return Err("产品快照数据损坏".into());
+        }
+        if let Some(materials) = manifest["materials"].as_array() {
+            for row in materials {
+                let kind = row["kind"].as_str().unwrap_or_default();
+                if product_material_is_file_kind(kind)
+                    && product_material_blob_ref(row["path"].as_str().unwrap_or_default()).is_none()
+                {
+                    return Err("产品快照包含无效的材料文件引用".into());
+                }
+            }
         }
         let mut landed_blobs: Vec<String> = Vec::new();
         for (hash, bytes) in blobs {

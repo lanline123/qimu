@@ -92,28 +92,7 @@ pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): J
     }
 }
 
-/// Guest session issuance is closed (user ruling 2026-12-20
-/// 01:38, revoking the 01:25 guest-browsing ruling): guests
-/// cannot access the server or see any content, so no new
-/// guest token is ever minted. The route stays registered
-/// and always refuses with the standing {error} envelope, so
-/// an old client still holding the anonymous-entry path gets
-/// a clear, parseable refusal instead of a bare 404 it would
-/// report as "server unreachable". Stock guest tokens issued
-/// before the revocation open nothing: every content door
-/// refuses them (auth / auth_opt), and logout below still
-/// lets a client drop one cleanly.
-pub(crate) async fn guest_auth() -> Api<Value> {
-    Err(err(
-        StatusCode::UNAUTHORIZED,
-        "游客无法访问服务器，请实名登录",
-    ))
-}
-
 pub(crate) async fn logout(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    // Any live session may end itself — named, or a stock
-    // guest session from before the revocation (dropping it
-    // is how an old anonymous client disconnects cleanly).
     let token = bearer_token(&headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
     let store = st.store.lock().unwrap();
     match store.session_by_token(&token) {

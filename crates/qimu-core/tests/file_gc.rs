@@ -244,7 +244,7 @@ fn reference_appearing_rescues_candidate() {
 fn saved_library_snapshot_and_delivered_package_survive_sweep() {
     // Q3: a snapshot named only by library_entries (the
     // share was withdrawn, deleting the shares row) and a
-    // package named only by link_share_claims.delivered_hash
+    // package named only by link_share_deliveries.delivered_hash
     // are live references. The sweep must keep both blobs
     // and the snapshot manifest's inner blobs past grace.
     let root = temp_root("saved-snapshot");
@@ -262,7 +262,7 @@ fn saved_library_snapshot_and_delivered_package_survive_sweep() {
         .execute_batch(&format!(
             "INSERT INTO library_entries(id, user_id, item_kind, item_id, title, added_ms, share_id, snapshot_hash)
                VALUES('le1', 'u1', 'product', 'p1', 'Saved', 1, 'gone-share', '{snapshot}');
-             INSERT INTO link_share_claims(token_hash, user_id, claimed_ms, delivered_hash)
+             INSERT INTO link_share_deliveries(token_hash, user_id, delivered_ms, delivered_hash)
                VALUES('tok1', 'u1', 1, '{delivered}');"
         ))
         .unwrap();

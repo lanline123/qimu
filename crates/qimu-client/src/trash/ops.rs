@@ -40,16 +40,6 @@ impl App {
         let mut published_down: Vec<String> = Vec::new();
         let mut any_ok = false;
         for t in targets {
-            if t.kind == "unit"
-                && self.importing.is_some()
-                && self.import_open_units.iter().any(|u| u == &t.id)
-            {
-                failures.push((
-                    t.clone(),
-                    "正在导入成块，暂不能移入回收站".to_string(),
-                ));
-                continue;
-            }
             // A server deck (user ruling 2026-12-15,
             // fifth item): first ask the server's
             // takedown door — it admits an admin of the

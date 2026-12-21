@@ -114,7 +114,7 @@ impl App {
                                 if self.user.is_some() {
                                     self.refresh_all();
                                 } else {
-                                    self.refresh_guest();
+                                    self.refresh_local();
                                 }
                             }
                             self.showroom_detail_toolbar(ui);

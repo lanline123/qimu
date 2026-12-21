@@ -42,5 +42,4 @@
         assert!(!showroom_is_canon(&legacy));
         assert!(showroom_canon_entries(&legacy).is_empty());
         assert_eq!(showroom_card_pages(&legacy), None);
-        assert_eq!(showroom_pages(&legacy).len(), 3);
     }

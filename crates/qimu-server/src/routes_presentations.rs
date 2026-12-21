@@ -12,12 +12,7 @@
 //! landings. This file is read-only and serves only
 //! canon-anchored items. Every read runs under the item
 //! access rule the showroom list already enforces
-//! (`showroom_item_access`; guests and tokenless requests
-//! are refused at auth_opt before any read — ruling
-//! 2026-12-20 01:38 — and the guest-visible None arm below
-//! is retained narrowing, unreachable through the gate),
-//! and a presentation that fails any
-//! gate answers 404, never a partial object: the channel
+//! (showroom_item_access). Unauthorized requests are rejected before reads. A failed item gate answers 404, never a partial object: the channel
 //! must not widen access beyond the item's own audience.
 //! The presentation object itself is core's
 //! `CanonPresentation` — the pin-board-first unified
@@ -45,15 +40,10 @@ fn scope_bucket_matches(scope: &str, bucket: Option<&str>) -> Result<bool, (Stat
 
 /// The one read gate of this channel: the item must exist,
 /// be canon-anchored and be reachable by the caller under
-/// the standing item access rule. (The None arm — the old
-/// guest set — is retained narrowing from 527e4f6e;
-/// auth_opt never yields None since guest browsing was
-/// revoked, ruling 2026-12-20 01:38.) Anything else is a
-/// 404 — an item outside the caller's audience is
-/// indistinguishable from no item.
+/// the standing access rule. Conceal inaccessible records with a 404.
 fn presentation_item_for_read(
     st: &St,
-    user: &Option<UserRec>,
+    user: &UserRec,
     id: &str,
 ) -> Result<qimu_core::store::ShowroomRec, (StatusCode, Json<Value>)> {
     let store = st.store.lock().unwrap();
@@ -64,11 +54,7 @@ fn presentation_item_for_read(
     if item.canon_index_id.is_none() {
         return Err(not_found());
     }
-    let allowed = match user {
-        None => store.guest_item_visible(&item),
-        Some(u) => store.showroom_item_access(u, &item).map_err(bad)?,
-    };
-    if !allowed {
+    if !store.showroom_item_access(user, &item).map_err(bad)? {
         return Err(not_found());
     }
     Ok(item)
@@ -82,35 +68,12 @@ fn presentation_item_value(
     names: Option<&serde_json::Map<String, Value>>,
     item: &qimu_core::store::ShowroomRec,
     submitter_names: &std::collections::HashMap<String, String>,
-    guest: bool,
 ) -> Value {
     let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
     if let Some(map) = names.filter(|map| !map.is_empty()) {
         value["names"] = Value::Object(map.clone());
     }
-    if guest {
-        // Retained narrowing from 527e4f6e: a guest wire
-        // would carry the public face only — no review
-        // stamps, no internal anchors, no user ids (the
-        // submitter's display name below stays — it is the
-        // published attribution). Unreachable since the
-        // revocation; kept so no future caller can widen
-        // the payload by passing a guest through.
-        if let Some(obj) = value.as_object_mut() {
-            for key in [
-                "review_note",
-                "reviewed_by",
-                "reviewed_ms",
-                "source_index_id",
-                "commit_id",
-                "folder_id",
-            ] {
-                obj.remove(key);
-            }
-        }
-    } else {
-        value["submitted_by_id"] = json!(item.submitted_by.clone());
-    }
+    value["submitted_by_id"] = json!(item.submitted_by.clone());
     if let Some(name) = submitter_names.get(&item.submitted_by) {
         value["submitted_by"] = json!(name);
     }
@@ -172,7 +135,7 @@ pub(crate) async fn list_presentations(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    let user = auth_opt(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let bucket = q.get("scope").map(|s| s.as_str()).filter(|s| !s.is_empty());
     // Validate the bucket before any row is read: an unknown
     // bucket is a caller error, not an empty list.
@@ -190,12 +153,7 @@ pub(crate) async fn list_presentations(
         let store = st.store.lock().unwrap();
         let mut items = store.list_showroom(Some("live")).map_err(bad)?;
         items.retain(|item| item.canon_index_id.is_some());
-        match &user {
-            None => items.retain(|item| store.guest_item_visible(item)),
-            Some(u) => {
-                items.retain(|item| store.showroom_item_access(u, item).unwrap_or(false))
-            }
-        }
+        items.retain(|item| store.showroom_item_access(&user, item).unwrap_or(false));
         let mut kept = Vec::new();
         for item in items {
             if scope_bucket_matches(&item.scope, bucket)? {
@@ -279,20 +237,11 @@ pub(crate) async fn list_presentations(
     for (item, (entry_count, page_count, languages, cover_page_id, canon_entries)) in
         kept.iter().zip(summaries)
     {
-        let mut value = presentation_item_value(names.get(&item.id), item, &submitter_names, user.is_none());
+        let mut value = presentation_item_value(names.get(&item.id), item, &submitter_names);
         value["entry_count"] = json!(entry_count);
         value["page_count"] = json!(page_count);
         value["languages"] = json!(languages);
         value["cover_page_id"] = json!(cover_page_id);
-        // The wall presentation rides the same payload the
-        // showroom list attaches to the same records (line
-        // VX): `canon_entries` — the pin board read through
-        // the unified resolution chain in the caller's
-        // presented language — is what the walls' cover /
-        // language machinery consumes, and the retired
-        // legacy resolution leaves `resolved_entries`
-        // empty, exactly as the showroom list presents it.
-        value["resolved_entries"] = json!([]);
         value["canon_entries"] = json!(canon_entries);
         rows.push(value);
     }
@@ -309,7 +258,7 @@ pub(crate) async fn get_presentation(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    let user = auth_opt(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let item = presentation_item_for_read(&st, &user, &id)?;
     let lang = q
         .get("lang")
@@ -338,7 +287,7 @@ pub(crate) async fn get_presentation(
         serde_json::to_value(&presentation).unwrap_or(Value::Null);
     presentation_value["page_count"] = json!(presentation.page_count());
     Ok(Json(json!({
-        "item": presentation_item_value(names.as_ref(), &item, &submitter_names, user.is_none()),
+        "item": presentation_item_value(names.as_ref(), &item, &submitter_names),
         "presentation": presentation_value,
     })))
 }
@@ -361,7 +310,7 @@ pub(crate) async fn fetch_presentation(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    let user = Some(auth(&st, &headers)?);
+    let user = auth(&st, &headers)?;
     let item = presentation_item_for_read(&st, &user, &id)?;
     let lang = q
         .get("lang")
@@ -393,7 +342,7 @@ pub(crate) async fn fetch_presentation(
     if q.get("transfer").map(|v| v == "1").unwrap_or(false) {
         let payload = serde_json::to_vec(&bundle).unwrap_or_default();
         if payload.len() as u64 > qimu_core::transfer::TRANSFER_THRESHOLD {
-            let owner = user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+            let owner = user.id.clone();
             match materialize_transfer(
                 &st,
                 &owner,
@@ -447,7 +396,7 @@ pub(crate) async fn presentation_thumb(
     Path((id, page)): Path<(String, usize)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
-    let user = auth_opt(&st, &headers)?;
+    let user = auth(&st, &headers)?;
     let item = presentation_item_for_read(&st, &user, &id)?;
     let lang = q
         .get("lang")
@@ -895,18 +844,7 @@ mod presentation_channel_tests {
         assert!(list_ids(&cast, Some(&cast.super_tok)).await.contains(&id));
     }
 
-    /// Guest boundary (user ruling 2026-12-20 01:38,
-    /// revoking the 01:25 guest-browsing ruling): guests
-    /// cannot access the server or see any content. A stock
-    /// guest token (minted here directly in the store, as
-    /// one issued before the revocation would stand) and a
-    /// tokenless request are refused at every content door —
-    /// presentations list/detail/thumb/fetch, showroom list,
-    /// module-page content, cache-policy, enterprise status
-    /// — even for a live org_public item, and the guest
-    /// issuance endpoint itself always refuses. Named
-    /// in-scope reads stay open (the sibling tests cover
-    /// them), so the refusal is the guest arm, not the item.
+    /// Anonymous requests and unknown tokens cannot read even public items.
     #[tokio::test]
     async fn guest_session_reads_nothing_and_never_fetches() {
         let cast = fixture("guest");
@@ -928,13 +866,8 @@ mod presentation_channel_tests {
                     "org_public",
                 )
                 .unwrap();
-            (store.create_guest_session(None).unwrap(), public.id)
+            (String::from("invalid-session"), public.id)
         };
-        // Issuance is closed: no new guest token is minted.
-        let (status, _) = guest_auth().await.unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        // Every content door refuses the stock guest token —
-        // list and detail included, public item included.
         for hdrs in [headers(&guest_tok), HeaderMap::new()] {
             let (status, _) =
                 list_presentations(State(cast.st.clone()), hdrs.clone(), query(&[]))

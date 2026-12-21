@@ -81,10 +81,10 @@ fn trash_batch_undo_redo_round_trip() {
     let root = temp_root("batch");
     let store = Store::open(&root).unwrap();
     let u1 = store
-        .insert_showroom("U1", "", None, None, "tester", "live", None, "org_public")
+        .insert_showroom_canonical("U1", "", "fixture-index", "fixture-commit", "tester", "live", None, "org_public")
         .unwrap();
     let u2 = store
-        .insert_showroom("U2", "", None, None, "tester", "live", None, "org_public")
+        .insert_showroom_canonical("U2", "", "fixture-index", "fixture-commit", "tester", "live", None, "org_public")
         .unwrap();
     let r1 = store.trash_add("showroom", &u1.id, "U1", "演示厅", "tester").unwrap();
     let r2 = store.trash_add("showroom", &u2.id, "U2", "演示厅", "tester").unwrap();

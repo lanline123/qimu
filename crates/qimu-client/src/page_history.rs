@@ -1295,7 +1295,7 @@ mod tests {
         let (mut store, _root) = test_store();
         let mut history = PageRefHistory::new();
         let item = store
-            .insert_showroom("U", "", None, None, "tester", "live", None, "org_public")
+            .insert_showroom_canonical("U", "", "fixture-index", "fixture-commit", "tester", "live", None, "org_public")
             .unwrap();
         let row = store
             .trash_add("showroom", &item.id, "U", "演示厅", "tester")

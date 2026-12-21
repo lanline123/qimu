@@ -13,7 +13,6 @@
 //! 20.1 条目层 / 模块详情 31，标题行下的引导文案明示去向）。
 
 use super::*;
-use std::collections::{HashMap, HashSet};
 
 /// One open native sequence thumbnails view (the 100
 /// convergence): the payload of the thumbnails view slot
@@ -76,72 +75,6 @@ impl App {
         } else {
             false
         }
-    }
-
-    /// Collect 大图预览 (105) context for `pages` from one payload's
-    /// resolved entries (an index detail payload or a deck
-    /// item): version_id -> (unit_id, resolved version).
-    /// Entries whose version is not needed, or already
-    /// collected, are skipped.
-    fn collect_ctx(
-        payload: &Value,
-        needed: &HashSet<String>,
-        map: &mut HashMap<String, (String, Value)>,
-    ) {
-        let Some(entries) = payload
-            .get("resolved_entries")
-            .and_then(Value::as_array)
-        else {
-            return;
-        };
-        for entry in entries {
-            let version = &entry["resolved"];
-            let vid = s(version, "id");
-            if vid.is_empty()
-                || !needed.contains(&vid)
-                || map.contains_key(&vid)
-            {
-                continue;
-            }
-            map.insert(vid, (s(entry, "unit_id"), version.clone()));
-        }
-    }
-
-    /// The 大图预览 (105) context for a page sequence, collected from
-    /// every payload the client already holds: the open index
-    /// detail and the showroom item collections
-    /// (find_showroom_item's universe, share records
-    /// included; the legacy units cache arm retired with
-    /// batch 2). Shared with the notes slot's Pages builder (view
-    /// slots, phase 2), whose save base and row titles come
-    /// from these same held version payloads.
-    pub(super) fn held_ctx(
-        &self,
-        pages: &[ShowroomPage],
-    ) -> HashMap<String, (String, Value)> {
-        let needed: HashSet<String> = pages
-            .iter()
-            .map(|p| p.version_id.clone())
-            .collect();
-        let mut map: HashMap<String, (String, Value)> = HashMap::new();
-        for item in self
-            .showroom_pending
-            .iter()
-            .chain(self.review.records.iter())
-            .chain(self.showroom_live.iter())
-            .chain(self.local_showroom.iter())
-            .chain(self.inbox.iter())
-        {
-            Self::collect_ctx(item, &needed, &mut map);
-        }
-        for space in self.group_spaces.iter() {
-            if let Some(items) = space["items"].as_array() {
-                for item in items {
-                    Self::collect_ctx(item, &needed, &mut map);
-                }
-            }
-        }
-        map
     }
 
     /// Build the native thumbnails payload for a

@@ -317,11 +317,11 @@ mod collaboration_tests {
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
 
         let item = store
-            .insert_showroom(
+            .insert_showroom_canonical(
                 "演示稿",
                 "",
-                None,
-                None,
+                "fixture-index",
+                "fixture-commit",
                 "Alice",
                 "live",
                 None,
@@ -364,11 +364,11 @@ mod collaboration_tests {
         let group_id = store.create_custom_group(&alice.id, "项目组").unwrap();
         store.add_custom_group_member(&group_id, &bob.id).unwrap();
         let item = store
-            .insert_showroom(
+            .insert_showroom_canonical(
                 "演示稿",
                 "",
-                None,
-                None,
+                "fixture-index",
+                "fixture-commit",
                 "Alice",
                 "live",
                 None,

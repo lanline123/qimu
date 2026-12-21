@@ -69,7 +69,7 @@ fn org(tag: &str) -> (std::path::PathBuf, Org) {
 
 fn row_by(store: &Store, submitter: &str) -> String {
     store
-        .insert_showroom("演示", "", None, None, submitter, "published", None, "org")
+        .insert_showroom_canonical("演示", "", "fixture-index", "fixture-commit", submitter, "published", None, "org")
         .unwrap()
         .id
 }

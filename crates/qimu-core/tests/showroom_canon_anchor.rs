@@ -115,8 +115,6 @@ fn canon_publish_writes_anchor_and_module_pins_but_no_legacy_showroom_pins() {
 
     assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
     assert_eq!(rec.canon_commit_id.as_deref(), Some(commit_id.as_str()));
-    assert!(rec.source_index_id.is_none());
-    assert!(rec.commit_id.is_none());
 
     // Criterion: no legacy pins for a canonical publish…
     assert_eq!(
@@ -158,12 +156,6 @@ fn canon_publish_writes_anchor_and_module_pins_but_no_legacy_showroom_pins() {
         Some(commit_id.as_str())
     );
 
-    // A legacy insert still carries no canonical anchor.
-    let legacy = store
-        .insert_showroom("旧演示", "", None, None, "tester", "live", None, "org_public")
-        .unwrap();
-    assert!(legacy.canon_index_id.is_none());
-    assert!(legacy.canon_commit_id.is_none());
 }
 
 #[test]
@@ -294,8 +286,6 @@ fn canon_reanchor_updates_the_standing_row_and_refuses_legacy_rows() {
     let after = store.get_showroom(&rec.id).unwrap().unwrap();
     assert_eq!(after.canon_commit_id.as_deref(), Some(commit2.as_str()));
     assert_eq!(after.title, "演示·改名");
-    assert!(after.source_index_id.is_none());
-    assert!(after.commit_id.is_none());
     assert_eq!(
         store.list_showroom(None).unwrap().len(),
         1,
@@ -312,19 +302,7 @@ fn canon_reanchor_updates_the_standing_row_and_refuses_legacy_rows() {
     let board = store.list_module_index_pins(&index_id).unwrap().unwrap();
     assert_eq!(board.commit_id, commit2);
 
-    // The legacy twin stays out of reach: a legacy row has
-    // no canonical anchor to re-point, and a missing row is
-    // the same refusal.
-    let legacy = store
-        .insert_showroom("旧演示", "", None, None, "tester", "live", None, "org_public")
-        .unwrap();
-    assert!(store
-        .update_showroom_canon_anchor(&legacy.id, "x", &commit2)
-        .is_err());
     assert!(store
         .update_showroom_canon_anchor("shr-missing", "x", &commit2)
         .is_err());
-    let legacy_after = store.get_showroom(&legacy.id).unwrap().unwrap();
-    assert!(legacy_after.canon_index_id.is_none());
-    assert!(legacy_after.canon_commit_id.is_none());
 }

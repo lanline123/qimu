@@ -188,7 +188,7 @@ fn permanent_precheck_rejects_retired_tiers_and_png() {
     let (store, _draft, _page_id, hash) = fixture("media-permanent-tiers");
     for tier in ["96", "custom:150"] {
         let err = store.media_permanent_impact(&hash, tier).unwrap_err();
-        assert!(err.contains("96 PPI 和自定义 PPI 已取消"), "{err}");
+        assert!(err.contains("图片品质只能选原图"), "{err}");
         assert!(store
             .compress_media_permanent(&hash, tier, "test", "x")
             .unwrap_err()

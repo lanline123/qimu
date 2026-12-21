@@ -305,11 +305,7 @@ impl Store {
         Ok((token, user))
     }
 
-    /// Load a session row, enforcing its lifetime: an expired row
-    /// is deleted on sight and reads as absent. Guest sessions age
-    /// from issue (created_ms, 24h); named sessions age from last
-    /// activity (last_seen_ms, 30 days) and slide forward on use —
-    /// the touch is throttled so plain reads stay reads, mostly.
+    /// Named sessions expire after 30 days of inactivity.
     pub fn session_by_token(&self, token: &str) -> SResult<Option<SessionRec>> {
         let row = self.conn.query_row(
             "SELECT kind, user_id, client_ip, created_ms, last_seen_ms, install_id, device_id FROM sessions WHERE token=?1",
@@ -335,18 +331,13 @@ impl Store {
             Err(e) => return Err(db_err(e)),
         };
         let now = now_ms();
-        let expired = if s.kind == "guest" {
-            now - s.created_ms > GUEST_TTL_MS
-        } else {
-            now - s.last_seen_ms > USER_IDLE_TTL_MS
-        };
-        if expired {
+        if s.user_id.is_none() || s.kind != "user" || now - s.last_seen_ms > USER_IDLE_TTL_MS {
             let _ = self
                 .conn
                 .execute("DELETE FROM sessions WHERE token=?1", params![token]);
             return Ok(None);
         }
-        if s.kind != "guest" && now - s.last_seen_ms > SESSION_TOUCH_MS {
+        if now - s.last_seen_ms > SESSION_TOUCH_MS {
             let _ = self.conn.execute(
                 "UPDATE sessions SET last_seen_ms=?2 WHERE token=?1",
                 params![token, now],
@@ -359,29 +350,6 @@ impl Store {
             }
         }
         Ok(Some(s))
-    }
-
-    /// Issue an anonymous guest session (org-model G1): the client
-    /// presents only the server address it connects to; the server
-    /// hands back an opaque token whose row remembers the issuing
-    /// IP and time. That row is the whole of the minimal audit
-    /// trail for anonymous reads this phase (G4 — no separate
-    /// audit table). Expired guest rows are swept opportunistically
-    /// here.
-    pub fn create_guest_session(&self, client_ip: Option<&str>) -> SResult<String> {
-        let now = now_ms();
-        let _ = self.conn.execute(
-            "DELETE FROM sessions WHERE kind='guest' AND created_ms < ?1",
-            params![now - GUEST_TTL_MS],
-        );
-        let token = new_token();
-        self.conn
-            .execute(
-                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms) VALUES(?1,NULL,?2,'guest',?3,?2)",
-                params![token, now, client_ip],
-            )
-            .map_err(db_err)?;
-        Ok(token)
     }
 
     /// The seeded owner of a standalone installation: the first

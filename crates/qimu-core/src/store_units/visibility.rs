@@ -356,18 +356,14 @@ mod tests {
             .unwrap());
     }
 
-    /// C2: an org_public canon deck reaches every member and
-    /// the guest funnel — version and presented pages only.
+    /// Public presentations reach every member.
     #[test]
-    fn c2_canon_deck_org_public_and_guest() {
+    fn c2_canon_deck_org_public() {
         let mut o = org("c2");
-        let (module_id, v1, zh, en) = mk_canon_module(&mut o, "CM2", 1, 1);
+        let (module_id, v1, _zh, _en) = mk_canon_module(&mut o, "CM2", 1, 1);
         let alice = o.alice.clone();
         mk_canon_deck(&mut o, &alice, "org_public", "live", &module_id, &v1);
         assert!(canon_sees(&o, &o.bob, &v1));
-        assert!(o.store.guest_canon_published_version(&v1).unwrap());
-        assert!(o.store.guest_canon_published_page(&zh[0]).unwrap());
-        assert!(!o.store.guest_canon_published_page(&en[0]).unwrap());
     }
 
     /// C3: a canon deck that is not live cascades nothing —
@@ -375,13 +371,11 @@ mod tests {
     #[test]
     fn c3_pending_canon_deck_cascades_nothing() {
         let mut o = org("c3");
-        let (module_id, v1, zh, _en) = mk_canon_module(&mut o, "CM3", 1, 0);
+        let (module_id, v1, _zh, _en) = mk_canon_module(&mut o, "CM3", 1, 0);
         let alice = o.alice.clone();
         mk_canon_deck(&mut o, &alice, "org_public", "pending", &module_id, &v1);
         assert!(!canon_sees(&o, &o.bob, &v1));
         assert!(!canon_sees(&o, &o.a1m, &v1));
-        assert!(!o.store.guest_canon_published_version(&v1).unwrap());
-        assert!(!o.store.guest_canon_published_page(&zh[0]).unwrap());
     }
 
     /// C4: retracting the canon deck (leaves `live`) removes
@@ -395,7 +389,6 @@ mod tests {
         assert!(canon_sees(&o, &o.bob, &v1));
         o.store.set_showroom_state(&item.id, "rejected").unwrap();
         assert!(!canon_sees(&o, &o.bob, &v1));
-        assert!(!o.store.guest_canon_published_version(&v1).unwrap());
     }
 
     /// C5: a private-scope canon deck grants the submitter
@@ -410,6 +403,5 @@ mod tests {
         assert!(canon_sees(&o, &o.alice, &v1));
         assert!(!canon_sees(&o, &o.a1m, &v1));
         assert!(!canon_sees(&o, &o.bob, &v1));
-        assert!(!o.store.guest_canon_published_version(&v1).unwrap());
     }
 }

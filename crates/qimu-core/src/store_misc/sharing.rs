@@ -279,28 +279,6 @@ impl Store {
         item_kind: &str,
         item_id: &str,
     ) -> SResult<Option<Vec<u8>>> {
-        self.share_snapshot_bytes_inner(item_kind, item_id, false)
-    }
-
-    /// The organization-server seat of
-    /// `share_snapshot_bytes`: a product manifest is
-    /// assembled with legacy material paths confined to
-    /// the store root, so a share can never carry bytes
-    /// (or a path string) from outside it (Q1).
-    pub fn share_snapshot_bytes_confined(
-        &self,
-        item_kind: &str,
-        item_id: &str,
-    ) -> SResult<Option<Vec<u8>>> {
-        self.share_snapshot_bytes_inner(item_kind, item_id, true)
-    }
-
-    fn share_snapshot_bytes_inner(
-        &self,
-        item_kind: &str,
-        item_id: &str,
-        confine_legacy_paths: bool,
-    ) -> SResult<Option<Vec<u8>>> {
         fn finish(
             materialized: (
                 Vec<crate::pptx::Package>,
@@ -365,11 +343,7 @@ impl Store {
                 }
                 finish(self.strategy_export_material(index_id, &entries)?)
             }
-            "product" => match if confine_legacy_paths {
-                self.product_snapshot_manifest_confined(item_id)?
-            } else {
-                self.product_snapshot_manifest(item_id)?
-            } {
+            "product" => match self.product_snapshot_manifest(item_id)? {
                 Some((manifest, _blobs)) => Ok(Some(
                     serde_json::to_vec(&manifest)
                         .map_err(|e| format!("产品快照组装失败：{e}"))?,
@@ -822,22 +796,7 @@ impl Store {
     /// no password re-ask (both were presented at the
     /// first claim).
     ///
-    /// The exactly-once cursor is PER DEVICE (old-tail
-    /// T6): the same account on two machines must land
-    /// the new package on both, so the delivery record
-    /// keys on (token_hash, user_id, device_id) — the
-    /// device being the business deviceId the session
-    /// logged in from (user ruling 2026-12-20; the
-    /// statistics installId no longer keys business
-    /// state). The account-level claim row stays as
-    /// the authorization registry (who may claim by
-    /// identity at all) and keeps its `delivered_hash`
-    /// as the last package delivered to any device,
-    /// for downgrade compatibility; it no longer gates
-    /// delivery. A session carrying no device id
-    /// (older client, CLI) lands in the empty-device
-    /// bucket, which keeps the legacy one-cursor
-    /// behaviour among such sessions only.
+    /// Account claims grant access. Delivery progress belongs to each device.
     pub fn claim_link_share_record(
         &self,
         token_hash: &str,
@@ -846,19 +805,16 @@ impl Store {
         delivered_hash: &str,
     ) -> SResult<()> {
         let now = now_ms();
-        self.conn
-            .execute(
-                "INSERT INTO link_share_claims(token_hash, user_id, claimed_ms, delivered_hash) VALUES(?1,?2,?3,?4) ON CONFLICT(token_hash, user_id) DO UPDATE SET delivered_hash=excluded.delivered_hash",
-                params![token_hash, user_id, now, delivered_hash],
-            )
-            .map_err(db_err)?;
-        self.conn
-            .execute(
-                "INSERT INTO link_share_deliveries(token_hash, user_id, device_id, delivered_hash, delivered_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(token_hash, user_id, device_id) DO UPDATE SET delivered_hash=excluded.delivered_hash, delivered_ms=excluded.delivered_ms",
-                params![token_hash, user_id, device_id, delivered_hash, now],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO link_share_claims(token_hash, user_id, claimed_ms) VALUES(?1,?2,?3) ON CONFLICT(token_hash, user_id) DO NOTHING",
+            params![token_hash, user_id, now],
+        ).map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO link_share_deliveries(token_hash, user_id, device_id, delivered_hash, delivered_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(token_hash, user_id, device_id) DO UPDATE SET delivered_hash=excluded.delivered_hash, delivered_ms=excluded.delivered_ms",
+            params![token_hash, user_id, device_id, delivered_hash, now],
+        ).map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// The package hash last delivered to THIS DEVICE
@@ -879,82 +835,17 @@ impl Store {
         user_id: &str,
         device_id: &str,
     ) -> SResult<Option<String>> {
-        let claimed: Option<String> = self
-            .conn
+        self.conn
             .query_row(
-                "SELECT delivered_hash FROM link_share_claims WHERE token_hash=?1 AND user_id=?2",
-                params![token_hash, user_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if claimed.is_none() {
-            return Ok(None);
-        }
-        let delivered: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT delivered_hash FROM link_share_deliveries WHERE token_hash=?1 AND user_id=?2 AND device_id=?3",
+                "SELECT COALESCE(d.delivered_hash, '') FROM link_share_claims c
+                 LEFT JOIN link_share_deliveries d ON d.token_hash=c.token_hash
+                   AND d.user_id=c.user_id AND d.device_id=?3
+                 WHERE c.token_hash=?1 AND c.user_id=?2",
                 params![token_hash, user_id, device_id],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(db_err)?;
-        Ok(Some(delivered.unwrap_or_default()))
-    }
-
-    /// Legacy adoption (user ruling 2026-12-20): a
-    /// delivery cursor recorded under the installId by
-    /// a pre-deviceId client is claimed ONCE into the
-    /// deviceId row — same delivered hash, legacy row
-    /// removed — so upgrading never re-offers a package
-    /// this machine already landed, and never strands
-    /// the cursor under the statistics identity. When
-    /// the device row already stands it wins and the
-    /// legacy row is left for the old client that wrote
-    /// it. Returns the device cursor exactly as
-    /// `link_claim_delivered` would after adoption.
-    pub fn adopt_legacy_link_delivery(
-        &self,
-        token_hash: &str,
-        user_id: &str,
-        device_id: &str,
-        legacy_install_id: &str,
-    ) -> SResult<Option<String>> {
-        let standing = self.link_claim_delivered(token_hash, user_id, device_id)?;
-        if standing.is_none()
-            || device_id.is_empty()
-            || legacy_install_id.is_empty()
-            || legacy_install_id == device_id
-            || standing.as_deref() != Some("")
-        {
-            return Ok(standing);
-        }
-        let legacy: Option<(String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT delivered_hash, delivered_ms FROM link_share_deliveries WHERE token_hash=?1 AND user_id=?2 AND device_id=?3",
-                params![token_hash, user_id, legacy_install_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(db_err)?;
-        let Some((hash, ms)) = legacy else {
-            return Ok(standing);
-        };
-        self.conn
-            .execute(
-                "INSERT INTO link_share_deliveries(token_hash, user_id, device_id, delivered_hash, delivered_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(token_hash, user_id, device_id) DO NOTHING",
-                params![token_hash, user_id, device_id, hash, ms],
-            )
-            .map_err(db_err)?;
-        self.conn
-            .execute(
-                "DELETE FROM link_share_deliveries WHERE token_hash=?1 AND user_id=?2 AND device_id=?3",
-                params![token_hash, user_id, legacy_install_id],
-            )
-            .map_err(db_err)?;
-        Ok(Some(hash))
+            .map_err(db_err)
     }
 
     /// Every link share carrying a follow source, as
@@ -1308,12 +1199,6 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM link_shares WHERE token_hash=?1",
-                params![token_hash],
-            )
-            .map_err(db_err)?;
-        self.conn
-            .execute(
-                "DELETE FROM link_share_claims WHERE token_hash=?1",
                 params![token_hash],
             )
             .map_err(db_err)?;
@@ -1727,59 +1612,5 @@ impl Store {
             out.push((version, entry.language, pages));
         }
         out
-    }
-
-    /// Guest (anonymous) visibility of a showroom item (org-model
-    /// G2/G3): live, and carrying the org_public scope. That is the
-    /// whole of the anonymous visible set this phase (DESIGN §2.3).
-    pub fn guest_item_visible(&self, item: &ShowroomRec) -> bool {
-        item.state == "live" && scope_allows_guest(&item.scope)
-    }
-
-    /// Whether a canonical module version is among the versions
-    /// some live org_public canon-anchored showroom item
-    /// presents (the guest funnel's canonical arm; the legacy
-    /// arm retired with the old version routes, retire batch
-    /// 4): a guest reaches a canonical version only through a
-    /// published presentation's source chain, never by bare
-    /// version id, and only the exact formal version the
-    /// presentation resolves to.
-    pub fn guest_canon_published_version(&self, version_id: &str) -> SResult<bool> {
-        for item in self.list_showroom(Some("live"))? {
-            if !scope_allows_guest(&item.scope) {
-                continue;
-            }
-            if self
-                .canon_presented_versions(&item)
-                .iter()
-                .any(|(v, _, _)| v.id == version_id)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Page-level guest reach on the canonical arm: the page
-    /// entity must sit in the presented language group of a
-    /// version a live org_public canon-anchored item presents.
-    /// A sibling page of the same version in another language
-    /// group, or in no presented group, stays unreachable —
-    /// the presentation shows exactly these pages and the
-    /// guest funnel grants exactly what it shows.
-    pub fn guest_canon_published_page(&self, page_id: &str) -> SResult<bool> {
-        for item in self.list_showroom(Some("live"))? {
-            if !scope_allows_guest(&item.scope) {
-                continue;
-            }
-            if self
-                .canon_presented_versions(&item)
-                .iter()
-                .any(|(_, _, pages)| pages.iter().any(|p| p == page_id))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 }

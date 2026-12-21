@@ -55,12 +55,6 @@
 //!   pin boards are what present today. The version layer
 //!   still names every version holding a reference,
 //!   historical entries included by construction.
-//! - Legacy anchors cannot name a canonical page entity
-//!   (showroom rows without `canon_index_id`, product
-//!   materials of ref kind `deck` / `index`, shares of
-//!   other item kinds): they are counted in the
-//!   `legacy_*` fields, never silently dropped and never
-//!   guessed into a hit.
 //! - Everything is read from the one database this `Store`
 //!   opened. On the organization server that is the
 //!   authoritative share/showroom/product record; in a
@@ -289,15 +283,6 @@ pub struct PageBackrefs {
     pub showroom: Vec<BackrefShowroom>,
     pub products: Vec<BackrefProduct>,
     pub shares: BackrefShares,
-    /// Legacy anchors that cannot name a canonical page
-    /// entity, counted so the gap is visible: showroom
-    /// rows without a canon anchor, product materials of
-    /// ref kind `deck`/`index`, shares/link shares of
-    /// other kinds. These are library-wide counts, not
-    /// per-page hits.
-    pub legacy_showroom: i64,
-    pub legacy_product_materials: i64,
-    pub legacy_shares: i64,
     /// Layers skipped because their tables are absent from
     /// this database ("showroom" / "products" / "shares").
     pub unavailable_layers: Vec<String>,
@@ -455,9 +440,6 @@ impl crate::store::Store {
             showroom: Vec::new(),
             products: Vec::new(),
             shares: BackrefShares::default(),
-            legacy_showroom: 0,
-            legacy_product_materials: 0,
-            legacy_shares: 0,
             unavailable_layers: Vec::new(),
             layer_errors: Vec::new(),
         };
@@ -706,14 +688,6 @@ impl crate::store::Store {
 
         // ---- layer 4: showroom （演示） ----
         if table_exists(conn, "showroom").map_err(db)? {
-            report.legacy_showroom = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM showroom
-                     WHERE canon_index_id IS NULL OR canon_index_id=''",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(db)?;
             let trashed = trashed_object_ids(conn, "showroom").map_err(db)?;
             let mut stmt = conn
                 .prepare(
@@ -805,14 +779,6 @@ impl crate::store::Store {
         if table_exists(conn, "products").map_err(db)?
             && table_exists(conn, "product_materials").map_err(db)?
         {
-            report.legacy_product_materials = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM product_materials
-                     WHERE ref_kind IN ('deck','index')",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(db)?;
             let trashed = trashed_object_ids(conn, "product").map_err(db)?;
             let mut stmt = conn
                 .prepare(
@@ -1018,24 +984,6 @@ impl crate::store::Store {
                 "product" => product_share_hits.contains(id),
                 _ => false,
             };
-            report.legacy_shares = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM shares
-                     WHERE item_kind NOT IN ('module_index','showroom','product')",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map_err(db)?;
-            if table_exists(conn, "link_shares").map_err(db)? {
-                report.legacy_shares += conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM link_shares
-                         WHERE source_kind NOT IN ('module_index','showroom','product')",
-                        [],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .map_err(db)?;
-            }
             let mut stmt = conn
                 .prepare(
                     "SELECT id, item_kind, item_id, title, from_user,

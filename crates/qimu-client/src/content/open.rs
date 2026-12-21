@@ -9,15 +9,6 @@ impl App {
     }
 
     pub(crate) fn open_unit_detail_with_stack(&mut self, unit_id: &str, push: bool) {
-        // A staged import's one-page wrappers are about to be
-        // absorbed by grouping (audit N1): opening one now would
-        // leave the detail frame pointing at a permanently
-        // deleted id, and any edit made in it would be silently
-        // discarded. Refuse until the import settles.
-        if self.importing.is_some() && self.import_open_units.iter().any(|u| u == unit_id) {
-            self.say("该页正在导入成块，完成后再打开");
-            return;
-        }
         if push
             && matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id)
         {

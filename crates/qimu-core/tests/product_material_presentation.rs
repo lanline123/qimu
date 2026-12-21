@@ -290,27 +290,9 @@ fn export_material_carries_the_real_page_bytes() {
         vec!["SR2B-A1".to_string(), "SR2B-A2".to_string()]
     );
 
-    // Legacy materials are not the canonical export's
-    // business, for export and presentation alike.
-    let deck_material = store
-        .add_product_material(&product.id, "ppt", "演示", "deck", "deck-1", "", "")
-        .unwrap();
     assert!(store
-        .product_material_export(&deck_material, Some("zh"))
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        store
-            .product_material_presentation(&deck_material, Some("zh"))
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .product_material_canon_entries(&deck_material, Some("zh"))
-            .unwrap(),
-        None
-    );
+        .add_product_material(&product.id, "ppt", "演示", "deck", "deck-1", "", "")
+        .is_err());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

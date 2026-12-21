@@ -71,7 +71,6 @@ mod settings_ui;
 mod shell;
 mod smart_ui;
 mod showroom;
-mod showroom_cache;
 mod showroom_walls;
 mod sidebar;
 mod stats_hello;
@@ -412,18 +411,6 @@ enum ConfirmAction {
         /// written. None for every non-ledger seat.
         ledger: Option<(String, Value)>,
     },
-    /// Library discovery (2026-11-25): the post-relocation prompt's
-    /// affirmative answer — delete the source library a verified
-    /// relocation into the standard directory left behind.
-    DeleteOldLibrary(std::path::PathBuf),
-    /// Tier-B library rescue (2026-11-30 librescue line): the
-    /// affirmative answer to the "a much fuller old library
-    /// exists" prompt — registers the switch in the bootstrap
-    /// config; the switch itself executes inside the next
-    /// launch's library resolution, before any store opens
-    /// (the running session's library is never swapped under
-    /// it). Carries the candidate library's directory.
-    AcceptRescue(std::path::PathBuf),
     /// Settings → 服务器卡片「关闭服务器」 (user ruling
     /// 2026-11-25): carries the saved-connection index whose
     /// server receives POST /v1/admin/shutdown.
@@ -512,7 +499,7 @@ struct App {
     /// latch above whenever a call to the active server fails at
     /// transport level; the strike count doubles the cooldown
     /// (60s → 120s → 240s → 300s cap). While it runs, the patrol
-    /// paths (refresh_org / refresh_guest / apply_dirty's org
+    /// paths (refresh_org / apply_dirty's org
     /// group) fire no REST at all; when it expires, liveness is
     /// re-probed on a worker thread (org_probe_rx), never inside
     /// a frame. User-initiated calls are never gated, and any
@@ -872,8 +859,6 @@ struct App {
     new_team_name: String,
     team_create_open: bool,
     team_member_pick: String,
-    cache_entries: Vec<Value>,
-    cache_auto: bool,
     my_contacts: Vec<String>,
     // (The legacy PPT fragment clipboard's App state —
     // ppt_clip / clip_arb_seq / clip_probe_cache /
@@ -1145,11 +1130,6 @@ struct App {
     /// discipline as `translate_gen` for the REST-fallback import
     /// worker, which captures the connection at spawn.
     import_gen: u64,
-    /// Wrapper unit ids of the in-flight staged import, between
-    /// its Opened beat and its Done (audit N1): grouping is about
-    /// to absorb those units, so opening / editing / trashing
-    /// them is refused until the import settles.
-    import_open_units: Vec<String>,
     /// PDF preview request generation (audit M3): bumped by every
     /// open / page flip; render results carrying an older
     /// generation are stale and dropped.
@@ -1329,8 +1309,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         startup_mark("app_new_begin");
         // Perf P1 (cold start): the local library open —
-        // library discovery (candidate probes, registry
-        // reads), the staged-migration swap and the SQLite
+        // library path resolution, the staged-migration swap and the SQLite
         // open with its schema/migration passes — is
         // independent of the window-side setup below (GL
         // identity, image loaders, system fonts, i18n,
@@ -1439,7 +1418,6 @@ impl App {
             }
             (local, local_open_error)
         };
-        if local.is_some() { migrate_cache_dir_once(); }
         let local = local.map(std::sync::Arc::new);
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         let (stage_tx, stage_rx) = std::sync::mpsc::channel();
@@ -1575,8 +1553,6 @@ impl App {
             new_team_name: String::new(),
             team_create_open: false,
             team_member_pick: String::new(),
-            cache_entries: load_cache_index(),
-            cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
             clip_cap_rx: None,
             clip_cap_started: None,
@@ -1659,7 +1635,6 @@ impl App {
             ext_stamp: None,
             ext_poll_due: None,
             import_gen: 0,
-            import_open_units: vec![],
             pdf_seq: 0,
             must_change_pw: false,
             pw_change_old: String::new(),
@@ -1723,87 +1698,6 @@ impl App {
             share_unlock_dialog: None,
             link_update_queue: Vec::new(),
         };
-        // Library discovery (2026-11-25): when this launch relocated
-        // an old library into the standard directory and the new
-        // library opened, apply the stored disposition policy to
-        // the source. The new library being open IS the
-        // re-confirmation the policy requires before any deletion;
-        // when the open failed, nothing is deleted and nothing is
-        // asked. On the relocation-failure fallback there is no
-        // `migrated_from` at all — the source is the live library.
-        if app.local.is_some() {
-            let resolution = local_store::library_resolution();
-            if let Some(src) = &resolution.migrated_from {
-                match local_store::read_bootstrap().policy() {
-                    local_store::OldLibraryPolicy::Delete => {
-                        match std::fs::remove_dir_all(src) {
-                            Ok(()) => eprintln!(
-                                "[qimu] 搬迁后的旧库已按设置（删除）移除：{}",
-                                src.display()
-                            ),
-                            Err(e) => {
-                                eprintln!(
-                                    "[qimu] 搬迁后的旧库删除失败（{e}）：{}",
-                                    src.display()
-                                );
-                                // Not stderr-only (audit P5): the
-                                // old libraries usually sit under
-                                // Program Files, where this delete
-                                // routinely lacks permission — the
-                                // user who chose "delete" must hear
-                                // that it did not happen.
-                                app.msg = format!(
-                                    "旧库自动删除失败（{e}）：{} 仍保留在原处，可手动删除，或在设置里调整旧库处置",
-                                    src.display()
-                                );
-                            }
-                        }
-                    }
-                    local_store::OldLibraryPolicy::Ask => {
-                        app.overlays.push(Overlay::Confirm(ConfirmState {
-                            title: "旧库搬迁完成".to_string(),
-                            body: format!(
-                                "已把旧版本的数据目录从 {} 搬到新目录 {}，内容已核对完整，新库已启用。旧目录里的那份库还留着，不影响使用，只是多占一份空间。要现在删除旧库吗？",
-                                src.display(),
-                                resolution.dir.display()
-                            ),
-                            confirm_label: "删除旧库".to_string(),
-                            danger: true,
-                            action: ConfirmAction::DeleteOldLibrary(src.clone()),
-                        }));
-                    }
-                    local_store::OldLibraryPolicy::Keep => {}
-                }
-            }
-        }
-        // Tier-B rescue offer (2026-11-30 librescue line): the
-        // launch's count comparison found an old library holding
-        // decisively more than the one just opened. The offer
-        // was recorded as shown when the resolution produced
-        // it, so dismissing this prompt is final for that
-        // candidate fingerprint — it re-offers only if the
-        // candidate's content changes materially.
-        if app.local.is_some() {
-            let resolution = local_store::library_resolution();
-            if let Some(offer) = &resolution.rescue_offer {
-                app.overlays.push(Overlay::Confirm(ConfirmState {
-                    title: "发现内容更多的旧库".to_string(),
-                    body: format!(
-                        "在旧位置 {} 找到一个旧版本数据库，内容明显多于当前库（旧库：{} 模块 / {} 版本 / {} 索引；当前库：{} / {} / {}）。切换不会删除当前库：下次启动切换时，它会被完整保留到同目录下的备份文件夹。要在下次启动时切换到旧库吗？",
-                        offer.candidate.display(),
-                        offer.candidate_counts.modules,
-                        offer.candidate_counts.versions,
-                        offer.candidate_counts.indexes,
-                        offer.current_counts.modules,
-                        offer.current_counts.versions,
-                        offer.current_counts.indexes,
-                    ),
-                    confirm_label: "下次启动时切换".to_string(),
-                    danger: false,
-                    action: ConfirmAction::AcceptRescue(offer.candidate.clone()),
-                }));
-            }
-        }
         // Local library failed to open (hole 3, 2026-11-30
         // librescue line): working data has no other feed —
         // the REST fallback that used to stand in was
@@ -2806,33 +2700,9 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
-        // Collect import events (worker thread — the import
-        // never runs on the UI thread; see act_import_ppt). An
-        // `Opened` beat refreshes the wall onto the freshly
-        // landed pages but leaves the import marked as running;
-        // only `Done` clears it.
+        // Drain import worker events for the current generation.
         while let Ok(ev) = self.import_rx.try_recv() {
             match ev {
-                ImportEvent::Opened(g, m, units) => {
-                    if g == self.import_gen {
-                        self.say(m);
-                        self.import_open_units = units;
-                        // Non-blocking snapshot refresh: the
-                        // grouping stage may still hold the store
-                        // lock, and this frame must not park on
-                        // it (freeze audit F3); a missed snapshot
-                        // retries via open_refresh_pending below.
-                        self.refresh_opened();
-                    }
-                    // One beat per frame: a `Done` already
-                    // queued behind this `Opened` is handled on
-                    // the next frame, so the just-opened cards
-                    // get a painted frame of their own instead
-                    // of being folded into the completion
-                    // refresh (both events draining in one frame
-                    // is what made every page appear at once).
-                    break;
-                }
                 ImportEvent::Done(g, Ok((m, landed_modules))) => {
                     if g == self.import_gen {
                         self.importing = None;
@@ -2867,7 +2737,6 @@ impl eframe::App for App {
                     if g == self.import_gen {
                         self.importing = None;
                         self.open_refresh_pending = false;
-                        self.import_open_units.clear();
                         // Seam import-insert (line ZA): a
                         // failed import inserts nothing —
                         // its ticket retires with the beat.
@@ -2908,7 +2777,6 @@ impl eframe::App for App {
                     if g == self.import_gen {
                         self.importing = None;
                         self.open_refresh_pending = false;
-                        self.import_open_units.clear();
                         self.canonical_import_insert_abandon();
                         self.say(m);
                     }
@@ -3456,58 +3324,6 @@ impl App {
                 }
                 ConfirmAction::ShutdownServer(i) => {
                     self.do_shutdown_server(i);
-                }
-                ConfirmAction::AcceptRescue(path) => {
-                    // Registration only (see the variant): the
-                    // switch executes at the next launch's
-                    // library resolution, which re-validates
-                    // the candidate against the current library
-                    // before touching a byte.
-                    let mut b = local_store::read_bootstrap();
-                    b.pending_rescue = Some(path.to_string_lossy().into_owned());
-                    local_store::write_bootstrap(&b);
-                    self.msg = format!(
-                        "已登记：下次启动时切换到旧库 {}，当前库会被完整保留，不会删除",
-                        path.display()
-                    );
-                }
-                ConfirmAction::DeleteOldLibrary(path) => {
-                    // Execution-time revalidation (audit P2): the
-                    // prompt is a non-modal window that may have
-                    // sat open while the user changed the data
-                    // directory — never delete the directory the
-                    // client is using NOW, and never delete a
-                    // directory that no longer probes as a library.
-                    let current = self
-                        .local
-                        .as_ref()
-                        .map(|l| l.root.clone())
-                        .unwrap_or_else(local_store::library_dir);
-                    let configured = local_store::read_bootstrap()
-                        .data_dir
-                        .map(std::path::PathBuf::from);
-                    if path == current
-                        || configured.as_deref() == Some(path.as_path())
-                        || current.starts_with(&path)
-                    {
-                        self.say("已取消删除：该目录是当前正在使用的数据目录");
-                    } else if local_store::probe_library(&path).is_none() {
-                        self.say(
-                            "已取消删除：该目录已不是可识别的启幕库（可能已被移动或改作他用）",
-                        );
-                    } else {
-                        match std::fs::remove_dir_all(&path) {
-                            Ok(()) => {
-                                self.say(format!("旧库已删除：{}", path.display()));
-                            }
-                            Err(e) => {
-                                self.say(format!(
-                                    "旧库删除失败（{e}），旧库仍保留在：{}",
-                                    path.display()
-                                ));
-                            }
-                        }
-                    }
                 }
                 ConfirmAction::DiscardPageEdit => {
                     if let Some(pos) = self

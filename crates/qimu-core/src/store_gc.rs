@@ -247,7 +247,7 @@ impl Store {
             // library_entries.snapshot_hash (a saved share
             // stays readable after the share itself is
             // withdrawn, which deletes the shares row) and by
-            // link_share_claims.delivered_hash (the package
+            // link_share_deliveries.delivered_hash (the package
             // last delivered to a claimer). Marking only
             // shares.snapshot_hash let the sweep delete a
             // saved entry's snapshot - and, through the
@@ -257,7 +257,7 @@ impl Store {
             for (table, col) in [
                 ("shares", "snapshot_hash"),
                 ("library_entries", "snapshot_hash"),
-                ("link_share_claims", "delivered_hash"),
+                ("link_share_deliveries", "delivered_hash"),
             ] {
                 let mut stmt = self
                     .conn

@@ -93,7 +93,7 @@ impl App {
     /// are identity-bound and an unlogged client has none.
     fn org_floor_owner(&self) -> Option<(String, String)> {
         let c = self.active.and_then(|i| self.conns.get(i))?;
-        if c.anon || c.username.trim().is_empty() {
+        if c.username.trim().is_empty() {
             return None;
         }
         Some((c.url.clone(), c.username.clone()))

@@ -21,7 +21,7 @@ fn showroom_purge_takes_library_and_share_rows_along() {
     let root = temp_root("showroom");
     let store = Store::open(&root).unwrap();
     let item = store
-        .insert_showroom("演示", "", None, None, "tester", "live", None, "org_public")
+        .insert_showroom_canonical("演示", "", "fixture-index", "fixture-commit", "tester", "live", None, "org_public")
         .unwrap();
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     conn.execute_batch(&format!(

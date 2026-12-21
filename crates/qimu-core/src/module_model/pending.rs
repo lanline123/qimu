@@ -40,7 +40,7 @@ pub(crate) fn delete_index_rows_in_tx(
     };
     if has_table("showroom")? {
         let count: i64 = tx.query_row(
-            "SELECT count(*) FROM showroom WHERE canon_index_id=?1 OR source_index_id=?1",
+            "SELECT count(*) FROM showroom WHERE canon_index_id=?1",
             [index_id],
             |r| r.get(0),
         )?;
@@ -53,7 +53,7 @@ pub(crate) fn delete_index_rows_in_tx(
                 tx.query_row(
                     "SELECT count(*) FROM showroom s JOIN trash_items t \
                      ON t.kind='showroom' AND t.object_id=s.id \
-                     WHERE s.canon_index_id=?1 OR s.source_index_id=?1",
+                     WHERE s.canon_index_id=?1",
                     [index_id],
                     |r| r.get(0),
                 )?

@@ -197,37 +197,17 @@ fn module_version_material_resolves_through_the_trash_chain() {
 }
 
 #[test]
-fn legacy_materials_are_not_the_canonical_resolvers_business() {
+fn reject_noncanonical_materials() {
     let root = temp_root("legacy");
     let mut store = Store::open(&root).unwrap();
     let product = store
         .create_product("产品", "", "personal", "u1", None)
         .unwrap();
-    let deck = store
-        .add_product_material(&product.id, "ppt", "演示", "deck", "deck-1", "", "")
-        .unwrap();
-    let legacy_index = store
-        .add_product_material(&product.id, "ppt", "索引", "index", "idx-1", "", "")
-        .unwrap();
-    let pdf = store
-        .add_product_material(&product.id, "pdf", "文档", "", "", "/tmp/a.pdf", "")
-        .unwrap();
-    for m in [&deck, &legacy_index, &pdf] {
-        assert_eq!(
-            store.product_material_pages(m, Some("zh")).unwrap(),
-            None,
-            "legacy / neutral materials keep their standing presentation paths"
-        );
+    for kind in ["deck", "index"] {
+        assert!(store.add_product_material(&product.id, "ppt", "演示", kind, "id", "", "").is_err());
     }
-    // The rows themselves round-trip verbatim: stock
-    // materials are never rewritten by the canonical
-    // forms' arrival.
-    let rows = store.list_product_materials(&product.id).unwrap();
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].ref_kind, "deck");
-    assert_eq!(rows[0].ref_id, "deck-1");
-    assert_eq!(rows[1].ref_kind, "index");
-    assert_eq!(rows[1].ref_id, "idx-1");
+    assert!(store.add_product_material(&product.id, "pdf", "文档", "", "", "/tmp/a.pdf", "").is_err());
+    assert!(store.list_product_materials(&product.id).unwrap().is_empty());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

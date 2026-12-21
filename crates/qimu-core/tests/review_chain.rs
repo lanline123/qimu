@@ -336,37 +336,3 @@ fn decision_and_event_commit_or_roll_back_together() {
     );
     assert_eq!(s.list_review_events("submission", "sub1").unwrap().len(), 2);
 }
-
-#[test]
-fn stock_pending_rows_migrate_to_pending_admin() {
-    let root = temp_root("stock");
-    {
-        let _store = Store::open(&root).unwrap();
-        let conn = Connection::open(root.join("qimu.db")).unwrap();
-        conn.execute(
-            "INSERT INTO submissions(id, title, submitter_id, submitter_name, state, created_ms) VALUES('oldsub', 'T', 'u1', '甲', 'pending', 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO showroom(id, title, submitted_by, state, created_ms) VALUES('oldshr', 'T', 'u1', 'pending', 1)",
-            [],
-        )
-        .unwrap();
-    }
-    // Reopening runs the migration: stock rows were waiting
-    // on super — the admin gate — so that is where they land.
-    let store = Store::open(&root).unwrap();
-    assert_eq!(
-        store.get_submission("oldsub").unwrap().unwrap().state,
-        "pending_admin"
-    );
-    assert_eq!(
-        store
-            .get_showroom_any("oldshr")
-            .unwrap()
-            .unwrap()
-            .state,
-        "pending_admin"
-    );
-}

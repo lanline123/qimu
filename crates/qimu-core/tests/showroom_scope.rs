@@ -61,11 +61,11 @@ fn org(tag: &str) -> (std::path::PathBuf, Org) {
 
 fn item(org: &Org, scope: &str) -> qimu_core::store::ShowroomRec {
     org.store
-        .insert_showroom(
+        .insert_showroom_canonical(
             "季度汇报",
             "",
-            None,
-            None,
+            "fixture-index",
+            "fixture-commit",
             &org.alice,
             "live",
             None,
@@ -108,20 +108,6 @@ fn department_tiers_reach_their_own_slice_only() {
     assert!(sees(&o, "private", &o.alice)); // the submitter always keeps it
     assert!(!sees(&o, "private", &o.bob));
 
-    drop(o.store);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn guests_only_see_org_public() {
-    let (root, o) = org("guest");
-    assert!(o.store.guest_item_visible(&item(&o, SCOPE_ORG_PUBLIC)));
-    for scope in ["dept", "dept_sub", "parent_org", "private"] {
-        assert!(
-            !o.store.guest_item_visible(&item(&o, scope)),
-            "{scope} must not be guest-visible"
-        );
-    }
     drop(o.store);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -199,11 +185,11 @@ fn folders_must_come_from_the_showroom_tree() {
     // (the row, not a client-side decoration).
     let it = o
         .store
-        .insert_showroom(
+        .insert_showroom_canonical(
             "季度汇报",
             "",
-            None,
-            None,
+            "fixture-index",
+            "fixture-commit",
             &o.alice,
             "live",
             Some(&showroom.id),

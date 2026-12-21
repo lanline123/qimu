@@ -32,15 +32,6 @@ pub(crate) fn excerpt_positions_json(version: &Value, tokens: &[Value]) -> Vec<u
     out
 }
 
-pub(crate) fn showroom_pages(deck: &Value) -> Vec<ShowroomPage> {
-    showroom_pages_of_rows(
-        deck["resolved_entries"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )
-}
-
 /// The canonical entries a canon-anchored item carries
 /// (line SR1-a): the showroom list — the server handler and
 /// its local mirror alike — attaches `canon_entries` to an
@@ -312,18 +303,6 @@ pub(crate) fn set_note_in_rows(rows: &mut [Value], vid: &str, slot: usize, text:
     hit
 }
 
-/// Page titles in the same flattened order showroom_pages
-/// produces (the 讲稿视图's per-row captions): each resolved
-/// version's own page titles at the excerpted slots.
-pub(crate) fn showroom_page_titles(deck: &Value) -> Vec<String> {
-    showroom_page_titles_of_rows(
-        deck["resolved_entries"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )
-}
-
 /// showroom_page_titles over a resolved-entries row slice
 /// directly (the projection refresh's switched-rows path —
 /// see showroom_pages_of_rows).
@@ -348,18 +327,6 @@ pub(crate) fn showroom_page_titles_of_rows(entries: &[Value]) -> Vec<String> {
         }));
     }
     titles
-}
-
-/// Full scripts arrays per resolved version id, padded to the
-/// version's page count — the base a 讲稿视图 save writes back
-/// (see SrPresentState.scripts).
-pub(crate) fn version_scripts_map(deck: &Value) -> std::collections::HashMap<String, Vec<String>> {
-    version_scripts_map_of_rows(
-        deck["resolved_entries"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )
 }
 
 /// version_scripts_map over a resolved-entries row slice

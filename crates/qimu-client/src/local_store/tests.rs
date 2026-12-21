@@ -1134,7 +1134,6 @@ fn received_canonical_deck_lands_as_a_canon_anchored_local_copy() {
     );
     let rec = store.get_showroom(&copy_id).unwrap().unwrap();
     assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
-    assert!(rec.source_index_id.is_none());
 }
 
 #[test]

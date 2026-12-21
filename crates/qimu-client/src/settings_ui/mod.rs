@@ -920,11 +920,6 @@ mod tests {
             cache_policy_mode(&json!({ "allowed": true, "mode": "manual", "max_mb": 500 })),
             "manual"
         );
-        assert!(!can_enable_auto_cache(&json!({ "allowed": false })));
-        assert!(can_enable_auto_cache(&json!({
-            "allowed": true,
-            "mode": "manual"
-        })));
     }
 
     #[test]

@@ -93,7 +93,7 @@ fn user(o: &Org, id: &str) -> qimu_core::store::UserRec {
 
 fn live_row(o: &Org, scope: &str) -> String {
     o.store
-        .insert_showroom("演示", "", None, None, &o.member, "live", None, scope)
+        .insert_showroom_canonical("演示", "", "fixture-index", "fixture-commit", &o.member, "live", None, scope)
         .unwrap()
         .id
 }
@@ -139,11 +139,11 @@ fn in_place_management_answers_to_the_publication_level() {
     // manages it in place, a peer head does not.
     let pending = o
         .store
-        .insert_showroom(
+        .insert_showroom_canonical(
             "演示",
             "",
-            None,
-            None,
+            "fixture-index",
+            "fixture-commit",
             &o.member,
             "pending_dept",
             None,

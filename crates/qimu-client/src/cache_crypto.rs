@@ -2,7 +2,7 @@
 //!
 //! 原住旧剪贴板域的 store.rs（片段存档与缓存加密曾同居一文件）；
 //! 六阶段 R4 删域时，片段存档随域退役，本组函数是离线缓存的
-//! 共享基础设施（showroom_cache / thumbs / org_copy 在用），
+//! 共享基础设施（thumbs / org_copy 在用），
 //! 按 R0 的中性安家先例迁到 crate 根，与剪贴板无涉。
 
 use super::*;

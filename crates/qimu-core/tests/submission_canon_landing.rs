@@ -355,7 +355,6 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     let item = store.get_showroom_any(&item_id).unwrap().unwrap();
     assert_eq!(item.canon_index_id.as_deref(), Some(index_id.as_str()));
     assert_eq!(item.canon_commit_id.as_deref(), Some(head.as_str()));
-    assert_eq!(item.source_index_id, None);
     assert_eq!(item.state, "live");
 
     // The item's canonical presentation reads the pin board

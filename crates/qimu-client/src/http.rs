@@ -11,13 +11,6 @@ pub(super) enum ConnStatus {
     Connected,
     Failed,
     LoggedOut,
-    /// Legacy anonymous (guest) record state. Guest
-    /// browsing was revoked (user ruling 2026-12-20 01:38):
-    /// nothing enters this state any more, and standing in
-    /// it grants no server access and shows no content.
-    /// The variant remains so legacy records and exhaustive
-    /// matches keep their shape.
-    Anonymous,
 }
 
 /// This client's protocol integer (protocol compatibility,
@@ -33,15 +26,7 @@ pub(super) enum ConnStatus {
 pub(super) const CLIENT_API_VERSION: u32 = 1;
 pub(super) const API_HEADER: &str = "x-qimu-api";
 
-/// One saved server connection, persisted in ~/.qimu/servers.json as
-/// {name, url, username, token, anon}. The client holds several at
-/// once; one is "active" and feeds every API call (pages show the
-/// active server). An anonymous record (anon = true) is a legacy
-/// guest entry from before guest browsing was revoked
-/// (2026-12-20 01:38): it is not a session, carries no usable
-/// credential, knocks on nothing and shows no organization
-/// content — seeing content takes a named login. The anon flag —
-/// never token presence — is what marks the record identity-less.
+/// A saved server connection with an optional named login.
 #[derive(Clone)]
 pub(super) struct Conn {
     pub(super) name: String,
@@ -49,7 +34,6 @@ pub(super) struct Conn {
     pub(super) username: String,
     pub(super) token: Option<String>,
     pub(super) status: ConnStatus,
-    pub(super) anon: bool,
     /// Protocol facts from the server's /health (apiVersion /
     /// caps / minClientApi), captured by the connect actions
     /// that already fetch /health or validate the connection
@@ -73,7 +57,7 @@ pub(super) struct Conn {
 /// in stats_hello.rs). A connection may knock on its
 /// organization server only while it stands in the live
 /// named session the user established (Connected).
-/// Anonymous (legacy guest), LoggedOut and Failed
+/// LoggedOut and Failed
 /// connections never knock — not for the patrol, not for
 /// a surface's first read, not for a thumbnail. The
 /// connect actions themselves (the user's own named
@@ -160,19 +144,9 @@ pub(super) fn load_conns() -> Vec<Conn> {
             if url.is_empty() {
                 return None;
             }
-            let anon = v.get("anon").and_then(|a| a.as_bool()).unwrap_or(false);
-            // A legacy guest record's stored guest token is
-            // dropped at load (guest browsing revoked,
-            // 2026-12-20 01:38): it must never knock again,
-            // and the next persist writes it away.
-            let token = if anon {
-                None
-            } else {
-                v.get("token")
-                    .and_then(|t| t.as_str())
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.to_string())
-            };
+            let token = v.get("token").and_then(Value::as_str)
+                .filter(|t| !t.is_empty() && v["username"].as_str().is_some_and(|u| !u.trim().is_empty()))
+                .map(str::to_owned);
             Some(Conn {
                 name: v
                     .get("name")
@@ -186,15 +160,12 @@ pub(super) fn load_conns() -> Vec<Conn> {
                     .and_then(|u| u.as_str())
                     .unwrap_or("")
                     .to_string(),
-                status: if anon {
-                    ConnStatus::LoggedOut // legacy guest record: not a session
-                } else if token.is_some() {
+                status: if token.is_some() {
                     ConnStatus::Failed // until validated at startup
                 } else {
                     ConnStatus::LoggedOut
                 },
                 token,
-                anon,
                 api_version: v
                     .get("apiVersion")
                     .and_then(|n| n.as_u64())
@@ -218,7 +189,6 @@ pub(super) fn save_conns(conns: &[Conn]) {
                 "url": c.url,
                 "username": c.username,
                 "token": c.token,
-                "anon": c.anon,
                 "apiVersion": c.api_version,
                 "caps": c.caps,
                 "minClientApi": c.min_client_api,
@@ -534,7 +504,6 @@ mod q2_tests {
     #[test]
     fn session_may_knock_table() {
         assert!(session_may_knock(ConnStatus::Connected));
-        assert!(!session_may_knock(ConnStatus::Anonymous));
         assert!(!session_may_knock(ConnStatus::LoggedOut));
         assert!(!session_may_knock(ConnStatus::Failed));
     }

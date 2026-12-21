@@ -60,13 +60,9 @@ use std::sync::Arc;
 /// Human-readable rejection for every retired or unknown quality value.
 /// Upper layers show this verbatim; do not reword per surface.
 pub const IMAGE_QUALITY_REJECTED_MESSAGE: &str =
-    "图片品质只能选原图、150 PPI 或 220 PPI；96 PPI 和自定义 PPI 已取消，请重新选择。";
+    "图片品质只能选原图、150 PPI 或 220 PPI。";
 
 /// Target PPI paired with bounded JPEG encoder quality. Never upscales.
-/// User ruling 2026-12-20: only 150/220 exist. The retired 96 and
-/// custom:<ppi> values are rejected at parse time everywhere; legacy
-/// database rows carrying them are still recognised as lossy lineage
-/// (see `legacy_tier_ppi`) but their derivatives are never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaTier {
     Ppi220,
@@ -107,21 +103,6 @@ impl MediaTier {
             Self::Ppi150 => 80,
         }
     }
-}
-
-/// PPI recorded by a legacy tier string (`96`, `custom:<ppi>`), for
-/// lineage/degraded accounting only. Never a selectable tier again.
-pub fn legacy_tier_ppi(tier: &str) -> Option<i64> {
-    if let Some(rest) = tier.strip_prefix("custom:") {
-        return rest.parse::<i64>().ok().filter(|ppi| *ppi > 0);
-    }
-    tier.parse::<i64>().ok().filter(|ppi| *ppi > 0)
-}
-
-/// True for derivative-cache rows minted under retired tiers. Such rows
-/// are never reused and are first in line for cache pruning.
-pub fn is_legacy_media_tier(tier: &str) -> bool {
-    MediaTier::parse(tier).is_none()
 }
 
 /// The default preserves the rendered source bytes.
@@ -1405,8 +1386,7 @@ impl Store {
     /// is the same format, at least the tier's JPEG quality (PNG:
     /// quality 0), covers the current display size, is smaller than
     /// the original, and its bytes still hash to the registration.
-    /// Legacy 96/custom rows are never reused (their tier no longer
-    /// parses) and never satisfy a 150/220 request. With
+    /// With
     /// `ManualForce`, a JPEG the classifier kept is encoded anyway;
     /// PNG scales as PNG either way.
     pub fn compress_media_derivative_with_options(
@@ -1506,8 +1486,7 @@ impl Store {
         Ok(Some(rec))
     }
 
-    /// Prune the derivative cache under `policy`: legacy-tier rows
-    /// first, then TTL-expired, then oldest (LRU by registration
+    /// Prune the derivative cache under `policy`: TTL-expired rows first, then oldest (LRU by registration
     /// time) until the total registered derived bytes fit the quota.
     /// Deleting a registration releases its `orig_hash` GC root and
     /// orphans the derived bytes for the ordinary grace-period sweep;
@@ -1540,7 +1519,7 @@ impl Store {
     // ---------------- export consumption ----------------
 
     /// Degraded = a JPEG in the export whose known lossy lineage
-    /// (this library's registry, including legacy 96/custom rows)
+    /// (this library's registry, across all quality tiers)
     /// falls short of what this export asks for: either its actual
     /// pixels are below the largest placement's need at the selected
     /// tier, or its recorded JPEG quality is below the tier quality.
@@ -1708,7 +1687,7 @@ impl Store {
                 continue;
             }
             if usage.format == "jpeg" && self.media_is_lossy_output(&hash)? {
-                // Already lossy (any tier incl. legacy 96/custom):
+                // Already lossy (any tier):
                 // never re-encode, never reuse a second-generation row.
                 note_preserved(MediaPreserveReason::AlreadyLossy);
                 continue;
@@ -1725,7 +1704,7 @@ impl Store {
                 note_preserved(MediaPreserveReason::Classification(classification.reason));
                 continue;
             }
-            // Cache reuse: same tier only (legacy rows never match),
+            // Cache reuse: same tier only,
             // same format, JPEG quality at least the tier's, covers
             // the required geometry, smaller than the original, and
             // bytes still hash to the registration.
@@ -1843,7 +1822,6 @@ impl Default for MediaCachePolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MediaCachePruneReport {
     pub removed: usize,
-    pub removed_legacy: usize,
     pub removed_expired: usize,
     pub removed_lru: usize,
     pub freed_registered_bytes: u64,
@@ -1883,30 +1861,15 @@ fn prune_derivative_cache_conn(
         }
     }
     let mut total: u64 = rows.iter().map(|r| r.2.max(0) as u64).sum();
-    // Order: legacy tiers, then expired, then oldest-first LRU.
-    let mut ordered: Vec<(u8, usize)> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let class = if is_legacy_media_tier(&r.1) {
-                0
-            } else if policy.ttl_ms > 0 && now - r.3 > policy.ttl_ms {
-                1
-            } else {
-                2
-            };
-            (class, i)
-        })
-        .collect();
-    ordered.sort_by_key(|(class, i)| (*class, rows[*i].3));
-    for (class, i) in ordered {
-        let (orig, tier, bytes, created) = &rows[i];
+    // Oldest entries expire first, then enforce the byte quota.
+    rows.sort_by_key(|row| row.3);
+    for (orig, tier, bytes, created) in &rows {
         let expired = policy.ttl_ms > 0 && now - created > policy.ttl_ms;
-        let must_go = class == 0 || expired || total > policy.max_total_bytes;
+        let must_go = expired || total > policy.max_total_bytes;
         if !must_go {
             continue;
         }
-        if protect.is_some_and(|(o, t)| o == orig && t == tier) && class == 2 {
+        if !expired && protect.is_some_and(|(o, t)| o == orig && t == tier) {
             continue;
         }
         let n = conn
@@ -1917,10 +1880,10 @@ fn prune_derivative_cache_conn(
             .map_err(db_err)?;
         if n > 0 {
             report.removed += 1;
-            match class {
-                0 => report.removed_legacy += 1,
-                1 => report.removed_expired += 1,
-                _ => report.removed_lru += 1,
+            if expired {
+                report.removed_expired += 1;
+            } else {
+                report.removed_lru += 1;
             }
             let freed = (*bytes).max(0) as u64;
             report.freed_registered_bytes += freed;
@@ -1970,7 +1933,7 @@ impl ExportMediaCache {
     /// row only when it is at least as large in both axes — a small
     /// placement export must not shrink a manual large derivative —
     /// or when the observed row is below this tier's JPEG quality.
-    /// After writing, the conservative cache policy prunes legacy /
+    /// After writing, the conservative cache policy prunes
     /// expired / LRU rows (sparing the row just written).
     fn remember(&self, orig_hash: &str, orig_bytes: usize, pending: &ExportEncode, out: &CompressedImage) -> SResult<()> {
         let conn = rusqlite::Connection::open_with_flags(
@@ -2460,15 +2423,9 @@ mod export_image_quality_tests {
             )
             .unwrap_err()
             .to_string();
-            assert!(err.contains("96 PPI 和自定义 PPI 已取消"), "{err}");
+            assert!(err.contains("图片品质只能选原图"), "{err}");
         }
         assert!(serde_json::from_value::<ExportImageQuality>(serde_json::json!(150)).is_err());
-        // Legacy lineage still parses for accounting.
-        assert_eq!(legacy_tier_ppi("96"), Some(96));
-        assert_eq!(legacy_tier_ppi("custom:180"), Some(180));
-        assert!(is_legacy_media_tier("96"));
-        assert!(is_legacy_media_tier("custom:150"));
-        assert!(!is_legacy_media_tier("150"));
     }
 
     #[test]
@@ -2562,13 +2519,11 @@ mod export_image_quality_tests {
     }
 
     #[test]
-    fn cache_prune_removes_legacy_expired_and_lru_over_quota() {
+    fn cache_prune_removes_expired_and_lru_over_quota() {
         let root = std::env::temp_dir().join(crate::auth::new_id("cache-prune"));
         let store = Store::open(&root).unwrap();
         let now = now_ms();
         for (orig, tier, bytes, created) in [
-            ("a", "96", 100i64, now),
-            ("b", "custom:180", 100, now),
             ("c", "150", 100, now - 100 * 24 * 60 * 60 * 1000),
             ("d", "150", 500, now - 2000),
             ("e", "220", 500, now - 1000),
@@ -2584,7 +2539,6 @@ mod export_image_quality_tests {
                 ttl_ms: 90 * 24 * 60 * 60 * 1000,
             })
             .unwrap();
-        assert_eq!(report.removed_legacy, 2);
         assert_eq!(report.removed_expired, 1);
         assert_eq!(report.removed_lru, 1);
         assert_eq!(report.remaining_registered_bytes, 500);
@@ -3126,7 +3080,7 @@ impl Store {
         if format == "jpeg" && self.media_is_lossy_output(media_hash)? {
             reject(&mut rejections, 
                 "already_lossy",
-                "这张图片已被有损压缩（含旧 96/自定义档），为避免再次损失画质不能永久压缩。".into(),
+                "这张图片已被有损压缩，为避免再次损失画质不能永久压缩。".into(),
             );
         }
         if format == "jpeg" {

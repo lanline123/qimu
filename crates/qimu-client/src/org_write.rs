@@ -479,10 +479,6 @@ impl App {
                                 "mode": mode,
                                 "max_mb": max_mb
                             });
-                            if !allowed && self.cache_auto {
-                                self.cache_auto = false;
-                                save_client_settings(json!({ "auto_cache": false }));
-                            }
                         }
                         OrgShape::AiSave { key_sent } => {
                             if key_sent {
