@@ -131,8 +131,12 @@ impl App {
                         let rects = self.showroom.order_rects.clone();
                         self.order_resolve_flat(ui, "showroom:org", &rects);
                         if blank_click_clear(ui, &self.showroom.frame_rects) {
-                            self.showroom.selected_card = None;
-                            self.showroom.multi.clear();
+                            clear_wall_selection(
+                                ui,
+                                &mut self.showroom.selected_card,
+                                &mut self.showroom.multi,
+                            );
+                            self.page_ref.target.clear();
                         }
                     });
             }
@@ -176,8 +180,12 @@ impl App {
                         let rects = self.showroom.order_rects.clone();
                         self.order_resolve_flat(ui, &format!("showroom:groups:{gid}"), &rects);
                         if blank_click_clear(ui, &self.showroom.frame_rects) {
-                            self.showroom.selected_card = None;
-                            self.showroom.multi.clear();
+                            clear_wall_selection(
+                                ui,
+                                &mut self.showroom.selected_card,
+                                &mut self.showroom.multi,
+                            );
+                            self.page_ref.target.clear();
                         }
                     });
             }

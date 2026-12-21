@@ -612,6 +612,18 @@ impl App {
                         actions.push(CanonicalAction::OpenPick);
                     }
                 }
+                if !self.index.canonical_pick_open
+                    && self.index.canonical_entry_press.is_none()
+                    && !cards.is_empty()
+                    && wall_click_points(ui).is_some_and(|(start, end)| {
+                        !entry_card_rects.iter().map(|(_, r)| r)
+                            .chain(entry_seam_rects.iter())
+                            .any(|r| r.contains(start) || r.contains(end))
+                    })
+                {
+                    actions.push(CanonicalAction::ClearTarget);
+                    ui.ctx().request_repaint();
+                }
             });
         // Leave the layout rects for the next frame's
         // placeholder seat (drag-float batch).

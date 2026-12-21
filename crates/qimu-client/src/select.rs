@@ -159,6 +159,73 @@ pub(super) fn selection_remove(
     }
 }
 
+/// The seam and blank-background tests share the same gesture, including
+/// its original press position. Both may read it during the release frame.
+pub(super) fn wall_click_points(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Pos2)> {
+    // egui clears press_origin on release. Keep the press across frames
+    // and read the actual button positions even for a single-frame click.
+    let key = ui.scope_id().with("wall-primary-origin");
+    let (press, release) = ui.input(|i| {
+        let mut press = None;
+        let mut release = None;
+        for event in &i.events {
+            if let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                ..
+            } = event {
+                if *pressed {
+                    press = Some(*pos);
+                } else if i.pointer.primary_clicked() {
+                    release = Some(*pos);
+                }
+            }
+        }
+        (press, release)
+    });
+    if let Some(pos) = press {
+        ui.data_mut(|d| d.insert_temp(key, pos));
+    }
+    let release = release?;
+    let origin = ui.data_mut(|d| d.get_temp::<egui::Pos2>(key))?;
+    if ui.ctx().layer_id_at(release) != Some(ui.layer_id()) {
+        return None;
+    }
+    let clip = ui.clip_rect();
+    if !clip.contains(origin) || !clip.contains(release) {
+        return None;
+    }
+    if origin.distance(release) > BLANK_CLICK_TRAVEL {
+        return None;
+    }
+    Some((origin, release))
+}
+
+/// A grid embedded between other controls owns only its own rows.
+pub(super) fn grid_blank_click(ui: &egui::Ui, slots: &[(usize, egui::Rect)]) -> bool {
+    let (Some((_, first)), Some((_, last))) = (slots.first(), slots.last()) else {
+        return false;
+    };
+    wall_click_points(ui).is_some_and(|(start, end)| {
+        [start, end].iter().all(|pos| {
+            pos.y >= first.top() && pos.y <= last.bottom()
+                && !slots.iter().any(|(_, rect)| rect.contains(*pos))
+        })
+    })
+}
+
+/// Move focus off cards without touching the clipboard or the displayed item.
+pub(super) fn clear_wall_selection(
+    ui: &egui::Ui,
+    anchor: &mut Option<String>,
+    multi: &mut Vec<String>,
+) {
+    *anchor = None;
+    multi.clear();
+    ui.ctx().request_repaint();
+}
+
 /// Blank-background click test for the id-keyed walls
 /// (the #7c entry wall's shape): on a primary release,
 /// the press origin and the release point both inside
@@ -168,20 +235,9 @@ pub(super) fn selection_remove(
 /// ends on content, belongs to that content; a press
 /// that travelled is a scroll, never a click.
 pub(super) fn blank_click_clear(ui: &egui::Ui, content: &[egui::Rect]) -> bool {
-    if !ui.input(|i| i.pointer.primary_released()) {
-        return false;
-    }
-    let origin = ui.input(|i| i.pointer.press_origin());
-    let release = ui.input(|i| i.pointer.interact_pos());
-    let (Some(o), Some(r)) = (origin, release) else {
-        return false;
-    };
-    let viewport = ui.clip_rect();
-    viewport.contains(o)
-        && viewport.contains(r)
-        && o.distance(r) <= BLANK_CLICK_TRAVEL
-        && !content.iter().any(|rect| rect.contains(o))
-        && !content.iter().any(|rect| rect.contains(r))
+    wall_click_points(ui).is_some_and(|(o, r)| {
+        !content.iter().any(|rect| rect.contains(o) || rect.contains(r))
+    })
 }
 
 /// How far a primary press may travel and still count as a

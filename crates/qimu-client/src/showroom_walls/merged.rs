@@ -255,8 +255,8 @@ pub(super) fn merged_wall_render(
             // Blank click clears the selection (the
             // shared wall model).
             if blank_click_clear(ui, &app.showroom.frame_rects) {
-                app.showroom.selected_card = None;
-                app.showroom.multi.clear();
+                clear_wall_selection(ui, &mut app.showroom.selected_card, &mut app.showroom.multi);
+                app.page_ref.target.clear();
             }
             // The order drag's drop resolution, run with
             // this frame's card geometry (the content

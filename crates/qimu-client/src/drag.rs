@@ -825,18 +825,7 @@ pub(super) fn gap_click_pos(
     ui: &egui::Ui,
     content: &[egui::Rect],
 ) -> Option<egui::Pos2> {
-    if !ui.input(|i| i.pointer.primary_released()) {
-        return None;
-    }
-    let origin = ui.input(|i| i.pointer.press_origin())?;
-    let release = ui.input(|i| i.pointer.interact_pos())?;
-    let clip = ui.clip_rect();
-    if !clip.contains(origin) || !clip.contains(release) {
-        return None;
-    }
-    if origin.distance(release) > 6.0 {
-        return None;
-    }
+    let (origin, release) = wall_click_points(ui)?;
     let on_card = |pos: egui::Pos2| content.iter().any(|r| r.contains(pos));
     if on_card(origin) && on_card(release) {
         return None;
@@ -853,7 +842,7 @@ pub(super) fn gap_hover_pos(
     content: &[egui::Rect],
 ) -> Option<egui::Pos2> {
     let pos = ui.input(|i| i.pointer.hover_pos())?;
-    if !ui.clip_rect().contains(pos) {
+    if !ui.clip_rect().contains(pos) || ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
         return None;
     }
     if content.iter().any(|r| r.contains(pos)) {
@@ -934,38 +923,29 @@ pub(super) fn grid_seam_seat(
     list: Option<crate::page_ref_state::ListId>,
     empty_area: Option<egui::Rect>,
     target: &mut crate::page_ref_state::TargetManager,
-) {
-    grid_seam_seat_cfg(ui, slots, ids, &SeamSeatConfig::new(list, empty_area), target);
+) -> bool {
+    grid_seam_seat_cfg(ui, slots, ids, &SeamSeatConfig::new(list, empty_area), target)
 }
 
-/// grid_seam_seat on the S4 configuration interface.
+/// Returns true only when this frame's click located a seam.
 pub(super) fn grid_seam_seat_cfg(
     ui: &egui::Ui,
     slots: &[(usize, egui::Rect)],
     ids: &[String],
     cfg: &SeamSeatConfig,
     target: &mut crate::page_ref_state::TargetManager,
-) {
+) -> bool {
     let list = &cfg.list;
     if slots.is_empty() {
-        empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
-        return;
+        return empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
     }
+    let mut located_now = false;
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
     // The band widens 12px on every side (user ruling
     // 2026-12-15): the first card's left seam and the
     // last card's right seam get the same hit room the
     // card gaps between cards already had.
-    let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
-    let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
-    let band_left = slots.iter().map(|(_, r)| r.left()).fold(f32::MAX, f32::min) - 12.0;
-    let band_right = slots.iter().map(|(_, r)| r.right()).fold(f32::MIN, f32::max) + 12.0;
-    let in_band = |pos: egui::Pos2| {
-        band_top.is_some_and(|t| pos.y >= t)
-            && band_bottom.is_some_and(|b| pos.y <= b)
-            && pos.x >= band_left
-            && pos.x <= band_right
-    };
+    let in_band = |pos| card_rects.iter().any(|r| r.expand(12.0).contains(pos));
     if let Some(pos) = gap_click_pos(ui, &card_rects) {
         if in_band(pos) {
             if let Some(list) = &list {
@@ -977,6 +957,7 @@ pub(super) fn grid_seam_seat_cfg(
                         .and_then(|i| ids.get(i).cloned()),
                     after: ids.get(seam).cloned(),
                 });
+                located_now = true;
             }
         }
     }
@@ -997,6 +978,7 @@ pub(super) fn grid_seam_seat_cfg(
             paint_grid_seam(ui.painter(), slots, seam, clip, false);
         }
     }
+    located_now
 }
 
 /// The empty list's seam seat (user ruling 2026-12-15):
@@ -1133,8 +1115,8 @@ pub(super) fn column_seam_seat(
     list: Option<crate::page_ref_state::ListId>,
     empty_area: Option<egui::Rect>,
     target: &mut crate::page_ref_state::TargetManager,
-) {
-    column_seam_seat_cfg(ui, slots, ids, &SeamSeatConfig::new(list, empty_area), target);
+) -> bool {
+    column_seam_seat_cfg(ui, slots, ids, &SeamSeatConfig::new(list, empty_area), target)
 }
 
 /// column_seam_seat on the S4 configuration interface.
@@ -1144,12 +1126,12 @@ pub(super) fn column_seam_seat_cfg(
     ids: &[String],
     cfg: &SeamSeatConfig,
     target: &mut crate::page_ref_state::TargetManager,
-) {
+) -> bool {
     let list = &cfg.list;
     if slots.is_empty() {
-        empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
-        return;
+        return empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
     }
+    let mut located_now = false;
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
     let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
     let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
@@ -1172,6 +1154,7 @@ pub(super) fn column_seam_seat_cfg(
                         .and_then(|i| ids.get(i).cloned()),
                     after: ids.get(seam).cloned(),
                 });
+                located_now = true;
             }
         }
     }
@@ -1192,6 +1175,7 @@ pub(super) fn column_seam_seat_cfg(
             paint_column_seam(ui.painter(), slots, seam, clip, false);
         }
     }
+    located_now
 }
 
 /// The flat (single-list, folder-less) wall's drag seam
@@ -1373,6 +1357,30 @@ impl PartitionedSeamConfig {
     }
 }
 
+/// A click in a card gap belongs to the adjacent edge. The drag resolver
+/// intentionally appends on open floor, but a plain click there clears focus.
+fn partitioned_click_target(
+    cards: &[(String, Option<String>, egui::Rect)],
+    blocks: &[(Option<String>, egui::Rect)],
+    empty_rects: &[(Option<String>, egui::Rect)],
+    pos: egui::Pos2,
+) -> Option<(Option<String>, Option<String>)> {
+    let (folder, block) = blocks.iter().find(|(_, rect)| rect.contains(pos))?;
+    let nearest = cards.iter()
+        .filter(|(_, f, _)| f == folder)
+        .map(|(_, _, rect)| rect)
+        .min_by(|a, b| a.distance_sq_to_pos(pos).total_cmp(&b.distance_sq_to_pos(pos)));
+    if let Some(rect) = nearest {
+        if !rect.expand(12.0).contains(pos) {
+            return None;
+        }
+        return drag_seam_target(cards, blocks, rect.clamp(pos), Some(folder));
+    }
+    let empty_hit = empty_rects.iter().find(|(f, _)| f == folder)
+        .map_or(pos.y >= block.bottom() - 18.0, |(_, r)| r.contains(pos));
+    empty_hit.then(|| (folder.clone(), None))
+}
+
 /// The partitioned grid wall's insertion-seam seat whole
 /// (S4): gap click locates, hover previews, the located
 /// seam repaints from the shared target -- the #30 module
@@ -1400,32 +1408,28 @@ pub(super) fn partitioned_seam_seat(
         return false;
     }
     let rects_only: Vec<egui::Rect> = cards.iter().map(|(_, _, r)| *r).collect();
-    let in_block = |pos: egui::Pos2| blocks.iter().any(|(_, r)| r.contains(pos));
+    let resolve = |pos| partitioned_click_target(cards, blocks, empty_rects, pos);
     let mut located_now = false;
-    if let Some(pos) = gap_click_pos(ui, &rects_only) {
-        if in_block(pos) {
-            if let Some((folder, before)) = drag_seam_target(cards, blocks, pos, None) {
-                let prev = match &before {
-                    Some(bid) => cards
-                        .iter()
-                        .take_while(|(id, _, _)| id != bid)
-                        .filter(|(_, f, _)| *f == folder)
-                        .last()
-                        .map(|(id, _, _)| id.clone()),
-                    None => cards
-                        .iter()
-                        .filter(|(_, f, _)| *f == folder)
-                        .last()
-                        .map(|(id, _, _)| id.clone()),
-                };
-                target.activate_seam(crate::page_ref_state::SeamAnchor {
-                    list: cfg.list_of(&folder),
-                    before: prev,
-                    after: before,
-                });
-                located_now = true;
-            }
-        }
+    if let Some((folder, before)) = gap_click_pos(ui, &rects_only).and_then(resolve) {
+        let prev = match &before {
+            Some(bid) => cards
+                .iter()
+                .take_while(|(id, _, _)| id != bid)
+                .filter(|(_, f, _)| *f == folder)
+                .last()
+                .map(|(id, _, _)| id.clone()),
+            None => cards
+                .iter()
+                .filter(|(_, f, _)| *f == folder)
+                .last()
+                .map(|(id, _, _)| id.clone()),
+        };
+        target.activate_seam(crate::page_ref_state::SeamAnchor {
+            list: cfg.list_of(&folder),
+            before: prev,
+            after: before,
+        });
+        located_now = true;
     }
     let paint = |folder: &Option<String>, before: &Option<String>, located: bool| {
         paint_drag_seam(ui.painter(), cards, empty_rects, ui.clip_rect(), folder, before, located);
@@ -1453,12 +1457,8 @@ pub(super) fn partitioned_seam_seat(
     };
     if let Some((folder, before)) = located {
         paint(&folder, &before, true);
-    } else if let Some(pos) = gap_hover_pos(ui, &rects_only) {
-        if in_block(pos) {
-            if let Some((folder, before)) = drag_seam_target(cards, blocks, pos, None) {
-                paint(&folder, &before, false);
-            }
-        }
+    } else if let Some((folder, before)) = gap_hover_pos(ui, &rects_only).and_then(resolve) {
+        paint(&folder, &before, false);
     }
     located_now
 }
@@ -1885,6 +1885,62 @@ mod seat_tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn partitioned_click_distinguishes_gap_tail_and_blank() {
+        let rect = |x, width| egui::Rect::from_min_size(
+            egui::pos2(x, 10.0), egui::vec2(width, 80.0),
+        );
+        let cards = vec![
+            ("a".to_string(), None, rect(10.0, 80.0)),
+            ("b".to_string(), None, rect(102.0, 80.0)),
+        ];
+        let blocks = [(None, rect(0.0, 400.0))];
+        let at = |x| partitioned_click_target(&cards, &blocks, &[], egui::pos2(x, 50.0));
+        assert_eq!(at(5.0), Some((None, Some("a".to_string()))));
+        assert_eq!(at(96.0), Some((None, Some("b".to_string()))));
+        assert_eq!(at(188.0), Some((None, None)));
+        assert_eq!(at(300.0), None);
+    }
+
+    #[test]
+    fn gap_click_keeps_press_across_frames_and_respects_card_edges() {
+        let card = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(90.0, 90.0));
+        for (start, end, expected) in [
+            (96.0, 96.0, true),
+            (89.0, 91.0, true),
+            (91.0, 89.0, true),
+            (89.0, 88.0, false),
+            (80.0, 96.0, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut hit = None;
+            for (x, pressed) in [(start, true), (end, false)] {
+                let pos = egui::pos2(x, 50.0);
+                let input = egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    hit = gap_click_pos(ui, &[card]);
+                    assert_eq!(
+                        blank_click_clear(ui, &[card]),
+                        !pressed && expected && start > 90.0 && end > 90.0,
+                    );
+                });
+                output.textures_delta.clear();
+                assert_eq!(hit.is_some(), !pressed && expected, "{start} -> {end}");
+            }
+        }
     }
 
     #[test]

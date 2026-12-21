@@ -408,6 +408,13 @@ impl App {
                                         Some(st.view_lang.is_none()),
                                     ),
                                 );
+                                if response.secondary_clicked() {
+                                    st.selected_page = Some(index);
+                                    self.page_ref.target.activate_card(
+                                        crate::page_ref_state::ListId::deck(item["id"].as_str().unwrap_or_default()),
+                                        format!("{}:{}", page.version_id, page.slot),
+                                    );
+                                }
                                 deck_nodes.extend(seam_menu_nodes(10, can_paste));
                                 if let Some(n) = card_context_menu(
                                     &response,
@@ -470,8 +477,9 @@ impl App {
                                                 page.version_id, page.slot
                                             ),
                                         );
+                                        st.selected_page = None;
+                                        ui.ctx().request_repaint();
                                         if pick == SeamMenuPick::Paste {
-                                            st.selected_page = Some(index);
                                             st.paste_request = true;
                                         }
                                     }
@@ -633,7 +641,7 @@ impl App {
                     let list = crate::page_ref_state::ListId::deck(
                         item["id"].as_str().unwrap_or_default(),
                     );
-                    grid_seam_seat(
+                    let located = grid_seam_seat(
                         ui,
                         &rects,
                         &page_ids,
@@ -641,6 +649,16 @@ impl App {
                         empty_area,
                         &mut self.page_ref.target,
                     );
+                    if located || wall_click_points(ui).is_some_and(|(start, end)| {
+                        !rects.iter().any(|(_, r)| r.contains(start) || r.contains(end))
+                    }) {
+                        if !located {
+                            self.page_ref.target.clear();
+                        }
+                        st.selected_page = None;
+                        open = false;
+                        ui.ctx().request_repaint();
+                    }
                 }
                 if open {
                     st.preview_request = Some(st.selected_page.unwrap_or(0));

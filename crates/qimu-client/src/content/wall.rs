@@ -1207,7 +1207,12 @@ impl App {
                 &cfg,
                 &mut self.page_ref.target,
             ) {
-                // The seam click is not a blank click.
+                acts.retain(|act| !matches!(act, ModuleWallAct::Select { .. }));
+                clear_wall_selection(
+                    ui,
+                    &mut self.content.module_selected_id,
+                    &mut self.content.module_multi,
+                );
                 blank_clear = false;
             }
         }
@@ -1242,8 +1247,12 @@ impl App {
             && self.content.module_pending_create.is_none()
             && self.content.module_rename.is_none()
         {
-            self.content.module_selected_id = None;
-            self.content.module_multi.clear();
+            clear_wall_selection(
+                ui,
+                &mut self.content.module_selected_id,
+                &mut self.content.module_multi,
+            );
+            self.page_ref.target.clear();
         }
 
         // A wall module's display name, for the merge
@@ -3784,6 +3793,11 @@ impl App {
                                                                 ),
                                                                 &group_ids,
                                                                 id.as_str(),
+                                                            );
+                                                            clear_wall_selection(
+                                                                ui,
+                                                                &mut self.content.module_selected_id,
+                                                                &mut self.content.module_multi,
                                                             );
                                                             if seam_menu_pick(
                                                                 Some(n),

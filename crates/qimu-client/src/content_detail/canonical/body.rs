@@ -185,6 +185,7 @@ impl App {
             // after the loop (the loop borrows the rows,
             // so the selection cannot mutate inside it).
             let mut ref_toggles: Vec<String> = Vec::new();
+            let mut page_open = None;
             // The page drag resolve's geometry (line WK):
             // every page card's rect with its slot, read by
             // the resolve after the grid.
@@ -456,8 +457,13 @@ impl App {
                     // Right-click selects first (line S6):
                     // an unselected page card becomes the
                     // selection before its menu renders.
-                    if !is_selected && signals.response.secondary_clicked() {
-                        cu.selected_refs = vec![reference_id.clone()];
+                    if signals.response.secondary_clicked() {
+                        if !is_selected {
+                            cu.selected_refs = vec![reference_id.clone()];
+                        }
+                        if let Some(list) = cu.page_list_id() {
+                            self.page_ref.target.activate_card(list, reference_id.clone());
+                        }
                     }
                     let page_drag_armed = matches!(
                         &cu.page_drag,
@@ -472,10 +478,7 @@ impl App {
                         // The page-entity editor is the
                         // right-click 编辑… item below,
                         // not this seat.
-                        acts.push(CanonicalAct::OpenPageLight {
-                            version_id: version_id.clone(),
-                            slot,
-                        });
+                        page_open = Some((reference_id.clone(), slot));
                     } else if signals.select {
                         ref_toggles.push(reference_id.clone());
                     }
@@ -782,6 +785,8 @@ impl App {
                                         &refs,
                                         &reference_id,
                                     );
+                                    cu.selected_refs.clear();
+                                    ui.ctx().request_repaint();
                                     if seam_menu_pick(Some(n), 300)
                                         == Some(SeamMenuPick::Paste)
                                     {
@@ -914,15 +919,33 @@ impl App {
             // only inside the page wall's band, and never
             // while a page drag is armed (the drag owns
             // the seam then).
-            if !matches!(&cu.page_drag, Some(d) if d.seat.armed()) {
-                grid_seam_seat(
+            if !matches!(&cu.page_drag, Some(d) if d.seat.armed())
+                && grid_seam_seat(
                     ui,
                     &page_rects,
                     &refs,
                     cu.page_list_id(),
                     empty_area,
                     &mut self.page_ref.target,
-                );
+                )
+            {
+                cu.selected_refs.clear();
+                ref_toggles.clear();
+                ui.ctx().request_repaint();
+            } else if !matches!(&cu.page_drag, Some(d) if d.seat.armed())
+                && grid_blank_click(ui, &page_rects)
+            {
+                self.page_ref.target.clear();
+                cu.selected_refs.clear();
+                ui.ctx().request_repaint();
+            } else if let Some((rid, slot)) = page_open {
+                if let Some(list) = cu.page_list_id() {
+                    self.page_ref.target.activate_card(list, rid);
+                }
+                acts.push(CanonicalAct::OpenPageLight {
+                    version_id: version_id.clone(),
+                    slot,
+                });
             }
             // Apply the card toggles (membership only,
             // line YA) and the target activation that
@@ -932,6 +955,7 @@ impl App {
                 if let Some(list) = cu.page_list_id() {
                     self.page_ref.target.activate_card(list, rid);
                 }
+                ui.ctx().request_repaint();
             }
             // (No empty-group note: the section's clean
             // form carries no note rows, line WV — an
@@ -1132,6 +1156,10 @@ impl App {
                     None => (0..cu.versions.len()).map(Some).collect(),
                 }
             };
+        // Keep the displayed version for page loading and menu actions.
+        // Only a card target paints the active outline, even after a blank click.
+        let version_list = crate::page_ref_state::ListId::versions(&s(&cu.module, "id"));
+        let mut version_click = None;
         let mut version_placeholder_rect: Option<egui::Rect> = None;
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing =
@@ -1165,6 +1193,11 @@ impl App {
                     )
                 };
                 let is_selected = vid == selected_id;
+                let highlight_version = matches!(
+                    self.page_ref.target.current(),
+                    crate::page_ref_state::ActivationTarget::Card(card)
+                        if card.list == version_list && card.reference_id == vid
+                );
                 let is_in_use = in_use_id.as_deref() == Some(vid.as_str());
                 // The version's merged tags (line VF, on
                 // the VC tag caliber): the draft state,
@@ -1247,7 +1280,7 @@ impl App {
                         cover_page: 0,
                         cover_lang: None,
                         cover_presentation: None,
-                        selected: is_selected,
+                        selected: highlight_version,
                         scope: None,
                         variant: if is_draft {
                             CardVariant::Draft
@@ -1375,7 +1408,7 @@ impl App {
                         ui.painter(),
                         resp.response.rect,
                         CARD_RADIUS as f32,
-                        if is_selected {
+                        if highlight_version {
                             ACCENT
                         } else {
                             palette_color(CHIP_ORANGE_FG)
@@ -1403,38 +1436,9 @@ impl App {
                         paint_armed_wash(ui, resp.response.rect);
                         // The armed drag owns the gesture:
                         // no open, no select.
-                    } else if signals.open {
-                        // Double click drills (site-wide
-                        // card gesture, user ruling
-                        // 2026-12-06): select this version
-                        // so the thumbnails above follow,
-                        // then into the #105 canonical
-                        // light over this version's
-                        // presented group on its first
-                        // page — the version card's drill
-                        // landing, the same light the page
-                        // cards above open on the clicked
-                        // slot. The card's operations stay
-                        // on the right-click menu and the
-                        // tag row's use button.
-                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
-                        acts.push(CanonicalAct::OpenPageLight {
-                            version_id: vid.clone(),
-                            slot: 0,
-                        });
-                    } else if signals.select {
-                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
-                        // Point-card tops seam, site-wide
-                        // (user ruling 2026-12-15): the
-                        // version card becomes the
-                        // activation target, replacing any
-                        // located page seam above.
-                        self.page_ref.target.activate_card(
-                            crate::page_ref_state::ListId::versions(
-                                &s(&cu.module, "id"),
-                            ),
-                            vid.clone(),
-                        );
+                    } else if signals.open || signals.select {
+                        // Resolve edge clicks after the gap hit test.
+                        version_click = Some((vid.clone(), signals.open));
                     }
                     if cu.version_drag.is_none() && (version_ops_visible || merge_visible) {
                         // The drag's initiation (line B):
@@ -1722,12 +1726,12 @@ impl App {
                     // read's response (line YA); a card in its
                     // first frame offers no menu yet.
                     // Right-click selects first (line S6).
-                    if !is_selected
-                        && pre_signals
-                            .as_ref()
-                            .is_some_and(|s| s.response.secondary_clicked())
-                    {
-                        acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                    if pre_signals.as_ref().is_some_and(|s| s.response.secondary_clicked()) {
+                        self.page_ref.target.activate_card(version_list.clone(), vid.clone());
+                        cu.selected_refs.clear();
+                        if !is_selected {
+                            acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                        }
                     }
                     // S4's seam segment, base 700 clear of the
                     // six-ability segment's 600.
@@ -1878,6 +1882,8 @@ impl App {
                         // 粘贴到此卡前真粘贴（第二批线 A）：
                         // 走既有 ClipPaste act，落位读刚定位
                         // 的版本区缝。
+                        cu.selected_refs.clear();
+                        ui.ctx().request_repaint();
                         if seam_menu_pick(Some(n), 700)
                             == Some(SeamMenuPick::Paste)
                         {
@@ -2021,18 +2027,33 @@ impl App {
             } else {
                 None
             };
-            grid_seam_seat_cfg(
+            if grid_seam_seat_cfg(
                 ui,
                 &slots,
                 &order,
-                &SeamSeatConfig::new(
-                    Some(crate::page_ref_state::ListId::versions(
-                        &s(&cu.module, "id"),
-                    )),
-                    empty_area,
-                ),
+                &SeamSeatConfig::new(Some(version_list.clone()), empty_area),
                 &mut self.page_ref.target,
-            );
+            ) {
+                cu.selected_refs.clear();
+                version_click = None;
+                ui.ctx().request_repaint();
+            } else if grid_blank_click(ui, &slots) {
+                self.page_ref.target.clear();
+                cu.selected_refs.clear();
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some((vid, open)) = version_click {
+            cu.selected_refs.clear();
+            self.page_ref.target.activate_card(version_list, vid.clone());
+            acts.push(CanonicalAct::SelectVersion(vid.clone()));
+            if open {
+                acts.push(CanonicalAct::OpenPageLight {
+                    version_id: vid,
+                    slot: 0,
+                });
+            }
+            ui.ctx().request_repaint();
         }
         // The page card's float, deferred past the
         // version wall so its cards never cover it on the

@@ -522,6 +522,8 @@ impl App {
     // --- Entry cards: target, policy, order, replace, insert ---
 
     fn canonical_action_activate_seam(&mut self, before: Option<String>, after: Option<String>) {
+        self.index.canonical_entry_anchor = None;
+        self.index.canonical_entry_multi.clear();
         let anchor = crate::page_ref_state::SeamAnchor {
             list: self.canonical_list_id(),
             before,
@@ -536,6 +538,8 @@ impl App {
     }
 
     fn canonical_action_clear_target(&mut self) {
+        self.index.canonical_entry_anchor = None;
+        self.index.canonical_entry_multi.clear();
         self.page_ref.target.clear();
     }
 

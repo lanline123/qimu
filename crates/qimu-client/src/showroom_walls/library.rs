@@ -309,6 +309,10 @@ impl App {
                         // segment rides at base 10.
                         // Right-click selects first.
                         if !selected && signals.response.secondary_clicked() {
+                            app.page_ref.target.activate_card(
+                                crate::page_ref_state::ListId::showroom_favorites(),
+                                item_id.clone(),
+                            );
                             app.showroom.select_click(
                                 &[],
                                 &item_id,
@@ -367,6 +371,11 @@ impl App {
                                         crate::page_ref_state::ListId::showroom_favorites(),
                                         &group_ids,
                                         &item_id,
+                                    );
+                                    clear_wall_selection(
+                                        ui,
+                                        &mut app.showroom.selected_card,
+                                        &mut app.showroom.multi,
                                     );
                                     if seam_menu_pick(Some(n), 10)
                                         == Some(SeamMenuPick::Paste)
@@ -495,7 +504,7 @@ impl App {
                             fav_rects.iter().cloned().enumerate().collect();
                         let fav_ids: Vec<String> =
                             fav_items.iter().map(|e| s(e, "item_id")).collect();
-                        grid_seam_seat_cfg(
+                        seam_located = grid_seam_seat_cfg(
                             ui,
                             &slots,
                             &fav_ids,
@@ -513,7 +522,7 @@ impl App {
                         key_prefix: "showroom-library:".to_string(),
                         fallback: None,
                     };
-                    seam_located = partitioned_seam_seat(
+                    seam_located |= partitioned_seam_seat(
                         ui,
                         &local_cards,
                         &local_blocks,
@@ -562,9 +571,19 @@ impl App {
                 }
                 // Blank click clears the selection (the
                 // shared wall model).
-                if !seam_located && blank_click_clear(ui, &self.showroom.frame_rects) {
-                    self.showroom.selected_card = None;
-                    self.showroom.multi.clear();
+                if seam_located {
+                    clear_wall_selection(
+                        ui,
+                        &mut self.showroom.selected_card,
+                        &mut self.showroom.multi,
+                    );
+                } else if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    clear_wall_selection(
+                        ui,
+                        &mut self.showroom.selected_card,
+                        &mut self.showroom.multi,
+                    );
+                    self.page_ref.target.clear();
                 }
             });
     }
@@ -758,6 +777,20 @@ impl App {
             egui::Sense::click(),
         );
         // Right-click selects first (line S6).
+        if signals.select || signals.response.secondary_clicked() {
+            self.page_ref.target.activate_card(
+                if self.showroom.zone == "library" {
+                    crate::page_ref_state::ListId::showroom_library(
+                        &self.library_folder_of(&lid),
+                    )
+                } else {
+                    crate::page_ref_state::ListId::showroom_zone(
+                        &self.showroom.zone.clone(),
+                    )
+                },
+                lid.clone(),
+            );
+        }
         if !selected && signals.response.secondary_clicked() {
             self.showroom
                 .select_click(&[], &lid, egui::Modifiers::NONE);
@@ -816,6 +849,11 @@ impl App {
                     &group_ids,
                     &lid,
                 );
+                clear_wall_selection(
+                    ui,
+                    &mut self.showroom.selected_card,
+                    &mut self.showroom.multi,
+                );
                 if seam_menu_pick(Some(n), 10) == Some(SeamMenuPick::Paste) {
                     self.clip_paste_internal();
                 }
@@ -855,18 +893,6 @@ impl App {
             // Point-card tops seam, site-wide: library
             // cards activate their folder partition, the
             // 全部 wall its whole-wall identity.
-            self.page_ref.target.activate_card(
-                if self.showroom.zone == "library" {
-                    crate::page_ref_state::ListId::showroom_library(
-                        &self.library_folder_of(&lid),
-                    )
-                } else {
-                    crate::page_ref_state::ListId::showroom_zone(
-                        &self.showroom.zone.clone(),
-                    )
-                },
-                lid.clone(),
-            );
             // The shared selection model: in the 全部
             // zone the range reads the merged wall order;
             // in the library zone this group's own order —

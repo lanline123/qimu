@@ -1524,11 +1524,19 @@ impl App {
                                 }
                             }
                         }
-                        if !seam_located
-                            && blank_click_clear(ui, &self.products.frame_rects)
-                        {
-                            self.products.selected = None;
-                            self.products.multi.clear();
+                        if seam_located {
+                            clear_wall_selection(
+                                ui,
+                                &mut self.products.selected,
+                                &mut self.products.multi,
+                            );
+                        } else if !drag_armed && blank_click_clear(ui, &self.products.frame_rects) {
+                            clear_wall_selection(
+                                ui,
+                                &mut self.products.selected,
+                                &mut self.products.multi,
+                            );
+                            self.page_ref.target.clear();
                         }
                     });
             });
@@ -2275,6 +2283,10 @@ impl App {
                 self.products.multi.contains(&id)
             };
             if !is_selected && signals.response.secondary_clicked() {
+                self.page_ref.target.activate_card(
+                    crate::page_ref_state::ListId::product_wall(&s(p, "folder_id")),
+                    id.clone(),
+                );
                 apply_wall_select(
                     &mut self.products.selected,
                     &mut self.products.multi,
@@ -2307,6 +2319,7 @@ impl App {
                         &group_ids,
                         &id,
                     );
+                    clear_wall_selection(ui, &mut self.products.selected, &mut self.products.multi);
                     if seam_menu_pick(Some(n), 10) == Some(SeamMenuPick::Paste) {
                         self.clip_paste_internal();
                     }
@@ -3713,6 +3726,7 @@ impl App {
             if matches!(scroll_target, Some(None)) {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));
             }
+            let material_top = ui.cursor().top();
             let mut mat_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
             for (fid, name, depth, rows) in &sections {
                 let hdr = group_header(ui, name, None, *depth, |_| {});
@@ -4013,7 +4027,7 @@ impl App {
                         }
                     }
                 } else {
-                    partitioned_seam_seat(
+                    let located = partitioned_seam_seat(
                         ui,
                         &mat_cards,
                         &mat_blocks,
@@ -4021,6 +4035,18 @@ impl App {
                         &mat_cfg,
                         &mut self.page_ref.target,
                     );
+                    let blank = !located && wall_click_points(ui).is_some_and(|(start, end)| {
+                        [start, end].iter().all(|pos| {
+                            pos.y >= material_top && pos.y < ui.cursor().top()
+                                && !mat_cards.iter().any(|(_, _, r)| r.contains(*pos))
+                        })
+                    });
+                    if located || blank {
+                        clear_wall_selection(ui, &mut st.mat_selected, &mut st.mat_multi);
+                        if blank {
+                            self.page_ref.target.clear();
+                        }
+                    }
                 }
             }
 
@@ -5095,6 +5121,10 @@ impl App {
             // reorders in front of it through the unified
             // landing (line S8: own data, sort rewrite).
             if !selected && signals.response.secondary_clicked() {
+                self.page_ref.target.activate_card(
+                    crate::page_ref_state::ListId::product_materials(&pid, &s(m, "folder_id")),
+                    mid.clone(),
+                );
                 st.mat_selected = Some(mid.clone());
                 st.mat_multi.clear();
             }
@@ -5165,6 +5195,7 @@ impl App {
                             &group_ids,
                             &mid,
                         );
+                        clear_wall_selection(ui, &mut st.mat_selected, &mut st.mat_multi);
                         if seam_menu_pick(Some(n), 900)
                             == Some(SeamMenuPick::Paste)
                         {

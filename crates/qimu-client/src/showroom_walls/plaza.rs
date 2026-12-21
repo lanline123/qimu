@@ -292,8 +292,12 @@ impl App {
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {
-                    self.showroom.selected_card = None;
-                    self.showroom.multi.clear();
+                    clear_wall_selection(
+                        ui,
+                        &mut self.showroom.selected_card,
+                        &mut self.showroom.multi,
+                    );
+                    self.page_ref.target.clear();
                 }
             });
     }

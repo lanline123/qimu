@@ -1356,6 +1356,10 @@ impl App {
                                                     != Some(id.as_str())
                                                 && !wall_multi.contains(&id)
                                             {
+                                                self.page_ref.target.activate_card(
+                                                    crate::page_ref_state::ListId::index_wall(if sec.key == "__root__" { "" } else { &sec.key }),
+                                                    id.clone(),
+                                                );
                                                 actions.push(
                                                     CanonicalAction::WallSelectIndex {
                                                         id: id.clone(),
@@ -1444,6 +1448,11 @@ impl App {
                                                         ),
                                                         &group_ids,
                                                         &id,
+                                                    );
+                                                    clear_wall_selection(
+                                                        ui,
+                                                        &mut self.index.canonical_wall_selected_id,
+                                                        &mut self.index.canonical_wall_multi,
                                                     );
                                                     // 粘贴到此卡前真粘贴
                                                     // （第二批线 A：此前
@@ -1675,6 +1684,11 @@ impl App {
                                 after: None,
                             },
                         );
+                        clear_wall_selection(
+                            ui,
+                            &mut self.index.canonical_wall_selected_id,
+                            &mut self.index.canonical_wall_multi,
+                        );
                         let clip = ui.clip_rect();
                         self.index.canonical_wall_blank_menu = Some((
                             folder,
@@ -1736,6 +1750,11 @@ impl App {
                                 after: None,
                             },
                         );
+                        clear_wall_selection(
+                            ui,
+                            &mut self.index.canonical_wall_selected_id,
+                            &mut self.index.canonical_wall_multi,
+                        );
                         self.clip_paste_internal();
                     } else if ui.input(|i| i.pointer.primary_clicked())
                         && ui
@@ -1750,14 +1769,24 @@ impl App {
             // click clears the wall selection. It stands
             // down while any face dialog is up — those
             // clicks belong to the dialog, not the wall.
-            if !seam_located
-                && self.index.canonical_index_manage.is_none()
+            if seam_located {
+                actions.retain(|action| !matches!(action, CanonicalAction::WallSelectIndex { .. }));
+                clear_wall_selection(
+                    ui,
+                    &mut self.index.canonical_wall_selected_id,
+                    &mut self.index.canonical_wall_multi,
+                );
+            } else if self.index.canonical_index_manage.is_none()
                 && self.index.canonical_submission.is_none()
                 && !self.index.canonical_pick_open
                 && blank_click_clear(ui, &wall_content_rects)
             {
-                self.index.canonical_wall_selected_id = None;
-                self.index.canonical_wall_multi.clear();
+                clear_wall_selection(
+                    ui,
+                    &mut self.index.canonical_wall_selected_id,
+                    &mut self.index.canonical_wall_multi,
+                );
+                self.page_ref.target.clear();
             }
             // A fresh primary press on a card starts the
             // wall drag's long-press watch (the gate

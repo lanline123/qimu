@@ -1197,6 +1197,7 @@ impl App {
                                         light.rail_drag = None;
                                     }
                                 }
+                                let mut rail_seam = false;
                                 let mut rail_content: Vec<egui::Rect> = Vec::new();
                                 let mut rail_sections: Vec<(
                                     String,
@@ -1705,6 +1706,10 @@ impl App {
                                                         vec![page
                                                             .reference_id
                                                             .clone()];
+                                                    self.page_ref.target.activate_card(
+                                                        Self::light_rail_list_id(&target_id, &module.code),
+                                                        page.reference_id.clone(),
+                                                    );
                                                 }
                                                 let mut rail_nodes =
                                                     six_ability_nodes(
@@ -1765,6 +1770,11 @@ impl App {
                                                             &rail_order,
                                                             &page.reference_id,
                                                         );
+                                                        clear_wall_selection(
+                                                            ui,
+                                                            &mut light.rail_anchor,
+                                                            &mut light.rail_selected,
+                                                        );
                                                     }
                                                     if kind != 10 {
                                                         rail_act =
@@ -1812,7 +1822,7 @@ impl App {
                                                     None
                                                 };
                                             if !matches!(&light.rail_drag, Some(d) if d.seat.armed()) {
-                                                column_seam_seat(
+                                                rail_seam |= column_seam_seat(
                                                     ui,
                                                     &slots,
                                                     &slot_ids,
@@ -1890,38 +1900,21 @@ impl App {
                                         }
                                     }
                                 }
-                                // Blank rail click clears the
-                                // selection (module heads,
-                                // status lines and cards are
-                                // content; a seam-gap click
-                                // inside a section's card band
-                                // is the seam's, not blank).
-                                if !matches!(&light.rail_drag, Some(d) if d.seat.armed())
+                                if rail_seam {
+                                    clear_wall_selection(
+                                        ui,
+                                        &mut light.rail_anchor,
+                                        &mut light.rail_selected,
+                                    );
+                                } else if !matches!(&light.rail_drag, Some(d) if d.seat.armed())
                                     && blank_click_clear(ui, &rail_content)
                                 {
-                                    let release =
-                                        ui.input(|i| i.pointer.interact_pos());
-                                    let in_seam_band = release.is_some_and(|pos| {
-                                        rail_sections.iter().any(|(_, rect, slots, _)| {
-                                            !slots.is_empty()
-                                                && pos.x >= rect.left()
-                                                && pos.x <= rect.right()
-                                                && pos.y
-                                                    >= slots.first().map_or(
-                                                        rect.top(),
-                                                        |(_, r)| r.top() - 12.0,
-                                                    )
-                                                && pos.y
-                                                    <= slots.last().map_or(
-                                                        rect.bottom(),
-                                                        |(_, r)| r.bottom() + 12.0,
-                                                    )
-                                        })
-                                    });
-                                    if !in_seam_band {
-                                        light.rail_selected.clear();
-                                        light.rail_anchor = None;
-                                    }
+                                    clear_wall_selection(
+                                        ui,
+                                        &mut light.rail_anchor,
+                                        &mut light.rail_selected,
+                                    );
+                                    self.page_ref.target.clear();
                                 }
                                 // The rail drag's resolve: the
                                 // seam line at the landing

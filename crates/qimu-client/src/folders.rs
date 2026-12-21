@@ -307,6 +307,8 @@ impl App {
                         after: None,
                     },
                 );
+                self.index.canonical_wall_selected_id = None;
+                self.index.canonical_wall_multi.clear();
             }
         }
         match domain {
