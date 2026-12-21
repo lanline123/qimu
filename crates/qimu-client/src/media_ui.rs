@@ -306,7 +306,24 @@ pub(super) fn review_picture_quality(
     restore: bool,
 ) -> Result<usize, String> {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
-    let choices = local.store.lock().unwrap().picture_choices(bytes, restore)?;
+    // Fail-open on the import path: a quality-check failure
+    // degrades to an independent import with a notice, never
+    // a failed import. Restore is an explicit action and
+    // still reports its failure.
+    let choices = match local.store.lock().unwrap().picture_choices(bytes, restore) {
+        Ok(choices) => choices,
+        Err(error) if restore => return Err(error),
+        Err(error) => {
+            MessageDialog::new()
+                .set_title("图片复用检查失败")
+                .set_description(format!(
+                    "未能检查库内是否有可复用的图片，本次将独立导入，不改变库内图片。\n{error}"
+                ))
+                .set_buttons(MessageButtons::Ok)
+                .show();
+            return Ok(0);
+        }
+    };
     if restore && choices.is_empty() {
         return Err("没有找到与库内压缩记录完全匹配的原图，请选择压缩前的 PPT。".into());
     }
@@ -353,8 +370,35 @@ pub(super) fn review_picture_quality(
         }
         decisions.push((choice, upgrade));
     }
-    local.store.lock().unwrap().choose_pictures(&decisions)?;
-    Ok(decisions.len())
+    // Apply one picture at a time so a single failure cannot
+    // roll back the rest of the batch.
+    let mut applied = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for decision in &decisions {
+        match local.store.lock().unwrap().choose_pictures(&[*decision]) {
+            Ok(()) => applied += 1,
+            Err(error) => failures.push(error),
+        }
+    }
+    if failures.is_empty() {
+        return Ok(applied);
+    }
+    let detail = failures.join("；");
+    if restore {
+        return Err(format!(
+            "已恢复 {applied} 张原图，{} 张失败：{detail}",
+            failures.len()
+        ));
+    }
+    MessageDialog::new()
+        .set_title("部分图片未能复用或升级")
+        .set_description(format!(
+            "{} 张图片处理失败，将独立导入，不影响本次导入的其余内容。\n{detail}",
+            failures.len()
+        ))
+        .set_buttons(MessageButtons::Ok)
+        .show();
+    Ok(applied)
 }
 
 fn core_media_scan(

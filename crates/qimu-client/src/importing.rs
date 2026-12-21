@@ -1132,10 +1132,13 @@ impl App {
                 }
             };
             if let Some(library) = &local {
+                // Fail-open: the picture-quality review must
+                // never fail the import itself. It already
+                // degrades with a notice; any error that still
+                // escapes is logged and the deck imports
+                // independently.
                 if let Err(error) = crate::media_ui::review_picture_quality(library, &bytes, false) {
-                    let _ = tx.send(ImportEvent::Failed(gen, error));
-                    if let Some(ctx) = &wake { ctx.request_repaint(); }
-                    return;
+                    eprintln!("[qimu] picture quality review failed, importing independently: {error}");
                 }
             }
             let mut body = json!({ "filename": name, "data_base64": b64e(&bytes) });

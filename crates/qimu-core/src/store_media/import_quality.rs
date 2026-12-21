@@ -4,18 +4,42 @@ use super::*;
 use crate::module_model as model;
 use rusqlite::OptionalExtension;
 
+/// Candidate fragments examined per incoming slide when looking
+/// for a structurally identical page. Beyond this the shape is
+/// too common to ask about reliably, so the question is skipped
+/// (the import itself is never blocked).
+const MAX_CANDIDATE_FRAGMENTS: usize = 64;
+/// Candidate pictures actually decoded and similarity-checked
+/// per incoming picture.
+const MAX_CANDIDATE_DECODES: usize = 32;
+
 impl Store {
-    fn preferred_picture(&self, hash: &str) -> SResult<Option<String>> {
+    /// One hop of the recorded preference for `hash`, with an
+    /// explicit priority: an explicit user choice outranks an
+    /// in-place compression record, which outranks a derivative
+    /// registration. A derivative that was registered from
+    /// several distinct originals is ambiguous and yields no
+    /// preference instead of an arbitrary original.
+    fn preferred_picture_step(&self, hash: &str) -> SResult<Option<String>> {
         self.conn
             .query_row(
-                "SELECT preferred FROM media_import_choices WHERE incoming=?1
-             UNION ALL SELECT new_hash FROM (
-                SELECT new_hash FROM media_inplace_log WHERE orig_hash=?1
-                AND NOT EXISTS(SELECT 1 FROM media_import_choices WHERE incoming=new_hash)
-                ORDER BY created_ms DESC LIMIT 1
-             )
-             UNION ALL SELECT orig_hash FROM media_derivatives WHERE derived_hash=?1
-             LIMIT 1",
+                "SELECT preferred FROM (
+                    SELECT preferred, 0 AS priority FROM media_import_choices
+                    WHERE incoming=?1
+                    UNION ALL
+                    SELECT new_hash, 1 FROM (
+                        SELECT new_hash FROM media_inplace_log WHERE orig_hash=?1
+                        AND NOT EXISTS(SELECT 1 FROM media_import_choices WHERE incoming=new_hash)
+                        ORDER BY created_ms DESC LIMIT 1
+                    )
+                    UNION ALL
+                    SELECT orig_hash, 2 FROM media_derivatives
+                    WHERE derived_hash=?1
+                    AND (SELECT COUNT(DISTINCT orig_hash) FROM media_derivatives
+                         WHERE derived_hash=?1) = 1
+                    GROUP BY orig_hash
+                 )
+                 ORDER BY priority LIMIT 1",
                 [hash],
                 |r| r.get(0),
             )
@@ -23,11 +47,43 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// The recorded preference followed to its end: compressing
+    /// A→B and later B→C leaves import of A preferring C, even
+    /// if an older choice row still names B. A cycle (or an
+    /// implausibly long chain) yields no preference rather than
+    /// guessing.
+    fn preferred_picture(&self, hash: &str) -> SResult<Option<String>> {
+        let mut current = hash.to_string();
+        let mut seen = HashSet::new();
+        seen.insert(current.clone());
+        for _ in 0..16 {
+            let Some(next) = self.preferred_picture_step(&current)? else {
+                return Ok(if current == hash { None } else { Some(current) });
+            };
+            if !seen.insert(next.clone()) {
+                return Ok(None);
+            }
+            current = next;
+        }
+        Ok(None)
+    }
+
+    /// Rewrite incoming pictures to their recorded preferred
+    /// bytes. Fail-open by design: this subsystem must never
+    /// fail an import, so any error (a broken registry row, an
+    /// unreadable target, a scan failure) leaves that picture
+    /// importing independently instead of aborting the deck.
+    /// The interactive importer surfaces quality-check failures
+    /// to the user before this runs; silent degradation here is
+    /// the last resort for non-interactive paths.
     pub(crate) fn apply_import_quality(&self, pkg: &mut Package) -> SResult<bool> {
-        let configured: bool = self.conn.query_row(
+        let configured: bool = match self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM media_inplace_log)
              OR EXISTS(SELECT 1 FROM media_import_choices) OR EXISTS(SELECT 1 FROM media_derivatives)", [], |r| r.get(0)
-        ).map_err(db_err)?;
+        ) {
+            Ok(configured) => configured,
+            Err(_) => return Ok(false),
+        };
         if !configured {
             return Ok(false);
         }
@@ -40,31 +96,40 @@ impl Store {
                 continue;
             }
             let hash = sha256_hex(bytes);
-            let Some(target) = self.preferred_picture(&hash)? else {
-                continue;
+            let target = match self.preferred_picture(&hash) {
+                Ok(Some(target)) => target,
+                // No preference, or the registry read failed:
+                // import this picture as it stands.
+                _ => continue,
             };
             if !scanned {
-                self.scan_media()?;
+                // Nothing has been rewritten yet, so a scan
+                // failure degrades the whole deck cleanly.
+                if self.scan_media().is_err() {
+                    return Ok(false);
+                }
                 scanned = true;
             }
             // A preference never resurrects an orphan or a historical blob.
-            let live: bool = self
-                .conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM fragment_media f JOIN module_page_contents c
+            let live: bool = match self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fragment_media f JOIN module_page_contents c
                  ON f.fragment_hash=c.content_hash WHERE f.media_hash=?1)",
-                    [&target],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
+                [&target],
+                |r| r.get(0),
+            ) {
+                Ok(live) => live,
+                Err(_) => continue,
+            };
             if !live {
                 continue;
             }
-            let replacement = self.media_part_bytes(&target)?;
+            let Ok(replacement) = self.media_part_bytes(&target) else {
+                continue;
+            };
             if sha256_hex(&replacement) != target
                 || media_format(name, &replacement) != media_format(name, bytes)
             {
-                return Err("图片内容已变化，请重新扫描媒体后导入".into());
+                continue;
             }
             *bytes = replacement;
             changed = true;
@@ -170,27 +235,41 @@ impl Store {
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        drop(missing);
+        // Index every unindexed fragment in one transaction
+        // instead of one autocommit per fragment. A fragment
+        // that cannot yield a shape (unreadable, unparseable,
+        // not exactly one slide) gets a sentinel row with an
+        // empty shape — a real shape is a SHA-256 hex string,
+        // so the sentinel can never match a query — instead of
+        // being retried on every import. The fragment hash is
+        // a content address, so that verdict cannot go stale.
+        let mut rows: Vec<(String, String)> = Vec::with_capacity(hashes.len());
         for hash in hashes {
-            let Ok(bytes) = self.file_get(&hash) else {
-                continue;
-            };
-            let Ok(mut fragment) = Package::load(&bytes) else {
-                continue;
-            };
-            let Ok(parts) = crate::pptx::slide_parts(&fragment) else {
-                continue;
-            };
-            let [(part, _)] = parts.as_slice() else {
-                continue;
-            };
-            let slots = image_slots(&fragment, part);
-            let key = shape(&mut fragment, part, &slots);
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO media_slide_shapes VALUES(?1,?2)",
-                    params![hash, key],
-                )
-                .map_err(db_err)?;
+            let key = (|| -> Option<String> {
+                let bytes = self.file_get(&hash).ok()?;
+                let mut fragment = Package::load(&bytes).ok()?;
+                let parts = crate::pptx::slide_parts(&fragment).ok()?;
+                let [(part, _)] = parts.as_slice() else {
+                    return None;
+                };
+                let slots = image_slots(&fragment, part);
+                Some(shape(&mut fragment, part, &slots))
+            })()
+            .unwrap_or_default();
+            rows.push((hash, key));
+        }
+        if !rows.is_empty() {
+            let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+            {
+                let mut insert = tx
+                    .prepare("INSERT OR IGNORE INTO media_slide_shapes VALUES(?1,?2)")
+                    .map_err(db_err)?;
+                for (hash, key) in &rows {
+                    insert.execute(params![hash, key]).map_err(db_err)?;
+                }
+            }
+            tx.commit().map_err(db_err)?;
         }
         let mut candidates = HashMap::<String, HashSet<String>>::new();
         for (part, _) in crate::pptx::slide_parts(pkg)? {
@@ -201,13 +280,27 @@ impl Store {
             let key = shape(pkg, &part, &slots);
             let mut stmt = self
                 .conn
-                .prepare("SELECT fragment_hash FROM media_slide_shapes WHERE shape=?1")
+                .prepare(
+                    "SELECT fragment_hash FROM media_slide_shapes WHERE shape=?1
+                     ORDER BY fragment_hash LIMIT ?2",
+                )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map([key], |r| r.get::<_, String>(0))
+                .query_map(params![key, (MAX_CANDIDATE_FRAGMENTS + 1) as i64], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
+            if rows.len() > MAX_CANDIDATE_FRAGMENTS {
+                // Too many structurally identical pages: a
+                // subset could make one candidate look unique
+                // when it is not, so skip the question for
+                // this slide instead of guessing.
+                continue;
+            }
             for row in rows {
-                let Ok(bytes) = self.file_get(&row.map_err(db_err)?) else {
+                let Ok(bytes) = self.file_get(&row) else {
                     continue;
                 };
                 let Ok(old) = Package::load(&bytes) else {
@@ -242,6 +335,11 @@ impl Store {
         let mut pkg = Package::load(bytes)?;
         let mut choices = Vec::new();
         let mut seen = HashSet::new();
+        // One picture's failure must not sink the others; the
+        // first error is reported only when nothing at all
+        // could be offered (restore would otherwise claim no
+        // match exists).
+        let mut first_error: Option<String> = None;
         let incoming = package_media(&pkg);
         if !incoming.iter().any(|p| p.format == "jpeg") {
             return Ok(choices);
@@ -264,13 +362,31 @@ impl Store {
             {
                 continue;
             }
-            let recorded = self.preferred_picture(&p.hash)?;
+            let recorded = match self.preferred_picture(&p.hash) {
+                Ok(recorded) => recorded,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            // A recorded preference whose target is no longer
+            // live must not silently bypass the question: the
+            // picture falls through to the similarity check
+            // like an unrecorded one, and a fresh answer
+            // replaces the stale row.
+            let recorded = recorded.filter(|hash| restore || live.contains_key(hash.as_str()));
             if restore {
                 let Some(ref hash) = recorded else { continue };
-                let exact: bool = self.conn.query_row(
+                let exact: bool = match self.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM media_inplace_log WHERE orig_hash=?1 AND new_hash=?2)",
                     params![p.hash, hash], |r| r.get(0)
-                ).map_err(db_err)?;
+                ) {
+                    Ok(exact) => exact,
+                    Err(error) => {
+                        first_error.get_or_insert(db_err(error));
+                        continue;
+                    }
+                };
                 if !exact {
                     continue;
                 }
@@ -289,16 +405,26 @@ impl Store {
                 let Some(src) = sample(&pkg.parts[&p.part_name]) else {
                     continue;
                 };
-                for key in matches {
-                    let Some(&m) = live.get(key.as_str()) else {
-                        continue;
-                    };
-                    if m.format != "jpeg"
-                        || m.inplace.is_some()
-                        || (m.width * p.height - m.height * p.width).abs() > m.width.max(p.width)
-                    {
-                        continue;
-                    }
+                // Deterministic order and a hard decode cap:
+                // an oversized plausible set skips the question
+                // entirely instead of stalling the import or
+                // judging uniqueness from a subset.
+                let mut matches: Vec<&String> = matches.iter().collect();
+                matches.sort();
+                let plausible: Vec<&MediaItem> = matches
+                    .iter()
+                    .filter_map(|key| live.get(key.as_str()).copied())
+                    .filter(|m| {
+                        m.format == "jpeg"
+                            && m.inplace.is_none()
+                            && (m.width * p.height - m.height * p.width).abs()
+                                <= m.width.max(p.width)
+                    })
+                    .collect();
+                if plausible.len() > MAX_CANDIDATE_DECODES {
+                    continue;
+                }
+                for m in plausible {
                     let Ok(bytes) = self.media_part_bytes(&m.hash) else {
                         continue;
                     };
@@ -315,8 +441,10 @@ impl Store {
                 MediaCompressOptions::AUTOMATIC,
             ) {
                 Ok(plan) => plan,
-                Err(_) if !restore => continue,
-                Err(e) => return Err(e),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
             };
             let (affected, versions) = impact(&plan);
             choices.push(PictureChoice {
@@ -343,6 +471,17 @@ impl Store {
             *counts.entry(choice.current.clone()).or_insert(0usize) += 1;
         }
         choices.retain(|c| counts[&c.current] == 1);
+        if choices.is_empty() {
+            if let Some(error) = first_error {
+                // Restore is an explicit user action and must
+                // report why nothing could be restored; a
+                // similarity check failure just means no
+                // question is asked.
+                if restore {
+                    return Err(error);
+                }
+            }
+        }
         Ok(choices)
     }
 
@@ -350,10 +489,19 @@ impl Store {
         if decisions.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        // Verify every snapshot before modifying any of them. Several selected
-        // pictures may share a slide and must produce just one revision.
-        let mut edits = HashMap::new();
+        // Verify every snapshot and build every replacement
+        // package BEFORE opening the transaction, storing the
+        // packages content-addressed first (the permanent-
+        // compression plan pattern). A package stored inside
+        // the transaction would stand unreferenced until
+        // commit, inside the orphan-GC grace window; stored
+        // beforehand, a rolled-back transaction leaves only a
+        // blob for the GC, like every other import path.
+        // Several selected pictures may share a slide and must
+        // produce just one revision.
+        let mut edits: HashMap<String, Vec<&PictureChoice>> = HashMap::new();
+        let mut choice_rows: Vec<(String, String)> = Vec::new();
+        let mut upgrades: Vec<(String, String)> = Vec::new();
         for &(choice, upgrade) in decisions {
             if upgrade && !choice.can_upgrade {
                 return Err("不能降低现有图片分辨率".into());
@@ -367,32 +515,61 @@ impl Store {
                 MediaCompressOptions::AUTOMATIC,
             )?;
             let (affected, versions) = impact(&plan);
-            if affected != choice.affected || versions != choice.versions {
+            // The page set and version set must stand as
+            // confirmed. A page's content hash may legitimately
+            // have moved when an earlier picture on the same
+            // slide was already applied (per-picture isolation
+            // in the UI applies decisions one by one); the swap
+            // below still requires the exact current picture
+            // bytes to be present.
+            let affected_ids: Vec<&String> =
+                affected.iter().map(|(page_id, _)| page_id).collect();
+            let confirmed_ids: Vec<&String> =
+                choice.affected.iter().map(|(page_id, _)| page_id).collect();
+            if affected_ids != confirmed_ids || versions != choice.versions {
                 return Err("图片引用已变化，请重新确认".into());
             }
             if upgrade {
                 for page in plan.pages {
-                    let (_, changes) = edits
-                        .entry(page.page_id.clone())
-                        .or_insert_with(|| (page, Vec::new()));
-                    changes.push(choice);
+                    edits.entry(page.page_id).or_default().push(choice);
                 }
+                upgrades.push((current.clone(), incoming.clone()));
             }
             let (from, to) = if upgrade {
-                (current, &incoming)
+                (current.clone(), incoming)
             } else {
-                (&incoming, current)
+                (incoming, current.clone())
             };
-            tx.execute("DELETE FROM media_import_choices WHERE incoming=?1", [to])
-                .map_err(db_err)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO media_import_choices(incoming,preferred) VALUES(?1,?2)",
-                params![from, to],
-            )
-            .map_err(db_err)?;
+            choice_rows.push((from, to));
         }
-        for (id, (page, changes)) in edits {
-            let mut pkg = Package::load(&self.file_get(&page.content_hash)?)?;
+        // Build and store the replacement packages, still
+        // outside any transaction. The page content is re-read
+        // here so a same-slide picture applied moments ago is
+        // preserved; the transaction re-checks the content
+        // hash it is about to replace.
+        struct PreparedEdit {
+            page_id: String,
+            expected_content: String,
+            new_hash: String,
+            fingerprint: String,
+            text_fp: String,
+            loose_fp: String,
+            title: String,
+            description: String,
+        }
+        let mut prepared: Vec<PreparedEdit> = Vec::new();
+        for (id, changes) in edits {
+            let (expected_content, title, description): (String, String, String) = self
+                .conn
+                .query_row(
+                    "SELECT c.content_hash, p.title, p.description
+                     FROM module_page_contents c JOIN module_pages p ON p.id=c.page_id
+                     WHERE c.page_id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(db_err)?;
+            let mut pkg = Package::load(&self.file_get(&expected_content)?)?;
             for choice in changes {
                 if swap_media_parts(&mut pkg, &choice.current, &choice.incoming, "jpeg")? == 0 {
                     return Err("图片已变化，请重新确认".into());
@@ -404,18 +581,71 @@ impl Store {
             };
             let bytes = pkg.to_bytes()?;
             let hash = self.put_pptx(&bytes)?;
-            model::ensure_page_revision_baseline(&tx, &id).map_err(db_err)?;
-            model::update_page(&tx, &id, &hash, &page.title, &page.description).map_err(db_err)?;
-            model::set_page_content_full(
-                &tx,
-                &id,
-                &hash,
-                &slide.fingerprint,
-                &page_text_fp(&bytes),
-                &page_loose_fp(&bytes),
+            prepared.push(PreparedEdit {
+                page_id: id,
+                expected_content,
+                new_hash: hash,
+                fingerprint: slide.fingerprint.clone(),
+                text_fp: page_text_fp(&bytes),
+                loose_fp: page_loose_fp(&bytes),
+                title,
+                description,
+            });
+        }
+        // One transaction lands the choice rows and the page
+        // updates; nothing is stored inside it.
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for (from, to) in &choice_rows {
+            tx.execute("DELETE FROM media_import_choices WHERE incoming=?1", [to])
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO media_import_choices(incoming,preferred) VALUES(?1,?2)",
+                params![from, to],
             )
             .map_err(db_err)?;
-            model::record_page_revision_after_edit(&tx, &id, "media_upgrade").map_err(db_err)?;
+        }
+        // Choices that preferred a picture being upgraded away
+        // now prefer its replacement, instead of going stale.
+        for (current, incoming) in &upgrades {
+            tx.execute(
+                "UPDATE media_import_choices SET preferred=?2
+                 WHERE preferred=?1 AND incoming NOT IN (?1, ?2)",
+                params![current, incoming],
+            )
+            .map_err(db_err)?;
+        }
+        for edit in &prepared {
+            let standing: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM module_page_contents
+                     WHERE page_id=?1 AND content_hash=?2)",
+                    params![edit.page_id, edit.expected_content],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if !standing {
+                return Err("图片引用已变化，请重新确认".into());
+            }
+            model::ensure_page_revision_baseline(&tx, &edit.page_id).map_err(db_err)?;
+            model::update_page(
+                &tx,
+                &edit.page_id,
+                &edit.new_hash,
+                &edit.title,
+                &edit.description,
+            )
+            .map_err(db_err)?;
+            model::set_page_content_full(
+                &tx,
+                &edit.page_id,
+                &edit.new_hash,
+                &edit.fingerprint,
+                &edit.text_fp,
+                &edit.loose_fp,
+            )
+            .map_err(db_err)?;
+            model::record_page_revision_after_edit(&tx, &edit.page_id, "media_upgrade")
+                .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
     }

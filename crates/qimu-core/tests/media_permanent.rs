@@ -33,6 +33,20 @@ fn fixture(label: &str) -> (Store, String, String, String) {
     let hash = format!("{:x}", Sha256::digest(&jpeg));
     let mut pkg = Package::load(&deck_bytes_multi(&["test"])).unwrap();
     pkg.parts.insert("ppt/media/photo.jpg".into(), jpeg);
+    // The fixture part must be covered by [Content_Types].xml,
+    // exactly as production's ensure_content_type registers it;
+    // without the jpg Default the import integrity check
+    // rightly refuses the deck.
+    let ct = String::from_utf8(pkg.parts["[Content_Types].xml"].clone()).unwrap();
+    assert!(!ct.contains("Extension=\"jpg\""), "{ct}");
+    pkg.parts.insert(
+        "[Content_Types].xml".into(),
+        ct.replace(
+            "</Types>",
+            "<Default Extension=\"jpg\" ContentType=\"image/jpeg\"/></Types>",
+        )
+        .into_bytes(),
+    );
     pkg.parts.insert(
         "ppt/slides/_rels/slide1.xml.rels".into(),
         rels_xml(&[
@@ -248,4 +262,117 @@ fn similar_picture_requires_matching_structure_and_confirmation() {
     store.choose_pictures(&[(&choices[0], true)]).unwrap();
     let opened = store.open_module_import(&bytes, Some("zh"), "original-small.pptx").unwrap();
     assert_eq!(opened.pages[0].known_page_id.as_ref(), Some(&id));
+}
+
+fn enlarged_deck(store: &Store, draft: &str) -> (Vec<u8>, String) {
+    let page = &store.list_module_pages(draft, "zh").unwrap()[0];
+    let bytes = store.file_get(&page.content_hash).unwrap();
+    let mut pkg = Package::load(&bytes).unwrap();
+    let photo = pkg.parts.get_mut("ppt/media/photo.jpg").unwrap();
+    let enlarged = image::load_from_memory(photo)
+        .unwrap()
+        .resize_exact(1200, 800, image::imageops::FilterType::Triangle);
+    photo.clear();
+    JpegEncoder::new_with_quality(photo, 98)
+        .encode_image(&enlarged)
+        .unwrap();
+    let hash = format!("{:x}", Sha256::digest(&*photo));
+    (pkg.to_bytes().unwrap(), hash)
+}
+
+#[test]
+fn compression_repoints_choices_that_preferred_the_original() {
+    let (store, draft, _id, hash) = fixture("media-choice-repoint");
+    let conn = rusqlite::Connection::open(store.root().join("qimu.db")).unwrap();
+    conn.execute(
+        "INSERT INTO media_import_choices(incoming,preferred) VALUES('other-incoming',?1)",
+        [&hash],
+    )
+    .unwrap();
+    drop(conn);
+    let preview = store.media_permanent_impact(&hash, "150").unwrap();
+    store
+        .compress_media_permanent(&hash, "150", "test", &preview.confirmation)
+        .unwrap();
+    let row = &store.list_module_pages(&draft, "zh").unwrap()[0];
+    let small = store.file_get(&row.content_hash).unwrap();
+    let small_photo = &Package::load(&small).unwrap().parts["ppt/media/photo.jpg"];
+    let small_hash = format!("{:x}", Sha256::digest(small_photo));
+    let conn = rusqlite::Connection::open(store.root().join("qimu.db")).unwrap();
+    let preferred: String = conn
+        .query_row(
+            "SELECT preferred FROM media_import_choices WHERE incoming='other-incoming'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preferred, small_hash, "choice must follow the compression");
+}
+
+#[test]
+fn stale_recorded_preference_reasks_instead_of_silent_import() {
+    let (store, draft, _id, _hash) = fixture("media-choice-stale");
+    let (big, big_hash) = enlarged_deck(&store, &draft);
+    // A recorded preference whose target is not live anywhere
+    // must not suppress the similarity question.
+    let conn = rusqlite::Connection::open(store.root().join("qimu.db")).unwrap();
+    conn.execute(
+        "INSERT INTO media_import_choices(incoming,preferred) VALUES(?1,'not-live-anywhere')",
+        [&big_hash],
+    )
+    .unwrap();
+    drop(conn);
+    let choices = store.picture_choices(&big, false).unwrap();
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0].can_upgrade);
+}
+
+#[test]
+fn explicit_choice_outranks_inplace_and_derivative_records() {
+    let (mut store, draft, id, hash) = fixture("media-choice-priority");
+    let (big, big_hash) = enlarged_deck(&store, &draft);
+    let conn = rusqlite::Connection::open(store.root().join("qimu.db")).unwrap();
+    // All three record kinds name a preference for the
+    // incoming picture; only the explicit choice points at a
+    // live picture, so import must follow it and land on the
+    // known page.
+    conn.execute(
+        "INSERT INTO media_import_choices(incoming,preferred) VALUES(?1,?2)",
+        rusqlite::params![big_hash, hash],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO media_inplace_log(orig_hash,new_hash,tier,quality,orig_bytes,new_bytes,created_ms)
+         VALUES(?1,'inplace-target','150',80,10,5,1)",
+        [&big_hash],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO media_derivatives(orig_hash,tier,derived_hash,format,quality,orig_bytes,derived_bytes,width,height,created_ms)
+         VALUES('derivative-source','150',?1,'jpeg',80,10,5,10,10,1)",
+        [&big_hash],
+    )
+    .unwrap();
+    drop(conn);
+    let opened = store.open_module_import(&big, Some("zh"), "big.pptx").unwrap();
+    assert_eq!(opened.pages[0].known_page_id.as_ref(), Some(&id));
+
+    // With the explicit choice and the in-place record gone,
+    // a derivative registered from two distinct originals is
+    // ambiguous: import must not guess either original, even
+    // though one of them is the live picture.
+    let conn = rusqlite::Connection::open(store.root().join("qimu.db")).unwrap();
+    conn.execute("DELETE FROM media_import_choices WHERE incoming=?1", [&big_hash])
+        .unwrap();
+    conn.execute("DELETE FROM media_inplace_log WHERE orig_hash=?1", [&big_hash])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO media_derivatives(orig_hash,tier,derived_hash,format,quality,orig_bytes,derived_bytes,width,height,created_ms)
+         VALUES(?1,'220',?2,'jpeg',80,10,5,10,10,2)",
+        rusqlite::params![hash, big_hash],
+    )
+    .unwrap();
+    drop(conn);
+    let opened = store.open_module_import(&big, Some("zh"), "big.pptx").unwrap();
+    assert_eq!(opened.pages[0].known_page_id, None);
 }

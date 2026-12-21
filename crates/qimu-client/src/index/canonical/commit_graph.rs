@@ -18,6 +18,18 @@ impl App {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.token.hash(&mut hasher);
+        // A busy local store yields no stamp; keying on that
+        // None would flip the cache key back and forth and
+        // force a synchronous re-read on contended frames.
+        // Reuse the last stamp seen for this session instead.
+        let stamp_key = egui::Id::new(("graph-stamp", &self.server, hasher.finish(), self.active));
+        let stamp = match self.local_change_stamp() {
+            Some(stamp) => {
+                ui.data_mut(|d| d.insert_temp(stamp_key, stamp));
+                Some(stamp)
+            }
+            None => ui.data_mut(|d| d.get_temp::<(u64, i64)>(stamp_key)),
+        };
         let key = egui::Id::new((
             "graph-data",
             &self.server,
@@ -25,7 +37,7 @@ impl App {
             self.active,
             index_id,
             &self.index.canonical_branch,
-            self.local_change_stamp(),
+            stamp,
         ));
         let cached = ui.data_mut(|d| d.get_temp::<Cached>(key));
         match cached {
@@ -463,10 +475,14 @@ impl App {
         let selection = key.with(&self.index.canonical_branch);
         let old = ui.data_mut(|d| d.get_temp::<String>(selection));
         let desired = old.as_deref().or(head);
-        let mut selected = rows
-            .iter()
-            .position(|row| row["id"].as_str() == desired)
-            .unwrap_or(0);
+        // No preselection when the current branch has no
+        // commit (or its head fell out of the truncated
+        // window): falling back to the newest row would
+        // silently present another branch's commit as the
+        // standing selection.
+        let mut selected = desired.and_then(|want| {
+            rows.iter().position(|row| row["id"].as_str() == Some(want))
+        });
         let published = graph["published"].as_str();
         let available = ui.available_height();
         if graph["truncated"] == true {
@@ -481,13 +497,30 @@ impl App {
                     for n in range {
                         let row = &rows[n];
                         let id = row["id"].as_str().unwrap_or_default();
-                        if commit_row(ui, row, n == selected, published == Some(id), heads.get(id))
-                        {
-                            selected = n;
+                        if commit_row(
+                            ui,
+                            row,
+                            selected == Some(n),
+                            published == Some(id),
+                            heads.get(id),
+                        ) {
+                            selected = Some(n);
                         }
                     }
                 });
         });
+        let Some(selected) = selected else {
+            ui.add_space(10.0);
+            empty_note(
+                ui,
+                if head.is_none() {
+                    "当前分支尚无提交。点击上方任意提交可查看其详情。"
+                } else {
+                    "当前分支的最新提交不在显示范围内。点击上方任意提交可查看其详情。"
+                },
+            );
+            return;
+        };
         let row = &rows[selected];
         let id = s(row, "id");
         if old.as_ref() != Some(&id) {
@@ -495,8 +528,20 @@ impl App {
         }
         let detail_key = key.with(&id);
         let summary_key = detail_key.with("summary");
-        let mut summary = ui.data_mut(|d| d.get_temp::<String>(summary_key));
-        if refresh || summary.is_none() {
+        // Successes stand until refresh; a failure is cached
+        // only briefly (the graph cache's 3 s failure TTL) so
+        // it neither sticks forever nor re-reads every frame.
+        type SummaryCache = (std::time::Instant, Option<String>);
+        let cached = ui.data_mut(|d| d.get_temp::<SummaryCache>(summary_key));
+        let mut summary = match &cached {
+            Some((_, value)) if value.is_some() => value.clone(),
+            _ => None,
+        };
+        let failure_fresh = matches!(
+            &cached,
+            Some((when, None)) if when.elapsed().as_secs() < 3
+        );
+        if refresh || (summary.is_none() && !failure_fresh) {
             summary = if let Some(parent) = row["parent_commit_id"].as_str() {
                 self.call_work(
                     "GET",
@@ -510,12 +555,7 @@ impl App {
                 Some(delta_label(row))
             };
             ui.data_mut(|d| {
-                d.insert_temp(
-                    summary_key,
-                    summary
-                        .clone()
-                        .unwrap_or_else(|| "读取失败，请刷新重试".into()),
-                )
+                d.insert_temp(summary_key, (std::time::Instant::now(), summary.clone()))
             });
         }
         ui.add_space(10.0);

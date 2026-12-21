@@ -2091,6 +2091,19 @@ impl crate::store::Store {
         strategy: Option<PublishStrategy>,
         tag: Option<&str>,
     ) -> Result<ModuleIndexPinSet, String> {
+        // Validate the tag's format before any write: a
+        // malformed tag must not be discovered after the pin
+        // board has been rewritten inside the transaction.
+        let tag = match tag {
+            Some(raw) => {
+                let tag = raw.trim();
+                if tag.is_empty() || tag.chars().count() > 32 || tag.chars().any(char::is_control) {
+                    return Err("标签须为 1 至 32 个字符，不能包含控制字符".into());
+                }
+                Some(tag)
+            }
+            None => None,
+        };
         // A tag is immutable and only survives a successful publication.
         let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let order = self.base_lang_order();
@@ -2100,10 +2113,6 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())?;
         set_index_pins_tx(&tx, index_id, commit_id, &order).map_err(|e| e.to_string())?;
         if let Some(tag) = tag {
-            let tag = tag.trim();
-            if tag.is_empty() || tag.chars().count() > 32 || tag.chars().any(char::is_control) {
-                return Err("标签须为 1 至 32 个字符，不能包含控制字符".into());
-            }
             let added = tx.execute(
                 "INSERT INTO module_index_release_tags(commit_id,index_id,tag) VALUES(?1,?2,?3)
                  ON CONFLICT DO NOTHING", rusqlite::params![commit_id,index_id,tag],

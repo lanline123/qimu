@@ -9,6 +9,18 @@ use qimu_core::module_model::{
 };
 use qimu_core::semver::Increment;
 
+/// An optional string field, validated explicitly: absent or
+/// null is `None`, a string is `Some`, anything else is an
+/// error naming the field — never silently treated as absent
+/// (the server route of the same shape validates identically).
+fn optional_string_field<'a>(body: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(format!("{field} 必须是字符串")),
+    }
+}
+
 /// Route dispatch for the canonical model. The match only
 /// routes: each arm body lives in its own handler below
 /// (converge batch 5, mechanical extraction — arm bodies
@@ -1552,12 +1564,16 @@ fn get_module_indexes_by_index_id_branches(local: &LocalStore, index_id: &str) -
 
 fn post_module_indexes_by_index_id_branches(local: &LocalStore, body: &Value, index_id: &str) -> Result<Value, String> {
     let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-    let from = body.get("from_branch").and_then(Value::as_str);
+    let from_branch = optional_string_field(body, "from_branch")?;
+    let from_commit = optional_string_field(body, "from_commit")?;
+    if from_branch.is_some() && from_commit.is_some() {
+        return Err("from_commit 与 from_branch 不能同时提供".into());
+    }
     let store = local.store.lock().unwrap();
-    if let Some(commit) = body.get("from_commit").and_then(Value::as_str) {
+    if let Some(commit) = from_commit {
         store.fork_module_index_commit(index_id, name, commit)?;
     } else {
-        store.create_module_index_branch(index_id, name, from)?;
+        store.create_module_index_branch(index_id, name, from_branch)?;
     }
     Ok(json!({ "ok": true }))
 }
@@ -1689,15 +1705,16 @@ fn post_module_indexes_by_index_id_pins(local: &LocalStore, body: &Value, index_
     // Publish strategy (line B2): a named tier is recorded
     // beside the freeze; absent leaves the stored policy
     // standing (absent = 始终最新 default). Unknown refused.
-    let strategy = match body.get("publish_strategy").and_then(Value::as_str) {
+    let strategy = match optional_string_field(body, "publish_strategy")? {
         None => None,
         Some(raw) => Some(
             qimu_core::module_model::PublishStrategy::parse(raw)?,
         ),
     };
+    let tag = optional_string_field(body, "tag")?;
     let mut store = local.store.lock().unwrap();
     let pin_set =
-        store.publish_index_commit(index_id, commit_id, strategy, body.get("tag").and_then(Value::as_str))?;
+        store.publish_index_commit(index_id, commit_id, strategy, tag)?;
     let publish_strategy = store.get_module_index_publish_strategy(index_id)?;
     Ok(json!({ "pin_set": pin_set, "publish_strategy": publish_strategy.as_str() }))
 }

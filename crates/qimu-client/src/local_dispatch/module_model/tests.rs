@@ -4723,3 +4723,55 @@ fn local_republish_and_import_stats_routes() {
     drop(local);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Branch creation and pin publishing validate their
+/// optional string fields explicitly: giving both branch
+/// origins, or a non-string from_commit/tag, is an error
+/// naming the problem — never a silent fallback (the server
+/// route validates identically).
+#[test]
+fn local_branch_and_pin_fields_are_validated_explicitly() {
+    let root = root();
+    let local = LocalStore::open(&root).unwrap();
+    let index = call(
+        &local,
+        "POST",
+        &["v1", "module-indexes"],
+        "",
+        json!({
+            "name":"Field validation","group_id":local.default_group_id,"folder_id":""
+        }),
+    )["index"]
+        .clone();
+    let index_id = index["id"].as_str().unwrap().to_string();
+    let branches = ["v1", "module-indexes", &index_id, "branches"];
+    let rejected = |body: Value| {
+        dispatch(&local, "POST", &branches, "", &body)
+            .expect("canonical route is claimed")
+            .expect_err("invalid branch fields must be rejected")
+    };
+    let err = rejected(json!({"name":"both","from_branch":"main","from_commit":"abc"}));
+    assert!(err.contains("不能同时提供"), "{err}");
+    let err = rejected(json!({"name":"typed","from_commit":123}));
+    assert!(err.contains("from_commit 必须是字符串"), "{err}");
+    let err = rejected(json!({"name":"typed","from_branch":123}));
+    assert!(err.contains("from_branch 必须是字符串"), "{err}");
+    // Neither rejection created a branch.
+    let listed = call(&local, "GET", &branches, "", json!({}));
+    assert_eq!(listed["branches"].as_array().unwrap().len(), 1, "{listed}");
+
+    let pins = ["v1", "module-indexes", &index_id, "pins"];
+    let err = dispatch(
+        &local,
+        "POST",
+        &pins,
+        "",
+        &json!({"commit_id":"abc","tag":123}),
+    )
+    .expect("canonical route is claimed")
+    .expect_err("non-string tag must be rejected");
+    assert!(err.contains("tag 必须是字符串"), "{err}");
+
+    drop(local);
+    let _ = std::fs::remove_dir_all(root);
+}

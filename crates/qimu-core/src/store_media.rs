@@ -3403,6 +3403,14 @@ impl Store {
             }
             tx.execute("DELETE FROM media_import_choices WHERE incoming IN (?1, ?2)",
                 params![media_hash, plan.new_media_hash]).map_err(db_err)?;
+            // Choices that preferred the pre-compression picture
+            // now prefer its replacement instead of going stale.
+            tx.execute(
+                "UPDATE media_import_choices SET preferred=?2
+                 WHERE preferred=?1 AND incoming NOT IN (?1, ?2)",
+                params![media_hash, plan.new_media_hash],
+            )
+            .map_err(db_err)?;
             tx.execute(
                 "INSERT INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes,
                  new_bytes, created_ms, author, keep_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)
@@ -3553,6 +3561,14 @@ impl Store {
         }
         tx.execute("DELETE FROM media_import_choices WHERE incoming IN (?1, ?2)",
                 params![media_hash, plan.new_media_hash]).map_err(db_err)?;
+        // Choices that preferred the pre-compression picture
+        // now prefer its replacement instead of going stale.
+        tx.execute(
+            "UPDATE media_import_choices SET preferred=?2
+             WHERE preferred=?1 AND incoming NOT IN (?1, ?2)",
+            params![media_hash, plan.new_media_hash],
+        )
+        .map_err(db_err)?;
         tx.execute(
             "INSERT OR REPLACE INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes, new_bytes, created_ms, author) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![

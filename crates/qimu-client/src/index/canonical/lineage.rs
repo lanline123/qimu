@@ -145,18 +145,46 @@ fn timeline(
 ) -> Option<usize> {
     let mut picked = None;
     let mut right = 27.0;
-    let labels: Vec<_> = net
-        .main
-        .iter()
-        .map(|id| {
-            let label = version_label(net, id);
-            let w = ui
-                .painter()
-                .layout_no_wrap(label.clone(), FontId::proportional(11.0), Color32::WHITE)
-                .size()
-                .x
-                .max(58.0)
-                + 16.0;
+    // Label widths are laid out once per mainline shape and
+    // cached; re-laying-out up to 5000 labels every frame is
+    // the timeline's standing cost. The fingerprint covers
+    // every commit id and its label, so a new commit or a new
+    // tag re-lays-out exactly once.
+    let label_texts: Vec<String> = net.main.iter().map(|id| version_label(net, id)).collect();
+    let fingerprint = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (id, label) in net.main.iter().zip(&label_texts) {
+            id.hash(&mut hasher);
+            label.hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+    type LabelCache = (u64, std::sync::Arc<Vec<f32>>);
+    let cache_key = ui.id().with("timeline-label-widths");
+    let widths = match ui.data_mut(|d| d.get_temp::<LabelCache>(cache_key)) {
+        Some((seen, widths)) if seen == fingerprint && widths.len() == label_texts.len() => widths,
+        _ => {
+            let widths: Vec<f32> = label_texts
+                .iter()
+                .map(|label| {
+                    ui.painter()
+                        .layout_no_wrap(label.clone(), FontId::proportional(11.0), Color32::WHITE)
+                        .size()
+                        .x
+                        .max(58.0)
+                        + 16.0
+                })
+                .collect();
+            let widths = std::sync::Arc::new(widths);
+            ui.data_mut(|d| d.insert_temp(cache_key, (fingerprint, widths.clone())));
+            widths
+        }
+    };
+    let labels: Vec<_> = label_texts
+        .into_iter()
+        .zip(widths.iter())
+        .map(|(label, &w)| {
             let center = right + w / 2.0;
             right += w + 38.0;
             (label, center, w)
@@ -503,11 +531,32 @@ fn tree(ui: &mut egui::Ui, graph: &Value, current: &str, actions: &mut Vec<Canon
         .indent("main-tree", |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             for (n, &id) in net.main.iter().enumerate() {
-                ui.push_id(id, |ui| {
+                // Visible-region rendering: a mainline node's
+                // height is measured on first render and cached
+                // (keyed by its branch count and the narrow
+                // layout), so off-screen nodes in a long
+                // mainline cost one space allocation instead of
+                // a full widget tree. Nodes that must scroll
+                // into view always render.
+                let kids = &groups[n];
+                let narrow = ui.available_width() < 450.0;
+                let height_key = ui.id().with(("main-node-height", id, kids.len(), narrow));
+                let must_render = picked == Some(n)
+                    || (scroll && kids.iter().any(|lane| lane.name == current));
+                if !must_render {
+                    if let Some(height) = ui.data_mut(|d| d.get_temp::<f32>(height_key)) {
+                        let clip = ui.clip_rect();
+                        let y = ui.cursor().min.y;
+                        if y + height < clip.top() - 240.0 || y > clip.bottom() + 240.0 {
+                            ui.allocate_space(vec2(ui.available_width(), height));
+                            continue;
+                        }
+                    }
+                }
+                let rendered = ui.push_id(id, |ui| {
                     if focus.is_some_and(|f| n > f) {
                         ui.multiply_opacity(0.45);
                     }
-                    let kids = &groups[n];
                     let mut note = if published == Some(id) {
                         "主线发布版本".to_owned()
                     } else {
@@ -547,6 +596,9 @@ fn tree(ui: &mut egui::Ui, graph: &Value, current: &str, actions: &mut Vec<Canon
                         None => {}
                     }
                     branches(ui, kids, current, &version_label(&net, id), scroll, actions);
+                });
+                ui.data_mut(|d| {
+                    d.insert_temp(height_key, rendered.response.rect.height())
                 });
             }
             let rest = &groups[net.main.len()];

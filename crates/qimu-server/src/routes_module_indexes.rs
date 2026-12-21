@@ -24,21 +24,41 @@ pub(crate) struct ModuleIndexUpdateReq {
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexBranchReq {
     name: String,
+    // Value, not String: a non-string is refused explicitly
+    // by name below instead of a generic deserialization
+    // rejection (the local dispatch validates identically).
     #[serde(default)]
-    from_branch: Option<String>,
-    from_commit: Option<String>,
+    from_branch: Option<Value>,
+    #[serde(default)]
+    from_commit: Option<Value>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexPinReq {
-    tag: Option<String>,
+    #[serde(default)]
+    tag: Option<Value>,
     commit_id: String,
     /// Publish strategy tier chosen with this publish
     /// (line B2): `latest` / `reviewed` / `frozen`. Absent
     /// leaves the index's stored policy untouched (absent
     /// policy = the default tier, the standing behaviour);
     /// an unknown spelling is refused by name.
-    publish_strategy: Option<String>,
+    #[serde(default)]
+    publish_strategy: Option<Value>,
+}
+
+/// An optional string field, validated explicitly: absent or
+/// null is `None`, a string is `Some`, anything else is an
+/// error naming the field.
+fn optional_string_field(
+    value: &Option<Value>,
+    field: &str,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(bad(format!("{field} 必须是字符串"))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -216,11 +236,16 @@ pub(crate) async fn create_module_index_branch_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
+    let from_branch = optional_string_field(&req.from_branch, "from_branch")?;
+    let from_commit = optional_string_field(&req.from_commit, "from_commit")?;
+    if from_branch.is_some() && from_commit.is_some() {
+        return Err(bad("from_commit 与 from_branch 不能同时提供"));
+    }
     let store = st.store.lock().unwrap();
-    if let Some(commit) = req.from_commit.as_deref() {
+    if let Some(commit) = from_commit.as_deref() {
         store.fork_module_index_commit(&index_id, &req.name, commit).map_err(bad)?;
     } else {
-        store.create_module_index_branch(&index_id, &req.name, req.from_branch.as_deref()).map_err(bad)?;
+        store.create_module_index_branch(&index_id, &req.name, from_branch.as_deref()).map_err(bad)?;
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -448,15 +473,17 @@ pub(crate) async fn set_module_index_pins_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
-    let strategy = match req.publish_strategy.as_deref() {
+    let publish_strategy = optional_string_field(&req.publish_strategy, "publish_strategy")?;
+    let strategy = match publish_strategy.as_deref() {
         Some(raw) => Some(
             qimu_core::module_model::PublishStrategy::parse(raw).map_err(bad)?,
         ),
         None => None,
     };
+    let tag = optional_string_field(&req.tag, "tag")?;
     let mut store = st.store.lock().unwrap();
     let pin_set = store
-        .publish_index_commit(&index_id, &req.commit_id, strategy, req.tag.as_deref())
+        .publish_index_commit(&index_id, &req.commit_id, strategy, tag.as_deref())
         .map_err(bad)?;
     let publish_strategy = store.get_module_index_publish_strategy(&index_id).map_err(bad)?;
     Ok(Json(json!({ "pin_set": pin_set, "publish_strategy": publish_strategy.as_str() })))
