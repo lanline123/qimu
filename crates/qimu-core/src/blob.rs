@@ -43,6 +43,15 @@ pub trait BlobStore: Send + Sync {
     /// Read the whole object. A missing object is an error.
     fn get(&self, hash: &str) -> SResult<Vec<u8>>;
     fn exists(&self, hash: &str) -> SResult<bool>;
+    /// Object size without reading it, `None` when the
+    /// object is absent. The file GC's delete path uses
+    /// this so reclaiming a large orphan never reads it
+    /// into memory; backends without a cheap stat keep
+    /// the default and the GC reports 0 freed bytes for
+    /// their deletions.
+    fn size(&self, _hash: &str) -> SResult<Option<u64>> {
+        Ok(None)
+    }
     /// Remove the object. Deleting a missing hash is a
     /// no-op success — the F9 sweep treats an object that
     /// vanished by other means as already reclaimed.
@@ -120,6 +129,14 @@ impl BlobStore for LocalBlobStore {
         match std::fs::remove_file(self.path(hash)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn size(&self, hash: &str) -> SResult<Option<u64>> {
+        match std::fs::metadata(self.path(hash)) {
+            Ok(m) => Ok(Some(m.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }

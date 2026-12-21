@@ -61,7 +61,7 @@
 //!   unreferenced continuously for the grace window
 //!   (`FILE_GC_GRACE_MS`): the first sweep that finds it
 //!   unreferenced records it as a candidate (settings
-//!   `file_gc_candidates_v1`, hash → first-seen ms); a
+//!   `file_gc_candidates_v2`, hash → first-seen ms); a
 //!   later sweep deletes it only if it is still
 //!   unreferenced and the window has elapsed, and drops
 //!   it from the candidates the moment any reference
@@ -76,35 +76,62 @@
 //!   window replaces file mtimes as the
 //!   clock (mtimes lie after library copies and backup
 //!   restores; the candidate ledger is the honest
-//!   record) and swallows every put→register race —
-//!   registration is synchronous within its call, so a
-//!   file unreferenced for a full week is not in flight
-//!   anywhere, and no session-scoped undo snapshot can
-//!   still be holding it.
+//!   record) and swallows put→register races inside
+//!   synchronous calls. The window is 30 seconds (user
+//!   ruling 2026-12-21 21:20, all orphaned bytes, same
+//!   as orphaned page entities; it was 7 days). Holds
+//!   that live only in client memory — an undo snapshot,
+//!   an import preview, a half-filled form — are not
+//!   references: the doors that can re-register their
+//!   bytes do so (lazy import re-puts the deck, the
+//!   product-cover form keeps its bytes and re-puts on
+//!   create), an in-flight migration suspends the sweep
+//!   outright, and an undo whose bytes are already gone
+//!   fails explicitly instead of resurrecting a hollow
+//!   page. A batch put-then-register spanning more than
+//!   the grace in ANOTHER client on the same library
+//!   remains a residual race the delete-time recheck
+//!   narrows but cannot close.
 //!
 //! Trigger: `Store::open` runs the sweep best-effort,
 //! throttled to once per `FILE_GC_SWEEP_INTERVAL_MS`
 //! per library (settings `file_gc_last_sweep_ms`),
 //! in the same posture as the other open-time
 //! maintenance — a failed sweep leaves an eprintln and
-//! never refuses the open. The organization server
+//! never refuses the open; while the app stands open
+//! the client patrol drives
+//! `sweep_orphan_files_patrol_at` on the orphan-page
+//! patrol's seat. The organization server
 //! additionally re-triggers the sweep once after its
 //! cloud backend is assembled (its open-time pass
 //! necessarily ran against the local backend), and the
 //! throttle slot is kept per backend kind so the two
-//! passes can never starve each other.
+//! passes can never starve each other. The server has
+//! no standing patrol: its library sweeps at startup
+//! (and on reopen), not every 30 seconds.
 
 use crate::auth::now_ms;
 use crate::store::*;
 use std::collections::{HashMap, HashSet};
 
 /// How long a file must be continuously unreferenced
-/// before the sweep may delete it: 7 days.
-pub const FILE_GC_GRACE_MS: i64 = 7 * 24 * 3600 * 1000;
+/// before the sweep may delete it: 30 seconds (user
+/// ruling 2026-12-21 21:20: all orphaned bytes take the
+/// same 30-second grace as orphaned page entities,
+/// superseding the former 7-day window).
+pub const FILE_GC_GRACE_MS: i64 = 30_000;
 
 /// Minimum spacing between automatic sweeps at
-/// `Store::open`: 24 hours.
-pub const FILE_GC_SWEEP_INTERVAL_MS: i64 = 24 * 3600 * 1000;
+/// `Store::open`: 30 seconds, matching the grace — a
+/// reopen after the grace has elapsed sweeps, and the
+/// client patrol covers the standing-open case.
+pub const FILE_GC_SWEEP_INTERVAL_MS: i64 = 30_000;
+
+/// Most files one patrol sweep deletes. A mass expiry
+/// drains over successive patrol passes instead of
+/// holding the store lock (and the UI frame that drives
+/// the patrol) for one long deletion run.
+pub const FILE_GC_PATROL_BATCH: usize = 128;
 
 const FILE_GC_LAST_SWEEP_KEY: &str = "file_gc_last_sweep_ms";
 /// The cloud backend's own throttle slot (object-storage
@@ -119,7 +146,12 @@ const FILE_GC_LAST_SWEEP_KEY: &str = "file_gc_last_sweep_ms";
 /// is keyed by content hash, which means the same thing
 /// under every backend).
 const FILE_GC_LAST_SWEEP_CLOUD_KEY: &str = "file_gc_last_sweep_cloud_ms";
-const FILE_GC_CANDIDATES_KEY: &str = "file_gc_candidates_v1";
+/// v2: the 30-second ruling (2026-12-21) starts a fresh
+/// candidate ledger — stamps recorded under the 7-day
+/// window would otherwise make every standing candidate
+/// expire on the first post-upgrade sweep, including
+/// bytes a session still holds outside the database.
+const FILE_GC_CANDIDATES_KEY: &str = "file_gc_candidates_v2";
 
 /// Outcome of one sweep pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -136,6 +168,9 @@ pub struct FileGcReport {
     pub deleted: usize,
     /// Sum of the deleted files' sizes.
     pub freed_bytes: u64,
+    /// Expired candidates left for the next pass by the
+    /// per-pass deletion cap (patrol sweeps only).
+    pub remaining_expired: usize,
 }
 
 /// A file-store hash is a lowercase SHA-256 hex string;
@@ -358,6 +393,53 @@ impl Store {
     /// continuously unreferenced for the grace window;
     /// see the module docs.
     pub fn sweep_orphan_files_at(&self, now: i64) -> SResult<FileGcReport> {
+        self.sweep_orphan_files_limited_at(now, usize::MAX)
+    }
+
+    /// The client-patrol entry: a cheap gate in front of
+    /// the full mark-and-sweep. The full pass runs only
+    /// when the candidate ledger already holds an expired
+    /// candidate or the caller reports a discovery due
+    /// (the library changed since the last discovery, or
+    /// a long-stop interval elapsed); otherwise this
+    /// returns `None` having only read the ledger, so an
+    /// idle library pays no full scan per patrol tick.
+    /// Deletions are capped at `FILE_GC_PATROL_BATCH`;
+    /// `remaining_expired > 0` asks the caller to come
+    /// back promptly instead of waiting out its interval.
+    pub fn sweep_orphan_files_patrol_at(
+        &self,
+        now: i64,
+        discovery_due: bool,
+    ) -> SResult<Option<FileGcReport>> {
+        if !discovery_due {
+            let candidates = self.file_gc_candidates()?;
+            let expired = candidates
+                .values()
+                .any(|&first_seen| now - first_seen >= FILE_GC_GRACE_MS);
+            if !expired {
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            self.sweep_orphan_files_limited_at(now, FILE_GC_PATROL_BATCH)?,
+        ))
+    }
+
+    fn sweep_orphan_files_limited_at(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> SResult<FileGcReport> {
+        // A migration in flight renames received blobs
+        // straight into the live file store before the
+        // incoming database swaps in at next startup;
+        // those bytes are unreferenced by the standing
+        // database by design. While `migration-incoming`
+        // stands, no sweep deletes anything.
+        if self.root.join("migration-incoming").is_dir() {
+            return Ok(FileGcReport::default());
+        }
         // Read roots and age orphan recipes in one database snapshot.
         // A concurrent writer makes this transaction fail rather than
         // allowing a stale mark set to remove its newly published recipe.
@@ -401,6 +483,10 @@ impl Store {
             }
             match candidates.get(&hash) {
                 Some(&first_seen) if now - first_seen >= FILE_GC_GRACE_MS => {
+                    if report.deleted >= limit {
+                        report.remaining_expired += 1;
+                        continue;
+                    }
                     if fresh.is_none() || deletions_since_fresh >= 32 {
                         let mut set = self.referenced_file_hashes()?;
                         set.extend(self.unaged_recipe_objects()?);
@@ -414,30 +500,44 @@ impl Store {
                         continue;
                     }
                     deletions_since_fresh += 1;
-                    // The freed size comes from the object
-                    // itself: the backend interface has no
-                    // stat call, and a post-grace orphan is
-                    // cold by construction, so one read on
-                    // the delete path costs nothing that
-                    // matters. A read failure means the
-                    // object vanished by other means — the
-                    // candidacy simply ends, uncounted,
-                    // exactly as the old NotFound arm did.
-                    match self.blob().get(&hash) {
-                        Ok(bytes) => {
-                            let size = bytes.len() as u64;
-                            match self.blob().delete(&hash) {
-                                Ok(()) => {
-                                    report.deleted += 1;
-                                    report.freed_bytes += size;
-                                    candidates.remove(&hash);
-                                }
-                                Err(e) => {
-                                    eprintln!("file gc: cannot delete {hash}: {e}");
-                                }
+                    // The freed size comes from the backend's
+                    // stat, never a whole-object read: an
+                    // orphaned video must not be read into
+                    // memory to be deleted. A missing object
+                    // (size `None`) vanished by other means —
+                    // the candidacy simply ends, uncounted.
+                    // `size` is `None` both for an absent
+                    // object and for a backend without a
+                    // cheap stat; `exists` separates them so
+                    // a stat-less backend still deletes
+                    // (reporting 0 freed bytes).
+                    let size = match self.blob().size(&hash) {
+                        Ok(Some(size)) => Some(size),
+                        Ok(None) => match self.blob().exists(&hash) {
+                            Ok(true) => Some(0),
+                            Ok(false) => None,
+                            Err(e) => {
+                                eprintln!("file gc: cannot stat {hash}: {e}");
+                                continue;
                             }
+                        },
+                        Err(e) => {
+                            eprintln!("file gc: cannot stat {hash}: {e}");
+                            continue;
                         }
-                        Err(_) => {
+                    };
+                    match size {
+                        Some(size) => match self.blob().delete(&hash) {
+                            Ok(()) => {
+                                report.deleted += 1;
+                                report.freed_bytes += size;
+                                candidates.remove(&hash);
+                            }
+                            Err(e) => {
+                                eprintln!("file gc: cannot delete {hash}: {e}");
+                            }
+                        },
+                        None => {
                             candidates.remove(&hash);
                         }
                     }
@@ -450,8 +550,10 @@ impl Store {
             }
         }
         // Candidates whose files vanished by other means
-        // stop being tracked.
-        candidates.retain(|h, _| self.blob().exists(h).unwrap_or(false));
+        // stop being tracked (against the enumeration
+        // already in hand, not a stat per candidate).
+        let stored_set: HashSet<&String> = stored.iter().collect();
+        candidates.retain(|h, _| stored_set.contains(h));
         report.candidates = candidates.len();
         if candidates != loaded {
             let json = serde_json::to_string(&candidates)

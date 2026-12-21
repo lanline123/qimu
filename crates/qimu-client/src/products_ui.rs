@@ -1749,7 +1749,12 @@ impl App {
                 // in the 16:9 cover shape, clearable; the
                 // chosen cover_ref rides the create call.
                 ui.horizontal(|ui| {
-                    let cover = self.products.create_cover.clone().unwrap_or_default();
+                    let cover = self
+                        .products
+                        .create_cover
+                        .as_ref()
+                        .map(|(cover_ref, _)| cover_ref.clone())
+                        .unwrap_or_default();
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(160.0, 90.0),
                         egui::Sense::hover(),
@@ -1766,9 +1771,7 @@ impl App {
                         )
                         .clicked()
                         {
-                            if let Some((picked, _bytes)) =
-                                self.pd_pick_cover_image()
-                            {
+                            if let Some(picked) = self.pd_pick_cover_image() {
                                 self.products.create_cover = Some(picked);
                             }
                         }
@@ -1790,6 +1793,15 @@ impl App {
                                 Some(fid) if !fid.is_empty() => Some(fid.clone()),
                                 _ => None,
                             };
+                            // Re-put the cover bytes: the
+                            // picked blob stood unreferenced
+                            // while the form was open and may
+                            // have passed the byte grace.
+                            if let Some((_, bytes)) = &self.products.create_cover {
+                                if let Some(local) = self.local.clone() {
+                                    let _ = local.file_put(bytes);
+                                }
+                            }
                             match self.call_work(
                                 "POST",
                                 "/v1/products",
@@ -1797,7 +1809,7 @@ impl App {
                                     "name": name,
                                     "intro": self.products.create_intro.trim(),
                                     "folder_id": folder_id,
-                                    "cover_ref": self.products.create_cover.clone().unwrap_or_default(),
+                                    "cover_ref": self.products.create_cover.as_ref().map(|(cover_ref, _)| cover_ref.clone()).unwrap_or_default(),
                                 })),
                             ) {
                                 Ok(_) => {
@@ -5989,7 +6001,13 @@ pub(super) struct ProductsState {
     /// The cover image picked in the create form
     /// (cover_ref `img:<hash>`, user ruling 2026-12-13),
     /// written with the product on create.
-    pub(super) create_cover: Option<String>,
+    /// Picked cover for the create form: the `img:<hash>`
+    /// reference plus its bytes. The bytes ride along
+    /// because the picked blob is unreferenced until the
+    /// product row lands — under the 30-second byte
+    /// grace it may be reclaimed while the form stands
+    /// open, so create re-puts them first.
+    pub(super) create_cover: Option<(String, Vec<u8>)>,
     /// A wall delete standing at its standard confirmation
     /// (line XT-6, gap G10): the bottom bar's product_wall
     /// targets arm this — (product id, display name) pairs

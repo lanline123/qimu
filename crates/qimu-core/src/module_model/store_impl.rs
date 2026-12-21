@@ -1498,6 +1498,35 @@ impl crate::store::Store {
     pub fn restore_module_page_references(&mut self,snapshots:&[PageReferenceSnapshot])->Result<(),String>{
         for snapshot in snapshots {
             self.ensure_group_not_org_cache(&snapshot.group_id)?;
+            // Undo past the byte grace: the entity may be
+            // resurrectable from the snapshot while its
+            // content blob is already reclaimed. Fail
+            // explicitly instead of reviving a hollow page
+            // that only errors when opened. A snapshot
+            // whose entity still stands needs no blob
+            // check — its row marks the hash.
+            let entity_stands: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
+                rusqlite::params![snapshot.page_id], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            // The content package may live as a PPTX
+            // recipe (parts, no whole-file blob) rather
+            // than a standalone blob; either standing
+            // form counts as recoverable.
+            let recipe_stands: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pptx_file_recipes WHERE file_hash=?1)",
+                rusqlite::params![snapshot.content_hash], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !entity_stands
+                && !snapshot.content_hash.is_empty()
+                && !recipe_stands
+                && !self.blob().exists(&snapshot.content_hash)?
+            {
+                return Err(format!(
+                    "撤销失败：页面「{}」的内容已在无引用宽限期后被回收，无法恢复",
+                    snapshot.title
+                ));
+            }
         }
         restore_page_references(&mut self.conn,snapshots).map_err(|e|e.to_string())
     }

@@ -75,7 +75,7 @@ fn permanent_mode_keeps_no_old_revision_and_leaves_reclamation_to_gc() {
     // Simulate a previously orphaned blob that became live again before
     // the next sweep. A new release must not inherit that expired age.
     store
-        .set_setting("file_gc_candidates_v1", &format!(r#"{{"{hash}":1}}"#))
+        .set_setting("file_gc_candidates_v2", &format!(r#"{{"{hash}":1}}"#))
         .unwrap();
     assert!(store
         .compress_media_permanent(&hash, "150", "test", "incorrect")

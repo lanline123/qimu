@@ -70,7 +70,7 @@ fn shared_blob_survives_orphan_page_deletion_exclusive_blob_is_collected() {
              INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
              VALUES('r1','g1','pg-survivor',0,1);
              DELETE FROM settings WHERE key IN
-               ('file_gc_last_sweep_ms', 'file_gc_candidates_v1');",
+               ('file_gc_last_sweep_ms', 'file_gc_candidates_v2');",
         )
         .unwrap();
 

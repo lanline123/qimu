@@ -411,7 +411,7 @@ fn reset_gc_state(root: &Path) {
         .execute_batch(
             "DELETE FROM settings WHERE key IN \
              ('file_gc_last_sweep_ms', 'file_gc_last_sweep_cloud_ms', \
-              'file_gc_candidates_v1');",
+              'file_gc_candidates_v2');",
         )
         .unwrap();
 }

@@ -40,7 +40,7 @@ fn reset_gc_state(root: &Path) {
     raw(root)
         .execute_batch(
             "DELETE FROM settings WHERE key IN \
-             ('file_gc_last_sweep_ms', 'file_gc_candidates_v1');",
+             ('file_gc_last_sweep_ms', 'file_gc_candidates_v2');",
         )
         .unwrap();
 }
@@ -276,6 +276,107 @@ fn saved_library_snapshot_and_delivered_package_survive_sweep() {
     assert!(store.file_path(&snapshot).exists());
     assert!(store.file_path(&inner).exists());
     assert!(store.file_path(&delivered).exists());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn grace_is_thirty_seconds() {
+    // User ruling 2026-12-21 21:20: all orphaned bytes,
+    // 30 seconds — pinned so the constant cannot drift
+    // back to a longer window unnoticed (the relative
+    // boundary tests above cannot see the absolute).
+    assert_eq!(FILE_GC_GRACE_MS, 30_000);
+}
+
+#[test]
+fn patrol_gate_skips_until_discovery_or_expiry() {
+    let root = temp_root("patrol-gate");
+    let store = Store::open(&root).unwrap();
+    let orphan = store.file_put(b"patrol-orphan").unwrap();
+    reset_gc_state(&root);
+    // No discovery due and no expired candidate: the
+    // gate skips the full sweep and stamps nothing.
+    assert!(store
+        .sweep_orphan_files_patrol_at(T0, false)
+        .unwrap()
+        .is_none());
+    // Discovery stamps the candidate, deletes nothing.
+    let r = store
+        .sweep_orphan_files_patrol_at(T0, true)
+        .unwrap()
+        .expect("discovery runs the sweep");
+    assert_eq!(r.new_candidates, 1);
+    assert_eq!(r.deleted, 0);
+    // Inside the grace, no discovery: still gated.
+    assert!(store
+        .sweep_orphan_files_patrol_at(T0 + FILE_GC_GRACE_MS - 1, false)
+        .unwrap()
+        .is_none());
+    assert!(store.file_path(&orphan).exists());
+    // Expired: the gate opens on the ledger alone.
+    let r = store
+        .sweep_orphan_files_patrol_at(T0 + FILE_GC_GRACE_MS, false)
+        .unwrap()
+        .expect("expired candidate runs the sweep");
+    assert_eq!(r.deleted, 1);
+    assert!(!store.file_path(&orphan).exists());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn patrol_batch_caps_deletions_and_reports_remaining() {
+    let root = temp_root("patrol-batch");
+    let store = Store::open(&root).unwrap();
+    let total = qimu_core::store_gc::FILE_GC_PATROL_BATCH + 5;
+    for i in 0..total {
+        store
+            .file_put(format!("patrol-batch-orphan-{i}").as_bytes())
+            .unwrap();
+    }
+    reset_gc_state(&root);
+    store.sweep_orphan_files_at(T0).unwrap();
+    let r = store
+        .sweep_orphan_files_patrol_at(T0 + FILE_GC_GRACE_MS, false)
+        .unwrap()
+        .expect("expired candidates run the sweep");
+    assert_eq!(r.deleted, qimu_core::store_gc::FILE_GC_PATROL_BATCH);
+    assert_eq!(r.remaining_expired, 5);
+    // The next patrol pass drains the rest.
+    let r = store
+        .sweep_orphan_files_patrol_at(T0 + FILE_GC_GRACE_MS, false)
+        .unwrap()
+        .expect("remaining expired run the sweep");
+    assert_eq!(r.deleted, 5);
+    assert_eq!(r.remaining_expired, 0);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn migration_incoming_suspends_sweep() {
+    let root = temp_root("migration-guard");
+    let store = Store::open(&root).unwrap();
+    let orphan = store.file_put(b"migration-era-orphan").unwrap();
+    reset_gc_state(&root);
+    store.sweep_orphan_files_at(T0).unwrap();
+    // A migration staging directory stands: received
+    // blobs sit in the live store unreferenced by the
+    // standing database, so nothing may be deleted.
+    std::fs::create_dir_all(root.join("migration-incoming")).unwrap();
+    let r = store
+        .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
+        .unwrap();
+    assert_eq!(r.deleted, 0);
+    assert!(store.file_path(&orphan).exists());
+    // Migration resolved: the expired candidate goes.
+    std::fs::remove_dir_all(root.join("migration-incoming")).unwrap();
+    let r = store
+        .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
+        .unwrap();
+    assert_eq!(r.deleted, 1);
+    assert!(!store.file_path(&orphan).exists());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

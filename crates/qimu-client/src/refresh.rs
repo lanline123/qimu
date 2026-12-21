@@ -1664,9 +1664,49 @@ impl App {
         if self.orphan_sweep_due.is_none_or(|due| now >= due) {
             self.orphan_sweep_due =
                 Some(now + std::time::Duration::from_secs(10));
+            // Byte GC on the same seat (ruling
+            // 2026-12-21 21:20: orphaned bytes take the
+            // same 30-second grace as orphaned pages).
+            // Discovery — the full mark-and-sweep that
+            // stamps new candidates — runs when the
+            // library stamp moved since the last
+            // discovery (a deletion orphaned bytes), when
+            // the page sweep just deleted entities (their
+            // blobs orphan in the same pass), or on a
+            // 60-second long-stop; between discoveries the
+            // core gate only reads the candidate ledger
+            // and sweeps when a candidate has expired.
+            // Deletions are capped per pass in core;
+            // remaining expired candidates pull the next
+            // patrol forward instead of waiting 10s.
+            let stamp_now = sample_lib_stamp(&local.root);
+            let discovery_due = self.file_gc_discovery_stamp != Some(stamp_now)
+                || self.file_gc_last_discovery.is_none_or(|last| {
+                    now.duration_since(last)
+                        >= std::time::Duration::from_secs(60)
+                });
             if let Ok(mut store) = local.store.try_lock() {
-                let _ = store
-                    .sweep_orphaned_module_pages_at(qimu_core::auth::now_ms());
+                let now_ms = qimu_core::auth::now_ms();
+                let pages_deleted = store
+                    .sweep_orphaned_module_pages_at(now_ms)
+                    .map(|report| report.deleted)
+                    .unwrap_or(0);
+                let report = store.sweep_orphan_files_patrol_at(
+                    now_ms,
+                    discovery_due || pages_deleted > 0,
+                );
+                if discovery_due || pages_deleted > 0 {
+                    self.file_gc_last_discovery = Some(now);
+                    // Absorb our own sweeps' writes so they
+                    // do not retrigger discovery next tick.
+                    self.file_gc_discovery_stamp =
+                        Some(sample_lib_stamp(&local.root));
+                }
+                if let Ok(Some(report)) = report {
+                    if report.remaining_expired > 0 {
+                        self.orphan_sweep_due = Some(now);
+                    }
+                }
             }
         }
         let stamp = sample_lib_stamp(&local.root);

@@ -2267,11 +2267,17 @@ impl Store {
                 (module_id.clone(), String::new(), String::new())
             }
         };
+        // The preview held `opened.deck_hash` in memory
+        // with no database row marking it; under the
+        // 30-second byte grace the deck may already be
+        // reclaimed. Re-put from the bytes in hand before
+        // the pending row registers the hash.
+        let deck_hash = self.put_pptx(bytes)?;
         let rec = crate::module_model::ModulePendingImport {
             id: pending_id.clone(),
             filename: filename.to_string(),
             stem: stem.to_string(),
-            deck_hash: opened.deck_hash.clone(),
+            deck_hash,
             target_module_id,
             group_id,
             folder_id,

@@ -254,15 +254,14 @@ fn restore_version_in_tx(conn: &Connection, version_id: &str) -> rusqlite::Resul
 /// for pages was never a page-entity rule: page entities
 /// had no automatic reclamation at all (only the explicit
 /// `collect_orphaned_pages` entry, which nothing in
-/// production called), and the standing 7-day window is
+/// production called), and the standing 7-day window was
 /// the file store's blob grace (`FILE_GC_GRACE_MS` in
-/// store_gc.rs). This constant supersedes that wait for
-/// the ENTITY only; the entity's exclusive content blob
-/// still leaves through the existing file GC once no row
+/// store_gc.rs) — itself cut to the same 30 seconds by
+/// the 2026-12-21 21:20 ruling. The entity's exclusive
+/// content blob leaves through the file GC once no row
 /// marks its hash (shared blobs stay marked by their
-/// surviving references), so blob bytes keep the file
-/// GC's conservative window while the page itself is gone
-/// after the grace below.
+/// surviving references), roughly one grace after the
+/// entity itself.
 pub const ORPHAN_PAGE_GRACE_MS: i64 = 30_000;
 
 /// Most entities one automatic sweep deletes. A mass

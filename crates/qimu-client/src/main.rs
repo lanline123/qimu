@@ -1138,6 +1138,16 @@ struct App {
     /// the local GC that deletes module pages orphaned for
     /// 30s, driven from the same frame poll seat.
     orphan_sweep_due: Option<std::time::Instant>,
+    /// Byte-GC discovery bookkeeping (30-second ruling
+    /// 2026-12-21): when the last full orphan-file
+    /// discovery scan ran, and the library stamp it
+    /// absorbed. A stamp change since then (a deletion
+    /// anywhere, ours or another client's) makes the
+    /// next patrol discover again; a 60-second long-stop
+    /// covers pure `file_put` abandonments that never
+    /// touch the database stamp.
+    file_gc_last_discovery: Option<std::time::Instant>,
+    file_gc_discovery_stamp: Option<LibStamp>,
     /// Generation of the current import context (audit N4): same
     /// discipline as `translate_gen` for the REST-fallback import
     /// worker, which captures the connection at spawn.
@@ -1648,6 +1658,8 @@ impl App {
             ext_stamp: None,
             ext_poll_due: None,
             orphan_sweep_due: None,
+            file_gc_last_discovery: None,
+            file_gc_discovery_stamp: None,
             import_gen: 0,
             pdf_seq: 0,
             must_change_pw: false,
