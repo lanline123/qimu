@@ -2890,16 +2890,15 @@ fn local_revise_language_route_renames_the_only_group() {
 }
 
 #[test]
-fn local_wall_drop_in_creates_a_fresh_module_and_formal_every_time() {
+fn local_wall_drop_in_reuses_identical_imports() {
     let root = root();
     let local = LocalStore::open(&root).unwrap();
     // The #30 wall's drop-in path (line Q): one new module per
     // dropped file, then one canonical import per module.
-    // Neither step deduplicates — the same module name and the
-    // same deck bytes land twice as two independent modules,
-    // and a second import into one module is a second
-    // independent formal version (handover section 10, T24/T25
-    // shape at the route the drop handler drives).
+    // Explicitly created modules stay independent, but an
+    // identical reimport into the same module reuses the
+    // standing formal version (9133ee54 whole-group dedup,
+    // user-confirmed with Codex; supersedes T24/T25).
     let deck = deck_bytes_multi(&["第一页", "第二页"]);
     let encoded = b64_encode(&deck);
     let mut module_ids = Vec::new();
@@ -2941,7 +2940,7 @@ fn local_wall_drop_in_creates_a_fresh_module_and_formal_every_time() {
         .iter()
         .filter(|v| v["kind"] == "formal")
         .count();
-    assert_eq!(formals, 2);
+    assert_eq!(formals, 1, "identical reimport reuses the formal, no second version");
     let second = module_ids[1].as_str();
     let detail_b = call(&local, "GET", &["v1", "modules", second], "", json!({}));
     assert_eq!(detail_b["versions"].as_array().unwrap().len(), 1);

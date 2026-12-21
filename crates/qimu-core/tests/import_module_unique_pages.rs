@@ -5,8 +5,9 @@
 //! REUSES the live entity behind a hit. Two content-identical
 //! slides in one deck land as ONE page entity with two
 //! independent references, and importing the same deck twice
-//! creates a second independent formal version whose references point
-//! at the first import's entity set. Page IDs are still
+//! reuses the first import's formal version outright
+//! (9133ee54 whole-group dedup, user-confirmed with Codex;
+//! supersedes the old fresh-version-per-import T25 rule). Page IDs are still
 //! generated independently of content -- the fingerprint is
 //! the import path's reuse key, never an identity. Since line
 //! C (audit S5) the import also writes each slide's content
@@ -122,7 +123,7 @@ fn canonical_import_gives_identical_slides_one_entity_two_references() {
 }
 
 #[test]
-fn canonical_reimport_creates_second_formal_version_sharing_entities() {
+fn canonical_reimport_reuses_the_same_formal_version() {
     let root = temp_root("twice");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("导入模块", "").unwrap();
@@ -133,20 +134,16 @@ fn canonical_reimport_creates_second_formal_version_sharing_entities() {
     let (second, _) = store
         .import_module_pptx(&module.id, "deck.pptx", &bytes, Some("zh"))
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         first.id, second.id,
-        "every import creates a fresh version (T25)"
+        "an identical reimport reuses the standing formal version (9133ee54 dedup)"
     );
-    // Line UJ: both imports are born formal; the second
-    // takes the module's next formal number.
+    // Line UJ: the import is born formal; the identical
+    // reimport takes no new formal number.
     assert_eq!(version_kind(&root, &first.id), "formal");
-    assert_eq!(version_kind(&root, &second.id), "formal");
     assert_eq!(version_number(&root, &first.id).as_deref(), Some("1.0.0"));
-    assert_eq!(version_number(&root, &second.id).as_deref(), Some("1.1.0"));
 
-    // The container rule is unchanged (a fresh version per
-    // import), but the entity set is shared: the second
-    // version's references point at the first import's entity.
+    // The entity set is the first import's, shared as-is.
     let ids_first: HashSet<String> = page_ids_of(&store, &first.id).into_iter().collect();
     let ids_second: HashSet<String> = page_ids_of(&store, &second.id).into_iter().collect();
     assert_eq!(ids_first.len(), 1, "the deck's two identical slides are one entity");
@@ -156,8 +153,8 @@ fn canonical_reimport_creates_second_formal_version_sharing_entities() {
     );
 
     // DB final state (line C): one canonical content record
-    // backs both versions -- nothing was duplicated across
-    // the two imports.
+    // backs the reused version -- nothing was duplicated
+    // across the two imports.
     let all: HashSet<&str> = ids_first.iter().map(|s| s.as_str()).collect();
     assert_eq!(canonical_fingerprints(&root, &all).len(), 1);
     drop(store);

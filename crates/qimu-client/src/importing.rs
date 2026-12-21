@@ -2495,12 +2495,12 @@ mod lan_save_import_tests {
         assert_eq!(head["stored_entries"].as_array().unwrap().len(), 2);
 
         // Saving the same deck again (a second share of it,
-        // or a retry after a lost first save): fresh modules
-        // and a fresh auto-index — the container rule — but
-        // the page entities are reused by fingerprint, never
-        // stored twice. The open's whole-deck duplicate
-        // verdict is advisory on this road and does not
-        // block the save.
+        // or a retry after a lost first save): whole-group
+        // module reuse (9133ee54 dedup) — the standing
+        // modules/versions/references are reused as-is and
+        // only a fresh auto-index is built over them. The
+        // open's whole-deck duplicate verdict is advisory on
+        // this road and does not block the save.
         let (message2, _, _) = module_import_bytes_thread(
             &local_opt,
             "",
@@ -2511,7 +2511,7 @@ mod lan_save_import_tests {
         )
         .expect("a repeat LAN save still lands");
         assert!(message2.contains("已自动创建索引"));
-        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 4);
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 2);
         assert_eq!(
             db_count(&root, "SELECT COUNT(*) FROM module_pages"),
             3,
@@ -2519,7 +2519,7 @@ mod lan_save_import_tests {
         );
         assert_eq!(
             db_count(&root, "SELECT COUNT(*) FROM module_page_references"),
-            6
+            3
         );
         assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), 2);
 

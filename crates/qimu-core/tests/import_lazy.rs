@@ -31,7 +31,10 @@ use std::sync::Mutex;
 static FAULT_LOCK: Mutex<()> = Mutex::new(());
 
 fn fault_lock() -> std::sync::MutexGuard<'static, ()> {
-    let guard = FAULT_LOCK.lock().unwrap();
+    // Poison-tolerant: one failing test must not cascade
+    // PoisonError into every other lazy test and mask
+    // their own verdicts.
+    let guard = FAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     disarm();
     guard
 }
@@ -639,9 +642,12 @@ fn lazy_duplicate_hold_and_both_decisions() {
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_pending_imports"), 0);
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), modules_before);
 
-    // Again, this time proceed: the deck lands (all pages
-    // are fingerprint hits — no new entities) and the
-    // completion builds the deferred-name index.
+    // Again, this time proceed: the deck lands by whole-
+    // group module reuse (9133ee54 dedup semantics, user-
+    // confirmed with Codex): the existing modules/versions
+    // are reused, so no new entities AND no new references;
+    // the completion builds the deferred-name index over
+    // the reused modules.
     let lazy = open_lazy_new(&mut store, &deck, "重稿", false);
     assert_eq!(lazy.state, "dup_hold");
     let state = store.resolve_module_lazy_duplicate(&lazy.pending_id, true).unwrap();
@@ -650,7 +656,7 @@ fn lazy_duplicate_hold_and_both_decisions() {
     assert!(outcome.done);
     assert_eq!(outcome.index_name.as_deref(), Some("重稿（2）"));
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_contents"), 3);
-    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_references"), 6);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_references"), 3);
 
     // With the decision pre-made, the open never holds —
     // and a dismissal deletes only the record, leaving the

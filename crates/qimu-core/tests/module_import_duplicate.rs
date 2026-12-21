@@ -107,13 +107,13 @@ fn reimport_check_uses_the_recheck_landing_language_for_known_pages() {
     let (_module_id, index_id) =
         import_and_index_language(&mut store, &deck, "英文索引", "en");
 
-    // Re-importing without an explicit language detects the
-    // Chinese text as zh at open time, but the commit's
-    // recheck landing rule would place the known pages back
-    // in their standing en group — so the duplicate check,
-    // which mirrors that landing, still hits the en index.
+    // Re-importing without an explicit language: the open
+    // phase itself now applies the recheck landing rule
+    // (9133ee54 language-marking fix), so known pages open
+    // in their standing en group rather than the detected
+    // zh — and the duplicate check hits the en index.
     let opened = store.open_module_import(&deck, None, "deck").unwrap();
-    assert!(opened.pages.iter().all(|p| p.language == "zh"));
+    assert!(opened.pages.iter().all(|p| p.language == "en"));
     let report = store.check_module_import_duplicate(&opened).unwrap();
     let matched = report.matched.expect("the recheck landing must hit the en index");
     assert_eq!(matched.index_id, index_id);
