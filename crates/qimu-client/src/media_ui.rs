@@ -315,33 +315,41 @@ pub(super) fn review_picture_quality(
         let upgrade = if restore {
             true
         } else {
-            let keep = "复用库内图片";
-            let replace = "升级库内图片…";
-            let separate = "独立导入";
-            let buttons = if choice.can_upgrade {
-                MessageButtons::YesNoCancelCustom(separate.into(), keep.into(), replace.into())
+            // Windows without Common Controls v6 ignores custom button
+            // names. Use native choices and spell out their effects.
+            let instructions = if choice.can_upgrade {
+                "是否复用库内图片？\n是：保留库内图片，记住此选择。\n否：查看升级选项。\n取消：独立导入，不改变库内图片。"
             } else {
-                MessageButtons::OkCancelCustom(separate.into(), keep.into())
+                "是否复用库内图片并记住此选择？选择否或关闭窗口将独立导入。"
             };
-            let result = MessageDialog::new().set_title("发现相似图片")
-                .set_description(format!("{}\n页面结构一致，图片可能有细节差异。复用会记住这两张图片的选择。", choice.label))
-                .set_buttons(buttons).show();
+            let result = MessageDialog::new()
+                .set_title("发现相似图片")
+                .set_description(format!(
+                    "{}\n页面结构一致，图片可能有细节差异。\n{instructions}", choice.label
+                ))
+                .set_buttons(if choice.can_upgrade {
+                    MessageButtons::YesNoCancel
+                } else {
+                    MessageButtons::YesNo
+                })
+                .show();
             match result {
-                MessageDialogResult::Custom(ref s) if s == keep => false,
-                MessageDialogResult::Custom(ref s) if s == replace && choice.can_upgrade => true,
+                MessageDialogResult::Yes => false,
+                MessageDialogResult::No if choice.can_upgrade => true,
                 _ => continue,
             }
         };
         if upgrade {
-            let accept = "确认替换";
-            let result = MessageDialog::new().set_title("恢复或升级库内图片")
-                .set_description(format!("{}\n将立即替换所有引用页的图片，相关版本和演示会受影响。保留修订记录，即使随后取消导入也会生效。", choice.label))
-                .set_buttons(MessageButtons::OkCancelCustom(accept.into(), "跳过".into())).show();
-            if result != MessageDialogResult::Ok
-                && !matches!(result, MessageDialogResult::Custom(ref s) if s == accept)
-            {
-                continue;
-            }
+            let skip = if restore { "跳过此图" } else { "独立导入此图" };
+            let result = MessageDialog::new()
+                .set_title("恢复或升级库内图片")
+                .set_description(format!(
+                    "{}\n确定立即替换所有引用页的图片吗？相关版本和演示会受影响。将保留修订记录，即使随后取消导入也会生效。\n取消将{skip}。",
+                    choice.label
+                ))
+                .set_buttons(MessageButtons::OkCancel)
+                .show();
+            if result != MessageDialogResult::Ok { continue; }
         }
         decisions.push((choice, upgrade));
     }
