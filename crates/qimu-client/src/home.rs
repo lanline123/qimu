@@ -27,7 +27,11 @@ fn fmt_bytes(bytes: i64) -> String {
     }
 }
 
-/// Balance rows within the scroll viewport. A short last row shares the full width.
+/// Uniform card width across every row (user ruling
+/// 2026-12-21: 各个卡片的宽度要保持一致): the column
+/// count comes from the viewport, every card — last row
+/// included — takes the same width, left-aligned, never
+/// stretched to fill a short row.
 fn home_grid<T>(
     ui: &mut egui::Ui,
     width: f32,
@@ -40,15 +44,10 @@ fn home_grid<T>(
     }
     let gap = 12.0;
     let capacity = (((width + gap) / (min_width + gap)).floor() as usize).max(1);
-    let rows = items.len().div_ceil(capacity);
-    let mut remaining = items;
+    let card_width = ((width + gap) / capacity as f32 - gap).max(1.0);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-        for rows_left in (1..=rows).rev() {
-            let count = remaining.len().div_ceil(rows_left);
-            let (row, rest) = remaining.split_at(count);
-            remaining = rest;
-            let card_width = ((width + gap) / count as f32 - gap).max(1.0);
+        for row in items.chunks(capacity) {
             ui.horizontal_top(|ui| {
                 for item in row {
                     draw(ui, card_width, item);
@@ -273,7 +272,9 @@ impl App {
                 format!("{} {}", tr("节约"), fmt_bytes(saved)),
             ),
         ];
-        home_grid(ui, width, &cards, 166.0, |ui, width, (label, value, note)| {
+        // Same min width as the action cards above, so
+        // both grids share column count and card width.
+        home_grid(ui, width, &cards, 202.0, |ui, width, (label, value, note)| {
             let frame = card_frame();
             let inner_width = (width - frame.total_margin().sum().x).max(1.0);
             ui.vertical(|ui| {
