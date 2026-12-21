@@ -206,9 +206,13 @@ pub(super) fn wall_click_points(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Pos2
     };
     let Some(release) = release else {
         if let Some(pos) = press {
+            // Judge the press before taking the data lock:
+            // layer_id_at reads the context, and calling it
+            // inside data_mut deadlocks on the ctx RwLock.
+            let here = press_here(pos);
             ui.data_mut(|d| {
                 d.remove_temp::<(f64, egui::Pos2, egui::Pos2)>(pair_key);
-                if press_here(pos) {
+                if here {
                     d.insert_temp(key, pos);
                 } else {
                     d.remove_temp::<egui::Pos2>(key);
