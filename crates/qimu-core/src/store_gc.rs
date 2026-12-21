@@ -474,14 +474,14 @@ impl Store {
         let mut deletions_since_fresh = 0usize;
         for hash in &stored {
             report.scanned += 1;
-            if refs.contains(&hash) {
+            if refs.contains(hash.as_str()) {
                 // Referenced (again): never a
                 // candidate, and any standing
                 // candidacy is rescued.
-                candidates.remove(&hash);
+                candidates.remove(hash.as_str());
                 continue;
             }
-            match candidates.get(&hash) {
+            match candidates.get(hash.as_str()) {
                 Some(&first_seen) if now - first_seen >= FILE_GC_GRACE_MS => {
                     if report.deleted >= limit {
                         report.remaining_expired += 1;
@@ -493,10 +493,10 @@ impl Store {
                         fresh = Some(set);
                         deletions_since_fresh = 0;
                     }
-                    if fresh.as_ref().is_some_and(|set| set.contains(&hash)) {
+                    if fresh.as_ref().is_some_and(|set| set.contains(hash.as_str())) {
                         // Re-referenced since the mark
                         // phase: rescued, candidacy ends.
-                        candidates.remove(&hash);
+                        candidates.remove(hash.as_str());
                         continue;
                     }
                     deletions_since_fresh += 1;
@@ -511,9 +511,9 @@ impl Store {
                     // cheap stat; `exists` separates them so
                     // a stat-less backend still deletes
                     // (reporting 0 freed bytes).
-                    let size = match self.blob().size(&hash) {
+                    let size = match self.blob().size(hash) {
                         Ok(Some(size)) => Some(size),
-                        Ok(None) => match self.blob().exists(&hash) {
+                        Ok(None) => match self.blob().exists(hash) {
                             Ok(true) => Some(0),
                             Ok(false) => None,
                             Err(e) => {
@@ -527,18 +527,18 @@ impl Store {
                         }
                     };
                     match size {
-                        Some(size) => match self.blob().delete(&hash) {
+                        Some(size) => match self.blob().delete(hash) {
                             Ok(()) => {
                                 report.deleted += 1;
                                 report.freed_bytes += size;
-                                candidates.remove(&hash);
+                                candidates.remove(hash.as_str());
                             }
                             Err(e) => {
                                 eprintln!("file gc: cannot delete {hash}: {e}");
                             }
                         },
                         None => {
-                            candidates.remove(&hash);
+                            candidates.remove(hash.as_str());
                         }
                     }
                 }
