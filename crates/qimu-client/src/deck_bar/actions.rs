@@ -1895,6 +1895,7 @@ impl App {
                     || (self.page == Page::Trash
                         && (!self.trash.selected_ids().is_empty()
                             || !self.trash.module_selected_ids().is_empty()
+                            || !self.trash.index_selected_ids().is_empty()
                             || !self.trash.item_selected_ids().is_empty()))
                     || (self.page == Page::Messages
                         && !effective_selection(

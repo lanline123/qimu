@@ -583,7 +583,7 @@
     }
 
     #[test]
-    fn delete_index_removes_its_history_and_leaves_other_indexes_alone() {
+    fn delete_index_bins_it_and_purge_removes_its_history() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         let doomed = create_index_in_group(&mut conn, "Doomed", "group-a", "").unwrap();
@@ -608,10 +608,50 @@
                 params![index.id, commit],
             ).unwrap();
         }
+        // Purge and restore refuse an index that is not in
+        // the bin: the destructive door is never reachable
+        // without the delete door first.
+        assert!(purge_index(&mut conn, &doomed.id).is_err());
+        assert!(restore_index(&mut conn, &doomed.id).is_err());
         delete_index(&mut conn, &doomed.id).unwrap();
-        // Final state: no index row, no branches, no commits,
-        // no entries, no pins — nothing orphaned.
+        // Binned state (user ruling 2026-12-21): gone from
+        // every active face, visible in the bin listing
+        // with its card fields, and its branches, history
+        // and pin board all stay for the restore.
         assert!(get_index(&conn, &doomed.id).unwrap().is_none());
+        assert!(list_indexes(&conn).unwrap().iter().all(|ix| ix.id != doomed.id));
+        assert!(is_index_trashed(&conn, &doomed.id).unwrap());
+        let binned = list_trashed_indexes(&conn).unwrap();
+        assert_eq!(binned.len(), 1);
+        assert_eq!(binned[0].id, doomed.id);
+        assert_eq!(binned[0].name, "Doomed");
+        assert_eq!(binned[0].group_id, "group-a");
+        assert!(binned[0].trashed_ms > 0);
+        assert_eq!(list_index_commits(&conn, &doomed.id, "main").unwrap().len(), 1);
+        assert!(list_index_pins(&conn, &doomed.id).unwrap().is_some());
+        // A second delete is an error naming the bin, not a
+        // silent re-stamp; write doors refuse it whole.
+        let err = delete_index(&mut conn, &doomed.id).unwrap_err().to_string();
+        assert!(err.contains("回收站"), "{err}");
+        assert!(update_index(&conn, &doomed.id, "Renamed", "", "").is_err());
+        assert!(commit_index_entries(&mut conn, &doomed.id, "main", "tester", "m", &[]).is_err());
+        assert!(duplicate_index(&mut conn, &doomed.id, None, "tester").is_err());
+        let hits = search_module_model(&conn, "Doomed", "zh", &[]).unwrap();
+        assert!(hits.iter().all(|h| h.id != doomed.id), "search skips the bin: {hits:?}");
+        // Restore returns it exactly as it left: active
+        // again, history and pin board intact, bin empty.
+        restore_index(&mut conn, &doomed.id).unwrap();
+        assert_eq!(get_index(&conn, &doomed.id).unwrap().unwrap().name, "Doomed");
+        assert_eq!(list_index_commits(&conn, &doomed.id, "main").unwrap().len(), 1);
+        assert!(list_index_pins(&conn, &doomed.id).unwrap().is_some());
+        assert!(list_trashed_indexes(&conn).unwrap().is_empty());
+        // Delete again and purge: now the physical cascade
+        // runs — no index row, no branches, no commits, no
+        // entries, no pins, no bin row.
+        delete_index(&mut conn, &doomed.id).unwrap();
+        purge_index(&mut conn, &doomed.id).unwrap();
+        assert!(get_index(&conn, &doomed.id).unwrap().is_none());
+        assert!(list_trashed_indexes(&conn).unwrap().is_empty());
         assert!(list_index_branches(&conn, &doomed.id).unwrap().is_empty());
         assert!(list_index_commits(&conn, &doomed.id, "main").unwrap().is_empty());
         assert!(list_index_pins(&conn, &doomed.id).unwrap().is_none());
@@ -622,8 +662,31 @@
         // The other index keeps its full history.
         assert_eq!(list_index_commits(&conn, &spared.id, "main").unwrap().len(), 1);
         assert!(list_index_pins(&conn, &spared.id).unwrap().is_some());
-        // A second delete is an error, not a silent no-op.
+        // Deleting or purging the purged index is an error.
         assert!(delete_index(&mut conn, &doomed.id).is_err());
+        assert!(purge_index(&mut conn, &doomed.id).is_err());
+    }
+
+    #[test]
+    fn purge_index_refuses_a_reference_that_appeared_while_binned() {
+        // The reference guard re-runs at purge: a showroom
+        // row anchored on the index while it sat in the
+        // bin still refuses the physical delete whole.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE showroom(id TEXT PRIMARY KEY, canon_index_id TEXT);",
+        )
+        .unwrap();
+        let index = create_index_in_group(&mut conn, "Anchored later", "group-a", "").unwrap();
+        delete_index(&mut conn, &index.id).unwrap();
+        conn.execute("INSERT INTO showroom VALUES('s1',?1)", params![index.id]).unwrap();
+        let err = purge_index(&mut conn, &index.id).unwrap_err().to_string();
+        assert!(err.contains("演示"), "{err}");
+        assert!(is_index_trashed(&conn, &index.id).unwrap(), "refusal leaves it binned");
+        conn.execute("DELETE FROM showroom", []).unwrap();
+        purge_index(&mut conn, &index.id).unwrap();
+        assert!(list_trashed_indexes(&conn).unwrap().is_empty());
     }
 
     #[test]
@@ -667,9 +730,11 @@
         conn.execute("INSERT INTO link_shares VALUES('lh1','module_index',?1)", params![index.id]).unwrap();
         assert!(refuse(&mut conn).contains("分享链接"));
         conn.execute("DELETE FROM link_shares", []).unwrap();
-        // Every anchor gone: the delete goes through.
+        // Every anchor gone: the delete goes through, into
+        // the bin (not physical destruction).
         delete_index(&mut conn, &index.id).unwrap();
         assert!(get_index(&conn, &index.id).unwrap().is_none());
+        assert_eq!(list_trashed_indexes(&conn).unwrap().len(), 1);
     }
 
     #[test]

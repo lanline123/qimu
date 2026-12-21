@@ -76,7 +76,11 @@ impl App {
                             52.0
                         }
                     }
-                    Page::Trash => 52.0,
+                    // Trash: 刷新 over 清空回收站 (rulings
+                    // 2026-12-21 11:11 / 11:12) — two stacked
+                    // actions, the inbox zone's sizing:
+                    // 2x32px + 6px gap + 16px margin = 86.
+                    Page::Trash => 86.0,
                     Page::Products => 52.0,
                     // Message center: the 清除消息 button takes
                     // the same single-button sizing as the other
@@ -292,6 +296,58 @@ impl App {
             .corner_radius(6);
             if ui.add_sized([ui.available_width(), 32.0], fetch).clicked() {
                 self.open_share_fetch_dialog();
+            }
+        }
+        if page == Page::Trash {
+            // 刷新 (ruling 2026-12-21 11:12): moved here
+            // from the list header, above 清空回收站, in
+            // the secondary ghost form — the inbox zone's
+            // 待保存 caliber (HOVER_BG fill, main text,
+            // full width, 32px, radius 6). Always enabled:
+            // it is also the load-error state's way back.
+            // The click is the header button's own landing:
+            // mark the bin stale and the page re-reads all
+            // four folders' sections.
+            let refresh = egui::Button::new(
+                egui::RichText::new(tr("刷新"))
+                    .color(palette_color(TEXT_MAIN)),
+            )
+            .fill(palette_color(HOVER_BG))
+            .corner_radius(6);
+            if ui
+                .add_sized([ui.available_width(), 32.0], refresh)
+                .clicked()
+            {
+                self.trash.loaded = false;
+            }
+            // 清空回收站 (ruling 2026-12-21 11:11): moved
+            // here from the list header into the sidebar's
+            // bottom action slot — the 新建索引 form
+            // (full width, 32px, radius 6, white text) in
+            // the danger fill instead of the accent, since
+            // it purges. Greyed, not gone, while the bin
+            // is empty or still loading (the 清除消息
+            // add_enabled_ui caliber above). The click arms
+            // the standing confirmation
+            // (trash_empty_confirm_ui via trash_ask_empty:
+            // the incomplete-load refusal and the snapshot
+            // guard ride along), covering every folder —
+            // versions, whole modules, indexes, decks and
+            // products — whatever folder stands selected.
+            let button = egui::Button::new(
+                egui::RichText::new(tr("清空回收站")).color(egui::Color32::WHITE),
+            )
+            .fill(DANGER_BG)
+            .corner_radius(6);
+            let resp = ui
+                .add_enabled_ui(
+                    self.trash.loaded
+                        && self.trash.folder_count(TrashFolder::All) > 0,
+                    |ui| ui.add_sized([ui.available_width(), 32.0], button),
+                )
+                .inner;
+            if resp.clicked() {
+                self.trash_ask_empty();
             }
         }
         if page == Page::Messages {

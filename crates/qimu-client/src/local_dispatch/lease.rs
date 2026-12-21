@@ -109,6 +109,8 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "module-versions", "merge"])
             | ("POST", ["v1", "module-indexes"])
             | ("PUT", ["v1", "module-indexes", _])
+            | ("POST", ["v1", "module-indexes", _, "restore"])
+            | ("POST", ["v1", "module-indexes", _, "purge"])
             | ("POST", ["v1", "module-indexes", _, "branches"])
             | ("POST", ["v1", "module-indexes", _, "branches", _, "commits"])
             | ("POST", ["v1", "module-pages", "merge-preview"])
@@ -178,6 +180,8 @@ mod module_model_route_claim_tests {
             ("POST", "/v1/module-versions/merge"),
             ("POST", "/v1/module-indexes"),
             ("PUT", "/v1/module-indexes/index-1"),
+            ("POST", "/v1/module-indexes/index-1/restore"),
+            ("POST", "/v1/module-indexes/index-1/purge"),
             ("POST", "/v1/module-indexes/index-1/branches"),
             ("POST", "/v1/module-indexes/index-1/branches/main/commits"),
         ];

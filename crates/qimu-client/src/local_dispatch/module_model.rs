@@ -144,10 +144,21 @@ pub(super) fn dispatch(
             ("POST", ["v1", "modules", "merge-simple-bind"]) => post_modules_merge_simple_bind(local, body),
             ("GET", ["v1", "module-indexes"]) => get_module_indexes(local),
             ("POST", ["v1", "module-indexes"]) => post_module_indexes(local, body),
+            // The static segments (`reorder`, `trashed`) must
+            // stay ahead of the `["v1", "module-indexes",
+            // index_id]` arms below so the literal wins over
+            // the capture — the same seat `modules/trashed`
+            // holds above. They do not collide with each
+            // other (different methods), nor with the
+            // `{index_id}/restore|purge` arms (one segment
+            // deeper).
             ("POST", ["v1", "module-indexes", "reorder"]) => post_module_indexes_reorder(local, body),
+            ("GET", ["v1", "module-indexes", "trashed"]) => get_module_indexes_trashed(local),
             ("GET", ["v1", "module-indexes", index_id]) => get_module_indexes_by_index_id(local, index_id),
             ("PUT", ["v1", "module-indexes", index_id]) => put_module_indexes_by_index_id(local, body, index_id),
             ("DELETE", ["v1", "module-indexes", index_id]) => delete_module_indexes_by_index_id(local, index_id),
+            ("POST", ["v1", "module-indexes", index_id, "restore"]) => post_module_indexes_by_index_id_restore(local, index_id),
+            ("POST", ["v1", "module-indexes", index_id, "purge"]) => post_module_indexes_by_index_id_purge(local, index_id),
             ("GET", ["v1", "module-indexes", index_id, "commit-graph"]) => {
                 let store = local.store.lock().unwrap();
                 if store.get_module_index(index_id)?.is_none() {
@@ -1438,12 +1449,44 @@ fn put_module_indexes_by_index_id(local: &LocalStore, body: &Value, index_id: &s
     Ok(json!({ "index": index }))
 }
 
+fn get_module_indexes_trashed(local: &LocalStore) -> Result<Value, String> {
+    // The recycle bin's index rows (user ruling
+    // 2026-12-21: index deletion goes to the bin and
+    // can be restored; only a manual purge removes
+    // it for good). Indexes are local-only objects,
+    // so — like `modules/trashed` — this list is the
+    // local store's own and never leaves the machine;
+    // the server route of the same shape serves the
+    // organization face directly, not through here.
+    let store = local.store.lock().unwrap();
+    Ok(json!({ "indexes": store.list_trashed_module_indexes()? }))
+}
+
 fn delete_module_indexes_by_index_id(local: &LocalStore, index_id: &str) -> Result<Value, String> {
-    // Hard delete (line DF4, gap G4): canonical
-    // indexes have no recycle bin; the face
-    // confirms before it sends this.
+    // Deletion moves the index into the recycle bin;
+    // it is not physical removal (user ruling
+    // 2026-12-21, superseding the DF4 hard-delete
+    // caliber). The response shape is unchanged.
     let mut store = local.store.lock().unwrap();
     store.delete_module_index(index_id)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn post_module_indexes_by_index_id_restore(local: &LocalStore, index_id: &str) -> Result<Value, String> {
+    // Bring a binned index back (ruling 2026-12-21);
+    // core refuses an id that is not in the bin.
+    let mut store = local.store.lock().unwrap();
+    store.restore_module_index(index_id)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn post_module_indexes_by_index_id_purge(local: &LocalStore, index_id: &str) -> Result<Value, String> {
+    // The bin's manual purge (ruling 2026-12-21):
+    // no automatic expiry, and core refuses an index
+    // that is not in the bin, so this seat can never
+    // remove a live index.
+    let mut store = local.store.lock().unwrap();
+    store.purge_module_index(index_id)?;
     Ok(json!({ "ok": true }))
 }
 

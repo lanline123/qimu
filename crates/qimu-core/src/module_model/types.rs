@@ -286,6 +286,25 @@ pub struct ModuleIndex {
     pub seat: i64,
 }
 
+/// One index sitting in the recycle bin (user ruling
+/// 2026-12-21): the index's own card fields exactly as
+/// `ModuleIndex` carries them, plus when it was binned.
+/// The bin listing (`list_trashed_indexes`) is a separate
+/// face from `list_indexes`, exactly as the module bin is
+/// from `list_modules`; restoring drops the bin row and
+/// the index reappears with history and pin board intact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashedModuleIndex {
+    pub id: String,
+    pub name: String,
+    pub group_id: String,
+    pub folder_id: String,
+    pub note: String,
+    pub created_ms: i64,
+    pub seat: i64,
+    pub trashed_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexMoveRequest {
     pub source: String,

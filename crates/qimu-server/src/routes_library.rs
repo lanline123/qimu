@@ -441,10 +441,13 @@ pub(crate) struct DeleteFolderReq {
 /// deletes the folder subtree and moves its contents to the
 /// trash. The trash mode's permission sweep below reads the
 /// canonical contents (modules / module-indexes), and core's
-/// `delete_folder` mechanics now take exactly those contents
-/// (retire batch 5: modules into the module bin, indexes
-/// physically deleted, anchored showroom items trashed) —
-/// sweep and deletion name the same set. Already-binned
+/// `delete_folder` mechanics take the subtree's contents
+/// (retire batch 5: modules into the module bin, products
+/// behind the trash overlay; an index homed in the subtree
+/// refuses the Trash delete whole — kept whole by user
+/// ruling 2026-12-21 even now that indexes have their own
+/// bin) — sweep and deletion name the same set.
+/// Already-binned
 /// modules are in neither: the sweep's list excludes them
 /// and the delete leaves them binned as they were.
 pub(crate) async fn delete_folder_mode(

@@ -457,9 +457,11 @@ pub struct FolderPosition {
 pub struct FolderTrashContent {
     /// "showroom" (the trash_items overlay kind) |
     /// "module" (canonical module binned into
-    /// module_trash) | "module_index" (canonical index
-    /// physically deleted — no bin, so a folder-delete undo
-    /// naming one refuses whole; retire batch 5).
+    /// module_trash) | "module_index" (canonical index —
+    /// never recorded by a folder delete: the Trash arm
+    /// refuses whole while an index sits in the subtree,
+    /// kept whole by user ruling 2026-12-21 even now
+    /// that indexes have their own bin; retire batch 5).
     pub kind: String,
     pub object_id: String,
     pub title: String,
@@ -483,9 +485,10 @@ pub struct FolderTrashContent {
 /// delete rewrites to the folder's parent.
 /// Trash mode records the whole subtree's folder rows plus
 /// the contents the delete takes: overlay objects keep their
-/// rows, canonical modules sit in module_trash, and canonical
-/// indexes are physically gone (their presence in `contents`
-/// makes the undo refuse — there is no index bin).
+/// rows and canonical modules sit in module_trash; canonical
+/// indexes never appear (the Trash arm refuses whole while
+/// one sits in the subtree, so a completed delete took
+/// none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderDeleteSnapshot {
     pub trash_mode: bool,
@@ -501,11 +504,13 @@ pub struct FolderDeleteSnapshot {
     /// that arm). Always empty in Trash mode.
     #[serde(default)]
     pub lifted_products: Vec<String>,
-    /// Products homed anywhere in the subtree, which Trash
-    /// mode unfiles (folder_id NULL — products are never
-    /// trashed with a folder) instead of trashing: (product
-    /// id, its home folder inside the subtree). The restore
-    /// files them back. Always empty in Lift mode.
+    /// Legacy Trash snapshots only: products homed
+    /// anywhere in the subtree that an older delete
+    /// unfiled (folder_id NULL) instead of trashing:
+    /// (product id, its home folder). Current deletes
+    /// record products in `contents` (kind=product
+    /// overlay rows) and leave this empty; the restore
+    /// still files a legacy snapshot's products back.
     #[serde(default)]
     pub unfiled_products: Vec<(String, String)>,
     /// Canonical modules homed in the deleted folder itself,

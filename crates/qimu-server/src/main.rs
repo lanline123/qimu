@@ -823,7 +823,15 @@ async fn run_server() {
             get(get_storage_migration).post(post_storage_migration),
         )
         .route("/v1/module-indexes", get(list_module_indexes_v2).post(create_module_index_v2))
+        // The static `trashed` / `reorder` segments coexist
+        // with `:index_id` below: matchit gives the literal
+        // priority over the capture (the branches/merge-plan
+        // seat further down is the same shape), so the bin
+        // list is never read as an index named "trashed".
+        .route("/v1/module-indexes/trashed", get(list_trashed_module_indexes_v2))
         .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2).delete(delete_module_index_v2))
+        .route("/v1/module-indexes/:index_id/restore", post(restore_module_index_v2))
+        .route("/v1/module-indexes/:index_id/purge", post(purge_module_index_v2))
         .route("/v1/module-indexes/:index_id/commit-graph", get(module_index_commit_graph_v2))
         .route("/v1/module-indexes/:index_id/branches", get(list_module_index_branches_v2).post(create_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))

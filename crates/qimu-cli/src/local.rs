@@ -720,8 +720,9 @@ pub enum IndexesCmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// 删除索引（硬删除、无回收站——DF4 口径；canonical 索引
-    /// 是纯本地对象，演示锚行不随删）。
+    /// 删除索引（移入回收站、可恢复，手动彻底删才真删——
+    /// 裁定 2026-12-21；canonical 索引是纯本地对象，演示
+    /// 锚行不随删）。
     Delete { id: String },
 }
 
@@ -1836,7 +1837,7 @@ fn indexes_cmd(ctx: &mut LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, Stri
         }
         IndexesCmd::Delete { id } => {
             store.delete_module_index(&id)?;
-            out.ok("已删除索引（硬删除）");
+            out.ok("已将索引移入回收站（可恢复）");
         }
     }
     Ok(0)

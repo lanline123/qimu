@@ -18,6 +18,7 @@ pub fn update_index(
     if name.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("index name is required".into()));
     }
+    ensure_index_active(conn, index_id)?;
     let changed = conn.execute(
         "UPDATE module_indexes SET name=?2,folder_id=?3,note=?4 WHERE id=?1",
         params![index_id, name, folder_id.trim(), note],
@@ -40,6 +41,7 @@ pub fn update_index(
 pub fn reseat_indexes(conn: &mut Connection, ordered_ids: &[String]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     for (at, id) in ordered_ids.iter().enumerate() {
+        ensure_index_active(&tx, id)?;
         let changed = tx.execute(
             "UPDATE module_indexes SET seat=?2 WHERE id=?1",
             params![id, (at + 1) as i64],
@@ -63,6 +65,7 @@ pub fn create_index_branch(
     if branch.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("branch name is required".into()));
     }
+    ensure_index_active(conn, index_id)?;
     let head: Option<String> = if let Some(from) = from_branch {
         conn.query_row(
             "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
@@ -182,6 +185,10 @@ fn commit_index_entries_tx_impl(
     honor_restored_ids: bool,
     extra_honored_ids: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<String> {
+    // A binned index takes no commits in any form —
+    // ordinary, branch-merge, history-restore and the
+    // cross-index move all land through this body.
+    ensure_index_active(conn, index_id)?;
     let parent: Option<String> = conn.query_row(
         "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
         params![index_id, branch],

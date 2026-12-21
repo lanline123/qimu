@@ -270,6 +270,8 @@ impl Store {
                      FROM module_index_branches b \
                      JOIN module_index_entries e ON e.commit_id = b.head_commit_id \
                      WHERE b.name='main' AND e.module_id=?1 \
+                       AND NOT EXISTS (SELECT 1 FROM module_index_trash t \
+                                       WHERE t.index_id=b.index_id) \
                      ORDER BY b.index_id, e.position",
                 )
                 .map_err(db_err)?;

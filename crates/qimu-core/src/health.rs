@@ -375,7 +375,12 @@ pub fn content_health_report(
     let mut indexes: Vec<(String, String, i64)> = Vec::new();
     {
         let mut stmt =
-            conn.prepare("SELECT id,name,created_ms FROM module_indexes ORDER BY created_ms,id")?;
+            conn.prepare(
+                "SELECT id,name,created_ms FROM module_indexes
+                 WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t
+                                   WHERE t.index_id=module_indexes.id)
+                 ORDER BY created_ms,id",
+            )?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
         })?;
@@ -399,6 +404,8 @@ pub fn content_health_report(
              FROM module_index_branches b
              JOIN module_index_commits c ON c.id=b.head_commit_id
              JOIN module_index_entries e ON e.commit_id=c.id
+             WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t
+                               WHERE t.index_id=c.index_id)
              ORDER BY c.index_id,e.position",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -548,7 +555,10 @@ pub fn content_health_report(
     {
         let mut stmt = conn.prepare(
             "SELECT index_id,position,module_id,version_id
-             FROM module_index_pins ORDER BY index_id,position",
+             FROM module_index_pins
+             WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t
+                               WHERE t.index_id=module_index_pins.index_id)
+             ORDER BY index_id,position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((

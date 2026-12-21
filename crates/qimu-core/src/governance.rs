@@ -450,7 +450,10 @@ impl Store {
                     "SELECT i.id, i.name, i.folder_id,
                             COALESCE((SELECT MAX(c.created_ms) FROM module_index_commits c
                                       WHERE c.index_id=i.id), i.created_ms)
-                     FROM module_indexes i ORDER BY i.created_ms",
+                     FROM module_indexes i
+                     WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t
+                                       WHERE t.index_id=i.id)
+                     ORDER BY i.created_ms",
                 )
                 .map_err(db_err)?;
             let rows = stmt

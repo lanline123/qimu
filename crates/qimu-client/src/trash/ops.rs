@@ -349,4 +349,56 @@ impl App {
             Err(e) => { self.msg = format!("{}：{e}", tr("彻底删除失败")); false },
         }
     }
+
+    /// Restore one deleted index from the bin page
+    /// (ruling 2026-12-21): the trashed-index restore
+    /// route — the index returns to the index list with
+    /// its entries, history and pins, the soft delete's
+    /// whole point. The module restore's posture: the
+    /// bin marks itself stale and the walls re-read.
+    pub(crate) fn trash_canon_index_restore(
+        &mut self,
+        row: &CanonTrashIndexRow,
+    ) -> bool {
+        match self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{}/restore", row.index_id),
+            None,
+        ) {
+            Ok(_) => {
+                self.msg = tr("已从回收站恢复").to_string();
+                self.trash.loaded = false;
+                self.changed(Change::Trash);
+                true
+            }
+            Err(e) => {
+                self.msg = format!("{}：{e}", tr("恢复失败"));
+                false
+            }
+        }
+    }
+
+    /// Purge one deleted index for good (ruling
+    /// 2026-12-21): the trashed-index purge route — the
+    /// only irreversible index deletion left, and it
+    /// lives here in the bin. As with a module purge,
+    /// only the bin itself changes.
+    pub(crate) fn trash_canon_index_purge(
+        &mut self,
+        row: &CanonTrashIndexRow,
+    ) -> bool {
+        match self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{}/purge", row.index_id),
+            None,
+        ) {
+            Ok(_) => {
+                self.msg = tr("已彻底删除").into();
+                self.trash.loaded = false;
+                self.changed(Change::Trash);
+                true
+            }
+            Err(e) => { self.msg = format!("{}：{e}", tr("彻底删除失败")); false },
+        }
+    }
 }

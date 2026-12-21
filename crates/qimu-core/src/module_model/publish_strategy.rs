@@ -161,6 +161,7 @@ pub fn set_index_publish_strategy(
     index_id: &str,
     strategy: PublishStrategy,
 ) -> rusqlite::Result<()> {
+    ensure_index_active(conn, index_id)?;
     conn.execute(
         "INSERT INTO module_index_publish_policy(index_id,strategy,updated_ms)
          VALUES(?1,?2,?3)

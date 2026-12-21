@@ -361,7 +361,12 @@ impl Store {
         match commit {
             Ok(commit_id) => Ok((index.id, commit_id)),
             Err(e) => {
-                let _ = self.delete_module_index(&index.id);
+                // The shell was created moments ago by this
+                // copy and never carried user content: the
+                // rollback is the physical cascade, never
+                // the bin (a failed copy leaves nothing
+                // behind, not even a recycle-bin entry).
+                let _ = crate::module_model::delete_index_rows(&mut self.conn, &index.id);
                 Err(e)
             }
         }

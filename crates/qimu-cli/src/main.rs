@@ -407,6 +407,8 @@ enum IndexesCommand {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Delete an index (moves it to the recycle bin,
+    /// restorable; ruling 2026-12-21).
     Delete { id: String },
     /// Assemble + download the index deck (server export route).
     Export {

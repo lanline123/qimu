@@ -324,7 +324,12 @@ pub fn pinned_page_ids(
     base_languages: &[String],
 ) -> rusqlite::Result<std::collections::HashSet<String>> {
     let index_ids: Vec<String> = {
-        let mut stmt = conn.prepare("SELECT id FROM module_indexes ORDER BY id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM module_indexes
+             WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t
+                               WHERE t.index_id=module_indexes.id)
+             ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
@@ -686,7 +691,12 @@ fn module_page_pin_source(
     base_languages: &[String],
 ) -> rusqlite::Result<Option<String>> {
     let indexes: Vec<(String, String)> = {
-        let mut stmt = conn.prepare("SELECT id, name FROM module_indexes ORDER BY id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name FROM module_indexes
+             WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t
+                               WHERE t.index_id=module_indexes.id)
+             ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };

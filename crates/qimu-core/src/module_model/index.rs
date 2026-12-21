@@ -53,9 +53,16 @@ pub fn create_index_in_group(
     Ok(index)
 }
 
+/// Load an index by its stable identity. An index in the
+/// recycle bin (user ruling 2026-12-21) reads as gone
+/// here — every active face resolves through this door —
+/// and is read back through `list_trashed_indexes`
+/// instead.
 pub fn get_index(conn: &Connection, index_id: &str) -> rusqlite::Result<Option<ModuleIndex>> {
     conn.query_row(
-        "SELECT id,name,group_id,folder_id,note,created_ms,seat FROM module_indexes WHERE id=?1",
+        "SELECT id,name,group_id,folder_id,note,created_ms,seat FROM module_indexes
+         WHERE id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=module_indexes.id)",
         params![index_id],
         |r| {
             Ok(ModuleIndex {
@@ -72,8 +79,17 @@ pub fn get_index(conn: &Connection, index_id: &str) -> rusqlite::Result<Option<M
     .optional()
 }
 
+/// List indexes, newest first. Indexes sitting in the
+/// recycle bin are not listed: every wall, the canonical
+/// search's index arm and the reference walks read
+/// through active stock only, and a binned index counts
+/// as gone for all of them.
 pub fn list_indexes(conn: &Connection) -> rusqlite::Result<Vec<ModuleIndex>> {
-    let mut stmt = conn.prepare("SELECT id,name,group_id,folder_id,note,created_ms,seat FROM module_indexes ORDER BY created_ms DESC,id")?;
+    let mut stmt = conn.prepare(
+        "SELECT id,name,group_id,folder_id,note,created_ms,seat FROM module_indexes
+         WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=module_indexes.id)
+         ORDER BY created_ms DESC,id",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok(ModuleIndex {
             id: r.get(0)?,
@@ -116,6 +132,7 @@ pub fn record_index_export(
     file_name: &str,
     byte_count: i64,
 ) -> rusqlite::Result<ModuleIndexExport> {
+    ensure_index_active(conn, index_id)?;
     let row = ModuleIndexExport {
         id: crate::auth::new_id("exp"),
         index_id: index_id.to_string(),
@@ -473,6 +490,7 @@ pub fn record_index_lineage(
     source_index_name: &str,
     kind: &str,
 ) -> rusqlite::Result<()> {
+    ensure_index_active(conn, index_id)?;
     conn.execute(
         "INSERT INTO module_index_lineage(index_id,source_index_id,source_index_name,kind,created_ms)
          VALUES(?1,?2,?3,?4,?5)
@@ -960,7 +978,9 @@ pub fn search_module_model(
     let mut index_hits = 0;
     {
         let mut stmt = conn.prepare(
-            "SELECT id,name,note FROM module_indexes ORDER BY created_ms DESC,id",
+            "SELECT id,name,note FROM module_indexes
+             WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=module_indexes.id)
+             ORDER BY created_ms DESC,id",
         )?;
         let mut rows = stmt.query([])?;
         while index_hits < 50 {

@@ -128,13 +128,81 @@ pub(crate) async fn delete_module_index_v2(
     Path(index_id): Path<String>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    // Hard delete behind the publish gate, like every other
-    // index-level write on this face (line DF4, gap G4):
-    // canonical indexes have no recycle bin, and the face
-    // confirms before it sends this.
+    // Soft delete behind the publish gate, like every other
+    // index-level write on this face: the index moves into
+    // the recycle bin and can be restored; only the purge
+    // route below removes it for good (user ruling
+    // 2026-12-21, superseding the DF4 hard-delete caliber).
+    // The response shape is unchanged.
     module_index_for_access(&st, &user, &index_id, "publish")?;
     st.store.lock().unwrap()
         .delete_module_index(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The recycle bin's index rows on this face (ruling
+/// 2026-12-21), filtered exactly as the live list above:
+/// a row shows only when its group is non-empty and the
+/// caller can see that group — the bin widens nothing.
+pub(crate) async fn list_trashed_module_indexes_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let mut indexes = Vec::new();
+    for index in store.list_trashed_module_indexes().map_err(bad)? {
+        if !index.group_id.is_empty() && store.can_see_group(&user, &index.group_id).map_err(bad)? {
+            indexes.push(index);
+        }
+    }
+    Ok(Json(json!({ "indexes": indexes })))
+}
+
+/// Gate a bin write (restore / purge) on the publish
+/// capability of the binned row's group — the same gate
+/// the delete that binned it took. The row is read from
+/// the bin listing, not `get_module_index`: a binned
+/// index no longer reads as a live one, and an id that
+/// is not in the bin (live or missing alike) is a 404
+/// here, so neither write can touch a live index.
+fn trashed_module_index_for_access(
+    st: &St,
+    user: &UserRec,
+    index_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let group_id = st.store.lock().unwrap()
+        .list_trashed_module_indexes().map_err(bad)?
+        .into_iter()
+        .find(|index| index.id == index_id)
+        .map(|index| index.group_id)
+        .ok_or_else(not_found)?;
+    need_cap(st, user, &group_id, "publish")
+}
+
+pub(crate) async fn restore_module_index_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    trashed_module_index_for_access(&st, &user, &index_id)?;
+    st.store.lock().unwrap()
+        .restore_module_index(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn purge_module_index_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    // The bin's manual purge (ruling 2026-12-21): no
+    // automatic expiry, publish-gated like the delete.
+    trashed_module_index_for_access(&st, &user, &index_id)?;
+    st.store.lock().unwrap()
+        .purge_module_index(&index_id).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 

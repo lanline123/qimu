@@ -37,9 +37,11 @@ impl App {
     ///   "product_wall", execution arms the wall's own
     ///   standard confirm; the bar never deletes a product
     ///   directly (line XT-6, gap G10).
-    /// - Trash: the batch selection — kind "trash_purge",
-    ///   execution arms the bin face's own purge confirm;
-    ///   the bar never purges directly (line XT-6, gap G10).
+    /// - Trash: the sections' selections — kinds
+    ///   "trash_purge" / "trash_module" / "trash_index" /
+    ///   "trash_item", execution arms each section's own
+    ///   purge confirm; the bar never purges directly
+    ///   (line XT-6, gap G10).
     /// - Showroom: the open deck's entry, else the plaza wall's
     ///   selected card.
     /// Everywhere else (home, trash, settings, messages):
@@ -56,7 +58,8 @@ impl App {
         // record, updates stop), product / product_wall /
         // admin_product (admin: takedown vs own-list
         // removal), product_material, message,
-        // trash_purge / trash_module / trash_item.
+        // trash_purge / trash_module / trash_index /
+        // trash_item.
         //
         // A page-reference selection claims the delete
         // first on its faces (the precedence both callers
@@ -660,10 +663,14 @@ impl App {
             Page::Trash => {
                 // The bin's selections, section by section:
                 // versions (trash_purge), whole modules
-                // (trash_module), deleted decks/products
+                // (trash_module), deleted indexes
+                // (trash_index), deleted decks/products
                 // (trash_item) — execution arms each
                 // section's own purge confirm; the bar
-                // never purges directly.
+                // never purges directly. A folder switch
+                // drops hidden sections' selections
+                // (TrashState::set_folder), so the targets
+                // here are always on screen.
                 let mut out: Vec<DelTarget> = Vec::new();
                 let vids = self.trash.selected_ids();
                 out.extend(
@@ -690,6 +697,18 @@ impl App {
                         .map(|r| DelTarget {
                             kind: "trash_module",
                             id: r.module_id.clone(),
+                            label: r.name.clone(),
+                        }),
+                );
+                let xids = self.trash.index_selected_ids();
+                out.extend(
+                    self.trash
+                        .index_rows
+                        .iter()
+                        .filter(|r| xids.contains(&r.index_id))
+                        .map(|r| DelTarget {
+                            kind: "trash_index",
+                            id: r.index_id.clone(),
                             label: r.name.clone(),
                         }),
                 );
@@ -1144,6 +1163,23 @@ impl App {
             if !rows.is_empty() {
                 self.trash.module_confirm =
                     Some(CanonTrashModuleConfirm { purge: true, rows });
+            }
+        }
+        let (trash_index_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "trash_index");
+        if !trash_index_targets.is_empty() {
+            let rows: Vec<CanonTrashIndexRow> = self
+                .trash
+                .index_rows
+                .iter()
+                .filter(|r| {
+                    trash_index_targets.iter().any(|t| t.id == r.index_id)
+                })
+                .cloned()
+                .collect();
+            if !rows.is_empty() {
+                self.trash.index_confirm =
+                    Some(CanonTrashIndexConfirm { purge: true, rows });
             }
         }
         let (trash_item_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =

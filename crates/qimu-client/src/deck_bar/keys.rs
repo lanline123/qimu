@@ -1420,6 +1420,9 @@ impl App {
             || self.content.module_delete_confirm.is_some()
             || self.trash.confirm.is_some()
             || self.trash.module_confirm.is_some()
+            || self.trash.index_confirm.is_some()
+            || self.trash.item_confirm.is_some()
+            || self.trash.empty_confirm
             || self.products.wall_delete_confirm.is_some()
             || self.workspace_controls.menu_open()
         {

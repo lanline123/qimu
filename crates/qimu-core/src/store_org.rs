@@ -1439,12 +1439,19 @@ impl Store {
     ///   the subtree move into the module bin (`delete_module`
     ///   semantics — versions binned under one batch, fixed
     ///   entries converted; a module already binned stays as
-    ///   it was). Canonical indexes have no bin, so a Trash
-    ///   delete whose subtree holds one refuses whole before
-    ///   writing anything — the user lifts (只删除文件夹) or
-    ///   moves the index out first, and a "移到回收站" delete
-    ///   never physically destroys an index. Then the folder rows
-    ///   themselves are deleted. Trashed overlay objects keep
+    ///   it was). A Trash delete whose subtree holds a
+    ///   canonical index refuses whole before writing
+    ///   anything — kept whole by user ruling 2026-12-21
+    ///   even now that indexes have a bin of their own:
+    ///   the folder delete never bins an index as a side
+    ///   effect, so the user lifts (只删除文件夹), moves
+    ///   the index out, or deletes it into its own bin
+    ///   first. Products homed in the subtree go behind
+    ///   the trash overlay (kind=product, the product
+    ///   wall delete's own shape) — they are contents
+    ///   like any other, never merely unfiled. Then the
+    ///   folder rows themselves are deleted. Trashed
+    ///   overlay objects keep
     ///   their (now dangling) folder_id, exactly like the trash
     ///   overlay treats every other field — restoring one brings
     ///   it back folder-less, visible under 全部 / 未分类. A
@@ -1520,15 +1527,29 @@ impl Store {
                         }
                     }
                 }
-                let folder_name = |fid: &str| -> String {
-                    all.iter()
-                        .find(|f| f.id == fid)
-                        .map(|f| f.name.clone())
-                        .unwrap_or_default()
-                };
                 // Contents, gathered before the transaction:
-                // (kind, object_id, title, origin) trash rows.
+                // (kind, object_id, title, origin) trash
+                // overlay rows — the subtree's products, in
+                // the product wall delete's shape (title =
+                // product name, origin = 产品).
                 let mut contents: Vec<(&str, String, String, String)> = Vec::new();
+                for fid in &subtree {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM products WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let products = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (pid, name) in products {
+                        contents.push(("product", pid, name, "产品".to_string()));
+                    }
+                }
                 // Canonical contents (retire batch 5):
                 // modules and module indexes homed in the
                 // subtree, gathered with their home folders.
@@ -1600,18 +1621,13 @@ impl Store {
                     )
                     .map_err(db_err)?;
                 }
-                // Products are never trashed with a folder
-                // (the product domain has no trash): products
-                // homed anywhere in the subtree are unfiled
-                // instead — the retired product-folder
-                // delete's 「产品保留」 semantics, kept.
-                for fid in &subtree {
-                    tx.execute(
-                        "UPDATE products SET folder_id=NULL WHERE folder_id=?1",
-                        params![fid],
-                    )
-                    .map_err(db_err)?;
-                }
+                // Products homed in the subtree went behind
+                // the trash overlay above (contents rows);
+                // their folder_id stays as the dangling home
+                // every overlay object keeps, so a restore
+                // brings the product back folder-less under
+                // 全部 / 未分类， and the folder-delete undo
+                // re-files it by restoring the folder.
                 for fid in &subtree {
                     tx.execute("DELETE FROM folders WHERE id=?1", params![fid])
                         .map_err(db_err)?;
@@ -1625,6 +1641,16 @@ impl Store {
     /// Designate (or clear, with None) the folder's main index. The
     /// caller validates that the index's home folder is this folder.
     pub fn set_folder_main_index(&self, folder_id: &str, index_id: Option<&str>) -> SResult<()> {
+        // A binned index cannot take the seat (user ruling
+        // 2026-12-21): the seat is a live reference, and
+        // the bin move's guard would refuse it anyway.
+        if let Some(index_id) = index_id {
+            if crate::module_model::is_index_trashed(&self.conn, index_id)
+                .map_err(db_err)?
+            {
+                return Err("索引已在回收站，不能设为主索引".into());
+            }
+        }
         let n = self
             .conn
             .execute(
@@ -1905,13 +1931,15 @@ impl Store {
                     .filter_map(|fid| all.iter().find(|f| &f.id == fid).cloned())
                     .collect();
                 let mut contents: Vec<FolderTrashContent> = Vec::new();
-                // Canonical contents (retire batch 5),
-                // gathered as delete_folder gathers them:
-                // modules only (had_trash_row = already
-                // binned before the delete). Indexes are
+                // Contents, gathered as delete_folder
+                // gathers them: canonical modules
+                // (had_trash_row = already binned before
+                // the delete) and, below, the subtree's
+                // products behind the overlay. Indexes are
                 // NOT recorded: delete_folder refuses Trash
                 // whole while one sits in the subtree (user
-                // ruling 2026-12-20, guard kept whole), so a
+                // rulings 2026-12-20 / 2026-12-21, guard kept
+                // whole), so a
                 // completed Trash delete never took an index
                 // — or a showroom item anchored on one — and
                 // the undo pre-image must not claim it did.
@@ -1946,25 +1974,44 @@ impl Store {
                         });
                     }
                 }
-                // Products homed in the subtree are unfiled by
-                // the delete, never trashed: record their homes
-                // so the restore can file them back.
-                let mut unfiled_products: Vec<(String, String)> = Vec::new();
+                // Products homed in the subtree go behind
+                // the trash overlay with the delete (kind=
+                // product): record each with its home and
+                // whether an overlay row already stood (that
+                // row is the product's own earlier delete,
+                // not this one's — the undo leaves it).
                 for fid in &subtree_ids {
                     let mut stmt = self
                         .conn
-                        .prepare("SELECT id FROM products WHERE folder_id=?1")
+                        .prepare("SELECT id, name FROM products WHERE folder_id=?1")
                         .map_err(db_err)?;
                     let products = stmt
-                        .query_map(params![fid], |r| r.get::<_, String>(0))
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
                         .map_err(db_err)?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(db_err)?;
                     drop(stmt);
-                    for pid in products {
-                        unfiled_products.push((pid, fid.clone()));
+                    for (pid, name) in products {
+                        let had_trash_row: i64 = self
+                            .conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM trash_items WHERE kind='product' AND object_id=?1",
+                                params![pid],
+                                |r| r.get(0),
+                            )
+                            .map_err(db_err)?;
+                        contents.push(FolderTrashContent {
+                            kind: "product".into(),
+                            object_id: pid,
+                            title: name,
+                            had_trash_row: had_trash_row > 0,
+                            home_folder_id: fid.clone(),
+                        });
                     }
                 }
+                let unfiled_products: Vec<(String, String)> = Vec::new();
                 Ok(FolderDeleteSnapshot {
                     trash_mode: true,
                     root,
@@ -1990,8 +2037,10 @@ impl Store {
     /// (rows that predated the delete stay), restores the
     /// canonical modules the delete binned (`restore_module`
     /// semantics; modules binned before the delete stay
-    /// binned and are only re-filed), and files the unfiled
-    /// products back into the restored subtree. Indexes
+    /// binned and are only re-filed); products the delete
+    /// put behind the overlay come back with their rows
+    /// dropped, re-filed by the restored folder itself.
+    /// Indexes
     /// never ride a Trash snapshot (delete_folder refuses
     /// Trash whole while one sits in the subtree), so the
     /// restore has no index arm at all.
@@ -2511,5 +2560,114 @@ impl Store {
             None => Ok(true),
             Some(set) => Ok(set.contains(group_id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod folder_trash_product_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn store() -> (Store, PathBuf) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-folder-trash-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        (Store::open(&root).unwrap(), root)
+    }
+
+    #[test]
+    fn folder_trash_delete_bins_subtree_products_and_undo_restores() {
+        let (store, root) = store();
+        let folder = store
+            .create_folder("产品夹", None, "products", None)
+            .unwrap();
+        let child = store
+            .create_folder("子夹", Some(&folder.id), "products", None)
+            .unwrap();
+        let kept = store
+            .create_product("储能柜", "", "personal", "alice", Some(&child.id))
+            .unwrap();
+        let already = store
+            .create_product("旧产品", "", "personal", "alice", Some(&folder.id))
+            .unwrap();
+        // One product was deleted on its own before the
+        // folder delete: its overlay row is its own, and
+        // neither the delete nor the undo may adopt it.
+        store
+            .trash_add("product", &already.id, &already.name, "产品", "alice")
+            .unwrap();
+
+        let snap = store
+            .snapshot_folder_delete(&folder.id, FolderDeleteMode::Trash)
+            .unwrap();
+        store
+            .delete_folder(&folder.id, FolderDeleteMode::Trash, "alice")
+            .unwrap();
+
+        // Both products sit behind the overlay now, in the
+        // product wall delete's shape; neither lists.
+        let trash = store.trash_list().unwrap();
+        let row = trash
+            .iter()
+            .find(|r| r.kind == "product" && r.object_id == kept.id)
+            .expect("subtree product trashed with the folder");
+        assert_eq!(row.title, "储能柜");
+        assert_eq!(row.origin, "产品");
+        assert_eq!(row.deleted_by, "alice");
+        assert!(store
+            .list_products()
+            .unwrap()
+            .iter()
+            .all(|p| p.id != kept.id && p.id != already.id));
+        // The product row itself is untouched, home kept as
+        // the dangling folder_id every overlay object keeps.
+        assert_eq!(
+            store.get_product(&kept.id).unwrap().folder_id.as_deref(),
+            Some(child.id.as_str())
+        );
+
+        // Undo: folders back, the folder delete's own
+        // overlay row dropped, the product re-filed by the
+        // restored folder; the earlier delete's row stays.
+        store.restore_folder_delete(&snap).unwrap();
+        assert!(store
+            .list_products()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == kept.id));
+        assert_eq!(
+            store.get_product(&kept.id).unwrap().folder_id.as_deref(),
+            Some(child.id.as_str())
+        );
+        let trash = store.trash_list().unwrap();
+        assert!(trash
+            .iter()
+            .all(|r| !(r.kind == "product" && r.object_id == kept.id)));
+        assert!(trash
+            .iter()
+            .any(|r| r.kind == "product" && r.object_id == already.id));
+
+        // Redo re-runs the delete: the product bins again.
+        let fresh = store.redo_folder_delete(&snap, "alice").unwrap();
+        assert!(store
+            .trash_list()
+            .unwrap()
+            .iter()
+            .any(|r| r.kind == "product" && r.object_id == kept.id));
+        store.restore_folder_delete(&fresh).unwrap();
+        assert!(store
+            .list_products()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == kept.id));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1165,8 +1165,29 @@ impl crate::store::Store {
         reseat_indexes(&mut self.conn, ordered_ids).map_err(|e| e.to_string())
     }
 
+    /// Delete an index into the recycle bin (user ruling
+    /// 2026-12-21): the reference guard runs whole first;
+    /// the index row, history and pin board stay until
+    /// `purge_module_index`.
     pub fn delete_module_index(&mut self, index_id: &str) -> Result<(), String> {
         delete_index(&mut self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// The indexes currently in the recycle bin, most
+    /// recently binned first (the bin's 索引 folder).
+    pub fn list_trashed_module_indexes(&self) -> Result<Vec<TrashedModuleIndex>, String> {
+        list_trashed_indexes(&self.conn).map_err(|e| e.to_string())
+    }
+
+    /// Restore a binned index exactly as it left.
+    pub fn restore_module_index(&mut self, index_id: &str) -> Result<(), String> {
+        restore_index(&mut self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// Purge a binned index for good (physical cascade,
+    /// reference guard re-checked).
+    pub fn purge_module_index(&mut self, index_id: &str) -> Result<(), String> {
+        purge_index(&mut self.conn, index_id).map_err(|e| e.to_string())
     }
 
 

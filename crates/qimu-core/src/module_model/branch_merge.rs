@@ -675,6 +675,10 @@ pub(super) fn merge_index_branches_checked(
     resolutions: &[IndexMergeResolution],
     expected_heads: Option<[Option<String>; 2]>,
 ) -> rusqlite::Result<IndexBranchMergeOutcome> {
+    // A binned index merges nothing (the same-as-target
+    // arm below writes its commit directly, bypassing
+    // the commit body's own gate).
+    ensure_index_active(conn, index_id)?;
     let tx = conn.transaction()?;
     let computation = compute_index_branch_merge(&tx, index_id, target_branch, source_branch)?;
     let plan = computation.plan;

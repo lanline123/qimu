@@ -38,9 +38,17 @@ pub(crate) fn convert_fixed_head_entries_to_latest(
     trashed_version_ids: &[String],
     message: &str,
 ) -> rusqlite::Result<usize> {
+    // Binned indexes are skipped whole (user ruling
+    // 2026-12-21): a deleted index takes no system
+    // commits, so a restore returns its head exactly as
+    // it left; resolution of a since-trashed fixed
+    // target falls back through the standing chain.
     let mut stmt = tx.prepare(
         "SELECT index_id,name,head_commit_id FROM module_index_branches
-         WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
+         WHERE head_commit_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM module_index_trash t
+                           WHERE t.index_id=module_index_branches.index_id)
+         ORDER BY index_id,name"
     )?;
     let branches = stmt.query_map([], |r| Ok((
         r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?

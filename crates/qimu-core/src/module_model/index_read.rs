@@ -539,6 +539,7 @@ pub fn set_index_pins_tx(
     commit_id: &str,
     base_languages: &[String],
 ) -> rusqlite::Result<()> {
+    ensure_index_active(conn, index_id)?;
     let commit = get_index_commit(conn, commit_id)?
         .ok_or_else(|| rusqlite::Error::InvalidParameterName("index commit does not exist".into()))?;
     if commit.index_id != index_id {
@@ -595,6 +596,7 @@ pub fn list_index_pins(conn: &Connection, index_id: &str) -> rusqlite::Result<Op
 /// Remove the index's pin board (unpublish). The index itself and
 /// its commits are untouched.
 pub fn clear_index_pins(conn: &Connection, index_id: &str) -> rusqlite::Result<()> {
+    ensure_index_active(conn, index_id)?;
     conn.execute("DELETE FROM module_index_pins WHERE index_id=?1", params![index_id])?;
     Ok(())
 }
@@ -1227,9 +1229,16 @@ pub(crate) fn reanchor_index_branch_heads(
     survivor_module_id: &str,
     consumed_version_ids: &[String],
 ) -> rusqlite::Result<usize> {
+    // Binned indexes are skipped whole (user ruling
+    // 2026-12-21): no system commits land on a deleted
+    // index; its consumed identities resolve through
+    // the standing chain at read time instead.
     let mut stmt = tx.prepare(
         "SELECT index_id,name,head_commit_id FROM module_index_branches
-         WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
+         WHERE head_commit_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM module_index_trash t
+                           WHERE t.index_id=module_index_branches.index_id)
+         ORDER BY index_id,name"
     )?;
     let branches = stmt.query_map([], |r| Ok((
         r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?

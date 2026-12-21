@@ -1323,6 +1323,25 @@
 	已保存页面信息	Page info saved
 	已删模块读取失败	Could not read deleted modules
 	已删演示/产品	Deleted decks/products
+	项已删版本？恢复后，这些版本重新成为模块的活动版本。	deleted versions? Once restored, they become their modules' active versions again.
+	个已删索引及其全部条目、提交历史与钉板将被永久删除，不可恢复。	deleted indexes and all their entries, submission history and pins will be permanently deleted and cannot be recovered.
+	个已删索引？恢复后，这些索引重新出现在索引列表中。	deleted indexes? Once restored, they reappear in the index list.
+	产品文件夹里没有已删内容。	There is nothing deleted in the Products folder.
+	及其全部条目、提交历史与钉板将被永久删除，不可恢复。	and all its entries, submission history and pins will be permanently deleted and cannot be recovered.
+	已删产品	Deleted products
+	已删演示	Deleted decks
+	已删演示/产品读取失败	Could not read deleted decks/products
+	已删索引	Deleted indexes
+	已删索引读取失败	Could not read deleted indexes
+	彻底删除所选	Delete selected permanently
+	彻底删除索引	Delete index permanently
+	恢复后，该索引重新出现在索引列表中。	Once restored, the index reappears in the index list.
+	恢复所选	Restore selected
+	恢复索引	Restore index
+	模块文件夹里没有已删内容。	There is nothing deleted in the Module folder.
+	演示文件夹里没有已删内容。	There is nothing deleted in the Presentations folder.
+	索引文件夹里没有已删内容。	There is nothing deleted in the Index folder.
+	被引用的模块与版本不受影响。	The referenced modules and versions are unaffected.
 	已删除语言组	Language group deleted
 	已取消复核标记（{n} 处）	Review marks cleared ({n} places)
 	已合并页面：被合并页面的引用已全部改指保留页	Pages merged: every reference to the merged page now points to the kept page

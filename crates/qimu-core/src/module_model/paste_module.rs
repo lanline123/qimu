@@ -51,11 +51,16 @@ pub(super) fn rebind_references(
     target: &str,
     mapping: &ReferenceMap,
 ) -> rusqlite::Result<usize> {
+    // Binned indexes are skipped whole (user ruling
+    // 2026-12-21): a deleted index takes no system
+    // commits or pin rewrites; its stored references
+    // resolve through the standing chain at read time.
     let mut stmt = tx.prepare(
         "SELECT DISTINCT b.index_id,b.name,b.head_commit_id
          FROM module_index_branches b JOIN module_index_entries e ON e.commit_id=b.head_commit_id
-         WHERE e.module_id=?1
-            OR e.version_id IN (SELECT id FROM module_versions WHERE module_id=?1)
+         WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=b.index_id)
+           AND (e.module_id=?1
+            OR e.version_id IN (SELECT id FROM module_versions WHERE module_id=?1))
          ORDER BY b.index_id,b.name",
     )?;
     let heads = stmt.query_map([source], |r| {
@@ -145,6 +150,7 @@ pub(super) fn rebind_references(
             "SELECT EXISTS(SELECT 1 FROM module_index_pins p
              JOIN module_index_publish_policy pol ON pol.index_id=p.index_id AND pol.strategy='frozen'
              WHERE p.version_id=?1
+             AND NOT EXISTS(SELECT 1 FROM module_index_trash t WHERE t.index_id=p.index_id)
              AND NOT EXISTS(SELECT 1 FROM module_index_frozen_manifests f WHERE f.index_id=p.index_id))",
             [from], |r| r.get(0),
         )?;
@@ -153,6 +159,8 @@ pub(super) fn rebind_references(
         }
         tx.execute(
             "UPDATE module_index_pins SET module_id=?2,version_id=?3 WHERE version_id=?1
+             AND NOT EXISTS(SELECT 1 FROM module_index_trash t
+                WHERE t.index_id=module_index_pins.index_id)
              AND NOT EXISTS(SELECT 1 FROM module_index_publish_policy pol
                 WHERE pol.index_id=module_index_pins.index_id AND pol.strategy='frozen')",
             params![from, target, to],
@@ -182,7 +190,8 @@ pub(super) fn guard_exact_departure(tx: &Connection, id: &str) -> rusqlite::Resu
     let mut stmt = tx.prepare(&format!(
         "{LINEAGE} SELECT e.policy_json FROM module_index_entries e
          JOIN module_index_branches b ON b.head_commit_id=e.commit_id
-         WHERE e.version_id IN (SELECT id FROM lineage)"
+         WHERE e.version_id IN (SELECT id FROM lineage)
+           AND NOT EXISTS(SELECT 1 FROM module_index_trash t WHERE t.index_id=b.index_id)"
     ))?;
     for policy in stmt.query_map([id], |r| r.get::<_, String>(0))? {
         if !entry_policy_is_latest(&policy?) {
@@ -192,7 +201,8 @@ pub(super) fn guard_exact_departure(tx: &Connection, id: &str) -> rusqlite::Resu
     let mut stmt = tx.prepare(&format!(
         "{LINEAGE} SELECT p.index_id,p.policy_json,EXISTS(SELECT 1 FROM module_index_frozen_manifests f
             WHERE f.index_id=p.index_id) FROM module_index_pins p
-         WHERE p.version_id IN (SELECT id FROM lineage)"
+         WHERE p.version_id IN (SELECT id FROM lineage)
+           AND NOT EXISTS(SELECT 1 FROM module_index_trash t WHERE t.index_id=p.index_id)"
     ))?;
     for row in stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, bool>(2)?)))? {
         let (index, policy, has_snapshot) = row?;
@@ -815,7 +825,11 @@ pub(super) fn refresh_latest_pins(tx: &Connection, source: &str) -> rusqlite::Re
 }
 
 fn update_latest_pins(tx: &Connection, source: &str, merging_into: Option<&str>) -> rusqlite::Result<()> {
-    let mut stmt = tx.prepare("SELECT DISTINCT index_id FROM module_index_pins WHERE module_id=?1")?;
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT index_id FROM module_index_pins WHERE module_id=?1
+         AND NOT EXISTS(SELECT 1 FROM module_index_trash t
+                        WHERE t.index_id=module_index_pins.index_id)",
+    )?;
     let indexes = stmt.query_map([source], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);

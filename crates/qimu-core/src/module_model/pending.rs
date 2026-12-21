@@ -2,27 +2,62 @@
 
 use super::*;
 
+/// Whether an index currently sits in the recycle bin
+/// (user ruling 2026-12-21). A binned index keeps its row
+/// and everything hanging off it, but it is not active
+/// stock: it leaves `get_index` / `list_indexes` / search,
+/// and every write door refuses it until it is restored.
+pub fn is_index_trashed(conn: &Connection, index_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_index_trash WHERE index_id=?1)",
+        params![index_id],
+        |r| r.get(0),
+    )
+}
+
+/// The active-stock gate every index write door runs
+/// first: a binned index refuses the write whole, naming
+/// the bin, so no caller quietly edits, commits to, pins
+/// or re-seats an index the user deleted. (Reads by id —
+/// branch heads, commits, pin board — deliberately stay
+/// open, mirroring `get_module` on a binned module: the
+/// history remains inspectable, only activity stops.)
+pub(crate) fn ensure_index_active(conn: &Connection, index_id: &str) -> rusqlite::Result<()> {
+    if is_index_trashed(conn, index_id)? {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "索引已在回收站，请先恢复后再操作".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Remove an index and everything that hangs off it, in
 /// cascade order: the entries (they hang off commits), the
 /// pin board, the commits themselves, the branches, and
-/// finally the index row. The cascade is shared by the
-/// auto-index failure cleanup (its shell was created moments
-/// earlier by the same build and never carried user content)
-/// and the public `delete_index` below.
+/// finally the index row (the bin row, export ledger,
+/// frozen manifest and publish policy cascade off it).
+/// This is the PHYSICAL cascade, shared by `purge_index`
+/// below and the shell cleanups whose index was created
+/// moments earlier by the same build and never carried
+/// user content (the auto-index failure cleanup and the
+/// presentation-copy failure cleanup) — those shells must
+/// leave nothing behind, never a bin entry. The public
+/// delete door is `delete_index`, which only bins.
 pub(crate) fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     delete_index_rows_in_tx(&tx, index_id)?;
     tx.commit()
 }
 
-/// The cascade itself, inside the caller's transaction.
-/// (Folder Trash no longer reaches here: it refuses whole
-/// while an index sits in the subtree, since indexes have
-/// no bin.)
-pub(crate) fn delete_index_rows_in_tx(
-    tx: &Connection,
-    index_id: &str,
-) -> rusqlite::Result<()> {
+/// The reference guard, inside the caller's transaction,
+/// shared by the bin move (`delete_index`) and the
+/// physical cascade (`delete_index_rows_in_tx`, so a purge
+/// re-checks references that appeared while the index sat
+/// in the bin). (Folder Trash reaches neither: it refuses
+/// whole while an index sits in the subtree — kept whole
+/// by user ruling 2026-12-21 even now that indexes have a
+/// bin of their own.)
+fn ensure_index_unreferenced(tx: &Connection, index_id: &str) -> rusqlite::Result<()> {
     // Reference guard (user ruling 2026-12-20: both
     // guards kept whole): an index still referenced by a
     // showroom item, a product material, a folder's main
@@ -107,6 +142,18 @@ pub(crate) fn delete_index_rows_in_tx(
             }
         }
     }
+    Ok(())
+}
+
+/// The physical cascade itself, inside the caller's
+/// transaction: the reference guard first (whole, exactly
+/// as the bin move runs it), then the rows in cascade
+/// order.
+pub(crate) fn delete_index_rows_in_tx(
+    tx: &Connection,
+    index_id: &str,
+) -> rusqlite::Result<()> {
+    ensure_index_unreferenced(tx, index_id)?;
     tx.execute(
         "DELETE FROM module_index_entries WHERE commit_id IN
          (SELECT id FROM module_index_commits WHERE index_id=?1)",
@@ -128,27 +175,118 @@ pub(crate) fn delete_index_rows_in_tx(
     Ok(())
 }
 
-/// Delete an index outright (line DF4, gap G4): the public
-/// delete door over the cascade above. Canonical indexes
-/// have no recycle bin — the trash tables cover module
-/// VERSIONS, not indexes — so this is a hard delete, taken
-/// behind the face's confirmation: the index row, its
-/// branches, its whole commit history (entries hang off
-/// commits), and its pin board go together, leaving no
-/// orphan rows behind. What is NOT touched: the modules and
-/// versions the entries referenced (an index is a
-/// referencing view, never an owner of content), and
-/// `module_pending_imports.index_id` — that loose column is
-/// written only by an import's completion step immediately
-/// before the pending row itself is deleted, so no live
-/// record resolves through it. Deleting a missing index is
-/// an error, so a caller never mistakes a no-op for a
-/// delete.
+/// Delete an index (line DF4, gap G4; bin semantics user
+/// ruling 2026-12-21, superseding the old physical
+/// delete): the public delete door moves the index into
+/// the recycle bin (`module_index_trash`) and nothing
+/// else — the index row, its branches, its whole commit
+/// history, its pin board and its export ledger all stay,
+/// so `restore_index` returns it exactly as it left, and
+/// only `purge_index` destroys it. The reference guard
+/// runs first and whole, exactly as it guarded the old
+/// hard delete: an index still referenced by a showroom
+/// item, a product material, a share / link-share record
+/// or a folder's main-index seat refuses the bin move, so
+/// no live record is left pointing at a vanished index.
+/// What is NOT touched: the modules and versions the
+/// entries referenced (an index is a referencing view,
+/// never an owner of content), and
+/// `module_pending_imports.index_id` — that loose column
+/// is written only by an import's completion step
+/// immediately before the pending row itself is deleted,
+/// so no live record resolves through it. Deleting a
+/// missing index is an error, and deleting one already
+/// in the bin is an error naming the bin (never a silent
+/// re-stamp of its trashed time), so a caller never
+/// mistakes a no-op for a delete.
 pub fn delete_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
-    if get_index(conn, index_id)?.is_none() {
+    let tx = conn.transaction()?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_indexes WHERE id=?1)",
+        params![index_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    delete_index_rows(conn, index_id)
+    if is_index_trashed(&tx, index_id)? {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "索引已在回收站".into(),
+        ));
+    }
+    ensure_index_unreferenced(&tx, index_id)?;
+    tx.execute(
+        "INSERT INTO module_index_trash(index_id,trashed_ms) VALUES(?1,?2)",
+        params![index_id, crate::auth::now_ms()],
+    )?;
+    tx.commit()
+}
+
+/// Restore a binned index: drop its bin row and it
+/// reappears in every active listing with branches,
+/// history, pin board and export ledger exactly as they
+/// left. Restoring an index that is not in the bin
+/// (never deleted, already restored, or already purged)
+/// is an error naming the bin, never a silent no-op.
+pub fn restore_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "DELETE FROM module_index_trash WHERE index_id=?1",
+        params![index_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "索引不在回收站，无法恢复".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Purge a binned index for good: the physical cascade
+/// (`delete_index_rows_in_tx`) behind the bin gate. Only
+/// an index sitting in the bin may be purged — purging
+/// an active (or missing) index is an error, so the
+/// destructive door can never be reached without the
+/// delete door first. The reference guard re-runs inside
+/// the cascade: a reference that appeared while the
+/// index sat in the bin still refuses the purge whole,
+/// leaving the index binned.
+pub fn purge_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    if !is_index_trashed(&tx, index_id)? {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "索引不在回收站，无法彻底删除".into(),
+        ));
+    }
+    delete_index_rows_in_tx(&tx, index_id)?;
+    tx.commit()
+}
+
+/// List the indexes currently in the recycle bin, most
+/// recently binned first. The bin is a separate listing
+/// from `list_indexes`, exactly as the module bin is
+/// from `list_modules`.
+pub fn list_trashed_indexes(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<TrashedModuleIndex>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.id,i.name,i.group_id,i.folder_id,i.note,i.created_ms,i.seat,t.trashed_ms
+         FROM module_indexes i
+         JOIN module_index_trash t ON t.index_id=i.id
+         ORDER BY t.trashed_ms DESC,i.created_ms,i.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TrashedModuleIndex {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            group_id: r.get(2)?,
+            folder_id: r.get(3)?,
+            note: r.get(4)?,
+            created_ms: r.get(5)?,
+            seat: r.get(6)?,
+            trashed_ms: r.get(7)?,
+        })
+    })?;
+    rows.collect()
 }
 
 /// A durable record of an import whose content landed but

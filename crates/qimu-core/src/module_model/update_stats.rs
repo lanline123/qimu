@@ -112,7 +112,8 @@ fn follow_latest_index_ids(
     let mut stmt = conn.prepare(
         "SELECT b.index_id, e.policy_json FROM module_index_branches b
          JOIN module_index_entries e ON e.commit_id = b.head_commit_id
-         WHERE b.name='main' AND e.module_id=?1",
+         WHERE b.name='main' AND e.module_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=b.index_id)",
     )?;
     let rows = stmt.query_map(params![module_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -323,7 +324,8 @@ fn stale_page_count(conn: &Connection) -> rusqlite::Result<i64> {
         "SELECT e.module_id, e.version_id, e.language, e.policy_json
          FROM module_index_branches b
          JOIN module_index_entries e ON e.commit_id = b.head_commit_id
-         WHERE b.name='main'",
+         WHERE b.name='main'
+           AND NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=b.index_id)",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((

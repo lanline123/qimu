@@ -346,6 +346,25 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             created_ms INTEGER NOT NULL,
             seat INTEGER NOT NULL DEFAULT 0
          );
+         -- Index recycle bin (user ruling 2026-12-21: the
+         -- bin is foldered by origin — 模块/索引/演示/产品 —
+         -- and deleting an index moves it into the bin,
+         -- restorable, superseding the old physical-delete
+         -- rule). Mirrors module_trash: an index named here
+         -- is gone for every active listing/search/write
+         -- door, while its row, branches, commit history,
+         -- pin board and export ledger stay until purge, so
+         -- a restore returns it exactly as it left.
+         -- Deliberately NO SCHEMA_VERSION bump: the stamp
+         -- check is strict (a bump would refuse every
+         -- stored v24 library), and CREATE TABLE IF NOT
+         -- EXISTS makes a stored v24 library grow this
+         -- empty table on open, exactly as the additive
+         -- publish-policy table below already does.
+         CREATE TABLE IF NOT EXISTS module_index_trash (
+            index_id TEXT PRIMARY KEY REFERENCES module_indexes(id) ON DELETE CASCADE,
+            trashed_ms INTEGER NOT NULL
+         );
          -- Schema 18 (line YQ): the canonical export ledger
          -- and the index lineage ledger behind the index
          -- detail header's 导出记录 / 派生关系 tabs. Exports

@@ -2276,7 +2276,7 @@ fn local_index_compare_reports_the_diff_between_two_commits() {
 }
 
 #[test]
-fn local_module_index_update_carries_note_and_delete_removes_the_index() {
+fn local_module_index_update_carries_note_and_delete_bins_the_index() {
     let root = root();
     let local = LocalStore::open(&root).unwrap();
     let index = call(
@@ -2311,9 +2311,11 @@ fn local_module_index_update_carries_note_and_delete_removes_the_index() {
     let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}));
     assert_eq!(listed["indexes"][0]["note"], "墙面备注");
 
-    // DELETE removes the index outright: reads then fail,
-    // the list is empty, and a second delete errors rather
-    // than silently succeeding.
+    // DELETE moves the index into the recycle bin (user
+    // ruling 2026-12-21): live reads then fail and the
+    // live list is empty, the bin list carries the row
+    // with its record intact, and a second delete errors
+    // rather than silently succeeding.
     call(
         &local,
         "DELETE",
@@ -2329,9 +2331,26 @@ fn local_module_index_update_carries_note_and_delete_removes_the_index() {
         &json!({}),
     )
     .expect("canonical route is claimed");
-    assert!(after.is_err(), "a deleted index no longer reads");
+    assert!(after.is_err(), "a binned index no longer reads as live");
     let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}));
     assert_eq!(listed["indexes"].as_array().unwrap().len(), 0);
+    let trashed = call(
+        &local,
+        "GET",
+        &["v1", "module-indexes", "trashed"],
+        "",
+        json!({}),
+    );
+    let rows = trashed["indexes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "the bin holds the deleted index");
+    assert_eq!(rows[0]["id"], index_id);
+    assert_eq!(rows[0]["name"], "Managed index II");
+    assert_eq!(rows[0]["folder_id"], "folder-9");
+    assert_eq!(rows[0]["note"], "墙面备注");
+    assert!(
+        rows[0]["trashed_ms"].as_i64().unwrap_or_default() > 0,
+        "the bin row carries its trash stamp"
+    );
     let again = dispatch(
         &local,
         "DELETE",
@@ -2340,7 +2359,133 @@ fn local_module_index_update_carries_note_and_delete_removes_the_index() {
         &json!({}),
     )
     .expect("canonical route is claimed");
-    assert!(again.is_err(), "deleting a missing index errors");
+    assert!(again.is_err(), "deleting a binned index errors");
+
+    drop(local);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Ruling 2026-12-21: the index bin's restore and purge
+/// routes — a binned index comes back whole through
+/// restore, and only purge removes it for good. The
+/// static `trashed` segment reads as the bin list, never
+/// as an index id, and neither bin write touches a live
+/// or missing index.
+#[test]
+fn local_module_index_trash_restore_and_purge_routes() {
+    let root = root();
+    let local = LocalStore::open(&root).unwrap();
+    let index = call(
+        &local,
+        "POST",
+        &["v1", "module-indexes"],
+        "",
+        json!({
+            "name":"Binned index","group_id":local.default_group_id,"folder_id":""
+        }),
+    )["index"]
+        .clone();
+    let index_id = index["id"].as_str().unwrap().to_string();
+
+    // Neither bin write touches a live index.
+    for action in ["restore", "purge"] {
+        let refused = dispatch(
+            &local,
+            "POST",
+            &["v1", "module-indexes", index_id.as_str(), action],
+            "",
+            &json!({}),
+        )
+        .expect("canonical route is claimed");
+        assert!(refused.is_err(), "{action} on a live index is refused");
+    }
+    // The bin starts empty, and the static segment is the
+    // bin list rather than a (missing) index named
+    // "trashed".
+    let trashed = call(
+        &local,
+        "GET",
+        &["v1", "module-indexes", "trashed"],
+        "",
+        json!({}),
+    );
+    assert_eq!(trashed["indexes"].as_array().unwrap().len(), 0);
+
+    // Bin it, restore it: the live list and read carry it
+    // again and the bin empties.
+    call(
+        &local,
+        "DELETE",
+        &["v1", "module-indexes", index_id.as_str()],
+        "",
+        json!({}),
+    );
+    let restored = call(
+        &local,
+        "POST",
+        &["v1", "module-indexes", index_id.as_str(), "restore"],
+        "",
+        json!({}),
+    );
+    assert_eq!(restored["ok"], true);
+    let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}));
+    assert_eq!(listed["indexes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["indexes"][0]["id"], index_id);
+    let read = call(
+        &local,
+        "GET",
+        &["v1", "module-indexes", index_id.as_str()],
+        "",
+        json!({}),
+    );
+    assert_eq!(read["index"]["name"], "Binned index");
+    let trashed = call(
+        &local,
+        "GET",
+        &["v1", "module-indexes", "trashed"],
+        "",
+        json!({}),
+    );
+    assert_eq!(trashed["indexes"].as_array().unwrap().len(), 0);
+
+    // Bin it again and purge: gone from live and bin
+    // alike, and a second purge (or a restore) errors.
+    call(
+        &local,
+        "DELETE",
+        &["v1", "module-indexes", index_id.as_str()],
+        "",
+        json!({}),
+    );
+    let purged = call(
+        &local,
+        "POST",
+        &["v1", "module-indexes", index_id.as_str(), "purge"],
+        "",
+        json!({}),
+    );
+    assert_eq!(purged["ok"], true);
+    let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}));
+    assert_eq!(listed["indexes"].as_array().unwrap().len(), 0);
+    let trashed = call(
+        &local,
+        "GET",
+        &["v1", "module-indexes", "trashed"],
+        "",
+        json!({}),
+    );
+    assert_eq!(trashed["indexes"].as_array().unwrap().len(), 0);
+    for action in ["restore", "purge"] {
+        let refused = dispatch(
+            &local,
+            "POST",
+            &["v1", "module-indexes", index_id.as_str(), action],
+            "",
+            &json!({}),
+        )
+        .expect("canonical route is claimed");
+        assert!(refused.is_err(), "{action} after purge errors");
+    }
 
     drop(local);
     let _ = std::fs::remove_dir_all(root);

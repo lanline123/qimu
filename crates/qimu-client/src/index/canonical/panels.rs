@@ -26,25 +26,33 @@ impl App {
             // confirmation dialog (line US, user ruling
             // 2026-12-06 21:43): a modern modal through
             // modal_kit::confirm, not a panel standing in
-            // the wall. Title and body are DF4's verbatim
-            // copy and the hard-delete semantics are the
-            // same — the confirm runs the standing
-            // ConfirmDeleteIndex action, and every
-            // dismissal (cancel, ×, backdrop, Esc) lands
-            // on the CancelIndexManage outcome the inline
-            // form's 取消 produced.
+            // the wall. Since ruling 2026-12-21 the delete
+            // is a soft delete into the bin — the body and
+            // the confirm button say 移入回收站， the module
+            // delete confirmation's caliber; the
+            // irreversible wording now lives only on the
+            // bin's own purge confirm. The confirm runs
+            // the standing ConfirmDeleteIndex action, and
+            // every dismissal (cancel, ×, backdrop, Esc)
+            // lands on the CancelIndexManage outcome the
+            // inline form's 取消 produced.
             let title = if manage.delete_ids.len() > 1 {
                 format!("删除选中的 {} 个索引？", manage.delete_ids.len())
             } else {
                 format!("删除索引「{}」？", manage.name)
             };
+            let body = format!(
+                "{}{}",
+                tr("索引将移到回收站，可从回收站恢复。"),
+                tr("被引用的模块与版本不受影响。")
+            );
             match crate::modal_kit::confirm(
                 ui.ctx(),
                 egui::Id::new("canonical-index-delete"),
                 crate::modal_kit::ConfirmSpec::danger(
                     &title,
-                    "索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。",
-                    "删除",
+                    &body,
+                    tr("移入回收站"),
                 ),
             ) {
                 crate::modal_kit::ConfirmOutcome::Confirmed => {

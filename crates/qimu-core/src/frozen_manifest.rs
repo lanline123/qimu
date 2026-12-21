@@ -435,6 +435,7 @@ impl Store {
         &mut self,
         presentation: &CanonPresentation,
     ) -> Result<FrozenManifest, String> {
+        self.ensure_canon_index_active(&presentation.index_id)?;
         let manifest = self.stage_frozen_notes(presentation)?;
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         write_frozen_manifest(&tx, &manifest).map_err(|e| e.to_string())?;
@@ -449,6 +450,7 @@ impl Store {
         &self,
         presentation: &CanonPresentation,
     ) -> Result<FrozenManifest, String> {
+        self.ensure_canon_index_active(&presentation.index_id)?;
         let manifest = self.stage_frozen_notes(presentation)?;
         write_frozen_manifest(&self.conn, &manifest).map_err(|e| e.to_string())?;
         Ok(manifest)
@@ -491,7 +493,20 @@ impl Store {
         &mut self,
         index_id: &str,
     ) -> Result<(), String> {
+        self.ensure_canon_index_active(index_id)?;
         clear_frozen_manifest(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// A binned index takes no freeze writes (user ruling
+    /// 2026-12-21); its manifest rides the bin untouched
+    /// until restore or purge.
+    fn ensure_canon_index_active(&self, index_id: &str) -> Result<(), String> {
+        if crate::module_model::is_index_trashed(&self.conn, index_id)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("索引已在回收站，请先恢复后再操作".into());
+        }
+        Ok(())
     }
 
     /// Frozen resolution: the presentation exactly as

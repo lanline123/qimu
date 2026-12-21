@@ -471,8 +471,9 @@ impl Store {
     /// mapping record (the submissions rows themselves, newest
     /// landed row wins, keyed by submitter + source), but the
     /// landed index must still exist as a canonical index --
-    /// canonical indexes are deleted outright (no trash overlay),
-    /// so existence is the whole validity check. A pre-SR3-a
+    /// a binned index reads as gone through `get_index`
+    /// (user ruling 2026-12-21), so existence is the whole
+    /// validity check. A pre-SR3-a
     /// landed row names a legacy index, which is not a canonical
     /// carrier: this returns None for it and the landing builds
     /// a fresh canonical index, while the entry half of the
@@ -1839,9 +1840,10 @@ impl Store {
     /// product copy deletes into the trash, 2026-12-15;
     /// retire batch 5: the
     /// unit / index / version overlay kinds retired with
-    /// the old model — canonical modules and versions purge
-    /// through their own bins, canonical indexes have no
-    /// bin); a stock row of a retired kind refuses by name.
+    /// the old model — canonical modules, versions and
+    /// indexes purge through their own bins, never this
+    /// overlay); a stock row of a retired kind refuses by
+    /// name.
     pub fn trash_purge(&self, id: &str) -> SResult<TrashRec> {
         let rec = self.trash_get(id)?;
         let oid = rec.object_id.as_str();

@@ -440,6 +440,12 @@ impl App {
             }
         }
         if !deleted.is_empty() {
+            // Soft delete (ruling 2026-12-21): the index
+            // lands in the bin's 索引 folder — mark the bin
+            // stale so its next entry re-reads, partial
+            // failures included (the deleted ones landed).
+            self.trash.loaded = false;
+            self.changed(Change::Trash);
             // 搜索页武装的同一确认（旧尾 T2）：已删索引的
             // 搜索命中摘除、位置选择清空（部分失败时已删
             // 的同样失效，故不挂在全成功分支下）；在 #20
@@ -480,9 +486,9 @@ impl App {
                     self.page_ref.target.leave_workspace();
                 }
                 self.msg = if deleted.len() > 1 {
-                    format!("已删除 {} 个索引", deleted.len())
+                    format!("已移入回收站 {} 个索引", deleted.len())
                 } else {
-                    "索引已删除".to_string()
+                    "索引已移入回收站".to_string()
                 };
             }
         } else {
