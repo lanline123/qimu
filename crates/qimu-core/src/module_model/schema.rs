@@ -369,6 +369,36 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             index_id TEXT PRIMARY KEY REFERENCES module_indexes(id) ON DELETE CASCADE,
             trashed_ms INTEGER NOT NULL
          );
+         -- Import occurrence ledger (user ruling 2026-12-21:
+         -- 同稿重导不占新正式号，导入次数单独记录): one row
+         -- per landed import block, whether it created a
+         -- formal version or reused a standing one, so the
+         -- count of imports is recorded apart from version
+         -- numbers. Deliberately NO SCHEMA_VERSION bump and
+         -- no foreign keys, exactly like module_index_trash
+         -- above: CREATE TABLE IF NOT EXISTS grows this
+         -- empty table on a stored v24 library, and the
+         -- ledger is provenance that must survive the
+         -- module/version it names being trashed or purged.
+         -- source_key is the exactly-once key of the lazy
+         -- carrier (its completion jump is re-drivable after
+         -- a crash): non-empty keys are unique, one-shot
+         -- commits leave it empty and always append.
+         CREATE TABLE IF NOT EXISTS module_import_occurrences (
+            id TEXT PRIMARY KEY,
+            module_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            reused INTEGER NOT NULL CHECK(reused IN (0,1)),
+            filename TEXT NOT NULL DEFAULT '',
+            source_key TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS module_import_occurrences_source
+            ON module_import_occurrences(source_key) WHERE source_key<>'';
+         CREATE INDEX IF NOT EXISTS module_import_occurrences_by_module
+            ON module_import_occurrences(module_id, created_ms);
+         CREATE INDEX IF NOT EXISTS module_import_occurrences_by_version
+            ON module_import_occurrences(version_id, created_ms);
          -- Schema 18 (line YQ): the canonical export ledger
          -- and the index lineage ledger behind the index
          -- detail header's 导出记录 / 派生关系 tabs. Exports

@@ -806,3 +806,41 @@ fn lazy_gone_pages_are_skipped_and_completion_uses_surviving_blocks() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn lazy_import_occurrences_count_fresh_landing_and_reuse() {
+    // Ruling 2026-12-21, lazy carrier: the completion jump
+    // records one occurrence per landed block — the fresh
+    // landing once, and a later lazy re-import that reuses
+    // the standing version once more, with no new number.
+    let _guard = fault_lock();
+    let root = temp_root("lazy-count");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["甲", "乙"], None);
+
+    let lazy = open_lazy_new(&mut store, &deck, "懒计数稿", true);
+    let outcome = drive(&mut store, &lazy.pending_id);
+    assert!(outcome.done);
+    assert_eq!(outcome.module_ids.len(), 1);
+    let module_id = outcome.module_ids[0].clone();
+    assert_eq!(store.count_module_imports(&module_id).unwrap(), 1);
+    let versions = store.list_module_versions(&module_id).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].number.as_deref(), Some("1.0.0"));
+    assert_eq!(store.count_module_version_imports(&versions[0].id).unwrap(), 1);
+
+    // Same deck, lazy again, duplicate pre-acknowledged:
+    // the block reuses the standing version at open and
+    // completion records the second occurrence.
+    let lazy = open_lazy_new(&mut store, &deck, "懒计数稿", true);
+    let outcome = drive(&mut store, &lazy.pending_id);
+    assert!(outcome.done);
+    assert_eq!(outcome.module_ids, vec![module_id.clone()]);
+    assert_eq!(store.count_module_imports(&module_id).unwrap(), 2);
+    assert_eq!(store.count_module_version_imports(&versions[0].id).unwrap(), 2);
+    let versions = store.list_module_versions(&module_id).unwrap();
+    assert_eq!(versions.len(), 1, "reuse minted no new version");
+    assert_eq!(versions[0].number.as_deref(), Some("1.0.0"));
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}

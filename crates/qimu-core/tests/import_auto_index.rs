@@ -389,6 +389,10 @@ fn duplicate_hit_imported_anyway_builds_a_deferred_name_index() {
         entries[0].version_id, landed2[0].1.id,
         "the second index reuses the exact formal version"
     );
+    assert_eq!(
+        entries[0].policy_json, "{\"mode\":\"fixed\"}",
+        "a reused version is pinned fixed, never follow-latest"
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -475,4 +479,182 @@ fn repeated_import_occurrences_survive_as_distinct_index_entries() {
     assert_ne!(rows[0].entry_json, rows[1].entry_json);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn historical_version_reimport_reuses_it_fixed_and_latest_stays() {
+    // User ruling 2026-12-21: re-importing an old deck whose
+    // page set is a historical formal version reuses THAT
+    // version — no 1.3.0, the latest stays 1.2.0, and the
+    // new index pins the historical version fixed.
+    let root = temp_root("historical-reuse");
+    let mut store = Store::open(&root).unwrap();
+    let deck_v1 = deck_bytes(&["甲", "乙"], None);
+    let opened = store.open_module_import(&deck_v1, Some("zh"), "历史稿").unwrap();
+    let first = store
+        .commit_module_import_new_modules(&opened, &opened.plan.clone(), &deck_v1, "历史稿", "", "")
+        .unwrap();
+    let module_id = first[0].0.id.clone();
+    let v1_id = first[0].1.id.clone();
+    assert_eq!(first[0].1.number.as_deref(), Some("1.0.0"));
+
+    // Two content-changed imports into the same module take
+    // the next formal numbers; distinct pages keep every
+    // version's page set unambiguous for the reuse match.
+    for (pages, number) in [(&["丙", "丁"][..], "1.1.0"), (&["戊", "己"][..], "1.2.0")] {
+        let deck = deck_bytes(pages, None);
+        let opened = store.open_module_import(&deck, Some("zh"), "历史稿").unwrap();
+        let (version, _) = store.commit_module_import(&module_id, &opened, &deck).unwrap();
+        assert_eq!(version.number.as_deref(), Some(number));
+    }
+    assert_eq!(store.list_module_versions(&module_id).unwrap().len(), 3);
+    let latest = store
+        .latest_active_formal_module_version(&module_id)
+        .unwrap()
+        .expect("a latest formal version stands");
+    assert_eq!(latest.number.as_deref(), Some("1.2.0"));
+
+    // The 1.0.0 deck again, through the new-modules carrier:
+    // the historical version itself is reused.
+    let reopened = store.open_module_import(&deck_v1, Some("zh"), "历史稿").unwrap();
+    let landed = store
+        .commit_module_import_new_modules(&reopened, &reopened.plan.clone(), &deck_v1, "历史稿", "", "")
+        .unwrap();
+    assert_eq!(landed.len(), 1);
+    assert_eq!(landed[0].0.id, module_id, "the standing module is reused");
+    assert_eq!(landed[0].1.id, v1_id, "the historical 1.0.0 version is reused");
+    assert_eq!(landed[0].1.number.as_deref(), Some("1.0.0"));
+    assert!(landed[0].4.reused);
+    assert!(landed[0].4.page_order.is_empty(), "same order needs no permutation");
+    assert_eq!(
+        store.list_module_versions(&module_id).unwrap().len(),
+        3,
+        "no 1.3.0 was minted for the re-import"
+    );
+    let latest = store
+        .latest_active_formal_module_version(&module_id)
+        .unwrap()
+        .expect("a latest formal version stands");
+    assert_eq!(latest.number.as_deref(), Some("1.2.0"), "latest did not move");
+
+    // The auto-index entry pins the historical version
+    // fixed, and resolution presents 1.0.0, not 1.2.0.
+    let outcome = store.build_import_auto_index(&landed, "历史稿.pptx", "历史稿", "tester", "", "");
+    let index_id = outcome.index_id.clone().expect("index built");
+    let entries = head_entries(&store, &index_id);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].version_id, v1_id);
+    assert_eq!(entries[0].policy_json, "{\"mode\":\"fixed\"}");
+    let resolved = head_entries_resolved(&store, &index_id);
+    assert_eq!(resolved[0].version_id, v1_id, "fixed resolution stays on 1.0.0");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn physically_reordered_deck_reuses_version_with_page_order_fixed() {
+    // The reorder lives in the deck bytes themselves (not a
+    // hand-edited plan): open -> commit -> auto-index over
+    // [丙,乙,甲] reuses the [甲,乙,丙] version, records the
+    // permutation as page_order, and pins it fixed.
+    let root = temp_root("physical-reorder");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["甲", "乙", "丙"], None);
+    let opened = store.open_module_import(&deck, Some("zh"), "原序稿").unwrap();
+    let first = store
+        .commit_module_import_new_modules(&opened, &opened.plan.clone(), &deck, "原序稿", "", "")
+        .unwrap();
+    let module_id = first[0].0.id.clone();
+    let version_id = first[0].1.id.clone();
+
+    let reversed_deck = deck_bytes(&["丙", "乙", "甲"], None);
+    let reopened = store
+        .open_module_import(&reversed_deck, Some("zh"), "乱序稿")
+        .unwrap();
+    let landed = store
+        .commit_module_import_new_modules(
+            &reopened,
+            &reopened.plan.clone(),
+            &reversed_deck,
+            "乱序稿",
+            "",
+            "",
+        )
+        .unwrap();
+    assert_eq!(landed.len(), 1);
+    assert_eq!(landed[0].0.id, module_id);
+    assert_eq!(landed[0].1.id, version_id, "the same version is reused");
+    assert!(landed[0].4.reused);
+    assert_eq!(landed[0].4.page_order, vec![2, 1, 0]);
+    assert_eq!(
+        store.list_module_versions(&module_id).unwrap().len(),
+        1,
+        "a permutation mints no new version"
+    );
+
+    let outcome = store.build_import_auto_index(&landed, "乱序稿.pptx", "乱序稿", "tester", "", "");
+    let index_id = outcome.index_id.clone().expect("index built");
+    let entries = head_entries(&store, &index_id);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].version_id, version_id);
+    assert_eq!(entries[0].policy_json, "{\"mode\":\"fixed\"}");
+    let payload: serde_json::Value = serde_json::from_str(&entries[0].entry_json).unwrap();
+    assert_eq!(payload["page_order"], serde_json::json!([2, 1, 0]));
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn import_occurrences_count_reuse_and_fresh_landings_apart_from_numbers() {
+    // Ruling 2026-12-21: version numbers reflect content
+    // change; the import count is recorded separately.
+    // Same deck twice: count 1 -> 2, number unmoved.
+    // Changed deck: count grows again with the new version.
+    // Same-order reuse into the named module (no version,
+    // no index) still counts — the ledger row is its trace.
+    let root = temp_root("import-count");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["甲", "乙"], None);
+    let opened = store.open_module_import(&deck, Some("zh"), "计数稿").unwrap();
+    let first = store
+        .commit_module_import_new_modules(&opened, &opened.plan.clone(), &deck, "计数稿", "", "")
+        .unwrap();
+    let module_id = first[0].0.id.clone();
+    let v1_id = first[0].1.id.clone();
+    assert_eq!(store.count_module_imports(&module_id).unwrap(), 1);
+    assert_eq!(store.count_module_version_imports(&v1_id).unwrap(), 1);
+
+    let reopened = store.open_module_import(&deck, Some("zh"), "计数稿").unwrap();
+    let second = store
+        .commit_module_import_new_modules(&reopened, &reopened.plan.clone(), &deck, "计数稿", "", "")
+        .unwrap();
+    assert!(second[0].4.reused);
+    assert_eq!(second[0].1.id, v1_id);
+    assert_eq!(second[0].1.number.as_deref(), Some("1.0.0"), "number unmoved");
+    assert_eq!(store.count_module_imports(&module_id).unwrap(), 2);
+    assert_eq!(store.count_module_version_imports(&v1_id).unwrap(), 2);
+    assert_eq!(store.list_module_versions(&module_id).unwrap().len(), 1);
+
+    // Content change into the same module: a fresh formal
+    // version and one more occurrence, on the new version.
+    let changed = deck_bytes(&["甲", "丙"], None);
+    let opened = store.open_module_import(&changed, Some("zh"), "计数稿").unwrap();
+    let (v2, _) = store.commit_module_import(&module_id, &opened, &changed).unwrap();
+    assert_eq!(v2.number.as_deref(), Some("1.1.0"));
+    assert_eq!(store.count_module_imports(&module_id).unwrap(), 3);
+    assert_eq!(store.count_module_version_imports(&v2.id).unwrap(), 1);
+    assert_eq!(store.count_module_version_imports(&v1_id).unwrap(), 2);
+
+    // The changed deck again into the named module, same
+    // order: whole-group reuse with no new version and no
+    // permutation index — but the count still moves.
+    let reopened = store.open_module_import(&changed, Some("zh"), "计数稿").unwrap();
+    let (again, _) = store.commit_module_import(&module_id, &reopened, &changed).unwrap();
+    assert_eq!(again.id, v2.id);
+    assert_eq!(store.count_module_imports(&module_id).unwrap(), 4);
+    assert_eq!(store.count_module_version_imports(&v2.id).unwrap(), 2);
+    assert_eq!(store.list_module_versions(&module_id).unwrap().len(), 2);
+    assert!(store.list_module_indexes().unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
 }

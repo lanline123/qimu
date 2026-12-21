@@ -22,7 +22,7 @@
 
 mod common;
 
-use common::{deck_bytes_multi, temp_root};
+use common::{deck_bytes, deck_bytes_multi, temp_root};
 
 use qimu_core::module_model::VersionKind;
 use qimu_core::store::Store;
@@ -127,7 +127,10 @@ fn canonical_reimport_reuses_the_same_formal_version() {
     let root = temp_root("twice");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("导入模块", "").unwrap();
-    let bytes = deck_bytes_multi(&[SAME_TEXT, SAME_TEXT]);
+    // Two distinct pages: the whole-group reuse below is a
+    // page-SET match, not the identical-slide entity share
+    // the sibling test pins.
+    let bytes = deck_bytes(&["甲页", "乙页"], None);
     let (first, _) = store
         .import_module_pptx(&module.id, "deck.pptx", &bytes, Some("zh"))
         .unwrap();
@@ -142,21 +145,90 @@ fn canonical_reimport_reuses_the_same_formal_version() {
     // reimport takes no new formal number.
     assert_eq!(version_kind(&root, &first.id), "formal");
     assert_eq!(version_number(&root, &first.id).as_deref(), Some("1.0.0"));
+    assert_eq!(
+        store.list_module_versions(&module.id).unwrap().len(),
+        1,
+        "the reimport minted no second version"
+    );
 
     // The entity set is the first import's, shared as-is.
     let ids_first: HashSet<String> = page_ids_of(&store, &first.id).into_iter().collect();
     let ids_second: HashSet<String> = page_ids_of(&store, &second.id).into_iter().collect();
-    assert_eq!(ids_first.len(), 1, "the deck's two identical slides are one entity");
+    assert_eq!(ids_first.len(), 2, "two distinct slides are two entities");
     assert_eq!(
         ids_first, ids_second,
         "the second import must reuse the first import's page entities"
     );
 
     // DB final state (line C): one canonical content record
-    // backs the reused version -- nothing was duplicated
-    // across the two imports.
+    // per entity backs the reused version -- nothing was
+    // duplicated across the two imports.
     let all: HashSet<&str> = ids_first.iter().map(|s| s.as_str()).collect();
-    assert_eq!(canonical_fingerprints(&root, &all).len(), 1);
+    assert_eq!(canonical_fingerprints(&root, &all).len(), 2);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn changed_page_into_same_module_takes_new_number_and_shares_unchanged_entity() {
+    // Ruling 2026-12-21: content change imported into the
+    // same module is a new formal version (Minor bump);
+    // the unchanged page keeps its entity identity across
+    // the versions (fingerprint reuse is per page, the
+    // whole-group reuse above is per page set).
+    let root = temp_root("changed-page");
+    let mut store = Store::open(&root).unwrap();
+    let module = store.create_module_record("导入模块", "").unwrap();
+    let (first, _) = store
+        .import_module_pptx(&module.id, "deck.pptx", &deck_bytes(&["甲", "乙"], None), Some("zh"))
+        .unwrap();
+    assert_eq!(first.number.as_deref(), Some("1.0.0"));
+    let first_pages = page_ids_of(&store, &first.id);
+    assert_eq!(first_pages.len(), 2);
+
+    let (second, _) = store
+        .import_module_pptx(&module.id, "deck.pptx", &deck_bytes(&["甲", "丙"], None), Some("zh"))
+        .unwrap();
+    assert_ne!(second.id, first.id, "changed content is a new version");
+    assert_eq!(second.number.as_deref(), Some("1.1.0"));
+    assert_eq!(store.list_module_versions(&module.id).unwrap().len(), 2);
+    let second_pages = page_ids_of(&store, &second.id);
+    assert_eq!(second_pages.len(), 2);
+    assert_eq!(
+        second_pages[0], first_pages[0],
+        "the unchanged 甲 page is the same entity in both versions"
+    );
+    assert_ne!(second_pages[1], first_pages[1], "丙 is a new entity, not 乙");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn superset_into_same_module_takes_new_number_without_reuse() {
+    // [甲,乙] -> [甲,乙,丙] into the named module: the
+    // page set grew, so the standing version is NOT reused
+    // — the superset takes the next formal number whole.
+    let root = temp_root("superset");
+    let mut store = Store::open(&root).unwrap();
+    let module = store.create_module_record("导入模块", "").unwrap();
+    let (first, _) = store
+        .import_module_pptx(&module.id, "deck.pptx", &deck_bytes(&["甲", "乙"], None), Some("zh"))
+        .unwrap();
+    assert_eq!(first.number.as_deref(), Some("1.0.0"));
+
+    let (second, landed) = store
+        .import_module_pptx(
+            &module.id,
+            "deck.pptx",
+            &deck_bytes(&["甲", "乙", "丙"], None),
+            Some("zh"),
+        )
+        .unwrap();
+    assert_eq!(landed, 3);
+    assert_ne!(second.id, first.id, "a superset does not reuse the subset version");
+    assert_eq!(second.number.as_deref(), Some("1.1.0"));
+    assert_eq!(store.list_module_versions(&module.id).unwrap().len(), 2);
+    assert_eq!(page_ids_of(&store, &second.id).len(), 3);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

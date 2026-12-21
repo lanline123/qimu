@@ -544,6 +544,56 @@ fn formalize_import_version_tx(
     .map_err(|e| e.to_string())
 }
 
+/// Record one landed import block in the occurrence ledger
+/// (user ruling 2026-12-21: a re-import of the same deck
+/// reuses the standing formal version and takes no new
+/// number, so the import count is recorded separately).
+/// Every carrier calls this inside the very transaction
+/// that lands (or reuses) the block's version: the ledger
+/// row commits or rolls back with the content, never a
+/// count for an import that failed, never a landed import
+/// with no count. `source_key` is the lazy carrier's
+/// exactly-once key (its completion jump re-drives after a
+/// crash, and the unique partial index turns the re-drive's
+/// insert into a no-op); the one-shot carriers pass an
+/// empty key and always append one row per block.
+fn record_import_occurrence_tx(
+    conn: &Connection,
+    module_id: &str,
+    version_id: &str,
+    reused: bool,
+    filename: &str,
+    source_key: &str,
+) -> Result<(), String> {
+    // Only the keyed (lazy) insert may ignore a conflict —
+    // that conflict IS the exactly-once guard. An unkeyed
+    // one-shot insert failing must fail the import's
+    // transaction, never silently drop the count.
+    let verb = if source_key.is_empty() {
+        "INSERT"
+    } else {
+        "INSERT OR IGNORE"
+    };
+    conn.execute(
+        &format!(
+            "{verb} INTO module_import_occurrences\
+             (id,module_id,version_id,reused,filename,source_key,created_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7)"
+        ),
+        rusqlite::params![
+            new_id("mio"),
+            module_id,
+            version_id,
+            reused as i64,
+            filename,
+            source_key,
+            now_ms(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Create a fresh module and its fresh draft version
 /// inside the caller's transaction: the shared
 /// host-construction segment of the new-module landing
@@ -1462,6 +1512,13 @@ impl Store {
         let mut placements = Vec::with_capacity(plan.len());
         for (block, hit) in reuse::plan(&tx, opened, plan, &facts, Some(module_id))? {
             if let Some(hit) = hit {
+                // A same-order reuse into the named module
+                // leaves no version and no index behind —
+                // the occurrence row is its only trace, and
+                // it is the import count (ruling 2026-12-21).
+                record_import_occurrence_tx(
+                    &tx, module_id, &hit.version.id, true, "", "",
+                )?;
                 placements.push((hit.language, hit.order, true));
                 landed.push((hit.version, hit.pages.len()));
                 continue;
@@ -1483,6 +1540,7 @@ impl Store {
                 None,
             )?;
             let version = formalize_import_version_tx(&tx, &draft.id)?;
+            record_import_occurrence_tx(&tx, module_id, &version.id, false, "", "")?;
             placements.push((first_language.unwrap_or_else(|| "zh".into()), Vec::new(), false));
             landed.push((version, count));
         }
@@ -1562,6 +1620,9 @@ impl Store {
         let mut landed = Vec::with_capacity(plan.len());
         for (block, hit) in reuse::plan(&tx, opened, plan, &facts, None)? {
             if let Some(hit) = hit {
+                record_import_occurrence_tx(
+                    &tx, &hit.module.id, &hit.version.id, true, stem, "",
+                )?;
                 landed.push((hit.module, hit.version, hit.pages.len(), hit.language,
                     ImportPlacement { reused: true, page_order: hit.order }));
                 continue;
@@ -1589,10 +1650,42 @@ impl Store {
             // landing language always exists; the fallback is
             // defensive only.
             let language = first_language.unwrap_or_else(|| "zh".to_string());
+            record_import_occurrence_tx(&tx, &module.id, &version.id, false, stem, "")?;
             landed.push((module, version, count, language, ImportPlacement::default()));
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(landed)
+    }
+
+    /// How many import blocks have landed in this module,
+    /// counting reuses of a standing version exactly like
+    /// fresh landings (ruling 2026-12-21: the count lives
+    /// in the occurrence ledger, apart from version
+    /// numbers). Zero for a module no import ever landed
+    /// in — including one that no longer exists, whose
+    /// ledger rows survive as provenance.
+    pub fn count_module_imports(&self, module_id: &str) -> Result<i64, String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM module_import_occurrences WHERE module_id=?1",
+                rusqlite::params![module_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// How many import blocks landed on this exact version:
+    /// one for the import that created it, plus one per
+    /// re-import that reused it instead of taking a new
+    /// formal number.
+    pub fn count_module_version_imports(&self, version_id: &str) -> Result<i64, String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM module_import_occurrences WHERE version_id=?1",
+                rusqlite::params![version_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     /// The completion step of a new-modules import (design
@@ -2611,13 +2704,36 @@ impl Store {
         {
             let tx = self.conn.transaction().map_err(|e| e.to_string())?;
             for (ordinal, block) in rec.blocks.iter().enumerate() {
+                // The occurrence ledger row rides this same
+                // transaction (ruling 2026-12-21), keyed by
+                // pending record + block ordinal: a crash
+                // after this commit re-drives the jump, and
+                // the key turns the second insert into a
+                // no-op, so one lazy import counts once
+                // however often completion resumes.
+                let source_key = format!("lazy:{}:{ordinal}", rec.id);
                 if block.reused_version {
-                    if let Err(error) = reuse::check_pending(&tx, rec, ordinal, block) {
-                        degraded_reuse.insert(ordinal);
-                        reuse_warnings.push(format!(
-                            "复用块 {} 在导入期间发生变化（{error}），已按当前版本现状降级完成",
-                            ordinal + 1
-                        ));
+                    match reuse::check_pending(&tx, rec, ordinal, block) {
+                        Ok(()) => record_import_occurrence_tx(
+                            &tx,
+                            &block.module_id,
+                            &block.version_id,
+                            true,
+                            &rec.filename,
+                            &source_key,
+                        )?,
+                        Err(error) => {
+                            // A degraded reuse block did not
+                            // land as imported: no ledger row,
+                            // matching the index step below,
+                            // which skips or rebuilds it from
+                            // current state with a warning.
+                            degraded_reuse.insert(ordinal);
+                            reuse_warnings.push(format!(
+                                "复用块 {} 在导入期间发生变化（{error}），已按当前版本现状降级完成",
+                                ordinal + 1
+                            ));
+                        }
                     }
                     continue;
                 }
@@ -2638,7 +2754,34 @@ impl Store {
                         && version.trashed_ms.is_none()
                     {
                         formalize_import_version_tx(&tx, &version.id)?;
+                        record_import_occurrence_tx(
+                            &tx,
+                            &block.module_id,
+                            &version.id,
+                            false,
+                            &rec.filename,
+                            &source_key,
+                        )?;
+                    } else if version.kind == crate::module_model::VersionKind::Formal
+                        && version.trashed_ms.is_none()
+                    {
+                        // Already formal: either this jump's
+                        // own earlier drive formalized it (the
+                        // keyed insert is then a no-op) or it
+                        // was formalized mid-split — either
+                        // way the landed block counts once.
+                        record_import_occurrence_tx(
+                            &tx,
+                            &block.module_id,
+                            &version.id,
+                            false,
+                            &rec.filename,
+                            &source_key,
+                        )?;
                     }
+                    // A trashed placeholder stays uncounted,
+                    // like it stays unformalized: the import
+                    // did not land as a formal version.
                 }
             }
             tx.commit().map_err(|e| e.to_string())?;
