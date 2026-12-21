@@ -1990,3 +1990,27 @@
 	无法读取引用，已取消彻底删除：{e}	Could not read references; permanent deletion cancelled: {e}
 	标记语言（{n} 页）	Mark language ({n} pages)
 	已将 {n} 页标记为 {lang}	Marked {n} page(s) as {lang}
+	重新发布为新版本	Republish as a new version
+	已重新发布为	Republished as
+	模块详情	Module details
+	导入次数	Import count
+	最近导入	Last import
+	引用索引	Referencing indexes
+	关联演示	Linked presentations
+	固定版本	Fixed version
+	新版本号	New version number
+	重新发布	Republish
+	将 v{number} 的内容作为新的正式版发布	Publish the content of v{number} as a new formal version
+	该版本号已被活动正式版占用，请换一个	That number is taken by an active formal version; choose another
+	版本号格式应为 X.Y.Z（如 1.1.0）	Version numbers use the X.Y.Z format (e.g. 1.1.0)
+	保持最新的引用将跟随新版：索引 {index} 处、演示 {demo} 处	Follow-latest references move to the new version: {index} index(es), {demo} presentation(s)
+	固定版本的引用不受影响：索引 {index} 处、演示 {demo} 处	Fixed-version references are unaffected: {index} index(es), {demo} presentation(s)
+	保持最新的引用将跟随新版，固定版本的引用不受影响。	Follow-latest references move to the new version; fixed-version references are unaffected.
+	页序与复用版本不同	Page order differs from the reused version
+	创建自定义页序索引	Create custom-order index
+	已创建自定义页序索引	Created custom-order index
+	创建索引失败	Failed to create the index
+	未创建索引，仅复用已有正式版	No index created; the existing formal version was reused
+	未创建索引，仅复用正式版	No index created; reused formal version
+	「{filename}」导入的页面与已有正式版相同，但页序不同。是否按这次导入的页序创建一个自定义页序索引？	The pages in “{filename}” match an existing formal version, but in a different order. Create a custom-order index for this import order?
+	「{filename}」已复用正式版 {versions}，但导入页序与该版本的原页序不同。是否按这次导入的页序创建一个自定义页序索引？	“{filename}” reused formal version {versions}, but the import order differs from that version’s order. Create a custom-order index for this import order?

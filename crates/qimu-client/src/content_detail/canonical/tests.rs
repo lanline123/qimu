@@ -780,3 +780,56 @@
         assert_eq!(ref_ids(&ref_chain_pages(&local, &v1)), new_order);
         std::fs::remove_dir_all(&root).ok();
     }
+
+    #[test]
+    fn republish_default_is_latest_minor_bump_and_check_refuses_taken() {
+        let resp = json!({ "versions": [
+            ver("f1", "formal", Some("1.0.0"), 0),
+            ver("f2", "formal", Some("1.2.0"), 1),
+            ver("d1", "draft", None, 2),
+        ]});
+        let versions = canonical_versions_from(&resp);
+        assert_eq!(
+            canonical_latest_formal_number(&versions).map(|n| n.to_string()),
+            Some("1.2.0".to_string())
+        );
+        assert_eq!(canonical_republish_default_number(&versions), "1.3.0");
+        assert_eq!(
+            canonical_republish_number_check(&versions, "1.3.0"),
+            Ok("1.3.0".to_string())
+        );
+        // A leading v normalizes away; a taken active
+        // number and a malformed one refuse by name.
+        assert_eq!(
+            canonical_republish_number_check(&versions, "v2.0.0"),
+            Ok("2.0.0".to_string())
+        );
+        assert_eq!(
+            canonical_republish_number_check(&versions, "1.2.0"),
+            Err("taken")
+        );
+        assert_eq!(
+            canonical_republish_number_check(&versions, "1.2"),
+            Err("format")
+        );
+        assert_eq!(
+            canonical_republish_number_check(&versions, ""),
+            Err("format")
+        );
+    }
+
+    #[test]
+    fn import_stats_parse_defaults_missing_counts_to_zero() {
+        let stats = canonical_import_stats_from(&json!({
+            "batches": 3, "occurrences": 5, "reused": 2,
+            "last_created_ms": 123,
+            "latest_index_refs": 1, "fixed_index_refs": 4,
+            "latest_demo_refs": 0, "fixed_demo_refs": 2,
+        }));
+        assert_eq!(stats.batches, 3);
+        assert_eq!(stats.reused, 2);
+        assert_eq!(stats.fixed_index_refs, 4);
+        let empty = canonical_import_stats_from(&json!({}));
+        assert_eq!(empty.batches, 0);
+        assert_eq!(empty.last_created_ms, 0);
+    }

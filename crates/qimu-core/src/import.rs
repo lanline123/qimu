@@ -16,6 +16,30 @@
 
 mod reuse;
 
+/// One module's import-record summary (ruling
+/// 2026-12-21: 导入次数单独记录，批次区分一次操作与
+/// 多块落地）: how many import operations landed in the
+/// module, how many blocks they landed, how many of
+/// those blocks reused a standing version instead of
+/// minting a number, and when the last one landed. A
+/// module no import ever landed in reads all zeros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleImportStats {
+    /// Distinct import operations (batches). A ledger
+    /// row written before batches existed carries no
+    /// batch id and counts as its own batch: its
+    /// grouping is unknowable and never guessed.
+    pub batches: i64,
+    /// Landed blocks (ledger rows), reused and fresh.
+    pub occurrences: i64,
+    /// Blocks that reused a standing formal version
+    /// instead of taking a new formal number.
+    pub reused: i64,
+    /// `created_ms` of the newest ledger row; 0 when
+    /// the module has no import record at all.
+    pub last_created_ms: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ImportPlacement {
     pub reused: bool,
@@ -207,6 +231,16 @@ pub struct ModuleImportOpened {
     /// stage (P5-4) and the auto-index (P5-5) anchor on.
     #[serde(default)]
     pub plan: Vec<ImportBlockSpec>,
+    /// The source file's name as the caller named it at
+    /// open (ruling 2026-12-21: the occurrence ledger
+    /// records the real filename). The commit carriers
+    /// write it into every ledger row of the operation;
+    /// an opened state serialized before this field
+    /// existed reads as empty -- that commit genuinely
+    /// has no filename source, and the ledger says so
+    /// instead of inventing one.
+    #[serde(default)]
+    pub filename: String,
 }
 
 impl ModuleImportOpened {
@@ -544,6 +578,19 @@ fn formalize_import_version_tx(
     .map_err(|e| e.to_string())
 }
 
+/// The import model's core principle (ruling
+/// 2026-12-21): a page holds the one content, a module
+/// version carries content evolution, an index carries
+/// composition and order, and the import record carries
+/// the import act itself. Content change alone mints a
+/// new version number; a composition change (same pages,
+/// another order or grouping) is carried by an index,
+/// never by a version; a repeated operation (the same
+/// deck imported again) is carried by this ledger,
+/// never by a version either. Every carrier below --
+/// one-shot, into-module, lazy -- is judged against
+/// that split.
+///
 /// Record one landed import block in the occurrence ledger
 /// (user ruling 2026-12-21: a re-import of the same deck
 /// reuses the standing formal version and takes no new
@@ -557,6 +604,12 @@ fn formalize_import_version_tx(
 /// crash, and the unique partial index turns the re-drive's
 /// insert into a no-op); the one-shot carriers pass an
 /// empty key and always append one row per block.
+/// `batch_id` names the one user import operation the
+/// block belongs to (ruling 2026-12-21): every block of
+/// the operation carries the same batch, so the module's
+/// 导入次数 counts operations while the rows still count
+/// blocks. `filename` is the source file's real name as
+/// the carrier knows it.
 fn record_import_occurrence_tx(
     conn: &Connection,
     module_id: &str,
@@ -564,6 +617,7 @@ fn record_import_occurrence_tx(
     reused: bool,
     filename: &str,
     source_key: &str,
+    batch_id: &str,
 ) -> Result<(), String> {
     // Only the keyed (lazy) insert may ignore a conflict —
     // that conflict IS the exactly-once guard. An unkeyed
@@ -577,8 +631,8 @@ fn record_import_occurrence_tx(
     conn.execute(
         &format!(
             "{verb} INTO module_import_occurrences\
-             (id,module_id,version_id,reused,filename,source_key,created_ms) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7)"
+             (id,module_id,version_id,reused,filename,source_key,batch_id,created_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
         ),
         rusqlite::params![
             new_id("mio"),
@@ -587,6 +641,7 @@ fn record_import_occurrence_tx(
             reused as i64,
             filename,
             source_key,
+            batch_id,
             now_ms(),
         ],
     )
@@ -982,12 +1037,7 @@ impl Store {
         if self.get_module_record(module_id)?.is_none() {
             return Err("模块不存在".to_string());
         }
-        let stem = std::path::Path::new(filename)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| filename.to_string());
-        let opened = self.open_module_import(bytes, explicit_language, &stem)?;
+        let opened = self.open_module_import(bytes, explicit_language, filename)?;
         self.commit_module_import(module_id, &opened, bytes)
     }
 
@@ -1008,8 +1058,19 @@ impl Store {
         &mut self,
         bytes: &[u8],
         explicit_language: Option<&str>,
-        stem: &str,
+        filename: &str,
     ) -> Result<ModuleImportOpened, String> {
+        // `filename` is the source file's real name; the
+        // default plan names unnamed blocks after its
+        // stem. A caller that only ever had the stem
+        // passes the stem: stem-of-stem is itself, so the
+        // plan is unchanged and the ledger records the
+        // best name that caller actually had.
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| filename.to_string());
         let mut timer = ImportTimer::new("open");
         let deck_hash = self.put_pptx(bytes)?;
         timer.lap("file_put");
@@ -1132,7 +1193,7 @@ impl Store {
         // imports fine without them must not start failing
         // over its section list.
         let sections = pptx::deck_sections(&package).ok().flatten();
-        let plan = default_import_plan(&sections, plans.len(), stem);
+        let plan = default_import_plan(&sections, plans.len(), &stem);
         let known_pages = plans.iter().filter(|p| p.known_page_id.is_some()).count();
         Ok(ModuleImportOpened {
             pages: plans,
@@ -1140,6 +1201,7 @@ impl Store {
             known_pages,
             sections,
             plan,
+            filename: filename.to_string(),
         })
     }
 
@@ -1277,6 +1339,7 @@ impl Store {
             known_pages: 0,
             sections: None,
             plan: Vec::new(),
+            filename: String::new(),
         };
         let (_, page_id, _) = land_one_page_tx(
             &self.conn,
@@ -1404,6 +1467,7 @@ impl Store {
             known_pages: 0,
             sections: None,
             plan: Vec::new(),
+            filename: String::new(),
         };
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         // Host construction and the per-page landing are
@@ -1507,6 +1571,10 @@ impl Store {
         validate_import_plan(opened, plan)?;
         let facts = self.deck_landing_facts(opened, plan)?;
         let fragments = self.prepare_commit_fragments(opened, bytes)?;
+        // One user import operation, one batch: every
+        // block below -- reused or freshly landed --
+        // records under it (ruling 2026-12-21).
+        let batch_id = new_id("imb");
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
         let mut placements = Vec::with_capacity(plan.len());
@@ -1517,7 +1585,7 @@ impl Store {
                 // the occurrence row is its only trace, and
                 // it is the import count (ruling 2026-12-21).
                 record_import_occurrence_tx(
-                    &tx, module_id, &hit.version.id, true, "", "",
+                    &tx, module_id, &hit.version.id, true, &opened.filename, "", &batch_id,
                 )?;
                 placements.push((hit.language, hit.order, true));
                 landed.push((hit.version, hit.pages.len()));
@@ -1540,7 +1608,9 @@ impl Store {
                 None,
             )?;
             let version = formalize_import_version_tx(&tx, &draft.id)?;
-            record_import_occurrence_tx(&tx, module_id, &version.id, false, "", "")?;
+            record_import_occurrence_tx(
+                &tx, module_id, &version.id, false, &opened.filename, "", &batch_id,
+            )?;
             placements.push((first_language.unwrap_or_else(|| "zh".into()), Vec::new(), false));
             landed.push((version, count));
         }
@@ -1616,12 +1686,23 @@ impl Store {
         validate_import_plan(opened, plan)?;
         let facts = self.deck_landing_facts(opened, plan)?;
         let fragments = self.prepare_commit_fragments(opened, bytes)?;
+        // One user import operation, one batch, across
+        // every module it creates or reuses (ruling
+        // 2026-12-21). The ledger filename is the real
+        // name the open carried; the stem argument is the
+        // fallback for an opened state that predates it.
+        let batch_id = new_id("imb");
+        let filename = if opened.filename.trim().is_empty() {
+            stem
+        } else {
+            opened.filename.as_str()
+        };
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
         for (block, hit) in reuse::plan(&tx, opened, plan, &facts, None)? {
             if let Some(hit) = hit {
                 record_import_occurrence_tx(
-                    &tx, &hit.module.id, &hit.version.id, true, stem, "",
+                    &tx, &hit.module.id, &hit.version.id, true, filename, "", &batch_id,
                 )?;
                 landed.push((hit.module, hit.version, hit.pages.len(), hit.language,
                     ImportPlacement { reused: true, page_order: hit.order }));
@@ -1650,26 +1731,64 @@ impl Store {
             // landing language always exists; the fallback is
             // defensive only.
             let language = first_language.unwrap_or_else(|| "zh".to_string());
-            record_import_occurrence_tx(&tx, &module.id, &version.id, false, stem, "")?;
+            record_import_occurrence_tx(
+                &tx, &module.id, &version.id, false, filename, "", &batch_id,
+            )?;
             landed.push((module, version, count, language, ImportPlacement::default()));
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(landed)
     }
 
-    /// How many import blocks have landed in this module,
-    /// counting reuses of a standing version exactly like
-    /// fresh landings (ruling 2026-12-21: the count lives
-    /// in the occurrence ledger, apart from version
-    /// numbers). Zero for a module no import ever landed
-    /// in — including one that no longer exists, whose
-    /// ledger rows survive as provenance.
+    /// How many import OPERATIONS have landed in this
+    /// module -- distinct batches, counting an operation
+    /// that reused a standing version exactly like one
+    /// that landed fresh blocks, and a multi-block
+    /// operation once however many blocks it landed
+    /// (ruling 2026-12-21: the count lives in the
+    /// occurrence ledger, apart from version numbers; the
+    /// batch id separates one operation from its blocks).
+    /// Ledger rows written before batches existed carry
+    /// no batch id; each counts as its own batch, since
+    /// their grouping is unknowable. Zero for a module no
+    /// import ever landed in — including one that no
+    /// longer exists, whose ledger rows survive as
+    /// provenance. For block-level detail (occurrences /
+    /// reused / last time) see [`Self::module_import_stats`].
     pub fn count_module_imports(&self, module_id: &str) -> Result<i64, String> {
+        Ok(self.module_import_stats(module_id)?.batches)
+    }
+
+    /// The module's full import-record summary in one
+    /// read: batches (operations), occurrences (landed
+    /// blocks), reused blocks, and the last landing time
+    /// -- the module detail panel's 导入次数 / 最近导入
+    /// caliber. All zeros for a module with no record.
+    pub fn module_import_stats(
+        &self,
+        module_id: &str,
+    ) -> Result<ModuleImportStats, String> {
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM module_import_occurrences WHERE module_id=?1",
+                "SELECT \
+                   (SELECT COUNT(DISTINCT batch_id) \
+                      FROM module_import_occurrences \
+                     WHERE module_id=?1 AND batch_id<>'') \
+                 + (SELECT COUNT(*) FROM module_import_occurrences \
+                     WHERE module_id=?1 AND batch_id=''), \
+                   COUNT(*), \
+                   COALESCE(SUM(reused),0), \
+                   COALESCE(MAX(created_ms),0) \
+                 FROM module_import_occurrences WHERE module_id=?1",
                 rusqlite::params![module_id],
-                |row| row.get(0),
+                |row| {
+                    Ok(ModuleImportStats {
+                        batches: row.get(0)?,
+                        occurrences: row.get(1)?,
+                        reused: row.get(2)?,
+                        last_created_ms: row.get(3)?,
+                    })
+                },
             )
             .map_err(|e| e.to_string())
     }
@@ -1677,7 +1796,12 @@ impl Store {
     /// How many import blocks landed on this exact version:
     /// one for the import that created it, plus one per
     /// re-import that reused it instead of taking a new
-    /// formal number.
+    /// formal number. Deliberately a RECORD count, unlike
+    /// [`Self::count_module_imports`]' batch count: a
+    /// version is landed on block by block, and one
+    /// multi-block operation can land on it more than
+    /// once (the same content in two chapters), which
+    /// the batch caliber would hide.
     pub fn count_module_version_imports(&self, version_id: &str) -> Result<i64, String> {
         self.conn
             .query_row(
@@ -2712,6 +2836,13 @@ impl Store {
                 // no-op, so one lazy import counts once
                 // however often completion resumes.
                 let source_key = format!("lazy:{}:{ordinal}", rec.id);
+                // The pending record IS the one user import
+                // operation, so its id names the batch:
+                // every block shares it, and a crash
+                // re-drive of this jump re-derives the same
+                // batch instead of minting a second one for
+                // the same operation (ruling 2026-12-21).
+                let batch_id = format!("lazy:{}", rec.id);
                 if block.reused_version {
                     match reuse::check_pending(&tx, rec, ordinal, block) {
                         Ok(()) => record_import_occurrence_tx(
@@ -2721,6 +2852,7 @@ impl Store {
                             true,
                             &rec.filename,
                             &source_key,
+                            &batch_id,
                         )?,
                         Err(error) => {
                             // A degraded reuse block did not
@@ -2761,6 +2893,7 @@ impl Store {
                             false,
                             &rec.filename,
                             &source_key,
+                            &batch_id,
                         )?;
                     } else if version.kind == crate::module_model::VersionKind::Formal
                         && version.trashed_ms.is_none()
@@ -2777,6 +2910,7 @@ impl Store {
                             false,
                             &rec.filename,
                             &source_key,
+                            &batch_id,
                         )?;
                     }
                     // A trashed placeholder stays uncounted,

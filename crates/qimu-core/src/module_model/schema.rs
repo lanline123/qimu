@@ -384,6 +384,15 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          -- carrier (its completion jump is re-drivable after
          -- a crash): non-empty keys are unique, one-shot
          -- commits leave it empty and always append.
+         -- batch_id (ruling 2026-12-21, import records carry
+         -- a batch): every block one user import operation
+         -- lands shares one batch id, so 导入次数 counts
+         -- operations, not blocks. Rows written before the
+         -- column existed keep '' and each counts as its own
+         -- batch -- their grouping is unknowable and is never
+         -- guessed. The column is additive exactly like the
+         -- table itself: no SCHEMA_VERSION bump, the guard
+         -- below grows it on a stored library at open.
          CREATE TABLE IF NOT EXISTS module_import_occurrences (
             id TEXT PRIMARY KEY,
             module_id TEXT NOT NULL,
@@ -391,6 +400,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             reused INTEGER NOT NULL CHECK(reused IN (0,1)),
             filename TEXT NOT NULL DEFAULT '',
             source_key TEXT NOT NULL DEFAULT '',
+            batch_id TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL
          );
          CREATE UNIQUE INDEX IF NOT EXISTS module_import_occurrences_source
@@ -657,6 +667,34 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          "
     )?;
     conn.execute_batch(FROZEN_MANIFEST_DDL)?;
+    // Additive column guard (batch_id, see the ledger DDL
+    // above): a stored library whose occurrences table
+    // predates the column grows it here, in the same
+    // install transaction and with no SCHEMA_VERSION bump
+    // -- the stamp check is strict, and an additive column
+    // with a default is exactly what the IF NOT EXISTS
+    // tables above already do to a stored library. The
+    // batch index is created after the guard for the same
+    // reason: on a pre-column library it cannot be built
+    // inside the batch above.
+    let has_batch_id: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('module_import_occurrences') \
+         WHERE name='batch_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_batch_id {
+        conn.execute(
+            "ALTER TABLE module_import_occurrences \
+             ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS module_import_occurrences_by_batch \
+         ON module_import_occurrences(module_id, batch_id)",
+        [],
+    )?;
     conn.execute(
         "INSERT INTO module_model_meta(key,value) VALUES('schema_version',?1)
          ON CONFLICT(key) DO NOTHING",

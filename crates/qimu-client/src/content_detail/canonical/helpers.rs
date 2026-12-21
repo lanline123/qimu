@@ -54,6 +54,75 @@ pub(crate) fn canonical_review_mark_from(resp: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The import-stats read's render data (ruling
+/// 2026-12-21): every count defaults to 0 on a partial
+/// payload, so the panel and the republish dialog read
+/// one shape whatever answered.
+pub(crate) fn canonical_import_stats_from(resp: &Value) -> ModuleImportStats {
+    ModuleImportStats {
+        batches: i(resp, "batches"),
+        occurrences: i(resp, "occurrences"),
+        reused: i(resp, "reused"),
+        last_created_ms: i(resp, "last_created_ms"),
+        latest_index_refs: i(resp, "latest_index_refs"),
+        fixed_index_refs: i(resp, "fixed_index_refs"),
+        latest_demo_refs: i(resp, "latest_demo_refs"),
+        fixed_demo_refs: i(resp, "fixed_demo_refs"),
+    }
+}
+
+/// The greatest active formal number (the module's
+/// current formal head), or None with no formal version.
+pub(crate) fn canonical_latest_formal_number(
+    versions: &[CanonicalVersion],
+) -> Option<qimu_core::semver::SemVer> {
+    versions
+        .iter()
+        .filter(|v| v.is_formal())
+        .filter_map(|v| v.number.as_deref())
+        .filter_map(|n| qimu_core::semver::SemVer::parse(n).ok())
+        .max()
+}
+
+/// The republish dialog's seeded number (ruling
+/// 2026-12-21): the latest formal number's minor bump —
+/// a republish becomes the newest formal version, and
+/// the minor tier is the standing "new release" step.
+pub(crate) fn canonical_republish_default_number(
+    versions: &[CanonicalVersion],
+) -> String {
+    match canonical_latest_formal_number(versions) {
+        Some(latest) => latest
+            .bumped(qimu_core::semver::Increment::Minor)
+            .to_string(),
+        None => "1.0.0".to_string(),
+    }
+}
+
+/// Why a typed republish number cannot submit, or the
+/// normalized number when it can (ruling 2026-12-21):
+/// strict X.Y.Z format, and no collision with an active
+/// formal number — the dialog says which, and never
+/// submits a number core would refuse.
+pub(crate) fn canonical_republish_number_check(
+    versions: &[CanonicalVersion],
+    input: &str,
+) -> Result<String, &'static str> {
+    let parsed = qimu_core::semver::SemVer::parse(input.trim())
+        .map_err(|_| "format")?;
+    let taken = versions
+        .iter()
+        .filter(|v| v.is_formal())
+        .filter_map(|v| v.number.as_deref())
+        .filter_map(|n| qimu_core::semver::SemVer::parse(n).ok())
+        .any(|n| n == parsed);
+    if taken {
+        Err("taken")
+    } else {
+        Ok(parsed.to_string())
+    }
+}
+
 pub(crate) fn canonical_versions_from(resp: &Value) -> Vec<CanonicalVersion> {
     resp.get("versions")
         .and_then(Value::as_array)

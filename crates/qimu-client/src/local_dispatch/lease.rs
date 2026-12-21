@@ -92,6 +92,7 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "modules", _, "versions"])
             | ("POST", ["v1", "modules", _, "import-pptx"])
             | ("POST", ["v1", "module-versions", _, "formalize"])
+            | ("POST", ["v1", "module-versions", _, "republish"])
             | ("DELETE", ["v1", "module-versions", _])
             | ("POST", ["v1", "module-versions", _, "languages"])
             | ("DELETE", ["v1", "module-versions", _, "languages", _])
@@ -166,6 +167,7 @@ mod module_model_route_claim_tests {
             ("POST", "/v1/modules/module-1/versions/reorder"),
             ("POST", "/v1/modules/module-1/versions/copy"),
             ("POST", "/v1/module-versions/version-1/formalize"),
+            ("POST", "/v1/module-versions/version-1/republish"),
             ("DELETE", "/v1/module-versions/version-1"),
             ("POST", "/v1/module-versions/version-1/languages"),
             ("DELETE", "/v1/module-versions/version-1/languages/en"),
@@ -205,6 +207,7 @@ mod module_model_route_claim_tests {
             "/v1/module-page-references/reference-1?source=wall"
         ));
         assert!(!claimed_write("GET", "/v1/modules"));
+        assert!(!claimed_write("GET", "/v1/modules/module-1/import-stats"));
         assert!(!claimed_write("GET", "/v1/module-versions/version-1/pages"));
         assert!(!claimed_write("POST", "/v1/settings/base-languages"));
     }

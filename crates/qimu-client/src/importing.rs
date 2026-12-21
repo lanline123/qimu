@@ -53,6 +53,13 @@ pub(super) enum ImportEvent {
     /// pipeline — and the drain only refreshes the walls so
     /// the landed pages show.
     ModuleLazyResumed,
+    /// An into-existing import reused a standing version
+    /// in a different page order (ruling 2026-12-21): the
+    /// import itself is done (the terminal Done follows),
+    /// and this prompt asks whether the imported order
+    /// gets its own custom-order index — created only on
+    /// confirmation.
+    ReorderReuse(u64, Box<ReorderReusePrompt>),
 }
 
 /// Where a canonical module import's blocks land (line
@@ -211,6 +218,113 @@ pub(super) struct ModuleImportDup {
     pub(super) index_created_ms: i64,
     pub(super) page_count: i64,
     pub(super) published: bool,
+}
+
+/// One landed block of an into-existing import, as the
+/// import-pptx response's placement facts name it
+/// (ruling 2026-12-21): the version it landed on,
+/// whether that version was reused, its landing
+/// language, and the permutation the imported order
+/// takes inside it (empty = same order).
+#[derive(Clone)]
+pub(super) struct ReorderBlock {
+    pub(super) version_id: String,
+    pub(super) number: String,
+    pub(super) language: String,
+    pub(super) page_order: Vec<usize>,
+    pub(super) reused: bool,
+}
+
+/// The reordered-reuse prompt (ruling 2026-12-21): the
+/// import reused a standing version but in a different
+/// page order, so the order itself is not represented
+/// anywhere yet. Confirming builds a custom-order index
+/// (fixed entries carrying page_order, through the
+/// standing index routes); cancelling leaves only the
+/// reuse. `auto_index_id` is set on the lazy road,
+/// where core's completion step already built the index
+/// before the client could ask — confirming keeps it,
+/// cancelling withdraws it.
+pub(super) struct ReorderReusePrompt {
+    pub(super) filename: String,
+    pub(super) module_id: String,
+    pub(super) blocks: Vec<ReorderBlock>,
+    pub(super) auto_index_id: Option<String>,
+    pub(super) auto_index_name: String,
+}
+
+/// Placement blocks off an into-existing import
+/// response: the planned form's `versions` rows, or the
+/// one-shot form's top-level version.
+fn reorder_blocks_from(value: &Value) -> Vec<ReorderBlock> {
+    let parse = |row: &Value| -> Option<ReorderBlock> {
+        let version = row.get("version")?;
+        Some(ReorderBlock {
+            version_id: s(version, "id"),
+            number: s(version, "number"),
+            language: s(row, "language"),
+            page_order: row
+                .get("page_order")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n as usize)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            reused: row.get("reused").and_then(Value::as_bool).unwrap_or(false),
+        })
+    };
+    if let Some(rows) = value.get("versions").and_then(Value::as_array) {
+        rows.iter().filter_map(parse).collect()
+    } else {
+        parse(value).into_iter().collect()
+    }
+}
+
+/// The into-existing completion wording (ruling
+/// 2026-12-21): a reuse names the reused version
+/// number(s) out loud — same-order reuse builds no
+/// index and takes no new number, and the message says
+/// exactly that; a reordered reuse names the version
+/// and the order difference the prompt then asks about.
+fn existing_import_message(blocks: &[ReorderBlock], pages: u64) -> String {
+    let reused: Vec<String> = blocks
+        .iter()
+        .filter(|b| b.reused)
+        .map(|b| format!("v{}", b.number))
+        .collect();
+    let created: Vec<String> = blocks
+        .iter()
+        .filter(|b| !b.reused)
+        .map(|b| format!("v{}", b.number))
+        .collect();
+    let reordered = blocks.iter().any(|b| !b.page_order.is_empty());
+    let mut message = if !reused.is_empty() && created.is_empty() {
+        format!(
+            "导入完成：已复用正式版 {}，共 {pages} 页，未新建版本",
+            reused.join("、")
+        )
+    } else if !reused.is_empty() {
+        format!(
+            "导入完成：已复用正式版 {}，新建正式版 {}，共 {pages} 页",
+            reused.join("、"),
+            created.join("、")
+        )
+    } else if created.len() == 1 {
+        format!("导入完成：已新建正式版 {}，共 {pages} 页", created[0])
+    } else {
+        format!(
+            "导入完成：已新建 {} 个正式版（{}），共 {pages} 页",
+            created.len(),
+            created.join("、")
+        )
+    };
+    if reordered {
+        message.push_str("；导入页序与复用版本的原页序不同");
+    }
+    message
 }
 
 /// One side of the page-merge confirmation (fingerprint
@@ -398,55 +512,60 @@ fn module_import_commit_call(
     bytes: &[u8],
     opened_value: &Value,
     plan_json: Option<Value>,
+    reorder_prompt: Option<&(std::sync::mpsc::Sender<ImportEvent>, u64)>,
 ) -> Result<(String, Vec<String>, Option<String>), String> {
     match target {
         ModulePlanTarget::ExistingModule(module_id) => {
             let path = format!("/v1/modules/{module_id}/import-pptx");
-            match plan_json {
-                Some(plan) => {
-                    let body = json!({
-                        "filename": name,
-                        "data_base64": b64e(bytes),
-                        "opened": opened_value
-                            .get("opened")
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                        "plan": plan,
-                    });
-                    let value =
-                        work_call_thread(local, server, token, "POST", &path, Some(body))?;
-                    let versions = value
-                        .get("versions")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    let pages =
-                        value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-                    Ok((
-                        format!("导入完成：已匹配或创建 {versions} 个正式版本，共 {pages} 页"),
-                        vec![module_id.clone()], None,
-                    ))
-                }
-                None => {
-                    let body = json!({ "filename": name, "data_base64": b64e(bytes) });
-                    let value =
-                        work_call_thread(local, server, token, "POST", &path, Some(body))?;
-                    let pages =
-                        value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-                    let version = value.get("version").cloned().unwrap_or(Value::Null);
-                    let label = if version.get("kind").and_then(Value::as_str)
-                        == Some("formal")
-                    {
-                        "正式版"
-                    } else {
-                        "模块版本"
-                    };
-                    Ok((
-                        format!("导入完成：已匹配或创建{label}，包含 {pages} 页"),
-                        vec![module_id.clone()], None,
-                    ))
+            let body = match plan_json {
+                Some(plan) => json!({
+                    "filename": name,
+                    "data_base64": b64e(bytes),
+                    "opened": opened_value
+                        .get("opened")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "plan": plan,
+                }),
+                None => json!({ "filename": name, "data_base64": b64e(bytes) }),
+            };
+            let value =
+                work_call_thread(local, server, token, "POST", &path, Some(body))?;
+            let pages =
+                value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+            // Placement facts (ruling 2026-12-21): the
+            // completion wording names a reused version
+            // out loud, and a reordered reuse raises the
+            // custom-order index prompt — the index is
+            // built only if the user confirms there.
+            let blocks = reorder_blocks_from(&value);
+            let mut message = if blocks.is_empty() {
+                format!("导入完成：共 {pages} 页")
+            } else {
+                existing_import_message(&blocks, pages)
+            };
+            if let Some(warning) =
+                value.get("index_warning").and_then(Value::as_str)
+            {
+                if !warning.is_empty() {
+                    message.push_str(&format!("；{warning}"));
                 }
             }
+            if blocks.iter().any(|b| !b.page_order.is_empty()) {
+                if let Some((tx, gen)) = reorder_prompt {
+                    let _ = tx.send(ImportEvent::ReorderReuse(
+                        *gen,
+                        Box::new(ReorderReusePrompt {
+                            filename: name.to_string(),
+                            module_id: module_id.clone(),
+                            blocks,
+                            auto_index_id: None,
+                            auto_index_name: String::new(),
+                        }),
+                    ));
+                }
+            }
+            Ok((message, vec![module_id.clone()], None))
         }
         ModulePlanTarget::NewModules {
             group_id,
@@ -677,8 +796,34 @@ fn module_import_lazy_call(
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let mut message = format!("导入完成：共 {landed} 页，匹配的模块版本已直接引用");
-    if let ModulePlanTarget::ExistingModule(_) = target {
+    if let ModulePlanTarget::ExistingModule(module_id) = target {
         message = format!("导入完成：已匹配或创建正式版，共 {landed} 页");
+        // Lazy into-existing (ruling 2026-12-21): core's
+        // completion step builds the permutation index
+        // itself, so its presence here IS the reordered
+        // reuse — raise the same prompt; confirming keeps
+        // the index, cancelling withdraws it.
+        if let Some(index_id) = last.get("index_id").and_then(Value::as_str) {
+            if !index_id.is_empty() {
+                message.push_str("；导入页序与复用版本的原页序不同");
+                if let Some((tx, gen)) = progress {
+                    let _ = tx.send(ImportEvent::ReorderReuse(
+                        *gen,
+                        Box::new(ReorderReusePrompt {
+                            filename: name.to_string(),
+                            module_id: module_id.clone(),
+                            blocks: Vec::new(),
+                            auto_index_id: Some(index_id.to_string()),
+                            auto_index_name: last
+                                .get("index_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        }),
+                    ));
+                }
+            }
+        }
     }
     let failed_pages = last
         .get("failed_pages")
@@ -692,9 +837,11 @@ fn module_import_lazy_call(
         if !warning.is_empty() {
             message.push_str(&format!("；{warning}"));
         }
-    } else if let Some(index_name) = last.get("index_name").and_then(Value::as_str) {
-        if !index_name.is_empty() {
-            message.push_str(&format!("，已自动创建索引「{index_name}」"));
+    } else if !matches!(target, ModulePlanTarget::ExistingModule(_)) {
+        if let Some(index_name) = last.get("index_name").and_then(Value::as_str) {
+            if !index_name.is_empty() {
+                message.push_str(&format!("，已自动创建索引「{index_name}」"));
+            }
         }
     }
     // The completing split outcome names the modules the
@@ -753,7 +900,7 @@ pub(super) fn module_import_bytes_thread(
     if module_import_uses_lazy(page_count) {
         module_import_lazy_call(local, server, token, target, name, bytes, &value, None, None, None)
     } else {
-        module_import_commit_call(local, server, token, target, name, bytes, &value, None)
+        module_import_commit_call(local, server, token, target, name, bytes, &value, None, None)
     }
 }
 
@@ -1094,6 +1241,7 @@ impl App {
                                 &bytes,
                                 &value,
                                 plan_json,
+                                Some(&(tx.clone(), gen)),
                             ))
                         }
                     }
@@ -1180,6 +1328,7 @@ impl App {
                     &bytes,
                     &opened_value,
                     Some(plan_json),
+                    Some(&(tx.clone(), gen)),
                 )
             };
             let _ = tx.send(ImportEvent::Done(
@@ -1606,6 +1755,175 @@ impl App {
         }
     }
 
+    /// The reordered-reuse prompt (ruling 2026-12-21):
+    /// the import reused a standing version in a
+    /// different page order. Confirming builds the
+    /// custom-order index through the standing index
+    /// routes (fixed entries carrying page_order, the
+    /// auto-index entry shape); cancelling leaves only
+    /// the reuse. On the lazy road core already built
+    /// the index, so confirming keeps it and cancelling
+    /// withdraws it (bin + purge).
+    pub(super) fn module_reorder_reuse_window(&mut self, ui: &mut egui::Ui) {
+        let Some(prompt) = &self.module_reorder_prompt else { return };
+        let reused_numbers: Vec<String> = prompt
+            .blocks
+            .iter()
+            .filter(|b| b.reused)
+            .map(|b| format!("v{}", b.number))
+            .collect();
+        let body = if reused_numbers.is_empty() {
+            craft_i18n::fmt(
+                tr("「{filename}」导入的页面与已有正式版相同，但页序不同。是否按这次导入的页序创建一个自定义页序索引？"),
+                &[("filename", &prompt.filename)],
+            )
+        } else {
+            craft_i18n::fmt(
+                tr("「{filename}」已复用正式版 {versions}，但导入页序与该版本的原页序不同。是否按这次导入的页序创建一个自定义页序索引？"),
+                &[
+                    ("filename", &prompt.filename),
+                    ("versions", &reused_numbers.join("、")),
+                ],
+            )
+        };
+        let mut act: Option<&'static str> = None;
+        match crate::modal_kit::confirm(
+            ui.ctx(),
+            egui::Id::new("module-reorder-reuse"),
+            crate::modal_kit::ConfirmSpec::new(
+                tr("页序与复用版本不同"),
+                &body,
+                tr("创建自定义页序索引"),
+            )
+            .width(440.0),
+        ) {
+            crate::modal_kit::ConfirmOutcome::Confirmed => act = Some("create"),
+            crate::modal_kit::ConfirmOutcome::Alt
+            | crate::modal_kit::ConfirmOutcome::Cancelled => act = Some("skip"),
+            crate::modal_kit::ConfirmOutcome::Pending => {}
+        }
+        match act {
+            Some("create") => {
+                let Some(prompt) = self.module_reorder_prompt.take() else { return };
+                if prompt.auto_index_id.is_some() {
+                    self.say(format!(
+                        "{}「{}」",
+                        tr("已创建自定义页序索引"),
+                        prompt.auto_index_name
+                    ));
+                    self.changed(Change::LocalWork);
+                    return;
+                }
+                let stem = std::path::Path::new(&prompt.filename)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| prompt.filename.clone());
+                let group_id = self
+                    .call_work(
+                        "GET",
+                        &format!("/v1/modules/{}", prompt.module_id),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|v| {
+                        v.get("module").map(|m| s(m, "group_id"))
+                    })
+                    .unwrap_or_default();
+                let created = self.call_work(
+                    "POST",
+                    "/v1/module-indexes",
+                    Some(json!({
+                        "name": stem,
+                        "group_id": group_id,
+                        "folder_id": "",
+                    })),
+                );
+                let index_id = match created {
+                    Ok(v) => s(
+                        v.get("index").unwrap_or(&Value::Null),
+                        "id",
+                    ),
+                    Err(e) => {
+                        self.say(format!("{}：{e}", tr("创建索引失败")));
+                        return;
+                    }
+                };
+                let entries: Vec<Value> = prompt
+                    .blocks
+                    .iter()
+                    .map(|block| {
+                        json!({
+                            "version_id": block.version_id,
+                            "language": block.language,
+                            "policy_json": if block.reused {
+                                "{\"mode\":\"fixed\"}"
+                            } else {
+                                "{\"mode\":\"latest\"}"
+                            },
+                            "entry_json": json!({
+                                "origin": "import",
+                                "filename": prompt.filename,
+                                "page_order": block.page_order,
+                            }).to_string(),
+                        })
+                    })
+                    .collect();
+                match self.call_work(
+                    "POST",
+                    &format!(
+                        "/v1/module-indexes/{index_id}/branches/main/commits"
+                    ),
+                    Some(json!({
+                        "message": format!("导入自 {}", prompt.filename),
+                        "entries": entries,
+                    })),
+                ) {
+                    Ok(_) => {
+                        self.say(format!(
+                            "{}「{}」",
+                            tr("已创建自定义页序索引"),
+                            stem
+                        ));
+                        self.changed(Change::LocalWork);
+                    }
+                    Err(e) => {
+                        self.say(format!("{}：{e}", tr("创建索引失败")));
+                    }
+                }
+            }
+            Some("skip") => {
+                let Some(prompt) = self.module_reorder_prompt.take() else { return };
+                if let Some(index_id) = &prompt.auto_index_id {
+                    // Withdraw core's lazy-road index: bin
+                    // then purge, best effort — a failure
+                    // leaves it binned, never silently live.
+                    let _ = self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-indexes/{index_id}"),
+                        None,
+                    );
+                    let _ = self.call_work(
+                        "POST",
+                        &format!("/v1/module-indexes/{index_id}/purge"),
+                        None,
+                    );
+                    self.changed(Change::LocalWork);
+                }
+                if reused_numbers.is_empty() {
+                    self.say(tr("未创建索引，仅复用已有正式版").to_string());
+                } else {
+                    self.say(format!(
+                        "{} {}",
+                        tr("未创建索引，仅复用正式版"),
+                        reused_numbers.join("、")
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The canonical import's whole-deck duplicate prompt
     /// (line P5-2, design V2 §3.3): the same three choices
     /// as the lazy pipeline's prompt — open the existing
@@ -1759,6 +2077,7 @@ impl App {
                             &d.bytes,
                             &d.open_value,
                             plan_json,
+                            Some(&(tx.clone(), gen)),
                         )
                     };
                     let _ = tx.send(ImportEvent::Done(
@@ -2145,6 +2464,45 @@ mod import_plan_tests {
     /// the opened deck, named after the page's own title,
     /// each holding exactly its own page ordinal — the
     /// canonical shape of the scoped pipeline's plan flag.
+    #[test]
+    fn existing_import_message_names_the_reused_version() {
+        // Same-order reuse: the version number is named,
+        // no new version, no index wording.
+        let blocks = reorder_blocks_from(&json!({
+            "version": {"id": "v1", "number": "1.0.0"},
+            "reused": true, "language": "zh", "page_order": [],
+        }));
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].reused);
+        assert_eq!(
+            existing_import_message(&blocks, 3),
+            "导入完成：已复用正式版 v1.0.0，共 3 页，未新建版本"
+        );
+        // Reordered reuse (planned form): the order
+        // difference is said out loud for the prompt.
+        let blocks = reorder_blocks_from(&json!({
+            "versions": [{
+                "version": {"id": "v1", "number": "1.0.0"},
+                "reused": true, "language": "zh",
+                "page_order": [2, 1, 0],
+            }],
+        }));
+        assert_eq!(blocks[0].page_order, vec![2, 1, 0]);
+        assert_eq!(
+            existing_import_message(&blocks, 3),
+            "导入完成：已复用正式版 v1.0.0，共 3 页，未新建版本；导入页序与复用版本的原页序不同"
+        );
+        // Fresh landing names the new number.
+        let blocks = reorder_blocks_from(&json!({
+            "version": {"id": "v2", "number": "1.1.0"},
+            "reused": false, "language": "zh", "page_order": [],
+        }));
+        assert_eq!(
+            existing_import_message(&blocks, 2),
+            "导入完成：已新建正式版 v1.1.0，共 2 页"
+        );
+    }
+
     #[test]
     fn per_page_plan_builds_one_named_block_per_page() {
         let open = json!({

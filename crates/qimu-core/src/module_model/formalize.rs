@@ -630,8 +630,20 @@ pub fn delete_language(conn: &mut Connection, version_id: &str, language: &str) 
         "SELECT g.id FROM module_page_groups g JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE l.version_id=?1 AND l.language=?2", params![version_id, normalized], |r| r.get(0)
     ).optional()?;
-    let _group_id = group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let group_id = group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    // Capture the group's entities before the cascade so
+    // any the removal orphans start their 30-second grace
+    // at this moment (ruling 2026-12-21), stamped in the
+    // same transaction below.
+    let page_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT page_id FROM module_page_references WHERE group_id=?1",
+        )?;
+        let rows = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
     tx.execute("DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2", params![version_id, normalized])?;
+    stamp_orphan_candidates(&tx, &page_ids, crate::auth::now_ms())?;
     tx.commit()
 }
 

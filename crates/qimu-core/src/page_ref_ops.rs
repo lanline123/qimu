@@ -491,6 +491,21 @@ pub fn delete_refs(
             params![row.id],
         )?;
     }
+    // Orphan grace starts now (ruling 2026-12-21): stamp
+    // any entity this deletion left unreferenced, in the
+    // same transaction, so the automatic sweep deletes it
+    // 30s after its last reference disappeared — not 30s
+    // after a later sweep first notices. The entity itself
+    // is never deleted here (spec §2.6 stands).
+    {
+        let page_ids: Vec<String> =
+            sources.iter().map(|row| row.page_id.clone()).collect();
+        crate::module_model::stamp_orphan_candidates(
+            &tx,
+            &page_ids,
+            crate::auth::now_ms(),
+        )?;
+    }
     let mut compacted: Vec<&str> = Vec::new();
     for order in &group_orders {
         if !compacted.contains(&order.group_id.as_str()) {

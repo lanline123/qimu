@@ -1647,6 +1647,28 @@ impl App {
             }
         }
         self.ext_poll_due = Some(now + EXT_POLL_INTERVAL);
+        // Orphaned-page sweep (line C): module pages left
+        // without any reference for 30s are deleted by
+        // core; opening the library ran it once, and this
+        // frame poll seat re-runs it at most every 10s
+        // while the app stands open, so a page orphaned
+        // mid-session is collected without a restart.
+        // This is purely local GC over the local library —
+        // it never touches the server, so it keeps running
+        // signed out: the "未登录后台巡查全停" ruling stops
+        // SERVER patrols, not local housekeeping. The store
+        // lock is only try-locked — a busy store (an import
+        // or edit holding it) skips this cycle and the
+        // next poll retries; a failed sweep is silent for
+        // the same reason. Neither path blocks the UI.
+        if self.orphan_sweep_due.is_none_or(|due| now >= due) {
+            self.orphan_sweep_due =
+                Some(now + std::time::Duration::from_secs(10));
+            if let Ok(mut store) = local.store.try_lock() {
+                let _ = store
+                    .sweep_orphaned_module_pages_at(qimu_core::auth::now_ms());
+            }
+        }
         let stamp = sample_lib_stamp(&local.root);
         match self.ext_stamp {
             None => self.ext_stamp = Some(stamp),

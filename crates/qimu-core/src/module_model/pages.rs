@@ -1059,7 +1059,17 @@ pub fn append_reference_prov_tx(
         "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
         params![page_id], |r| r.get(0),
     )?;
-    if !exists { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    if !exists {
+        // Explicit, showable wording (ruling 2026-12-21):
+        // a cut/copy payload holds its page ids only in
+        // client memory, so an entity that stood
+        // unreferenced past the 30-second grace is gone by
+        // paste time — that must read as a clear refusal,
+        // never a bare no-rows failure or a silent skip.
+        return Err(rusqlite::Error::InvalidParameterName(
+            "页面已不存在（无引用超过 30 秒已被回收），无法粘贴或恢复引用".into(),
+        ));
+    }
     let (_, group) = ensure_language_group(conn, version_id, language)?;
     let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",

@@ -33,6 +33,15 @@ pub(crate) struct ModuleFormalizeReq {
     increment: Increment,
 }
 
+/// Republish body (ruling 2026-12-21, 我方新增): the new
+/// formal number the historical version's content lands
+/// under, chosen in the #31 dialog.
+#[derive(Deserialize)]
+pub(crate) struct ModuleRepublishReq {
+    #[serde(default)]
+    number: String,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ModuleVersionMoveReq {
     moved_version_id: String,
@@ -537,6 +546,66 @@ pub(crate) async fn formalize_module_version_v2(
         .formalize_module_version(&version_id, req.increment)
         .map_err(bad)?;
     Ok(Json(json!({ "version": version })))
+}
+
+/// Republish a historical formal version as a new formal
+/// version (ruling 2026-12-21, 我方新增; the local
+/// dispatch's POST /v1/module-versions/:id/republish
+/// twin). The gate is formalize's own — publish on the
+/// version's module, never widened: republishing moves
+/// every follow-latest reference, so it is a version
+/// write, not a read. Core validates the source and the
+/// chosen number.
+pub(crate) async fn republish_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+    Json(req): Json<ModuleRepublishReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let number = req.number.trim();
+    if number.is_empty() {
+        return Err(bad("缺少新版本号"));
+    }
+    let version = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &version.module_id, "publish")?;
+    let version = st.store.lock().unwrap()
+        .republish_module_version(&version_id, number)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": version })))
+}
+
+/// One module's import ledger plus reference counts
+/// (ruling 2026-12-21; the local dispatch's GET
+/// /v1/modules/:id/import-stats twin): the #31 detail
+/// panel and the republish dialog's impact sizing. A
+/// work-face read — group visibility gates it, and a
+/// derived publication grant never widens into the
+/// module's import history.
+pub(crate) async fn module_import_stats_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "read")?;
+    let store = st.store.lock().unwrap();
+    let stats = store.module_import_stats(&module_id).map_err(bad)?;
+    let (latest_index_refs, fixed_index_refs, latest_demo_refs, fixed_demo_refs) =
+        store.module_latest_reference_counts(&module_id).map_err(bad)?;
+    Ok(Json(json!({
+        "batches": stats.batches,
+        "occurrences": stats.occurrences,
+        "reused": stats.reused,
+        "last_created_ms": stats.last_created_ms,
+        "latest_index_refs": latest_index_refs,
+        "fixed_index_refs": fixed_index_refs,
+        "latest_demo_refs": latest_demo_refs,
+        "fixed_demo_refs": fixed_demo_refs,
+    })))
 }
 
 pub(crate) async fn get_module_version_v2(
@@ -1490,7 +1559,14 @@ pub(crate) async fn open_module_import_v2(
     let user = auth(&st, &headers)?;
     module_import_open_gate(&st, &user)?;
     let bytes = b64d(&req.data_base64)?;
-    let stem = module_import_stem(&req.filename);
+    // Real filename, not the stem (line A): core
+    // derives the stem and the ledger keeps the whole
+    // name.
+    let filename = if req.filename.trim().is_empty() {
+        "未命名".to_string()
+    } else {
+        req.filename.clone()
+    };
     let language = req
         .language
         .as_deref()
@@ -1499,7 +1575,7 @@ pub(crate) async fn open_module_import_v2(
     let st_blk = st.clone();
     let (opened, report) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let mut store = st_blk.store.lock().unwrap();
-        let opened = store.open_module_import(&bytes, language.as_deref(), &stem)?;
+        let opened = store.open_module_import(&bytes, language.as_deref(), &filename)?;
         let report = store.check_module_import_duplicate(&opened)?;
         Ok((opened, report))
     })
@@ -1515,11 +1591,95 @@ pub(crate) async fn open_module_import_v2(
     })))
 }
 
+/// The permutation an imported fingerprint sequence
+/// takes inside a version's own sequence (ruling
+/// 2026-12-21; the local dispatch's twin helper): empty
+/// for the identity order and for a sequence the version
+/// does not hold whole.
+fn import_page_order(imported: &[String], version_pages: &[String]) -> Vec<usize> {
+    if imported.len() != version_pages.len() || imported.is_empty() {
+        return Vec::new();
+    }
+    let mut used = vec![false; version_pages.len()];
+    let mut order = Vec::with_capacity(imported.len());
+    for fingerprint in imported {
+        let Some(slot) = version_pages
+            .iter()
+            .enumerate()
+            .find(|(i, fp)| !used[*i] && *fp == fingerprint)
+            .map(|(i, _)| i)
+        else {
+            return Vec::new();
+        };
+        used[slot] = true;
+        order.push(slot);
+    }
+    if order.iter().copied().eq(0..order.len()) {
+        Vec::new()
+    } else {
+        order
+    }
+}
+
+/// Placement facts for one landed into-existing block
+/// (ruling 2026-12-21; the local dispatch's twin):
+/// reused, landing language, permutation.
+fn import_placement(
+    store: &qimu_core::store::Store,
+    pre_version_ids: &[String],
+    version: &qimu_core::module_model::ModuleVersion,
+    imported_fingerprints: &[String],
+) -> (bool, String, Vec<usize>) {
+    let reused = pre_version_ids.iter().any(|id| id == &version.id);
+    let languages = store.list_module_languages(&version.id).unwrap_or_default();
+    for group in &languages {
+        let pages = store
+            .list_module_pages(&version.id, &group.language)
+            .unwrap_or_default();
+        let fingerprints: Vec<String> =
+            pages.iter().map(|p| p.fingerprint.clone()).collect();
+        if fingerprints.len() == imported_fingerprints.len() {
+            let mut a = fingerprints.clone();
+            let mut b = imported_fingerprints.to_vec();
+            a.sort();
+            b.sort();
+            if a == b {
+                let order = import_page_order(imported_fingerprints, &fingerprints);
+                return (reused, group.language.clone(), order);
+            }
+        }
+    }
+    let language = languages
+        .first()
+        .map(|g| g.language.clone())
+        .unwrap_or_default();
+    (reused, language, Vec::new())
+}
+
+/// Withdraw core's auto permutation index (ruling
+/// 2026-12-21; the local dispatch's twin): the custom-
+/// order index is built only on the user's confirmation
+/// in the client.
+fn withdraw_auto_permutation_index(
+    store: &mut qimu_core::store::Store,
+    pre_index_ids: &[String],
+) -> Result<(), String> {
+    let now = store.list_module_indexes()?;
+    for index in now.iter().filter(|ix| !pre_index_ids.contains(&ix.id)) {
+        store.delete_module_index(&index.id)?;
+        store.purge_module_index(&index.id)?;
+    }
+    Ok(())
+}
+
 /// Import a deck into an existing module (line P5-8):
 /// the planned form when the caller hands back an opened
 /// state with a plan (one formal version per block, one
 /// transaction), the standing one-shot otherwise. Publish
 /// on the module gates both, checked before any write.
+/// The response carries each block's placement facts
+/// (reused / language / page_order, ruling 2026-12-21)
+/// exactly as the local dispatch's twin does.
 pub(crate) async fn import_module_pptx_v2(
     State(st): State<St>,
     headers: HeaderMap,
@@ -1532,21 +1692,67 @@ pub(crate) async fn import_module_pptx_v2(
     let st_blk = st.clone();
     let module_id_blk = module_id.clone();
     if let (Some(opened), Some(plan)) = (req.opened, req.plan) {
-        let landed = tokio::task::spawn_blocking(move || {
+        let value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let mut store = st_blk.store.lock().unwrap();
-            store.commit_module_import_planned(&module_id_blk, &opened, &plan, &bytes)
+            let pre_version_ids: Vec<String> = store
+                .list_module_versions(&module_id_blk)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.id)
+                .collect();
+            let pre_index_ids: Vec<String> = store
+                .list_module_indexes()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ix| ix.id)
+                .collect();
+            let block_fingerprints: Vec<Vec<String>> = plan
+                .iter()
+                .map(|block| {
+                    block
+                        .pages
+                        .iter()
+                        .filter_map(|i| opened.pages.get(*i))
+                        .map(|p| p.fingerprint.clone())
+                        .collect()
+                })
+                .collect();
+            let landed =
+                store.commit_module_import_planned(&module_id_blk, &opened, &plan, &bytes)?;
+            let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
+            let mut any_permutation = false;
+            let versions: Vec<Value> = landed
+                .into_iter()
+                .enumerate()
+                .map(|(n, (version, count))| {
+                    let (reused, lang, order) = import_placement(
+                        &store,
+                        &pre_version_ids,
+                        &version,
+                        block_fingerprints.get(n).map(Vec::as_slice).unwrap_or(&[]),
+                    );
+                    any_permutation |= !order.is_empty();
+                    json!({
+                        "version": version, "page_count": count,
+                        "reused": reused, "language": lang, "page_order": order,
+                    })
+                })
+                .collect();
+            let mut warning = String::new();
+            if any_permutation {
+                if let Err(e) = withdraw_auto_permutation_index(&mut store, &pre_index_ids) {
+                    warning = format!("自动排列索引未能撤下：{e}");
+                }
+            }
+            Ok(json!({
+                "versions": versions, "page_count": page_count,
+                "index_warning": warning,
+            }))
         })
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
-        let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
-        let versions: Vec<Value> = landed
-            .into_iter()
-            .map(|(version, count)| json!({ "version": version, "page_count": count }))
-            .collect();
-        return Ok(Json(
-            json!({ "versions": versions, "page_count": page_count }),
-        ));
+        return Ok(Json(value));
     }
     let filename = req.filename.clone();
     let language = req
@@ -1554,16 +1760,47 @@ pub(crate) async fn import_module_pptx_v2(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
-    let (version, page_count) = tokio::task::spawn_blocking(move || {
+    let value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let mut store = st_blk.store.lock().unwrap();
-        store.import_module_pptx(&module_id_blk, &filename, &bytes, language.as_deref())
+        let pre_version_ids: Vec<String> = store
+            .list_module_versions(&module_id_blk)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        let pre_index_ids: Vec<String> = store
+            .list_module_indexes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ix| ix.id)
+            .collect();
+        if store.get_module_record(&module_id_blk)?.is_none() {
+            return Err("模块不存在".into());
+        }
+        // Real filename (line A): core derives the stem.
+        let opened = store.open_module_import(&bytes, language.as_deref(), &filename)?;
+        let imported: Vec<String> =
+            opened.pages.iter().map(|p| p.fingerprint.clone()).collect();
+        let (version, page_count) =
+            store.commit_module_import(&module_id_blk, &opened, &bytes)?;
+        let (reused, lang, order) =
+            import_placement(&store, &pre_version_ids, &version, &imported);
+        let mut warning = String::new();
+        if !order.is_empty() {
+            if let Err(e) = withdraw_auto_permutation_index(&mut store, &pre_index_ids) {
+                warning = format!("自动排列索引未能撤下：{e}");
+            }
+        }
+        Ok(json!({
+            "version": version, "page_count": page_count,
+            "reused": reused, "language": lang, "page_order": order,
+            "index_warning": warning,
+        }))
     })
     .await
     .map_err(|e| bad(e.to_string()))?
     .map_err(bad)?;
-    Ok(Json(
-        json!({ "version": version, "page_count": page_count }),
-    ))
+    Ok(Json(value))
 }
 
 /// Commit an opened import creating one NEW module per
@@ -2322,7 +2559,7 @@ mod import_route_tests {
             let mut store = st.store.lock().unwrap();
             let deck = deck_bytes_multi(&["失手一", "失手二"]);
             let opened = store
-                .open_module_import(&deck, Some("zh"), "失手稿")
+                .open_module_import(&deck, Some("zh"), "失手稿.pptx")
                 .unwrap();
             let landed = store
                 .commit_module_import_new_modules(
@@ -2405,7 +2642,7 @@ mod import_route_tests {
         let failure_id = {
             let mut store = st.store.lock().unwrap();
             let deck = deck_bytes_multi(&["弃一"]);
-            let opened = store.open_module_import(&deck, Some("zh"), "弃稿").unwrap();
+            let opened = store.open_module_import(&deck, Some("zh"), "弃稿.pptx").unwrap();
             let landed = store
                 .commit_module_import_new_modules(
                     &opened,

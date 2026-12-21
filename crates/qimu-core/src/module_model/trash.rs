@@ -246,56 +246,383 @@ fn restore_version_in_tx(conn: &Connection, version_id: &str) -> rusqlite::Resul
     Ok(VersionRestoreOutcome { version: restored, renumbered, original_number })
 }
 
+/// How long a page entity must stand continuously
+/// unreferenced before the automatic sweep may delete it:
+/// 30 seconds (user ruling 2026-12-21 17:36: a page with
+/// no reference at all starts deletion after 30s, no
+/// longer waiting 7 days). The 7 days that ruling retires
+/// for pages was never a page-entity rule: page entities
+/// had no automatic reclamation at all (only the explicit
+/// `collect_orphaned_pages` entry, which nothing in
+/// production called), and the standing 7-day window is
+/// the file store's blob grace (`FILE_GC_GRACE_MS` in
+/// store_gc.rs). This constant supersedes that wait for
+/// the ENTITY only; the entity's exclusive content blob
+/// still leaves through the existing file GC once no row
+/// marks its hash (shared blobs stay marked by their
+/// surviving references), so blob bytes keep the file
+/// GC's conservative window while the page itself is gone
+/// after the grace below.
+pub const ORPHAN_PAGE_GRACE_MS: i64 = 30_000;
+
+/// Most entities one automatic sweep deletes. A mass
+/// orphaning (a purged library corner, a huge language
+/// removal) drains over successive sweeps instead of
+/// holding one long write transaction against the UI.
+pub const ORPHAN_PAGE_SWEEP_BATCH: usize = 500;
+
+/// Outcome of one automatic orphan-page sweep.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanPageGcReport {
+    /// Entities found unreferenced in this pass.
+    pub orphans: usize,
+    /// Entities newly stamped as candidates in this pass.
+    pub new_candidates: usize,
+    /// Candidates still tracked after this pass.
+    pub candidates: usize,
+    /// Entities physically deleted in this pass.
+    pub deleted: usize,
+    /// Candidates dropped because a reference reappeared
+    /// (or the entity vanished by other means).
+    pub rescued: usize,
+}
+
+/// The candidate ledger: when each currently-unreferenced
+/// entity was first observed orphaned. Additive table
+/// only, created IF NOT EXISTS on first use — deliberately
+/// NO SCHEMA_VERSION bump and no schema.rs change, exactly
+/// like `module_index_trash`: a stored library grows this
+/// empty table on its first sweep. No foreign key: a row
+/// whose entity was collected explicitly or resurrected
+/// and re-orphaned is reconciled by the next sweep.
+fn ensure_orphan_candidate_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS module_page_orphan_candidates (
+            page_id TEXT PRIMARY KEY,
+            orphaned_since_ms INTEGER NOT NULL
+         );",
+    )
+}
+
+fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![name],
+        |r| r.get(0),
+    )
+}
+
+/// The one "still referenced" guard every orphan decision
+/// shares, as a SQL fragment over `module_pages` aliased
+/// by the caller (`{alias}.id`). An entity is deletable
+/// only when NO source below names it; missing one source
+/// is data loss, so the list is exhaustive over the
+/// schema and each entry states why it protects:
+///
+/// * `module_page_references.page_id` — every version's
+///   use: active formal, draft, recycle-bin version and
+///   consumed tombstone alike (their rows all stay, so
+///   trashed/draft references protect exactly like live
+///   ones). Index entries, pins, showroom and product
+///   faces resolve through version rows into these
+///   references, and an entry's `entry_json` page order
+///   holds slot numbers, never page ids — so no separate
+///   index/share term is needed or correct.
+/// * `module_assembly_pages.page_id` — a 手工拼装 holds
+///   page entities directly (RESTRICT foreign key; the
+///   pre-2026-12-21 guard omitted it and a collect over
+///   an assembled orphan would have failed the delete).
+/// * `module_page_merges.loser_id` / `winner_id` — the
+///   merge record is the traceable variant pair; undoing
+///   the merge repoints references at the loser, and the
+///   winner is the record's other half (design V2 §2.2).
+/// * `module_index_frozen_pages.page_id` — a complete-
+///   freeze manifest names the page it froze; the frozen
+///   face presents by content hash, but the manifest is
+///   a standing reference to the entity's identity.
+/// * `module_pending_import_pages.page_id` — a lazy
+///   import that landed this page may still resume and
+///   build its index from the recorded landing.
+/// * `module_page_translation_links` either side — a
+///   user-declared translation association; deleting the
+///   entity would cascade the declaration away silently.
+/// * `module_page_revisions` with `pending_publish` — a
+///   saved edit no reference presents yet; the entity is
+///   the edit's only home until a publish applies it.
+///   (Current/history revisions are the entity's own
+///   ledger and die with it by cascade, as does
+///   `module_page_contents`.)
+/// * `param_bindings.page_id` (kind='page') — a product
+///   parameter anchored on this page. Store-level table,
+///   absent in module-model-only databases, hence the
+///   existence check.
+/// * `org_module_source_pages.landed_page_id` — the
+///   organization-source mapping that landed this entity
+///   locally; sync/adoption reads it back. (The
+///   `source_page_id` side names a remote library's page
+///   and never protects a local entity.) Store-level.
+/// * `edit_locks.entry_page_id` — a page open in an
+///   editor right now. Store-level.
+///
+/// Share snapshots, library entries and link-share
+/// deliveries carry self-contained snapshot blobs, not
+/// page ids, so they protect blobs (file GC) but never
+/// pin a local entity.
+fn page_unreferenced_guard(conn: &Connection, alias: &str) -> rusqlite::Result<String> {
+    let mut guard = format!(
+        "NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id={alias}.id)
+         AND NOT EXISTS(SELECT 1 FROM module_assembly_pages WHERE page_id={alias}.id)
+         AND NOT EXISTS(SELECT 1 FROM module_page_merges
+                        WHERE loser_id={alias}.id OR winner_id={alias}.id)
+         AND NOT EXISTS(SELECT 1 FROM module_index_frozen_pages WHERE page_id={alias}.id)
+         AND NOT EXISTS(SELECT 1 FROM module_pending_import_pages
+                        WHERE page_id={alias}.id AND page_id<>'')
+         AND NOT EXISTS(SELECT 1 FROM module_page_translation_links
+                        WHERE source_page_id={alias}.id OR target_page_id={alias}.id)
+         AND NOT EXISTS(SELECT 1 FROM module_page_revisions
+                        WHERE page_id={alias}.id AND status='pending_publish')"
+    );
+    if table_exists(conn, "param_bindings")? {
+        guard.push_str(&format!(
+            " AND NOT EXISTS(SELECT 1 FROM param_bindings
+                             WHERE kind='page' AND page_id={alias}.id)"
+        ));
+    }
+    if table_exists(conn, "org_module_source_pages")? {
+        guard.push_str(&format!(
+            " AND NOT EXISTS(SELECT 1 FROM org_module_source_pages
+                             WHERE landed_page_id={alias}.id)"
+        ));
+    }
+    if table_exists(conn, "edit_locks")? {
+        guard.push_str(&format!(
+            " AND NOT EXISTS(SELECT 1 FROM edit_locks
+                             WHERE entry_page_id={alias}.id AND entry_page_id<>'')"
+        ));
+    }
+    Ok(guard)
+}
+
+/// Stamp the given entities as orphan candidates at `now`
+/// if — rechecked here, inside the caller's transaction —
+/// they truly stand unreferenced. The reference-deletion
+/// doors call this so the 30-second grace runs from the
+/// moment the last reference disappeared, not from the
+/// next sweep's observation; orphanings through any other
+/// door are stamped by the sweep itself. An entity that
+/// is referenced again simply keeps its stamp until the
+/// sweep rescues it, and a later re-orphaning re-stamps
+/// fresh (the sweep deletes rescued stamps, so a stale
+/// stamp can never shorten a later grace).
+pub fn stamp_orphan_candidates(
+    conn: &Connection,
+    page_ids: &[String],
+    now: i64,
+) -> rusqlite::Result<()> {
+    if page_ids.is_empty() {
+        return Ok(());
+    }
+    ensure_orphan_candidate_table(conn)?;
+    let guard = page_unreferenced_guard(conn, "p")?;
+    for page_id in page_ids {
+        conn.execute(
+            &format!(
+                "INSERT INTO module_page_orphan_candidates(page_id,orphaned_since_ms)
+                 SELECT p.id,?2 FROM module_pages p WHERE p.id=?1 AND {guard}
+                 ON CONFLICT(page_id) DO UPDATE
+                 SET orphaned_since_ms=excluded.orphaned_since_ms"
+            ),
+            params![page_id, now],
+        )?;
+    }
+    Ok(())
+}
+
 /// Storage-layer reclamation step (page reference spec §2.6,
 /// 2026-12-06): delete the candidate page entities that no longer
-/// have any reference anywhere in the database. References held by
-/// versions in the recycle bin are still rows in
-/// module_page_references, so they count and protect the entity.
-/// A reclaimed entity's canonical content record
-/// (module_page_contents) dies with it in the same transaction via
-/// the ON DELETE CASCADE foreign key. This step is deliberately
-/// decoupled from reference deletion: `delete_page` and
-/// `delete_language` never call it.
+/// have any reference anywhere in the database (the full guard
+/// in `page_unreferenced_guard`; references held by versions in
+/// the recycle bin are still rows in module_page_references, so
+/// they count and protect the entity). A reclaimed entity's
+/// canonical content record (module_page_contents) and revision
+/// ledger die with it in the same transaction via ON DELETE
+/// CASCADE. This scoped step is the recycle-bin purge's explicit
+/// permanent-delete path and stays immediate: the purge itself
+/// is the operator's decision, so no grace applies. Reference
+/// deletion (`delete_page`, `delete_language`) never calls it;
+/// those orphans wait out `ORPHAN_PAGE_GRACE_MS` under
+/// `sweep_orphaned_pages_at`.
 fn collect_unreferenced_pages(
     tx: &rusqlite::Transaction<'_>,
     candidate_page_ids: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<usize> {
+    let guard = page_unreferenced_guard(tx, "module_pages")?;
     let mut collected = 0usize;
     for page_id in candidate_page_ids {
         collected += tx.execute(
-            "DELETE FROM module_pages WHERE id=?1
-             AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)
-             AND NOT EXISTS(SELECT 1 FROM module_page_merges WHERE loser_id=?1)",
+            &format!("DELETE FROM module_pages WHERE id=?1 AND {guard}"),
             params![page_id],
         )?;
+    }
+    if collected > 0 && table_exists(tx, "module_page_orphan_candidates")? {
+        for page_id in candidate_page_ids {
+            tx.execute(
+                "DELETE FROM module_page_orphan_candidates WHERE page_id=?1",
+                params![page_id],
+            )?;
+        }
     }
     Ok(collected)
 }
 
 /// The storage layer's explicit orphan-reclamation entry (page
-/// reference spec §2.6, 2026-12-06): page entities that lost their
-/// last reference - through single or batch reference deletion, or
-/// through language removal - stay in the database as orphaned data
-/// until this entry runs. It reclaims every entity with zero
-/// references anywhere (references held by trashed versions count),
-/// together with its canonical content record, in one transaction,
-/// and returns how many entities were reclaimed. A merge loser is
-/// not an orphan while its merge record stands (design V2 §2.2):
-/// the merge kept it as the traceable variant, and undoing the
-/// merge must be able to point its references back at it, so
-/// collection skips recorded losers. Nothing else in the
-/// canonical model calls this implicitly; the recycle-bin purge runs
-/// the same reclamation step scoped to its own affected entities.
+/// reference spec §2.6, 2026-12-06): reclaim every entity with
+/// zero references anywhere (the full guard; references held by
+/// trashed versions count), together with its canonical content
+/// record, in one transaction, and return how many entities were
+/// reclaimed. This explicit entry stays immediate — it is an
+/// operator/storage decision, and the standing tests pin that.
+/// Automatic reclamation is `sweep_orphaned_pages_at`, which
+/// applies the 30-second grace (ruling 2026-12-21); nothing in
+/// the reference-deletion doors calls either entry implicitly.
 pub fn collect_orphaned_pages(conn: &mut Connection) -> rusqlite::Result<usize> {
+    ensure_orphan_candidate_table(conn)?;
     let tx = conn.transaction()?;
+    let guard = page_unreferenced_guard(&tx, "module_pages")?;
     let collected = tx.execute(
-        "DELETE FROM module_pages
-         WHERE NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=module_pages.id)
-           AND NOT EXISTS(SELECT 1 FROM module_page_merges WHERE loser_id=module_pages.id)",
+        &format!("DELETE FROM module_pages WHERE {guard}"),
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM module_page_orphan_candidates
+         WHERE NOT EXISTS(SELECT 1 FROM module_pages
+                          WHERE module_pages.id=module_page_orphan_candidates.page_id)",
         [],
     )?;
     tx.commit()?;
     Ok(collected)
+}
+
+/// The automatic orphan-page sweep (user ruling
+/// 2026-12-21 17:36): a page entity with no reference at
+/// all is deleted once it has stood unreferenced for
+/// `ORPHAN_PAGE_GRACE_MS` (30 seconds). One pass, at an
+/// explicit clock (the open-time trigger and the client
+/// patrol use the real clock; tests drive this):
+///
+/// 1. Rescue: candidate stamps whose entity is referenced
+///    again (or already gone) are dropped — being
+///    re-referenced inside the grace cancels deletion,
+///    and a later re-orphaning starts a fresh grace.
+/// 2. Stamp: every currently-unreferenced entity without
+///    a stamp gets one at `now` (orphanings the deletion
+///    doors did not stamp — assembly removal, merge
+///    repoints, other clients — start their grace at
+///    first observation, exactly like the file GC's
+///    candidate ledger).
+/// 3. Delete: candidates whose stamp is at least the
+///    grace old are deleted, at most
+///    `ORPHAN_PAGE_SWEEP_BATCH` per pass, with the full
+///    reference guard rechecked inside the same
+///    transaction at delete time — a reference another
+///    client landed after the stamp rescues the entity
+///    instead of losing to a stale mark. The content
+///    record and revision ledger cascade; the content
+///    blob leaves through the existing file GC once
+///    unmarked (a blob shared with a surviving page
+///    stays marked and is never swept).
+///
+/// Actual deletion moment = grace + patrol interval: the
+/// entity goes at the first sweep at or after
+/// orphaned_since + 30s. `Store::open` runs one pass;
+/// while the app stays open the client patrol must call
+/// this periodically (coordination item — core owns no
+/// timer). Cut/copy payloads live in client memory and
+/// hold no database reference, so they do not pin an
+/// entity past the grace; pasting one afterwards fails
+/// at the reference door with an explicit error, and an
+/// undo snapshot resurrects the entity from its recorded
+/// fields (see `restore_page_references`).
+pub fn sweep_orphaned_pages_at(
+    conn: &mut Connection,
+    now: i64,
+) -> rusqlite::Result<OrphanPageGcReport> {
+    sweep_orphaned_pages_limited(conn, now, ORPHAN_PAGE_SWEEP_BATCH)
+}
+
+/// `sweep_orphaned_pages_at` with an explicit per-pass
+/// deletion cap (tests drive the batching with a small
+/// cap; production uses `ORPHAN_PAGE_SWEEP_BATCH`).
+pub fn sweep_orphaned_pages_limited(
+    conn: &mut Connection,
+    now: i64,
+    limit: usize,
+) -> rusqlite::Result<OrphanPageGcReport> {
+    ensure_orphan_candidate_table(conn)?;
+    let tx = conn.transaction()?;
+    let guard = page_unreferenced_guard(&tx, "p")?;
+    let mut report = OrphanPageGcReport::default();
+
+    // 1. Rescue stamps that no longer describe an orphan.
+    report.rescued = tx.execute(
+        &format!(
+            "DELETE FROM module_page_orphan_candidates
+             WHERE NOT EXISTS(SELECT 1 FROM module_pages p
+                              WHERE p.id=module_page_orphan_candidates.page_id
+                                AND {guard})"
+        ),
+        [],
+    )?;
+
+    // 2. Stamp newly observed orphans.
+    report.new_candidates = tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO module_page_orphan_candidates(page_id,orphaned_since_ms)
+             SELECT p.id,?1 FROM module_pages p WHERE {guard}"
+        ),
+        params![now],
+    )?;
+    report.orphans = tx.query_row(
+        "SELECT COUNT(*) FROM module_page_orphan_candidates",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+
+    // 3. Delete expired candidates, guard rechecked in
+    // the DELETE itself, oldest first, capped per pass.
+    let expired: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT page_id FROM module_page_orphan_candidates
+             WHERE orphaned_since_ms<=?1
+             ORDER BY orphaned_since_ms,page_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![now - ORPHAN_PAGE_GRACE_MS, limit as i64],
+            |r| r.get::<_, String>(0),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let delete_guard = page_unreferenced_guard(&tx, "module_pages")?;
+    for page_id in &expired {
+        let deleted = tx.execute(
+            &format!("DELETE FROM module_pages WHERE id=?1 AND {delete_guard}"),
+            params![page_id],
+        )?;
+        if deleted > 0 {
+            report.deleted += 1;
+            tx.execute(
+                "DELETE FROM module_page_orphan_candidates WHERE page_id=?1",
+                params![page_id],
+            )?;
+        }
+    }
+    report.candidates = tx.query_row(
+        "SELECT COUNT(*) FROM module_page_orphan_candidates",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+    tx.commit()?;
+    Ok(report)
 }
 
 /// Permanently remove trashed versions (recycle-bin purge). There is

@@ -191,19 +191,41 @@ pub(super) fn copy_version_mode(
         return Err(rusqlite::Error::InvalidParameterName("copying a module version creates a draft; formalize it separately".into()));
     }
     let tx = conn.transaction()?;
-    if resolve_version_id(&tx, source_version_id)? != source_version_id {
+    let copied = copy_version_in_tx(&tx, source_version_id, target_module_id, independent)?;
+    tx.commit()?;
+    Ok(copied)
+}
+
+/// The copy itself, inside the caller's transaction:
+/// a fresh DRAFT in the target module whose language
+/// groups reference the source's page entities (shared,
+/// or duplicated entity-by-entity when `independent`).
+/// Split out of `copy_version_mode` so the republish
+/// door (`republish_version`) can copy and formalize
+/// under an exact number in ONE transaction -- the
+/// copied version is never observable as a draft, and
+/// a refused number rolls the copy back with it. The
+/// draft-only guard stays in `copy_version_mode`: this
+/// kernel always creates a draft, and formalizing it
+/// is the caller's explicit next step, never a flag
+/// smuggled through the copy.
+pub(super) fn copy_version_in_tx(
+    conn: &Connection, source_version_id: &str, target_module_id: &str,
+    independent: bool,
+) -> rusqlite::Result<ModuleVersion> {
+    if resolve_version_id(conn, source_version_id)? != source_version_id {
         return Err(rusqlite::Error::InvalidParameterName("cannot copy a consumed version".into()));
     }
-    let source = get_version(&tx, source_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let source = get_version(conn, source_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if source.trashed_ms.is_some() {
         return Err(rusqlite::Error::InvalidParameterName("cannot copy a version in the recycle bin".into()));
     }
-    let copied = create_version(&tx, target_module_id, kind, number)?;
+    let copied = create_version(conn, target_module_id, VersionKind::Draft, None)?;
     let mut copies = std::collections::HashMap::<String,String>::new();
-    for language in list_languages(&tx, &source.id)? {
-        let (_, target_group) = ensure_language_group(&tx, &copied.id, &language.language)?;
+    for language in list_languages(conn, &source.id)? {
+        let (_, target_group) = ensure_language_group(conn, &copied.id, &language.language)?;
         let refs = {
-            let mut stmt = tx.prepare("SELECT page_id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
+            let mut stmt = conn.prepare("SELECT page_id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
             { let rows = stmt.query_map(params![language.page_group_id], |r| r.get::<_, String>(0))?; rows.collect::<Result<Vec<_>, _>>()? }
         };
         for page_id in refs {
@@ -213,21 +235,21 @@ pub(super) fn copy_version_mode(
                 copy.clone()
             } else {
                 let copy = crate::auth::new_id("page");
-                tx.execute("INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+                conn.execute("INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
                     SELECT ?1,content_hash,title,description,created_ms,updated_ms FROM module_pages WHERE id=?2", params![copy,page_id])?;
-                tx.execute("INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
+                conn.execute("INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
                     SELECT ?1,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms FROM module_page_contents WHERE page_id=?2", params![copy,page_id])?;
                 copies.insert(page_id,copy.clone());
                 copy
             };
-            let position: i64 = tx.query_row(
+            let position: i64 = conn.query_row(
                 "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
                 params![target_group.id], |r| r.get(0)
             )?;
             // A version copy is a user gesture: the copied
             // references are born 'manual' (design V2 §5,
             // amendment note 4).
-            tx.execute(
+            conn.execute(
                 "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
                  VALUES(?1,?2,?3,?4,?5,'manual')",
                 params![crate::auth::new_id("pref"), target_group.id, page_id, position, crate::auth::now_ms()]
@@ -244,7 +266,7 @@ pub(super) fn copy_version_mode(
         // pages outside this version do not travel -- they
         // name the source entities, not the copies.
         let links = {
-            let mut stmt = tx.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT source_page_id,target_page_id,source_stamp,created_ms,reviewed_ms
                  FROM module_page_translation_links",
             )?;
@@ -264,7 +286,7 @@ pub(super) fn copy_version_mode(
                 (copies.get(&source_page), copies.get(&target_page))
             {
                 if new_source != new_target {
-                    tx.execute(
+                    conn.execute(
                         "INSERT OR IGNORE INTO module_page_translation_links
                              (id,source_page_id,target_page_id,source_stamp,created_ms,reviewed_ms)
                          VALUES(?1,?2,?3,?4,?5,?6)",
@@ -281,8 +303,86 @@ pub(super) fn copy_version_mode(
             }
         }
     }
-    tx.commit()?;
     Ok(copied)
+}
+
+/// Republish an active formal version under a new formal
+/// number (ruling 2026-12-21: 旧版重新发布为新版本 --
+/// re-importing the old deck reuses the old version and
+/// mints nothing, so making old content the newest again
+/// is this explicit door, never an import side effect).
+/// The new version stands in the SAME module, shares the
+/// source's page entities and language-group structure
+/// (the copy kernel above, `independent=false`), and the
+/// source version stays exactly as it was; follow-latest
+/// entries move only if the chosen number actually
+/// becomes the module's effective latest (the standing
+/// auto-update ledger inside `formalize_version_with_number`
+/// judges that, as for every exact-number landing).
+///
+/// This is deliberately its own path, not a relaxation of
+/// `copy_version_mode`'s draft-only guard: that guard is
+/// what keeps every ordinary copy from minting a formal
+/// number as a side effect. Here the copy kernel creates
+/// a draft and `formalize_version_with_number` formalizes
+/// it under the caller's exact number inside the same
+/// transaction, so the version is never observable as a
+/// draft and a refused number (malformed, or already
+/// carried by an active formal version of the module --
+/// consumed/trashed numbers are free again, the standing
+/// uniqueness caliber) rolls the copy back whole. The
+/// number format caliber is that function's: full SemVer,
+/// with the two-component form padded ("1.0" -> 1.0.0).
+/// A number below the current latest is allowed: it
+/// republishes without becoming latest, and nothing
+/// following latest moves.
+///
+/// Only an ACTIVE formal version may be republished: a
+/// draft, a version in the recycle bin, a consumed
+/// version, and a version whose module is in the bin are
+/// all refused. Pending page revisions are NOT published
+/// by this door -- republishing presents the formal
+/// content as it stands, and unpublished edits stay
+/// pending for their own publish act. The new version is
+/// born unnamed, like every copy; the source's card name
+/// is its own label and does not travel.
+pub fn republish_version(
+    conn: &mut Connection,
+    source_version_id: &str,
+    number: &str,
+) -> rusqlite::Result<ModuleVersion> {
+    let tx = conn.transaction()?;
+    if resolve_version_id(&tx, source_version_id)? != source_version_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a consumed version cannot be republished".into(),
+        ));
+    }
+    let source = get_version(&tx, source_version_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if source.kind != VersionKind::Formal {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "only a formal version can be republished; a draft formalizes instead".into(),
+        ));
+    }
+    if source.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a version in the recycle bin cannot be republished; restore it first".into(),
+        ));
+    }
+    let module_trashed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_trash WHERE module_id=?1)",
+        params![source.module_id],
+        |r| r.get(0),
+    )?;
+    if module_trashed {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a version of a module in the recycle bin cannot be republished".into(),
+        ));
+    }
+    let copied = copy_version_in_tx(&tx, source_version_id, &source.module_id, false)?;
+    let republished = formalize_version_with_number(&tx, &copied.id, number)?;
+    tx.commit()?;
+    Ok(republished)
 }
 
 /// Load a module version and reject malformed legacy-style combinations.

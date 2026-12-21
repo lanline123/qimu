@@ -839,6 +839,37 @@ impl crate::store::Store {
         copy_version(&mut self.conn, source_version_id, target_module_id, kind, number).map_err(|e| e.to_string())
     }
 
+    /// Republish an active formal version under a new
+    /// formal number in the same module (ruling
+    /// 2026-12-21, 历史版本右键「重新发布为新版本」):
+    /// shared page entities, source version kept, exact
+    /// caller-chosen number. See `republish_version`
+    /// for the guards and the number caliber. An
+    /// organization-cache version is read-only stock and
+    /// refuses here like every other mutation door.
+    pub fn republish_module_version(
+        &mut self,
+        source_version_id: &str,
+        number: &str,
+    ) -> Result<ModuleVersion, String> {
+        self.ensure_version_not_org_cache(source_version_id, None)?;
+        republish_version(&mut self.conn, source_version_id, number)
+            .map_err(|e| e.to_string())
+    }
+
+    /// What a republish of this module would move:
+    /// (follow-latest indexes, fixed indexes, associated
+    /// showrooms of each) -- the confirm dialog's impact
+    /// line. Caliber and its showroom approximation are
+    /// stated on `module_reference_counts`.
+    pub fn module_latest_reference_counts(
+        &self,
+        module_id: &str,
+    ) -> Result<(i64, i64, i64, i64), String> {
+        module_reference_counts(&self.conn, module_id)
+            .map_err(|e| e.to_string())
+    }
+
     /// Whole-module duplicate (line S3): every active version
     /// travels, page entities shared. See `duplicate_module`.
     pub fn duplicate_module(&mut self, source_module_id: &str, folder_id: Option<&str>) -> Result<Module, String> {
@@ -1580,8 +1611,26 @@ impl crate::store::Store {
     /// Storage-layer orphan reclamation (page reference spec §2.6):
     /// collect page entities that no longer have any reference
     /// anywhere. Reference deletion itself never collects entities.
+    /// Explicit entry, immediate; automatic reclamation with the
+    /// 30-second grace is `sweep_orphaned_module_pages_at`.
     pub fn collect_orphaned_module_pages(&mut self) -> Result<usize, String> {
         collect_orphaned_pages(&mut self.conn).map_err(|e| e.to_string())
+    }
+
+    /// Automatic orphan-page sweep at an explicit clock
+    /// (ruling 2026-12-21): delete page entities that have
+    /// stood unreferenced for `ORPHAN_PAGE_GRACE_MS`
+    /// (30 seconds), stamp newly observed orphans, rescue
+    /// re-referenced candidates. `Store::open` runs one
+    /// pass; while the app stays open the client patrol
+    /// calls this periodically — deletion lands at the
+    /// first sweep at or after orphaned_since + 30s, so
+    /// the patrol interval adds directly to the grace.
+    pub fn sweep_orphaned_module_pages_at(
+        &mut self,
+        now: i64,
+    ) -> Result<OrphanPageGcReport, String> {
+        sweep_orphaned_pages_at(&mut self.conn, now).map_err(|e| e.to_string())
     }
 
     /// The modules a manual page merge touches: every module

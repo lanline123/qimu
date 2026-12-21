@@ -1657,6 +1657,18 @@ impl App {
                     // group-input modal as the other text
                     // operations, seeded with the current name.
                     version_nodes.push(CardMenuNode::item(507, tr("重命名")));
+                    // Republish (ruling 2026-12-21, 我方
+                    // 新增): a formal version's content
+                    // lands again under a chosen new
+                    // number. Drafts never carry the seat;
+                    // trashed versions stand on no wall
+                    // here, so they never reach it either.
+                    if version_ops_visible && !is_draft {
+                        version_nodes.push(CardMenuNode::item(
+                            510,
+                            tr("重新发布为新版本"),
+                        ));
+                    }
                     version_nodes.push(CardMenuNode::item(501, tr("全屏编辑")));
                     // The six-ability segment (line S6, base
                     // 600) replaces the hand-written copy/cut
@@ -1823,6 +1835,17 @@ impl App {
                                 version_id: vid.clone(),
                             },
                         );
+                    }
+                    Some(510) => {
+                        cu.republish_prompt = Some(RepublishPrompt {
+                            version_id: vid.clone(),
+                            source_number: cu.versions[idx]
+                                .number
+                                .clone()
+                                .unwrap_or_default(),
+                            number_input:
+                                canonical_republish_default_number(&cu.versions),
+                        });
                     }
                     Some(501) => {
                         // #106 on this version (line
@@ -2122,6 +2145,170 @@ impl App {
         // either, line WV — a module with no versions
         // shows the bare title; its first version
         // arrives through the drop import road.)
+        // ---- 模块详情: import ledger + reference counts ----
+        // Ruling 2026-12-21: the module's formal head,
+        // import count, last import and reference counts
+        // stand in their own section below 版本管理 — the
+        // numbers never ride the module card. A failed
+        // stats read shows the standing empty mark in
+        // place of each ledger number; the face itself is
+        // never blocked by the read.
+        ui.add_space(20.0);
+        group_header(ui, tr("模块详情"), None, 0, |_| {});
+        {
+            let stats = cu.import_stats;
+            let latest_formal = canonical_latest_formal_number(&cu.versions)
+                .map(|n| format!("v{n}"))
+                .unwrap_or_else(|| "—".to_string());
+            let batches = stats
+                .map(|s| s.batches.to_string())
+                .unwrap_or_else(|| "—".to_string());
+            let last_import = match stats {
+                Some(s) if s.last_created_ms > 0 => fmt_time(s.last_created_ms),
+                _ => "—".to_string(),
+            };
+            let index_refs = stats
+                .map(|s| {
+                    format!(
+                        "{} {} · {} {}",
+                        tr("保持最新"),
+                        s.latest_index_refs,
+                        tr("固定版本"),
+                        s.fixed_index_refs
+                    )
+                })
+                .unwrap_or_else(|| "—".to_string());
+            let demo_refs = stats
+                .map(|s| {
+                    format!(
+                        "{} {} · {} {}",
+                        tr("保持最新"),
+                        s.latest_demo_refs,
+                        tr("固定版本"),
+                        s.fixed_demo_refs
+                    )
+                })
+                .unwrap_or_else(|| "—".to_string());
+            egui::Grid::new("canonical-module-detail")
+                .num_columns(2)
+                .spacing([24.0, 6.0])
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        (tr("正式版本"), latest_formal),
+                        (tr("导入次数"), batches),
+                        (tr("最近导入"), last_import),
+                        (tr("引用索引"), index_refs),
+                        (tr("关联演示"), demo_refs),
+                    ] {
+                        ui.label(egui::RichText::new(label).weak());
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
+        }
+        // The republish dialog (ruling 2026-12-21, 我方
+        // 新增): the chosen number (seeded with the latest
+        // formal number's minor bump, editable, validated
+        // for format and collision before anything
+        // submits) and the impact in the standing caliber
+        // — follow-latest index/presentation references
+        // move to the new version, fixed references keep
+        // their pin; the counts are the import-stats
+        // read's. Confirm fires the Republish act; every
+        // dismissal just closes.
+        if let Some(prompt) = cu.republish_prompt.clone() {
+            let check =
+                canonical_republish_number_check(&cu.versions, &prompt.number_input);
+            let subtitle = craft_i18n::fmt(
+                tr("将 v{number} 的内容作为新的正式版发布"),
+                &[("number", &prompt.source_number)],
+            );
+            let mut submitted = false;
+            let resp = crate::modal_kit::show(
+                ui.ctx(),
+                crate::modal_kit::ModalSpec::new(
+                    egui::Id::new("canonical-republish"),
+                    tr("重新发布为新版本"),
+                    ChromeIcon::Bell,
+                )
+                .no_icon()
+                .subtitle(&subtitle)
+                .width(460.0),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("新版本号"));
+                        if let Some(standing) = &mut cu.republish_prompt {
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut standing.number_input,
+                                )
+                                .desired_width(160.0)
+                                .hint_text("1.1.0"),
+                            );
+                        }
+                    });
+                    match &check {
+                        Ok(_) => {}
+                        Err("taken") => {
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "该版本号已被活动正式版占用，请换一个",
+                                ))
+                                .color(egui::Color32::from_rgb(0xb0, 0x6a, 0x00)),
+                            );
+                        }
+                        Err(_) => {
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "版本号格式应为 X.Y.Z（如 1.1.0）",
+                                ))
+                                .color(egui::Color32::from_rgb(0xb0, 0x6a, 0x00)),
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    match cu.import_stats {
+                        Some(stats) => {
+                            ui.label(craft_i18n::fmt(
+                                tr("保持最新的引用将跟随新版：索引 {index} 处、演示 {demo} 处"),
+                                &[
+                                    ("index", &stats.latest_index_refs.to_string()),
+                                    ("demo", &stats.latest_demo_refs.to_string()),
+                                ],
+                            ));
+                            ui.label(craft_i18n::fmt(
+                                tr("固定版本的引用不受影响：索引 {index} 处、演示 {demo} 处"),
+                                &[
+                                    ("index", &stats.fixed_index_refs.to_string()),
+                                    ("demo", &stats.fixed_demo_refs.to_string()),
+                                ],
+                            ));
+                        }
+                        None => {
+                            ui.label(tr(
+                                "保持最新的引用将跟随新版，固定版本的引用不受影响。",
+                            ));
+                        }
+                    }
+                    submitted = crate::modal_kit::footer(
+                        ui,
+                        tr("重新发布"),
+                        check.is_ok(),
+                    );
+                },
+            );
+            if resp.should_close() {
+                cu.republish_prompt = None;
+            } else if submitted {
+                if let Ok(number) = check {
+                    acts.push(CanonicalAct::Republish {
+                        version_id: prompt.version_id.clone(),
+                        number,
+                    });
+                    cu.republish_prompt = None;
+                }
+            }
+        }
         // ---- dialogs (the standard modal family) ----
         // (The version merge confirmation stands above the
         // version wall: the drop and the 合并到 pick arm it,

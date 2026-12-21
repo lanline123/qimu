@@ -1002,7 +1002,7 @@ mod presentation_channel_tests {
         let deck = deck_bytes(&["页一", "页二"]);
         let module = store.create_module_record("模块甲", "").unwrap();
         let opened = store
-            .open_module_import(&deck, Some("zh"), "deck")
+            .open_module_import(&deck, Some("zh"), "deck.pptx")
             .unwrap();
         let (formal, _) = store
             .commit_module_import(&module.id, &opened, &deck)

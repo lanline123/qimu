@@ -1,4 +1,18 @@
 //! Match an entire group with multiplicity, recording any permutation. A page inside a longer version is not a standalone module.
+//!
+//! Long-term rule (ruling 2026-12-21): a multi-chapter
+//! deck respects its chapter boundaries. Whole-group
+//! reuse never crosses a chapter boundary -- an existing
+//! version spanning two chapters is not reused as one
+//! block for either chapter, and two chapters are never
+//! merged into one reused group just because their pages
+//! are all known. Reuse is decided per chapter block;
+//! below that, page entities still deduplicate by
+//! fingerprint, so a chapter that lands fresh references
+//! the standing entities instead of copying content.
+//! (内容变化才产生新版本，组合变化由索引承载，重复操作
+//! 由导入记录承载 -- see `record_import_occurrence_tx`
+//! in the parent module for the principle this serves.)
 use super::*;
 use crate::module_model as model;
 
@@ -94,7 +108,10 @@ pub(super) fn plan(
     let mut out = Vec::new();
     // The page-wall default is a sequence of singleton blocks. A complete
     // existing group can occupy several adjacent positions without adding
-    // any slides. Keep section boundaries and explicit language overrides.
+    // any slides. Keep section boundaries and explicit language overrides:
+    // the match window ends at the section end, so a group spanning two
+    // chapters can never be reused whole across the boundary (the
+    // chapter rule in the module doc).
     if target.is_none() && blocks.len() > 1
         && blocks.iter().all(|b| b.pages.len() == 1 && b.lang.is_none())
     {
@@ -123,6 +140,12 @@ pub(super) fn plan(
                 .map_err(|e| e.to_string())?;
             // Explicit destination modules and hand-edited sections are
             // indivisible. A permutation belongs only to the resulting index.
+            // Indivisible is also the chapter rule's other face: with
+            // sections (or several blocks) a hit must cover the WHOLE
+            // block, so an existing version spanning two chapters --
+            // longer than either block -- matches neither and each
+            // chapter lands on its own, page entities deduplicated
+            // underneath.
             let whole_only = target.is_some() || opened.sections.is_some() || blocks.len() > 1;
             if let Some(hit) = hit.filter(|h| !whole_only || h.pages.len() == block.pages.len()) {
                 if start < cursor {

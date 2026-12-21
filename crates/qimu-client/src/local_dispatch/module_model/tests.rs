@@ -4664,3 +4664,62 @@ fn index_product_material_duplicate_family_holding_rule() {
     drop(local);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Ruling 2026-12-21: the republish + import-stats
+/// routes — a historical formal version republishes
+/// under a chosen number (collision and draft sources
+/// refused), and the stats read carries the ledger and
+/// reference counts in the one agreed shape.
+#[test]
+fn local_republish_and_import_stats_routes() {
+    let root = root();
+    let local = LocalStore::open(&root).unwrap();
+    let deck = deck_bytes_multi(&["第一页", "第二页"]);
+    let encoded = b64_encode(&deck);
+    let module_id = call(&local, "POST", &["v1", "modules"], "", json!({
+        "name":"重发布模块","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+    }))["module"]["id"].as_str().unwrap().to_string();
+    let import = |local: &LocalStore| {
+        call(local, "POST", &["v1", "modules", &module_id, "import-pptx"], "",
+            json!({ "filename":"汇报.pptx","language":"zh","data_base64":encoded }))
+    };
+    let first = import(&local);
+    let source_id = first["version"]["id"].as_str().unwrap().to_string();
+    assert_eq!(first["version"]["number"], "1.0.0");
+    assert_eq!(first["reused"], false);
+    // Same deck again: the standing version is reused,
+    // no new formal number is taken, and the response
+    // says so.
+    let second = import(&local);
+    assert_eq!(second["version"]["id"], source_id.as_str());
+    assert_eq!(second["reused"], true);
+    assert_eq!(second["page_order"], json!([]));
+
+    let stats = call(&local, "GET", &["v1", "modules", &module_id, "import-stats"], "", json!({}));
+    for field in ["batches", "occurrences", "reused", "last_created_ms",
+                  "latest_index_refs", "fixed_index_refs",
+                  "latest_demo_refs", "fixed_demo_refs"] {
+        assert!(stats[field].is_number(), "import-stats carries {field}: {stats}");
+    }
+    assert!(stats["reused"].as_i64().unwrap() >= 1);
+    assert!(stats["last_created_ms"].as_i64().unwrap() > 0);
+
+    let republished = call(&local, "POST",
+        &["v1", "module-versions", &source_id, "republish"], "",
+        json!({ "number": "1.1.0" }));
+    assert_eq!(republished["version"]["kind"], "formal");
+    assert_eq!(republished["version"]["number"], "1.1.0");
+    assert_ne!(republished["version"]["id"], source_id.as_str());
+    // A taken active number and a draft source refuse.
+    assert!(dispatch(&local, "POST",
+        &["v1", "module-versions", &source_id, "republish"], "",
+        &json!({ "number": "1.1.0" })).expect("route claimed").is_err());
+    let draft_id = call(&local, "POST", &["v1", "modules", &module_id, "versions"], "",
+        json!({ "kind": "draft" }))["version"]["id"].as_str().unwrap().to_string();
+    assert!(dispatch(&local, "POST",
+        &["v1", "module-versions", &draft_id, "republish"], "",
+        &json!({ "number": "1.2.0" })).expect("route claimed").is_err());
+
+    drop(local);
+    let _ = std::fs::remove_dir_all(root);
+}

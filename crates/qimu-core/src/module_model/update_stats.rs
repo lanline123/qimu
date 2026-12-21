@@ -101,14 +101,24 @@ fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Indexes whose main head follows `module_id` at latest —
-/// the indexes a new effective-latest version silently
-/// re-resolves. Entry policy is judged by the one standing
-/// reader (`entry_policy_is_latest`), never re-parsed here.
-fn follow_latest_index_ids(
+/// Indexes whose main head references `module_id`, split
+/// by entry policy: (follow-latest, fixed). The caliber
+/// is the working face only -- each index's `main` branch
+/// head entries, trashed indexes excluded; historical
+/// commits, other branches and the pin board are not
+/// scanned, exactly as the auto-update recorder below
+/// judges what a new latest re-resolves. Entry policy is
+/// judged by the one standing reader
+/// (`entry_policy_is_latest`: `{"mode":"latest"}` follows,
+/// anything else -- `{"mode":"fixed"}`, an empty or
+/// malformed policy -- is fixed), never re-parsed here.
+/// An index holding both a latest and a fixed entry for
+/// the module stands in both lists: both facts are true
+/// of it, and each count answers its own question.
+fn main_head_reference_index_ids(
     conn: &Connection,
     module_id: &str,
-) -> rusqlite::Result<Vec<String>> {
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
     let mut stmt = conn.prepare(
         "SELECT b.index_id, e.policy_json FROM module_index_branches b
          JOIN module_index_entries e ON e.commit_id = b.head_commit_id
@@ -118,14 +128,87 @@ fn follow_latest_index_ids(
     let rows = stmt.query_map(params![module_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut latest: Vec<String> = Vec::new();
+    let mut fixed: Vec<String> = Vec::new();
     for row in rows {
         let (index_id, policy_json) = row?;
-        if entry_policy_is_latest(&policy_json) && !ids.contains(&index_id) {
-            ids.push(index_id);
+        let bucket = if entry_policy_is_latest(&policy_json) {
+            &mut latest
+        } else {
+            &mut fixed
+        };
+        if !bucket.contains(&index_id) {
+            bucket.push(index_id);
         }
     }
-    Ok(ids)
+    Ok((latest, fixed))
+}
+
+/// Indexes whose main head follows `module_id` at latest —
+/// the indexes a new effective-latest version silently
+/// re-resolves.
+fn follow_latest_index_ids(
+    conn: &Connection,
+    module_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    Ok(main_head_reference_index_ids(conn, module_id)?.0)
+}
+
+/// The republish impact counts for one module (ruling
+/// 2026-12-21: the republish confirm names what a new
+/// latest would move): (indexes referencing the module
+/// at follow-latest, indexes referencing it fixed,
+/// showrooms presenting a follow-latest index of it,
+/// showrooms presenting a fixed one). Index caliber as
+/// `main_head_reference_index_ids` (main head, working
+/// face, trashed excluded).
+///
+/// Showrooms reference no module directly: a showroom
+/// anchors one canonical index (`showroom.canon_index_id`)
+/// and presents through it, so the showroom counts are
+/// derived through that anchor -- distinct showrooms
+/// whose anchored index stands in each bucket (a
+/// showroom whose index holds both policies counts in
+/// both). That derivation is an approximation of the
+/// presented face, stated plainly: the publish strategy
+/// (reviewed / frozen), the pin board and a frozen
+/// manifest can hold a showroom's presentation behind
+/// its index's main head, so a counted showroom may not
+/// actually move when a new latest lands. The counts
+/// answer "associated through the anchor", the same
+/// caliber the auto-update recorder uses; they never
+/// promise the rendered outcome. A connection without
+/// the showroom table (canonical-only tests) counts
+/// zero showrooms, not an error.
+pub fn module_reference_counts(
+    conn: &Connection,
+    module_id: &str,
+) -> rusqlite::Result<(i64, i64, i64, i64)> {
+    let (latest, fixed) = main_head_reference_index_ids(conn, module_id)?;
+    let showrooms = |index_ids: &[String]| -> rusqlite::Result<i64> {
+        if index_ids.is_empty() || !table_exists(conn, "showroom")? {
+            return Ok(0);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM showroom WHERE canon_index_id=?1",
+        )?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for index_id in index_ids {
+            let rows = stmt.query_map(params![index_id], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                seen.insert(row?);
+            }
+        }
+        Ok(seen.len() as i64)
+    };
+    Ok((
+        latest.len() as i64,
+        fixed.len() as i64,
+        showrooms(&latest)?,
+        showrooms(&fixed)?,
+    ))
 }
 
 /// Append the auto-update events for `version_id` becoming

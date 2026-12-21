@@ -67,6 +67,36 @@ impl CanonicalVersion {
     }
 }
 
+/// One module's import ledger and reference counts
+/// (ruling 2026-12-21), as GET
+/// /v1/modules/{id}/import-stats answered them: the #31
+/// detail panel's numbers and the republish dialog's
+/// impact sizing. `last_created_ms` is 0 when no import
+/// ever landed in the module.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ModuleImportStats {
+    pub batches: i64,
+    pub occurrences: i64,
+    pub reused: i64,
+    pub last_created_ms: i64,
+    pub latest_index_refs: i64,
+    pub fixed_index_refs: i64,
+    pub latest_demo_refs: i64,
+    pub fixed_demo_refs: i64,
+}
+
+/// The republish dialog's standing state (ruling
+/// 2026-12-21, 我方新增): the historical formal version
+/// being republished, its number for the dialog's
+/// wording, and the editable new-number field seeded
+/// with the latest formal number's minor bump.
+#[derive(Clone)]
+pub(crate) struct RepublishPrompt {
+    pub version_id: String,
+    pub source_number: String,
+    pub number_input: String,
+}
+
 /// One page row of the shown language group: the shared
 /// entity's data plus this reference's own identity and
 /// ordering (handover §2.2/§2.3 — the two never mix).
@@ -232,6 +262,15 @@ pub(crate) enum CanonicalAct {
     Formalize {
         version_id: String,
         increment: &'static str,
+    },
+    /// Republish a historical formal version as a new
+    /// formal version under the chosen number (ruling
+    /// 2026-12-21, 我方新增): POST
+    /// /v1/module-versions/{id}/republish. The face's
+    /// selection follows the new version.
+    Republish {
+        version_id: String,
+        number: String,
     },
     MoveVersion {
         version_id: String,
@@ -613,6 +652,12 @@ pub(crate) struct CanonicalUnit {
     pub pages_fallback: bool,
     /// Page count per language of the selected version.
     pub page_counts: Vec<(String, usize)>,
+    /// The module's import ledger + reference counts
+    /// (ruling 2026-12-21): the detail panel's data and
+    /// the republish dialog's impact sizing. None when
+    /// the stats read failed — the face renders without
+    /// it, never blocked by it.
+    pub import_stats: Option<ModuleImportStats>,
     // ---- session fields (survive snapshot reloads) ----
     pub dialog: Option<CanonicalDialog>,
     /// Two-step purge: the trashed version id whose purge is
@@ -637,6 +682,11 @@ pub(crate) struct CanonicalUnit {
     /// `new_language` / `new_page_title` / `ref_page_id`
     /// fields below.
     pub group_input: Option<CanonicalGroupInput>,
+    /// The republish dialog (ruling 2026-12-21) while it
+    /// stands: a transient prompt like `group_input`,
+    /// armed by the version card menu and spent by the
+    /// dialog's confirm / dismissal.
+    pub republish_prompt: Option<RepublishPrompt>,
     /// A shared-page edit awaiting its scope pick (line
     /// B1b): the parked request, the page's live reference
     /// count as the editor panel read it (the dialog's
@@ -733,11 +783,13 @@ impl CanonicalUnit {
             pages_language: String::new(),
             pages_fallback: false,
             page_counts: Vec::new(),
+            import_stats: None,
             dialog: None,
             purge_armed: None,
             clip_version_selection: Vec::new(),
             page_merge_pick: None,
             group_input: None,
+            republish_prompt: None,
             edit_scope_pick: None,
             version_drag: None,
             version_move_pick: None,
@@ -877,6 +929,7 @@ impl CanonicalUnit {
         self.purge_armed = None;
         self.page_merge_pick = None;
         self.group_input = None;
+        self.republish_prompt = None;
         self.edit_scope_pick = None;
         self.version_drag = None;
         self.page_drag = None;

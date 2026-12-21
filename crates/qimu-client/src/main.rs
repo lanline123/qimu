@@ -571,6 +571,11 @@ struct App {
     /// until the user picks open-existing / import-anyway /
     /// cancel.
     module_dup_prompt: Option<ModuleImportDup>,
+    /// Reordered-reuse prompt (ruling 2026-12-21): an
+    /// into-existing import reused a standing version in
+    /// a different page order; the prompt asks whether
+    /// that order gets a custom-order index.
+    module_reorder_prompt: Option<ReorderReusePrompt>,
     /// Import index-failure records (line P5-5 records, line
     /// P5-8 surface): None until the settings storage section
     /// first loads them; the section reloads after every
@@ -1129,6 +1134,10 @@ struct App {
     /// When the next external-change poll sample is due; the
     /// frame loop samples at most once per EXT_POLL_INTERVAL.
     ext_poll_due: Option<std::time::Instant>,
+    /// When the next orphaned-page sweep is due (line C):
+    /// the local GC that deletes module pages orphaned for
+    /// 30s, driven from the same frame poll seat.
+    orphan_sweep_due: Option<std::time::Instant>,
     /// Generation of the current import context (audit N4): same
     /// discipline as `translate_gen` for the REST-fallback import
     /// worker, which captures the connection at spawn.
@@ -1474,6 +1483,7 @@ impl App {
             folder_delete_confirm: None,
             module_import_plan_prompt: None,
             module_dup_prompt: None,
+            module_reorder_prompt: None,
             import_index_failures: None,
             page_merge: None,
             organize_prompt: None,
@@ -1637,6 +1647,7 @@ impl App {
             last_local_reread: None,
             ext_stamp: None,
             ext_poll_due: None,
+            orphan_sweep_due: None,
             import_gen: 0,
             pdf_seq: 0,
             must_change_pw: false,
@@ -2813,6 +2824,17 @@ impl eframe::App for App {
                         self.module_dup_prompt = Some(*dup);
                     }
                 }
+                ImportEvent::ReorderReuse(g, prompt) => {
+                    // Reordered reuse (ruling 2026-12-21):
+                    // the import's terminal Done follows
+                    // and clears `importing`; this prompt
+                    // stands over the refreshed walls until
+                    // the user decides on the custom-order
+                    // index.
+                    if g == self.import_gen {
+                        self.module_reorder_prompt = Some(*prompt);
+                    }
+                }
                 ImportEvent::ModuleLazyResumed => {
                     // A canonical lazy import resumed at
                     // startup finished landing (line P5-4):
@@ -3020,6 +3042,7 @@ impl eframe::App for App {
         self.msg_clear_window(ui);
         self.module_import_plan_window(ui);
         self.module_import_dup_window(ui);
+        self.module_reorder_reuse_window(ui);
         self.page_merge_window(ui);
         self.organize_window(ui);
         self.overlay_stack_ui(ui, screen);

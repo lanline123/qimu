@@ -101,6 +101,28 @@ impl App {
                         .unwrap_or_default();
                     Ok(Some(format!("{} v{number}", tr("已转正为"))))
                 }
+                CanonicalAct::Republish { version_id, number } => {
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/module-versions/{version_id}/republish"),
+                            Some(json!({ "number": number })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let new_version = resp.get("version").cloned().unwrap_or(Value::Null);
+                    let new_id = s(&new_version, "id");
+                    let new_number = s(&new_version, "number");
+                    // The face presents the version it just
+                    // published: the selection follows into
+                    // the reload, as PinInUse's does.
+                    if !new_id.is_empty() {
+                        if let Some(cu) = &mut st.canonical {
+                            cu.selected_version = Some(new_id);
+                            cu.dialog = None;
+                        }
+                    }
+                    Ok(Some(format!("{} v{new_number}", tr("已重新发布为"))))
+                }
                 CanonicalAct::MoveVersion {
                     version_id,
                     ordered_ids,

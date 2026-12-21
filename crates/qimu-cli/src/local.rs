@@ -2367,8 +2367,8 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
         LibCommand::ImportPropose { path, lang } => {
             let bytes = read_file(&path)?;
             let filename = deck_filename(&path);
-            let stem = deck_stem(&filename);
-            let opened = store.open_module_import(&bytes, lang.as_deref(), &stem)?;
+            // Real filename (line A): core derives the stem.
+            let opened = store.open_module_import(&bytes, lang.as_deref(), &filename)?;
             let report = store.check_module_import_duplicate(&opened)?;
             let human = format!(
                 "已打开 {}：{} 页 · 缺省计划 {} 块{}",
@@ -2402,7 +2402,7 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
             let filename = deck_filename(&path);
             let stem = deck_stem(&filename);
             let gid = group.as_deref().unwrap_or(&default_gid).to_string();
-            let opened = store.open_module_import(&bytes, lang.as_deref(), &stem)?;
+            let opened = store.open_module_import(&bytes, lang.as_deref(), &filename)?;
             let report = store.check_module_import_duplicate(&opened)?;
             let plan = match parse_blocks(&blocks)? {
                 Some(p) => p,
@@ -2494,7 +2494,7 @@ pub fn import_package(
     let author = ctx.author().to_string();
     let stem = deck_stem(filename);
     let store = &mut ctx.store;
-    let opened = store.open_module_import(bytes, None, &stem)?;
+    let opened = store.open_module_import(bytes, None, filename)?;
     let plan = opened.plan.clone();
     let landed = store.commit_module_import_new_modules(
         &opened,

@@ -1429,7 +1429,7 @@ impl Store {
         let _ = conn.pragma_update(None, "cache_size", -16384);
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
-        let store = Store {
+        let mut store = Store {
             conn,
             root: root.to_path_buf(),
             blob: std::sync::RwLock::new(std::sync::Arc::new(crate::blob::LocalBlobStore::new(
@@ -1464,6 +1464,18 @@ impl Store {
         // next open.
         if let Err(e) = store.maybe_sweep_orphan_files() {
             eprintln!("file gc skipped: {e}");
+        }
+        // Orphan page sweep (ruling 2026-12-21): entities
+        // unreferenced for 30 seconds are deleted. One
+        // pass at open covers orphans whose grace elapsed
+        // while the app was closed and stamps the rest;
+        // while the app stays open the client patrol calls
+        // `sweep_orphaned_module_pages_at` periodically
+        // (deletion = grace + patrol interval). Local
+        // only, best-effort like its neighbours — a failed
+        // sweep never refuses the open.
+        if let Err(e) = store.sweep_orphaned_module_pages_at(now_ms()) {
+            eprintln!("orphan page gc skipped: {e}");
         }
         Ok(store)
     }

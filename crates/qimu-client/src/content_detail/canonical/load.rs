@@ -66,6 +66,18 @@ impl App {
             )
             .map(|r| canonical_versions_from(&r))
             .unwrap_or_default();
+        // Import ledger + reference counts (ruling
+        // 2026-12-21): the detail panel's data. A failed
+        // read leaves None and the face renders without
+        // the numbers — never blocked by them.
+        let import_stats = self
+            .call_work(
+                "GET",
+                &format!("/v1/modules/{unit_id}/import-stats"),
+                None,
+            )
+            .ok()
+            .map(|r| canonical_import_stats_from(&r));
         let mut cu = CanonicalUnit {
             found: true,
             load_error: String::new(),
@@ -77,11 +89,13 @@ impl App {
             pages_language: String::new(),
             pages_fallback: false,
             page_counts: Vec::new(),
+            import_stats,
             dialog: None,
             purge_armed: None,
             clip_version_selection: Vec::new(),
             page_merge_pick: None,
             group_input: None,
+            republish_prompt: None,
             edit_scope_pick: None,
             version_drag: None,
             version_move_pick: None,

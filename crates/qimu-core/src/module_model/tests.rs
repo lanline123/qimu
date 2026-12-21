@@ -1778,6 +1778,132 @@
     }
 
     #[test]
+    fn orphan_page_sweep_deletes_only_after_thirty_second_grace() {
+        // Ruling 2026-12-21: no reference at all -> deletion
+        // starts after 30s. Explicit clocks, file-GC style.
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        let v = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        let page = append_page(&mut conn, &v.id,"zh","h-orphan","Orphan","").unwrap();
+        delete_page(&mut conn, &page.reference_id).unwrap();
+        let exists = |c: &Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)", params![page.id], |r| r.get(0)).unwrap()
+        };
+        // The deletion door stamped the candidate; the
+        // first sweep inside the grace deletes nothing.
+        let t0: i64 = conn.query_row(
+            "SELECT orphaned_since_ms FROM module_page_orphan_candidates WHERE page_id=?1",
+            params![page.id], |r| r.get(0)).unwrap();
+        let r = sweep_orphaned_pages_at(&mut conn, t0 + ORPHAN_PAGE_GRACE_MS - 1).unwrap();
+        assert_eq!(r.deleted, 0);
+        assert!(exists(&conn), "inside the 30s grace the entity stands");
+        let r = sweep_orphaned_pages_at(&mut conn, t0 + ORPHAN_PAGE_GRACE_MS).unwrap();
+        assert_eq!(r.deleted, 1);
+        assert!(!exists(&conn), "grace elapsed and still unreferenced: deleted");
+        assert_eq!(r.candidates, 0);
+    }
+
+    #[test]
+    fn orphan_page_rereferenced_inside_grace_cancels_deletion() {
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        let v = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        let page = append_page(&mut conn, &v.id,"zh","h-back","Back","").unwrap();
+        delete_page(&mut conn, &page.reference_id).unwrap();
+        let t0: i64 = conn.query_row(
+            "SELECT orphaned_since_ms FROM module_page_orphan_candidates WHERE page_id=?1",
+            params![page.id], |r| r.get(0)).unwrap();
+        // Re-referenced inside the grace (undo / paste):
+        // the sweep rescues the stamp, and even a sweep
+        // long past the original deadline deletes nothing.
+        reference_page(&mut conn, &v.id, "zh", &page.id).unwrap();
+        let r = sweep_orphaned_pages_at(&mut conn, t0 + ORPHAN_PAGE_GRACE_MS + 60_000).unwrap();
+        assert_eq!(r.deleted, 0);
+        assert_eq!(r.rescued, 1);
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)", params![page.id], |r| r.get(0)).unwrap();
+        assert!(exists);
+    }
+
+    #[test]
+    fn orphan_page_sweep_respects_trashed_draft_assembly_and_frozen_references() {
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        let draft = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        let binned = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        let draft_page = append_page(&mut conn, &draft.id,"zh","h-draft","Draft","").unwrap();
+        let binned_page = append_page(&mut conn, &binned.id,"zh","h-bin","Binned","").unwrap();
+        delete_version(&mut conn, &binned.id).unwrap();
+        // Assembly-only and frozen-manifest-only entities:
+        // no version reference at all, yet referenced.
+        let asm_page = append_page(&mut conn, &draft.id,"zh","h-asm","Asm","").unwrap();
+        delete_page(&mut conn, &asm_page.reference_id).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO module_assemblies(id,name,created_ms,updated_ms) VALUES('a1','A',1,1);
+             INSERT INTO module_assembly_pages(id,assembly_id,page_id,position,created_ms)
+             VALUES('ap1','a1','{}',0,1);
+             INSERT INTO module_indexes(id,name,created_ms) VALUES('ix1','Ix',1);
+             INSERT INTO module_index_frozen_manifests(index_id,created_ms) VALUES('ix1',1);",
+            asm_page.id)).unwrap();
+        let frozen_page = append_page(&mut conn, &draft.id,"zh","h-frozen","Frozen","").unwrap();
+        delete_page(&mut conn, &frozen_page.reference_id).unwrap();
+        conn.execute(
+            "INSERT INTO module_index_frozen_pages(index_id,sequence,entry_position,page_position,page_id,content_hash)
+             VALUES('ix1',0,0,0,?1,'h-frozen')", params![frozen_page.id]).unwrap();
+        let orphan = append_page(&mut conn, &draft.id,"zh","h-orphan","Orphan","").unwrap();
+        delete_page(&mut conn, &orphan.reference_id).unwrap();
+
+        let far = crate::auth::now_ms() + ORPHAN_PAGE_GRACE_MS + 60_000;
+        let r = sweep_orphaned_pages_at(&mut conn, far).unwrap();
+        assert_eq!(r.deleted, 1, "only the truly unreferenced entity is deleted");
+        let exists = |c: &Connection, id: &str| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)", params![id], |r| r.get(0)).unwrap()
+        };
+        assert!(exists(&conn, &draft_page.id), "draft reference protects");
+        assert!(exists(&conn, &binned_page.id), "recycle-bin version reference protects");
+        assert!(exists(&conn, &asm_page.id), "assembly reference protects");
+        assert!(exists(&conn, &frozen_page.id), "frozen manifest reference protects");
+        assert!(!exists(&conn, &orphan.id));
+    }
+
+    #[test]
+    fn orphan_page_sweep_batches_deletions() {
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        let v = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        for i in 0..3 {
+            let page = append_page(&mut conn, &v.id,"zh",&format!("h-{i}"),"P","").unwrap();
+            delete_page(&mut conn, &page.reference_id).unwrap();
+        }
+        let far = crate::auth::now_ms() + ORPHAN_PAGE_GRACE_MS + 1;
+        let r = sweep_orphaned_pages_limited(&mut conn, far, 2).unwrap();
+        assert_eq!(r.deleted, 2, "one pass deletes at most the batch cap");
+        assert_eq!(r.candidates, 1);
+        let r = sweep_orphaned_pages_limited(&mut conn, far, 2).unwrap();
+        assert_eq!(r.deleted, 1);
+        assert_eq!(r.candidates, 0);
+    }
+
+    #[test]
+    fn referencing_a_collected_page_fails_with_explicit_wording() {
+        // Cut/copy payloads hold page ids in client memory
+        // only; pasting after the grace must refuse clearly.
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        let v = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        let page = append_page(&mut conn, &v.id,"zh","h-gone","Gone","").unwrap();
+        delete_page(&mut conn, &page.reference_id).unwrap();
+        let far = crate::auth::now_ms() + ORPHAN_PAGE_GRACE_MS + 1;
+        assert_eq!(sweep_orphaned_pages_at(&mut conn, far).unwrap().deleted, 1);
+        match reference_page(&mut conn, &v.id, "zh", &page.id) {
+            Err(rusqlite::Error::InvalidParameterName(msg)) => {
+                assert!(msg.contains("已被回收"), "{msg}");
+            }
+            other => panic!("expected explicit collected-page error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn purge_reclaims_the_entity_and_its_content_record_together() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
