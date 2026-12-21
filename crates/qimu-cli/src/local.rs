@@ -2436,7 +2436,7 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
                 &gid,
                 folder.as_deref().unwrap_or(""),
             )?;
-            let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+            let page_count: usize = landed.iter().map(|(_, _, n, _, _)| *n).sum();
             // 自动建索引（线 P5-5 口径）：尽力而为——失败只记
             // index_failed 并在结果里报告，绝不回滚已落的导入。
             let auto_index = store.build_import_auto_index(
@@ -2450,8 +2450,8 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
             let module_count = landed.len();
             let modules: Vec<Value> = landed
                 .into_iter()
-                .map(|(module, version, count, _language)| {
-                    json!({ "module": module, "version": version, "page_count": count })
+                .map(|(module, version, count, _language, placement)| {
+                    json!({ "module": module, "version": version, "page_count": count, "reused": placement.reused, "page_order": placement.page_order })
                 })
                 .collect();
             let human = format!(
@@ -2504,13 +2504,13 @@ pub fn import_package(
         &gid,
         folder.as_deref().unwrap_or(""),
     )?;
-    let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+    let page_count: usize = landed.iter().map(|(_, _, n, _, _)| *n).sum();
     let auto_index = store.build_import_auto_index(&landed, filename, &stem, &author, &gid, "");
     let module_count = landed.len();
     let modules: Vec<Value> = landed
         .into_iter()
-        .map(|(module, version, count, _language)| {
-            json!({ "module": module, "version": version, "page_count": count })
+        .map(|(module, version, count, _language, placement)| {
+            json!({ "module": module, "version": version, "page_count": count, "reused": placement.reused, "page_order": placement.page_order })
         })
         .collect();
     let v = json!({

@@ -608,6 +608,13 @@ pub fn purge_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<
     // orphaned.
     collect_unreferenced_pages(&tx, &page_ids)?;
     tx.execute("DELETE FROM module_trash WHERE module_id=?1", params![module_id])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO purged_module_names(module_id,name)
+         SELECT id,name FROM modules WHERE id=?1 AND (
+            EXISTS(SELECT 1 FROM module_index_entries WHERE module_id=?1)
+            OR EXISTS(SELECT 1 FROM module_index_pins WHERE module_id=?1))",
+        [module_id],
+    )?;
     tx.execute("DELETE FROM modules WHERE id=?1", params![module_id])?;
     tx.commit()
 }

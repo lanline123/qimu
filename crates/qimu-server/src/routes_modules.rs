@@ -1598,7 +1598,7 @@ pub(crate) async fn commit_module_import_v2(
             &req.folder_id,
         )
         .map_err(bad)?;
-    let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+    let page_count: usize = landed.iter().map(|(_, _, n, _, _)| *n).sum();
     let auto_index = store.build_import_auto_index(
         &landed,
         &req.filename,
@@ -1609,8 +1609,8 @@ pub(crate) async fn commit_module_import_v2(
     );
     let modules: Vec<Value> = landed
         .into_iter()
-        .map(|(module, version, count, _language)| {
-            json!({ "module": module, "version": version, "page_count": count })
+        .map(|(module, version, count, _language, placement)| {
+            json!({ "module": module, "version": version, "page_count": count, "reused": placement.reused, "page_order": placement.page_order })
         })
         .collect();
     Ok(Json(json!({

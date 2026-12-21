@@ -118,6 +118,9 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS purged_module_names (
+            module_id TEXT PRIMARY KEY, name TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS modules (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,

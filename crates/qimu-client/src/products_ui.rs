@@ -4747,17 +4747,18 @@ impl App {
         }
         if editable && !is_all && !fid.is_empty() {
             resp.context_menu(|ui| {
-                if ui.button(tr("新建子文件夹")).clicked() {
+                prepare_context_menu(ui, 176.0);
+                if context_row(ui, tr("新建子文件夹"), true, MenuTone::Normal).clicked() {
                     st.folder_name_draft.clear();
                     st.folder_name_open = Some(("new".to_string(), fid.to_string()));
                     ui.close();
                 }
-                if ui.button(tr("重命名")).clicked() {
+                if context_row(ui, tr("重命名"), true, MenuTone::Normal).clicked() {
                     st.folder_name_draft = name.to_string();
                     st.folder_name_open = Some(("rename".to_string(), fid.to_string()));
                     ui.close();
                 }
-                if ui.button(tr("删除文件夹")).clicked() {
+                if context_row(ui, tr("删除文件夹"), true, MenuTone::Danger).clicked() {
                     match self.call_work(
                         "POST",
                         &format!("/v1/products/{pid}/material-folders/{fid}/delete"),

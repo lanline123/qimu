@@ -175,6 +175,7 @@ impl App {
                             width,
                             &app.obj_name(e, "title", None),
                             &cover,
+                            &item_id,
                             presentation.as_deref(),
                             selected,
                             CardVariant::Normal,
@@ -196,6 +197,7 @@ impl App {
                                     ..Default::default()
                                 };
                                 card_tag_row(ui, &tags, |ui| {
+                                    app.missing_chip(ui, &item_id, true);
                                     // Bottom-to-top review
                                     // chip (ruling
                                     // 2026-12-12): referenced
@@ -590,6 +592,7 @@ impl App {
             width,
             &self.obj_name(e, "title", None),
             &cover,
+            &lid,
             None,
             selected,
             self.card_mine(&s(e, "submitted_by")),
@@ -606,6 +609,7 @@ impl App {
                     ..Default::default()
                 };
                 card_tag_row(ui, &tags, |ui| {
+                    app.missing_chip(ui, &lid, true);
                     src_zone_chip(ui, e);
                     // Bottom-to-top review chip (ruling
                     // 2026-12-12): referenced versions, the

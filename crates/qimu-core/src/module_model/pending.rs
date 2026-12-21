@@ -591,6 +591,11 @@ pub struct ModulePendingImportBlock {
     pub version_id: String,
     #[serde(default)]
     pub created_module: bool,
+    /// The pending import owns neither the carrier nor its references.
+    #[serde(default)]
+    pub reused_version: bool,
+    #[serde(default)]
+    pub page_order: Vec<usize>,
     #[serde(default)]
     pub first_language: Option<String>,
 }
@@ -973,6 +978,7 @@ pub fn delete_pending_import_placeholders(
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     for block in &rec.blocks {
+        if block.reused_version { continue; }
         tx.execute(
             "DELETE FROM module_page_references WHERE group_id IN \
              (SELECT g.id FROM module_page_groups g \

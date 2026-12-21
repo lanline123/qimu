@@ -42,6 +42,9 @@ impl App {
                 CanonicalAction::TogglePolicy(i) => self.canonical_action_toggle_policy(i),
                 CanonicalAction::MoveEntry(i, up) => self.canonical_action_move_entry(i, up),
                 CanonicalAction::MoveEntriesTo(positions, to) => self.canonical_action_move_entries_to(positions, to),
+                CanonicalAction::SetPageOrder { entry_id, version_id, order } => {
+                    self.set_index_page_order(&entry_id, &version_id, order);
+                }
                 CanonicalAction::DeleteEntry(i) => self.canonical_action_delete_entry(i),
                 CanonicalAction::OpenReplace(entry_id) => self.canonical_action_open_replace(entry_id),
                 CanonicalAction::OpenVersion(entry_id) => self.canonical_action_open_version(entry_id),
@@ -686,6 +689,34 @@ impl App {
                 stored,
                 after,
             )]);
+        }
+    }
+
+    fn set_index_page_order(&mut self, entry_id: &str, version_id: &str, order: Vec<usize>) {
+        let Some(index) = self.index.canonical_selected_id.clone() else { return };
+        let (stored, resolved) = self.canonical_head_entries(&index);
+        let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else {
+            self.say("索引条目已变化，请重新打开后再调整页序");
+            return;
+        };
+        if !resolved.iter().any(|e| canonical_entry_id(e) == entry_id && s(e, "version_id") == version_id) {
+            self.say("模块版本已变化，请重新调整页序");
+            return;
+        }
+        let mut rows: Vec<_> = stored.iter().map(canonical_commit_row).collect();
+        let mut payload = canonical_entry_payload(&stored[pos]);
+        let Some(obj) = payload.as_object_mut() else { return };
+        if order.iter().copied().eq(0..order.len()) {
+            obj.remove("page_order");
+        } else {
+            obj.insert("page_order".into(), json!(order));
+        }
+        rows[pos]["entry_json"] = json!(payload.to_string());
+        if self.canonical_commit_entries(&index, rows, "调整索引内页序") {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(&index, &branch);
+            self.canonical_record_entry_history(vec![(index, branch, stored, after)]);
+            self.say("已保存当前索引的页序，原模块未改动");
         }
     }
 

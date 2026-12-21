@@ -22,7 +22,7 @@ pub(super) enum ImportEvent {
     /// modules the import landed into (line VI) — the drain
     /// filters the after-import suspected-duplicate hint by
     /// that module set.
-    Done(u64, Result<(String, Vec<String>), String>),
+    Done(u64, Result<(String, Vec<String>, Option<String>), String>),
     /// A lazy import batch landed (perf line P4): pages
     /// resolved so far / total pages. The drain turns it
     /// into the standing progress wording; `importing`
@@ -398,7 +398,7 @@ fn module_import_commit_call(
     bytes: &[u8],
     opened_value: &Value,
     plan_json: Option<Value>,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>), String> {
     match target {
         ModulePlanTarget::ExistingModule(module_id) => {
             let path = format!("/v1/modules/{module_id}/import-pptx");
@@ -423,8 +423,8 @@ fn module_import_commit_call(
                     let pages =
                         value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
                     Ok((
-                        format!("导入完成：已按计划创建 {versions} 个正式版本，共 {pages} 页"),
-                        vec![module_id.clone()],
+                        format!("导入完成：已匹配或创建 {versions} 个正式版本，共 {pages} 页"),
+                        vec![module_id.clone()], None,
                     ))
                 }
                 None => {
@@ -437,13 +437,13 @@ fn module_import_commit_call(
                     let label = if version.get("kind").and_then(Value::as_str)
                         == Some("formal")
                     {
-                        "新正式版"
+                        "正式版"
                     } else {
                         "模块版本"
                     };
                     Ok((
-                        format!("导入完成：已创建{label}，包含 {pages} 页"),
-                        vec![module_id.clone()],
+                        format!("导入完成：已匹配或创建{label}，包含 {pages} 页"),
+                        vec![module_id.clone()], None,
                     ))
                 }
             }
@@ -490,15 +490,18 @@ fn module_import_commit_call(
                 .filter(|id| !id.is_empty())
                 .collect();
             let pages = value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-            let mut message = if modules.len() == 1 {
+            let reused = modules.iter().filter(|v| v["reused"].as_bool() == Some(true)).count();
+            let mut message = if reused > 0 {
+                format!("导入完成：共 {pages} 页，复用 {reused} 个版本，新建 {} 个模块", modules.len() - reused)
+            } else if modules.len() == 1 {
                 let module_name = modules[0]
                     .get("module")
                     .map(|m| s(m, "name"))
                     .unwrap_or_default();
-                format!("导入完成：已新建模块「{module_name}」，包含 {pages} 页")
+                format!("导入完成：模块「{module_name}」，包含 {pages} 页")
             } else {
                 format!(
-                    "导入完成：已按计划新建 {} 个模块，共 {pages} 页",
+                    "导入完成：已按顺序引用 {} 个模块条目，共 {pages} 页",
                     modules.len()
                 )
             };
@@ -519,7 +522,7 @@ fn module_import_commit_call(
                     message.push_str(&format!("，已自动创建索引「{index_name}」"));
                 }
             }
-            Ok((message, landed_module_ids))
+            Ok((message, landed_module_ids, value["index_id"].as_str().map(str::to_owned)))
         }
     }
 }
@@ -561,7 +564,7 @@ fn module_import_lazy_call(
     plan_json: Option<Value>,
     progress: Option<&(std::sync::mpsc::Sender<ImportEvent>, u64)>,
     stage: Option<&std::sync::atomic::AtomicU8>,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>), String> {
     let plan = plan_json.unwrap_or_else(|| {
         opened_value
             .get("plan")
@@ -673,9 +676,9 @@ fn module_import_lazy_call(
         .get("split_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let mut message = format!("导入完成：已新建导入并落地 {landed} 页");
+    let mut message = format!("导入完成：共 {landed} 页，匹配的模块版本已直接引用");
     if let ModulePlanTarget::ExistingModule(_) = target {
-        message = format!("导入完成：已在模块中新建正式版并落地 {landed} 页");
+        message = format!("导入完成：已匹配或创建正式版，共 {landed} 页");
     }
     let failed_pages = last
         .get("failed_pages")
@@ -707,7 +710,7 @@ fn module_import_lazy_call(
                 .collect()
         })
         .unwrap_or_default();
-    Ok((message, landed_module_ids))
+    Ok((message, landed_module_ids, last["index_id"].as_str().map(str::to_owned)))
 }
 
 /// The canonical import funnel's in-memory entry (line
@@ -731,7 +734,7 @@ pub(super) fn module_import_bytes_thread(
     target: &ModulePlanTarget,
     name: &str,
     bytes: &[u8],
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>), String> {
     let body = json!({ "filename": name, "data_base64": b64e(bytes) });
     let value = work_call_thread(
         local,
@@ -1498,7 +1501,7 @@ impl App {
                         "每一块将成为该模块的一个新正式版"
                     }
                     ModulePlanTarget::NewModules { .. } => {
-                        "每一块将新建一个模块"
+                        "整组页面及顺序一致时复用已有版本，其余按块新建模块"
                     }
                 };
                 ui.label(
@@ -1629,7 +1632,7 @@ impl App {
         // close mark / backdrop / Esc all land on the
         // same abandon the old cancel button produced.
         let body = format!(
-            "「{filename}」的整份页面顺序与已有索引「{index_name}」（{}，共 {pages} 页）完全一致{}。\n重复导入不会新增任何页面（页面已全部在库中），只会多出一份内容相同的导入结果。",
+            "「{filename}」的整份页面顺序与已有索引「{index_name}」（{}，共 {pages} 页）完全一致{}。\n继续导入将按页序复用匹配的正式版本，保留原有模块和索引。",
             fmt_time(created),
             if published { "，命中的是它的发布钉板" } else { "" }
         );
@@ -2002,7 +2005,11 @@ impl App {
         let mut groups: Vec<OrganizeGroupView> = Vec::new();
         if let Some(arr) = report.get("groups").and_then(|g| g.as_array()) {
             for group in arr {
-                groups.push(OrganizeGroupView::from_json(group));
+                // Similarity remains available in the manual report. Only
+                // exact matches justify an automatic post-import interrupt.
+                if s(group, "category") == "exact" {
+                    groups.push(OrganizeGroupView::from_json(group));
+                }
             }
         }
         if !groups.is_empty() {
@@ -2438,7 +2445,7 @@ mod lan_save_import_tests {
             &["封面甲", "内容乙", "数据丙"],
             &[("第一章", vec![0, 1]), ("第二章", vec![2])],
         );
-        let (message, _) = module_import_bytes_thread(
+        let (message, _, _) = module_import_bytes_thread(
             &local_opt,
             "",
             None,
@@ -2494,7 +2501,7 @@ mod lan_save_import_tests {
         // stored twice. The open's whole-deck duplicate
         // verdict is advisory on this road and does not
         // block the save.
-        let (message2, _) = module_import_bytes_thread(
+        let (message2, _, _) = module_import_bytes_thread(
             &local_opt,
             "",
             None,

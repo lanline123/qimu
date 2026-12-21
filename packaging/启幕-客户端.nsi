@@ -40,6 +40,7 @@ VIAddVersionKey "LegalCopyright" "启幕"
 !define MUI_UNICON "qimu.ico"
 
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE QimuEnsureClosed
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -47,53 +48,85 @@ VIAddVersionKey "LegalCopyright" "启幕"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-; ── 安装时「软件正在运行」处理 (用户 2026-11-25) ──────────────────
-; 背景: 覆盖安装时若 qimu-client.exe 正在运行, File 指令直接报错、
-; 安装半途失败。本段在写任何文件之前 (.onInit 与安装段开头各查
-; 一次, 后者防用户在向导期间又把软件打开) 检测进程: 在运行 →
-; 弹框问是否关闭 → 选是先温和关闭、复检仍在再强杀、再复检;
-; 选否或杀不掉 → Abort, 此时未写任何文件, 不留半装状态。
-; 检测手段: nsExec 跑 tasklist 按映像名过滤、管道给 find, 以 find
-; 退出码判定 (0 = 在运行)。nsExec 是 NSIS 官方发行自带插件 (与
-; 本脚本已在用的 MUI2/LogicLib 同源, CI 的 apt nsis 包内齐备),
-; 且执行外部命令不弹控制台窗口。判定不解析 tasklist 输出文本,
-; 不受系统语言影响。没在运行时只多跑两次 tasklist (百毫秒级、
-; 无 Sleep), 零感知。tasklist/find 均为 System32 常驻工具。
-; 检测对象含 qimu.exe (CLI): 它与主程序同装同目录、同被 File
-; 覆盖, 在运行 (长命令/计划任务) 时同样会锁文件导致 File 失败。
-; 只用 $R 寄存器, 不碰 .onInit 既有的 $0。$R8 = 检测结果。
-Function QimuDetectRunning
-  StrCpy $R8 0
-  nsExec::Exec '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq qimu-client.exe" /NH | find /I "qimu-client.exe" > NUL'
-  Pop $R0
-  ${If} $R0 == "0"
-    StrCpy $R8 1
-    Return
+Var RestartClient
+
+; 只检查最终安装目录。OPEN_EXISTING 不截断文件，也不影响其他副本。
+; $R0 为目标文件，$R1 为 0 表示可写或文件不存在。
+Function QimuCheckFile
+  StrCpy $R1 0
+  IfFileExists "$R0" 0 done
+  System::Call 'kernel32::CreateFileW(w R0, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.R2'
+  ${If} $R2 == -1
+    StrCpy $R1 1
+  ${Else}
+    System::Call 'kernel32::CloseHandle(p R2)'
   ${EndIf}
-  nsExec::Exec '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq qimu.exe" /NH | find /I "qimu.exe" > NUL'
-  Pop $R0
-  ${If} $R0 == "0"
-    StrCpy $R8 1
-  ${EndIf}
+  done:
 FunctionEnd
 
 Function QimuEnsureClosed
-  QimuWaitForExit:
-  Call QimuDetectRunning
-  ${If} $R8 == 0
+  check:
+  StrCpy $R0 "$INSTDIR\qimu.exe"
+  Call QimuCheckFile
+  ${If} $R1 == 1
+    IfSilent blocked
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入 $R0。请等待命令行任务结束，检查文件权限后重试。" IDRETRY check
+    Abort
+  ${EndIf}
+
+  StrCpy $R0 "$INSTDIR\qimu-client.exe"
+  Call QimuCheckFile
+  ${If} $R1 == 0
     Return
   ${EndIf}
-  ; Silent installs must not loop on the retry default.
-  IfSilent QimuSilentAbort
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先保存编辑并退出启幕客户端及相关任务，再点击重试。取消可稍后继续安装。" IDRETRY QimuWaitForExit
-  QimuSilentAbort:
+  IfSilent blocked
+  MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "启幕客户端可能正在运行。请先保存所有编辑。$\r$\n$\r$\n是否关闭启幕并继续安装？安装成功后将重新打开启幕。选择“否”可返回安装向导。" IDYES closeClient
+  Abort
+
+  closeClient:
+  ; 32 位 PowerShell 无法可靠读取 64 位客户端的进程路径。
+  StrCpy $R3 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$R3" +2
+    StrCpy $R3 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ; 通过环境变量传递路径，避免将目录名拼入 PowerShell 代码。
+  System::Call 'kernel32::SetEnvironmentVariableW(w "QIMU_SETUP_TARGET", w R0) i.R4'
+  ${If} $R4 == 0
+    Goto manual
+  ${EndIf}
+  nsExec::Exec /TIMEOUT=20000 '"$R3" -NoProfile -NonInteractive -Command "$$sent = $$false; $$session = [Diagnostics.Process]::GetCurrentProcess().SessionId; foreach ($$p in (Get-Process -Name qimu-client -ErrorAction SilentlyContinue)) { if ($$p.SessionId -eq $$session -and $$p.Path -eq $$env:QIMU_SETUP_TARGET -and $$p.CloseMainWindow()) { $$sent = $$true } }; if ($$sent) { exit 0 }; exit 1"'
+  Pop $R4
+  System::Call 'kernel32::SetEnvironmentVariableW(w "QIMU_SETUP_TARGET", p 0)'
+  ${If} $R4 != "0"
+    Goto manual
+  ${EndIf}
+  StrCpy $RestartClient "$INSTDIR"
+  ; 关闭请求是异步的。等待窗口和后台任务退出，不强杀。
+  StrCpy $R5 60
+  waitExit:
+    Sleep 250
+    Call QimuCheckFile
+    ${If} $R1 == 0
+      Goto check
+    ${EndIf}
+    IntOp $R5 $R5 - 1
+    IntCmp $R5 0 manual waitExit waitExit
+
+  manual:
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请确认已保存编辑并退出启幕，检查文件权限后重试。取消将返回安装向导。" IDRETRY check
+  Abort
+  blocked:
+  SetErrorLevel 1
   Abort
 FunctionEnd
 
+Function .onInstSuccess
+  ; 仅恢复由本次升级请求关闭的客户端，通过桌面外壳按普通用户身份启动。
+  ${If} $RestartClient == $INSTDIR
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\qimu-client.exe"'
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
-  ; 软件正在运行 → 先提示关闭 (见上方 QimuEnsureClosed); 选否即
-  ; 在此 Abort, 向导都不会打开, 更不写任何文件。
-  Call QimuEnsureClosed
   ; 审计 X1: 已装过 (注册表有 InstallDir) 时绝不改道 —— 旧逻辑只要
   ; D 盘存在就无条件改目录, 升级装进新目录后客户端找不到旧库。
   ; D 盘默认只对全新安装生效。
@@ -107,14 +140,9 @@ FunctionEnd
 
 Section "启幕" SEC_CLIENT
   SectionIn RO
-  ; 写文件前最后复检一次: 防向导期间软件又被打开 (.onInit 已查过,
-  ; 没在运行时这里只是百毫秒级静默通过)。仍在运行且关不掉/选否 →
-  ; Abort, 此刻本段尚未写任何文件。
+  ; 静默安装跳过目录页。交互安装也在写入前复检，防止应用重新打开。
   Call QimuEnsureClosed
   SetOutPath "$INSTDIR"
-  ; X13(修订): File 指令不接受 /REBOOTOK (makensis 会把它当文件名,
-  ; 2026-11-25 构建实证), 锁住 exe 的重启替换本轮撤下, 待用
-  ; File→临时名 + Rename /REBOOTOK 的标准写法单独验证后再上
   File "win/qimu-client.exe"
   File "win/qimu.exe"
   ; X8: 清理旧捆绑包遗留的 deckcraft.exe —— 它会遮蔽用户另行安装的

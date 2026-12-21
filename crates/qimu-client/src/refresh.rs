@@ -1422,6 +1422,7 @@ impl App {
     /// Mark slices dirty; consumed at the frame point
     /// (`apply_dirty` in `ui`, after the channel drains).
     pub(super) fn changed(&mut self, c: Change) {
+        self.content.refs_cache = None;
         if refresh_v2_enabled() {
             self.dirty.mark(c);
         } else {

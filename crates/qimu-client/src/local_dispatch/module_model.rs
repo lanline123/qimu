@@ -2436,7 +2436,7 @@ fn post_module_imports_commit(local: &LocalStore, body: &Value) -> Result<Value,
     let landed = store.commit_module_import_new_modules(
         &opened, &plan, &bytes, &stem, group, folder,
     )?;
-    let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+    let page_count: usize = landed.iter().map(|(_, _, n, _, _)| *n).sum();
     // Completion step (line P5-5, design §5.2): the
     // auto-index over the landed blocks. Best-effort
     // by design — a failure is reported in the
@@ -2453,8 +2453,8 @@ fn post_module_imports_commit(local: &LocalStore, body: &Value) -> Result<Value,
     );
     let modules: Vec<Value> = landed
         .into_iter()
-        .map(|(module, version, count, _language)| {
-            json!({ "module": module, "version": version, "page_count": count })
+        .map(|(module, version, count, _language, placement)| {
+            json!({ "module": module, "version": version, "page_count": count, "reused": placement.reused, "page_order": placement.page_order })
         })
         .collect();
     Ok(json!({

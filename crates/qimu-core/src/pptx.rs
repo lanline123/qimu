@@ -561,6 +561,16 @@ fn page_fingerprint_cached(
     slide_part: &str,
     cache: &mut PartHashCache,
 ) -> String {
+    fingerprint_parts(pkg, slide_part, cache, true)
+}
+
+pub(crate) fn legacy_page_fingerprint(pkg: &Package, part: &str) -> String {
+    fingerprint_parts(pkg, part, &mut PartHashCache::new(), false)
+}
+
+fn fingerprint_parts(
+    pkg: &Package, slide_part: &str, cache: &mut PartHashCache, bind_slots: bool,
+) -> String {
     // Fingerprint = slide XML + the CONTENT of everything the slide
     // directly references (by relationship type). It deliberately does
     // not hash relationship target NAMES: assembly renames parts when
@@ -584,6 +594,33 @@ fn page_fingerprint_cached(
         h.update(bytes);
     }
     let mut entries = rel_content_entries_cached(pkg, slide_part, cache);
+    // A sorted bag of media hashes cannot distinguish the same images
+    // swapped between two picture frames. Bind ambiguous relationships to
+    // their XML slots. Include nested chart/diagram resources as well.
+    if bind_slots {
+        for part in std::iter::once(slide_part.to_owned())
+            .chain(rel_targets_of_type(pkg, slide_part, "/slideLayout"))
+        {
+            let Some(bytes) = pkg.parts.get(&rels_part_name(&part)) else { continue };
+            let rels = parse_rels(&String::from_utf8_lossy(bytes));
+            let mut counts = std::collections::HashMap::new();
+            for rel in &rels { *counts.entry(&rel.ty).or_insert(0usize) += 1; }
+            for rel in &rels {
+                let target = resolve_target(&part, &rel.target);
+                let scope = if part == slide_part { "slide" } else { "layout" };
+                if counts[&rel.ty] > 1 {
+                    let value = if rel.external { rel.target.clone() }
+                        else { part_content_hash(pkg, &target, cache) };
+                    entries.push(format!("{scope}|{}|{}|{value}", rel.ty, rel.id));
+                }
+                if !rel.external && (rel.ty.ends_with("/chart") || rel.ty.contains("/diagram")) {
+                    for resource in rel_content_entries_cached(pkg, &target, cache) {
+                        entries.push(format!("{scope}|{}|{resource}", rel.id));
+                    }
+                }
+            }
+        }
+    }
     for layout in rel_targets_of_type(pkg, slide_part, "/slideLayout") {
         for e in rel_content_entries_cached(pkg, &layout, cache) {
             entries.push(format!("layout>{e}"));

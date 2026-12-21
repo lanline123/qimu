@@ -718,8 +718,8 @@ impl App {
                             &name,
                             &bytes,
                         )
-                        .map(|(detail, landed)| {
-                            (format!("已保存局域网分享「{title}」：{detail}"), landed)
+                        .map(|(detail, landed, index)| {
+                            (format!("已保存局域网分享「{title}」：{detail}"), landed, index)
                         })
                         .map_err(|e| format!("导入失败：{e}"));
                         let _ = tx.send(ImportEvent::Done(gen, done));

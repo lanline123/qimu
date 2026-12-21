@@ -66,11 +66,6 @@ impl App {
             .as_array().cloned().ok_or_else(|| "未能读取索引条目".to_string())
     }
 
-    pub(crate) fn canonical_index_deck(&self, index_id: &str) -> Result<(Vec<u8>, i64), String> {
-        self.canonical_index_deck_with_snapshot(index_id)
-            .map(|(bytes, count, _)| (bytes, count))
-    }
-
     pub(crate) fn canonical_index_deck_with_snapshot(
         &self, index_id: &str,
     ) -> Result<(Vec<u8>, i64, Value), String> {
@@ -115,6 +110,7 @@ impl App {
             } else {
                 store.read_module_index_entries_resolved_for_language(&commit_id, requested)?
             };
+            let (entries, missing_modules) = store.playable_index_entries(index_id, pins, entries)?;
             let (packages, bindings, scripts) = if pins {
                 store.strategy_export_material(index_id, &entries)?
             } else {
@@ -134,12 +130,14 @@ impl App {
                     commit.branch.as_str()
                 } else { branch },
                 "commit_id": commit_id,
-                "entries": rows,
+                "entries": rows, "missing_modules": missing_modules,
             });
             (packages, scripts, snapshot)
         };
         if packages.is_empty() {
-            return Err("没有可导出的页面".to_string());
+            return Err(if snapshot["missing_modules"].as_array().is_some_and(|v| !v.is_empty()) {
+                "没有可用页面，请恢复或替换缺失模块".to_string()
+            } else { "没有可导出的页面".to_string() });
         }
         let mut deck = qimu_core::assemble::assemble(&packages)?;
         for (slot, script) in scripts.iter().flatten().enumerate() {
@@ -241,7 +239,19 @@ impl App {
         // Audit B2: one unreadable entry is skipped with a
         // summary note, never the whole preview.
         let mut failed_entries = 0usize;
+        let refs = self.reference_snapshot().ok();
+        let frozen_board = self.index.canonical_selected_id.as_deref() == Some(index_id)
+            && self.index.canonical_pins_open && self.local.as_ref().is_some_and(|local| {
+                let store = local.lock_timed("index_preview");
+                store.get_module_index_publish_strategy(index_id).ok()
+                    == Some(qimu_core::module_model::PublishStrategy::Frozen)
+                    && store.read_module_index_frozen_manifest(index_id).ok().flatten().is_some()
+            });
         for resolved_entry in resolved {
+            if !frozen_board && refs.as_ref().is_some_and(|r|
+                r.missing.contains_key(&canonical_entry_module_id(&resolved_entry))) {
+                continue;
+            }
             let version_id = s(&resolved_entry, "version_id");
             if version_id.is_empty() {
                 continue;
@@ -260,7 +270,11 @@ impl App {
             };
             let (resolved_lang, _, entry_pages) =
                 crate::content_detail::canonical_pages_from(&resp);
-            for (slot, p) in entry_pages.into_iter().enumerate() {
+            let slots = qimu_core::module_model::entry_page_order(
+                &s(&resolved_entry, "entry_json"), entry_pages.len(),
+            );
+            for slot in slots {
+                let p = &entry_pages[slot];
                 pages.push(crate::ShowroomPage {
                     version_id: version_id.clone(),
                     slot,
@@ -319,8 +333,11 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|ix| s(ix, "name"))
             .unwrap_or_default();
-        match self.canonical_index_deck(index_id) {
-            Ok((bytes, count)) => {
+        match self.canonical_index_deck_with_snapshot(index_id) {
+            Ok((bytes, count, snapshot)) => {
+                let missing: Vec<String> = snapshot["missing_modules"].as_array().into_iter()
+                    .flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                if !self.confirm_skip(&missing, count.max(0) as usize) { return; }
                 self.open_deck_views(&name, &bytes, count, mode, 0);
             }
             Err(e) => self.say(format!("{}：{e}", tr("演示失败"))),
@@ -976,6 +993,7 @@ impl App {
         &mut self,
         import_msg: &str,
         landed_modules: &[String],
+        imported_index: Option<&str>,
     ) {
         let Some(ticket) = self.index.canonical_import_insert.take() else {
             return;
@@ -996,26 +1014,35 @@ impl App {
                 };
                 CanonicalImportInsertOutcome::NotInserted(reason.to_string())
             }
-            CanonicalImportInsertPlan::InsertHere(picks) => {
-                // The captured seam is the insertion
-                // position (spec SS3.5's lifecycle, spent
-                // by the standing insertion itself): claim
-                // it back, seed the picks, and let
-                // ConfirmPick judge slots, landing language
-                // and the commit exactly as a panel confirm
-                // does. It clears the pick selection only on
-                // success — that clearing is the success
-                // signal here.
-                self.page_ref.target.activate_seam(ticket.anchor.clone());
-                self.index.canonical_pick_selection = picks;
-                self.canonical_apply_actions(vec![CanonicalAction::ConfirmPick], &[], &[]);
-                if self.index.canonical_pick_selection.is_empty() {
-                    let note = (self.msg != "已提交").then(|| self.msg.clone());
-                    CanonicalImportInsertOutcome::Inserted(note)
-                } else {
-                    let reason = self.msg.clone();
-                    self.index.canonical_pick_selection.clear();
-                    CanonicalImportInsertOutcome::NotInserted(reason)
+            CanonicalImportInsertPlan::InsertHere(_) => {
+                // Import may have reused a historical version or permuted
+                // its pages. Copy the actual entries instead of looking up
+                // today's latest version by module ID.
+                let insert = (|| -> Result<(), String> {
+                    let source = imported_index.ok_or("导入索引尚未生成，请先重试建索引")?;
+                    let (incoming, _) = self.canonical_read_head(source)?;
+                    if incoming.is_empty() { return Err("导入索引没有条目".into()); }
+                    let (stored, _) = self.canonical_read_head(&ticket.index_id)?;
+                    let ids: Vec<_> = stored.iter().map(canonical_entry_id).collect();
+                    let at = match ticket.anchor.resolve_for_copy(&ids) {
+                        crate::page_ref_state::AnchorResolution::Exact(at)
+                        | crate::page_ref_state::AnchorResolution::Degraded(at) => at,
+                        crate::page_ref_state::AnchorResolution::Invalid => return Err("插入位置已失效".into()),
+                    };
+                    let mut rows: Vec<_> = stored.iter().map(canonical_commit_row).collect();
+                    rows.splice(at..at, incoming.iter().map(canonical_commit_row));
+                    if !self.canonical_commit_entries(&ticket.index_id, rows, "插入导入条目") {
+                        return Err(self.msg.clone());
+                    }
+                    let branch = self.index.canonical_branch.clone();
+                    let after = self.canonical_stored_entries_on(&ticket.index_id, &branch);
+                    self.canonical_record_entry_history(vec![(ticket.index_id.clone(), branch, stored, after)]);
+                    self.page_ref.target.insert_succeeded();
+                    Ok(())
+                })();
+                match insert {
+                    Ok(()) => CanonicalImportInsertOutcome::Inserted(None),
+                    Err(e) => CanonicalImportInsertOutcome::NotInserted(e),
                 }
             }
         };

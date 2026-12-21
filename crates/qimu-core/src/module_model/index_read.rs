@@ -91,6 +91,8 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
 /// — and its position in the commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexCommitEntryFact {
+    #[serde(default)]
+    pub page_order: Vec<usize>,
     pub entry_id: String,
     pub module_id: String,
     pub version_id: String,
@@ -146,6 +148,8 @@ pub struct IndexCommitSlotChange {
 /// ones. Pure read: nothing is written, resolved or repaired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexCommitDiff {
+    #[serde(default)]
+    pub page_order_changes: Vec<IndexCommitEntryDelta>,
     pub from_commit_id: String,
     pub to_commit_id: String,
     pub added: Vec<IndexCommitEntryDelta>,
@@ -166,6 +170,9 @@ fn read_index_entry_facts(
         let policy_json: String = r.get(4)?;
         let entry_json: String = r.get(5)?;
         Ok(IndexCommitEntryFact {
+            page_order: serde_json::from_str::<serde_json::Value>(&entry_json).ok()
+                .and_then(|v| serde_json::from_value(v["page_order"].clone()).ok())
+                .unwrap_or_default(),
             entry_id: serde_json::from_str::<serde_json::Value>(&entry_json)
                 .ok()
                 .and_then(|value| {
@@ -255,6 +262,7 @@ pub fn diff_index_commits(
         }
     };
     let mut diff = IndexCommitDiff {
+        page_order_changes: Vec::new(),
         from_commit_id: from_commit_id.to_string(),
         to_commit_id: to_commit_id.to_string(),
         added: Vec::new(),
@@ -268,6 +276,9 @@ pub fn diff_index_commits(
             diff.added.push(delta(fact, None, Some(fact.position)));
             continue;
         };
+        if before.page_order != fact.page_order {
+            diff.page_order_changes.push(delta(fact, Some(before.position), Some(fact.position)));
+        }
         let slot_changed = before.module_id != fact.module_id
             || before.latest != fact.latest
             || (!fact.latest && before.version_id != fact.version_id);
@@ -618,6 +629,7 @@ pub fn read_index_pins_resolved_for_language(
     base_languages: &[String],
 ) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     let Some(set) = list_index_pins(conn, index_id)? else { return Ok(Vec::new()); };
+    let orders = page_order::pin_orders(conn, &set.commit_id)?;
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
         // The same chain as the working face's resolved read
@@ -653,7 +665,7 @@ pub fn read_index_pins_resolved_for_language(
         let resolved_module_id = get_version(conn, &resolved_id)?
             .map(|version| version.module_id)
             .unwrap_or_else(|| pin.module_id.clone());
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "module_id": resolved_module_id,
             "version_id": resolved_id,
             "entry_id": pin.entry_id,
@@ -661,6 +673,9 @@ pub fn read_index_pins_resolved_for_language(
             "pinned_version_id": pin.version_id,
             "pin_commit_id": set.commit_id,
         });
+        if let Some(Some(order)) = orders.get(pin.position as usize) {
+            payload["page_order"] = order.clone();
+        }
         resolved_entries.push(ModuleIndexEntry {
             version_id: resolved_id,
             language: resolved_language,
@@ -883,6 +898,7 @@ pub fn read_index_pins_resolved_for_surface(
     let Some(set) = list_index_pins(conn, index_id)? else {
         return Ok(Vec::new());
     };
+    let orders = page_order::pin_orders(conn, &set.commit_id)?;
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
         let effective_language = requested_language
@@ -975,7 +991,7 @@ pub fn read_index_pins_resolved_for_surface(
         let resolved_module_id = get_version(conn, &resolved_id)?
             .map(|version| version.module_id)
             .unwrap_or_else(|| pin.module_id.clone());
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "module_id": resolved_module_id,
             "version_id": resolved_id,
             "entry_id": pin.entry_id,
@@ -983,6 +999,9 @@ pub fn read_index_pins_resolved_for_surface(
             "pinned_version_id": pin.version_id,
             "pin_commit_id": set.commit_id,
         });
+        if let Some(Some(order)) = orders.get(pin.position as usize) {
+            payload["page_order"] = order.clone();
+        }
         resolved_entries.push(ModuleIndexEntry {
             version_id: resolved_id,
             language: resolved_language,
@@ -1037,92 +1056,47 @@ pub struct DeckDuplicateReport {
     pub incomparable_indexes: usize,
 }
 
-/// One cell of a whole-deck sequence: a page placed by the
-/// one global sort both sides share (design V2 §3.2).
+/// One occurrence in presentation order, including its language.
 struct SequenceCell {
     language: String,
-    block: usize,
-    position: i64,
     fingerprint: String,
 }
 
-/// The one flattening definition of design V2 §3.2, used for
-/// the deck side and the index side alike: collect every
-/// page first, then sort globally by (language code,
-/// block ordinal, position inside the block's group of that
-/// language). Never sort per entry and concatenate.
-fn sorted_sequence_fingerprints(mut cells: Vec<SequenceCell>) -> Vec<String> {
-    cells.sort_by(|a, b| {
-        a.language
-            .cmp(&b.language)
-            .then_with(|| a.block.cmp(&b.block))
-            .then_with(|| a.position.cmp(&b.position))
-    });
-    cells.into_iter().map(|cell| cell.fingerprint).collect()
+fn ordered_sequence(cells: Vec<SequenceCell>) -> Vec<(String, String)> {
+    // Source order, including repeated occurrences, is the deck identity.
+    // Grouping by language first could turn A/B/C and B/A/C into a match.
+    cells.into_iter().map(|c| (c.language, c.fingerprint)).collect()
 }
 
 /// Deck-side cells: a page's position is its ordinal among
 /// the pages of its own block and language, counted in deck
 /// order (design V2 §3.2 as scoped by amendment note 3).
 fn deck_sequence_cells(pages: &[DeckSequencePage]) -> Vec<SequenceCell> {
-    let mut counters: Vec<((usize, String), i64)> = Vec::new();
-    pages
-        .iter()
-        .map(|page| {
-            let language = page.language.trim().to_ascii_lowercase();
-            let key = (page.block, language.clone());
-            let position = match counters.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, next)) => {
-                    let position = *next;
-                    *next += 1;
-                    position
-                }
-                None => {
-                    counters.push((key, 1));
-                    0
-                }
-            };
-            SequenceCell {
-                language,
-                block: page.block,
-                position,
-                fingerprint: page.fingerprint.clone(),
-            }
-        })
-        .collect()
+    pages.iter().map(|page| SequenceCell {
+        language: page.language.trim().to_ascii_lowercase(),
+        fingerprint: page.fingerprint.clone(),
+    }).collect()
 }
 
-/// Index-side cells for one resolved entry set (a branch
-/// head's entries, or a pin board's): the entry's position
-/// in the set is its block ordinal, and every language group
-/// of every resolved version contributes its references at
-/// their stored positions. Returns None when any resolved
-/// page carries no fingerprint — such an index is
-/// incomparable as a whole (design V2 §3.1). The comparison
-/// domain is the entry set as it actually stands (amendment
-/// note 3): hand-built indexes and indexes whose entries
-/// were re-anchored are compared over what they resolve to
-/// now, never over an assumed import shape. An entry's
-/// stored language plays no part here — the resolved
-/// version's real groups are the domain, so an entry that
-/// resolves through a language fallback still contributes
-/// the pages it actually presents.
+/// Only the presented language contributes pages. Alternate translations
+/// do not appear between two successive index entries.
 fn index_sequence_cells(
     conn: &Connection,
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<Option<Vec<SequenceCell>>> {
     let mut cells = Vec::new();
-    for (block, entry) in entries.iter().enumerate() {
-        for language in list_languages(conn, &entry.version_id)? {
-            let language_code = language.language.trim().to_ascii_lowercase();
-            for page in list_pages(conn, &entry.version_id, &language.language)? {
+    for entry in entries {
+        if get_resolved_version(conn, &entry.version_id)?.is_none() { return Ok(None); }
+        {
+            let language_code = entry.language.trim().to_ascii_lowercase();
+            let pages = ordered_entry_pages(conn, entry)?;
+            if pages.is_empty() { return Ok(None); }
+            for page in pages {
                 if page.fingerprint.trim().is_empty() {
                     return Ok(None);
                 }
                 cells.push(SequenceCell {
                     language: language_code.clone(),
-                    block,
-                    position: page.position,
                     fingerprint: page.fingerprint,
                 });
             }
@@ -1156,8 +1130,7 @@ pub fn find_duplicate_index_for_deck(
     {
         return Ok(report);
     }
-    let deck_sequence = sorted_sequence_fingerprints(deck_sequence_cells(deck_pages));
-    let deck_hash = crate::store::seq_fp_of_fps(&deck_sequence);
+    let deck_sequence = ordered_sequence(deck_sequence_cells(deck_pages));
     let mut best: Option<ModuleIndexSeqMatch> = None;
     for index in list_indexes(conn)? {
         // The published pin board is a candidate in its own
@@ -1192,10 +1165,10 @@ pub fn find_duplicate_index_for_deck(
                 report.incomparable_indexes += 1;
                 continue;
             };
-            let sequence = sorted_sequence_fingerprints(cells);
+            let sequence = ordered_sequence(cells);
             if sequence.len() == deck_sequence.len()
                 && !sequence.is_empty()
-                && crate::store::seq_fp_of_fps(&sequence) == deck_hash
+                && sequence == deck_sequence
             {
                 let matched = ModuleIndexSeqMatch {
                     index_id: index.id.clone(),

@@ -173,7 +173,7 @@ impl App {
         })
     }
 
-    /// Move one shown reference into another language group
+    /// Move shown references into another language group
     /// of the same version (line VB, user ruling 2026-12-06
     /// 23:08 — the page card's 标记语言 menu): the unified
     /// service's move through its standing route, anchored
@@ -190,13 +190,13 @@ impl App {
     /// removed half's snapshot enrichment.
     pub(crate) fn page_ref_move_to_language(
         &mut self,
-        reference_id: &str,
+        reference_ids: &[String],
         version_id: &str,
         language: &str,
         pages: &[CanonicalPage],
     ) -> Result<String, String> {
         self.page_ref_move_to_language_at(
-            reference_id,
+            reference_ids,
             version_id,
             language,
             None,
@@ -219,7 +219,7 @@ impl App {
     /// shape), no new channel.
     pub(crate) fn page_ref_move_to_language_at(
         &mut self,
-        reference_id: &str,
+        reference_ids: &[String],
         version_id: &str,
         language: &str,
         before: Option<String>,
@@ -263,7 +263,7 @@ impl App {
                 "POST",
                 "/v1/page-ref-ops/move",
                 Some(json!({
-                    "source_reference_ids": [reference_id],
+                    "source_reference_ids": reference_ids,
                     "anchor": anchor,
                 })),
             )
@@ -1102,7 +1102,7 @@ impl App {
                     Ok(Some(format!("已删除 {count} 条页面引用")))
                 }
                 CanonicalRefAct::MoveRefToLanguage {
-                    reference_id,
+                    reference_ids,
                     language,
                     create_group,
                 } => {
@@ -1130,7 +1130,7 @@ impl App {
                         .map_err(|e| e.to_string())?;
                     }
                     let msg = self.page_ref_move_to_language(
-                        &reference_id,
+                        &reference_ids,
                         &version_id,
                         &language,
                         &pages,

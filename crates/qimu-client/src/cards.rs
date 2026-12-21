@@ -1086,6 +1086,7 @@ pub(super) enum CardMenuNode<'a> {
         id: usize,
         label: &'a str,
         enabled: bool,
+        tone: MenuTone,
     },
     /// A text submenu of further nodes. `enabled: false`
     /// greys the whole submenu (the #31 version card's
@@ -1104,19 +1105,26 @@ pub(super) enum CardMenuNode<'a> {
 
 impl<'a> CardMenuNode<'a> {
     pub(super) fn item(id: usize, label: &'a str) -> Self {
-        CardMenuNode::Item {
-            id,
-            label,
-            enabled: true,
-        }
+        Self::item_enabled(id, label, true)
     }
 
     pub(super) fn item_enabled(id: usize, label: &'a str, enabled: bool) -> Self {
-        CardMenuNode::Item {
-            id,
-            label,
-            enabled,
-        }
+        Self::Item { id, label, enabled, tone: MenuTone::Normal }
+    }
+
+    pub(super) fn choice(id: usize, label: &'a str, current: bool, new_group: bool) -> Self {
+        let tone = if current {
+            MenuTone::Selected
+        } else if new_group {
+            MenuTone::NewGroup
+        } else {
+            MenuTone::Normal
+        };
+        Self::Item { id, label, enabled: !current, tone }
+    }
+
+    pub(super) fn danger(id: usize, label: &'a str, enabled: bool) -> Self {
+        Self::Item { id, label, enabled, tone: MenuTone::Danger }
     }
 
     pub(super) fn submenu(label: &'a str, items: Vec<CardMenuNode<'a>>) -> Self {
@@ -1151,8 +1159,7 @@ pub(super) fn card_context_menu(
 ) -> Option<usize> {
     let mut picked: Option<usize> = None;
     response.context_menu(|ui| {
-        ui.set_min_width(min_width);
-        card_menu_nodes(ui, nodes, &mut picked);
+        card_menu_nodes(ui, min_width, nodes, &mut picked);
         if picked.is_some() {
             ui.close();
         }
@@ -1160,35 +1167,137 @@ pub(super) fn card_context_menu(
     picked
 }
 
-fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut Option<usize>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuTone {
+    Normal,
+    Selected,
+    NewGroup,
+    Danger,
+    Branch,
+}
+
+pub(super) fn prepare_context_menu(ui: &mut egui::Ui, min_width: f32) {
+    ui.set_min_width(min_width.max(176.0));
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().interact_size.y = 30.0;
+}
+
+/// Paint behind the native button so focus, accessibility and keyboard
+/// activation still use the same response as pointer interaction.
+pub(super) fn context_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    tone: MenuTone,
+) -> egui::Response {
+    let selected = tone == MenuTone::Selected;
+    let accent = if ui.visuals().dark_mode { ACCENT_DEEP } else { ACCENT };
+    let fg = match tone {
+        MenuTone::Selected => accent,
+        MenuTone::Danger if enabled => palette_color(ROSE),
+        _ => palette_color(TEXT_MAIN),
+    };
+    let mut button = egui::Button::new(egui::RichText::new(label).size(14.0).color(fg))
+        .frame(true)
+        .stroke(egui::Stroke::NONE)
+        .fill(egui::Color32::TRANSPARENT);
+    if selected {
+        button = button.selected(true);
+    } else if tone == MenuTone::NewGroup {
+        button = button.right_text(
+            egui::RichText::new(tr("新建组")).size(11.5).color(palette_color(TEXT_FAINT)),
+        );
+    } else if tone == MenuTone::Branch {
+        button = button.right_text(egui::menu::SubMenuButton::arrow_atom(None));
+    }
+    let background = ui.painter().add(egui::Shape::Noop);
+    // A selected language is read-only, but must remain fully legible.
+    let alpha = ui.visuals().disabled_alpha;
+    if selected && !enabled {
+        ui.visuals_mut().disabled_alpha = 1.0;
+    }
+    let response = ui.add_enabled(enabled, button);
+    if selected && !enabled {
+        ui.visuals_mut().disabled_alpha = alpha;
+    }
+    let open = tone == MenuTone::Branch && egui::menu::MenuState::from_ui(ui, |state, _| {
+        state.open_item == Some(egui::menu::SubMenu::id_from_widget_id(response.id))
+    });
+    let hot = enabled && (open || response.hovered() || response.has_focus());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let fade = ui.ctx().animate_bool_with_time(response.id.with("menu-hover"), hot, 0.11);
+    let pressed = response.is_pointer_button_down_on();
+    let tint = match tone {
+        MenuTone::Danger => palette_color(ROSE),
+        MenuTone::Selected => accent,
+        _ => palette_color(TEXT_MAIN),
+    };
+    let base = if selected { 0.16 } else { 0.0 };
+    let strength = if pressed { 0.14 } else { fade * 0.085 };
+    ui.painter().set(
+        background,
+        egui::Shape::rect_filled(response.rect, 5.0, tint.gamma_multiply(base + strength)),
+    );
+    response
+}
+
+fn card_menu_nodes(
+    ui: &mut egui::Ui,
+    min_width: f32,
+    nodes: &[CardMenuNode<'_>],
+    picked: &mut Option<usize>,
+) {
+    prepare_context_menu(ui, min_width);
+    let max_height = (ui.ctx().content_rect().height() - 40.0).max(96.0);
+    let height: f32 = nodes.iter().map(|node| match node {
+        CardMenuNode::Separator => 11.0,
+        _ => 32.0,
+    }).sum();
+    if height > max_height {
+        egui::ScrollArea::vertical()
+            .max_height(max_height)
+            .auto_shrink([true, true])
+            .show(ui, |ui| {
+                prepare_context_menu(ui, min_width);
+                card_menu_rows(ui, nodes, picked);
+            });
+    } else {
+        card_menu_rows(ui, nodes, picked);
+    }
+}
+
+fn card_menu_rows(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut Option<usize>) {
+    let mut has_rows = false;
+    let mut divide = false;
     for node in nodes {
+        if divide && !matches!(node, CardMenuNode::Separator) {
+            ui.add(egui::Separator::default().spacing(9.0));
+            divide = false;
+        }
         match node {
-            CardMenuNode::Item {
-                id,
-                label,
-                enabled,
-            } => {
-                if ui
-                    .add_enabled(*enabled, egui::Button::new(*label))
-                    .clicked()
-                {
+            CardMenuNode::Item { id, label, enabled, tone } => {
+                if context_row(ui, label, *enabled, *tone).clicked() {
                     *picked = Some(*id);
                 }
             }
-            CardMenuNode::Submenu {
-                label,
-                enabled,
-                items,
-            } => {
-                ui.add_enabled_ui(*enabled, |ui| {
-                    ui.menu_button(*label, |ui| card_menu_nodes(ui, items, picked));
+            CardMenuNode::Submenu { label, enabled, items } => {
+                let row = context_row(ui, label, *enabled, MenuTone::Branch);
+                egui::menu::SubMenu::new().show(ui, &row, |ui| {
+                    card_menu_nodes(ui, 176.0, items, picked);
                 });
             }
             CardMenuNode::Label(text) => {
-                ui.label(*text);
+                ui.label(egui::RichText::new(*text).size(12.0).color(palette_color(TEXT_FAINT)));
             }
-            CardMenuNode::Separator => { ui.separator(); }
+            CardMenuNode::Separator => {
+                divide = has_rows;
+                continue;
+            }
         }
+        has_rows = true;
     }
 }
 
@@ -1289,7 +1398,7 @@ pub(super) fn six_ability_nodes(
         ));
     }
     if let Some(enabled) = ability.delete {
-        nodes.push(CardMenuNode::item_enabled(
+        nodes.push(CardMenuNode::danger(
             base + SIX_DELETE,
             ability.delete_label,
             enabled,

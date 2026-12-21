@@ -105,6 +105,8 @@ pub struct CanonPresentation {
     /// this is its fallback rung).
     pub commit_id: Option<String>,
     pub requested_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_modules: Vec<String>,
     pub entries: Vec<CanonPresentationEntry>,
 }
 
@@ -243,6 +245,7 @@ impl Store {
             commit_id,
             requested_language,
         )?;
+        let (resolved, missing_modules) = self.playable_entries(resolved)?;
         let mut entries = Vec::with_capacity(resolved.len());
         for entry in &resolved {
             let version = self
@@ -260,8 +263,8 @@ impl Store {
                 .get_module_record(&module_id)?
                 .map(|m| m.name)
                 .unwrap_or_default();
-            let pages = self
-                .list_module_pages(&entry.version_id, &entry.language)?
+            let pages = crate::module_model::ordered_entry_pages(&self.conn, entry)
+                .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(|p| CanonPresentationPage {
                     page_id: p.id,
@@ -290,6 +293,7 @@ impl Store {
             });
         }
         Ok(CanonPresentation {
+            missing_modules,
             index_id: index.id,
             index_name: index.name,
             commit_id: commit_id.map(|c| c.to_string()),
@@ -441,7 +445,12 @@ impl Store {
             };
             if group_built.insert((entry.version_id.clone(), entry.language.clone())) {
                 let mut pages = Vec::with_capacity(entry.pages.len());
-                for page in &entry.pages {
+                // The manifest carries the permutation separately. Transport
+                // the version in native order so a recipient applies it once.
+                let order = crate::module_model::entry_page_order(&entry.entry_json, entry.pages.len());
+                let mut native: Vec<_> = order.into_iter().zip(&entry.pages).collect();
+                native.sort_by_key(|(slot, _)| *slot);
+                for (_, page) in native {
                     if page.fingerprint.is_empty() {
                         return Err(format!(
                             "演示页面缺少内容指纹，不能取用：{}",

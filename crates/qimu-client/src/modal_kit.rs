@@ -423,14 +423,21 @@ pub(super) fn confirm(ctx: &egui::Context, id: egui::Id, spec: ConfirmSpec<'_>) 
         modal = modal.no_icon();
     }
     let response = show(ctx, modal.width(spec.width), |ui| {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(spec.body)
-                    .size(13.5)
-                    .color(palette_color(TEXT_MAIN)),
-            )
-            .wrap(),
-        );
+        let body = |ui: &mut egui::Ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(spec.body)
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                )
+                .wrap(),
+            );
+        };
+        if spec.body.chars().count() > 250 {
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, body);
+        } else {
+            body(ui);
+        }
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);

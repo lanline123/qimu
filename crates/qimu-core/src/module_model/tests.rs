@@ -4964,13 +4964,7 @@
     }
 
     #[test]
-    fn deck_duplicate_global_sort_is_isomorphic_across_blocks_and_languages() {
-        // The review counterexample form (design V2 §3.2): two
-        // blocks, each bilingual, pages interleaved in deck
-        // order. A per-entry local language sort would flatten
-        // the index side differently from the deck side; the
-        // one global sort must land both on the same sequence,
-        // so an index built from a deck is hit by that deck.
+    fn deck_duplicate_preserves_interleaved_language_order() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',2)", []).unwrap();
@@ -4992,27 +4986,15 @@
             ("zh", 0, "a-zh-1"), ("en", 0, "a-en-1"), ("zh", 0, "a-zh-2"),
             ("en", 1, "b-en-1"), ("zh", 1, "b-zh-1"), ("en", 1, "b-en-2"),
         ])).unwrap();
-        let matched = report.matched.expect("the global sort must make both sides identical");
-        assert_eq!(matched.index_id, index);
-        assert_eq!(matched.page_count, 6);
+        assert!(report.matched.is_none());
+        let same = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "a-zh-1"), ("zh", 0, "a-zh-2"), ("zh", 1, "b-zh-1"),
+        ])).unwrap();
+        assert_eq!(same.matched.unwrap().index_id, index);
     }
 
     #[test]
-    fn deck_duplicate_compares_all_groups_of_the_resolved_version() {
-        // The comparison domain is the resolved version's
-        // actual groups — every one of them — never just the
-        // group of the entry's stored language (amendment
-        // note 3: compare over what the entry set resolves
-        // to). The entry is stored for zh, but the version
-        // also carries an en group; a deck spanning both
-        // groups must hit, where a stored-language-only
-        // domain would silently drop fp-3 and miss. (An
-        // entry whose stored language the stored version
-        // does not carry at all cannot be committed in the
-        // first place — commit validates it — so the
-        // language-fallback case reaches this comparison
-        // only through resolution, whose output is exactly
-        // these groups.)
+    fn deck_duplicate_uses_presented_language_only() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
@@ -5026,9 +5008,11 @@
         let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
             ("zh", 0, "fp-1"), ("zh", 0, "fp-2"), ("en", 0, "fp-3"),
         ])).unwrap();
-        let matched = report.matched.expect("all groups of the resolved version form the domain");
-        assert_eq!(matched.index_id, index);
-        assert_eq!(matched.page_count, 3);
+        assert!(report.matched.is_none());
+        let same = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"),
+        ])).unwrap();
+        assert_eq!(same.matched.unwrap().index_id, index);
     }
 
     #[test]

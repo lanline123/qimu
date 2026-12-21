@@ -404,6 +404,9 @@ impl Store {
         &self,
         presentation: &CanonPresentation,
     ) -> Result<FrozenManifest, String> {
+        if !presentation.missing_modules.is_empty() {
+            return Err("请先修复缺失模块，再冻结发布版本".into());
+        }
         let manifest = manifest_from_presentation(presentation, crate::auth::now_ms());
         let mut staged: Vec<String> = Vec::new();
         for entry in &presentation.entries {
@@ -570,6 +573,7 @@ impl Store {
             });
         }
         Ok(Some(CanonPresentation {
+            missing_modules: Vec::new(),
             index_id: manifest.index_id,
             index_name: manifest.index_name,
             commit_id: manifest.commit_id,

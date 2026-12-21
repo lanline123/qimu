@@ -1409,6 +1409,7 @@ impl App {
         width: f32,
         title: &str,
         cover: &str,
+        item_id: &str,
         presentation: Option<&str>,
         selected: bool,
         variant: CardVariant,
@@ -1428,7 +1429,12 @@ impl App {
                 min_height: width * 9.0 / 16.0 + CARD_BODY_H,
                 title,
                 cover,
-                cover_page: 0,
+                cover_page: if presentation.is_some() { 0 } else {
+                    self.local_showroom.iter().find(|row| s(row, "id") == item_id)
+                        .and_then(|row| row["canon_entries"].as_array()?.first())
+                        .map(|entry| qimu_core::module_model::entry_cover_slot(&s(entry, "entry_json")))
+                        .unwrap_or(0)
+                },
                 cover_lang: None,
                 cover_presentation: presentation,
                 selected,

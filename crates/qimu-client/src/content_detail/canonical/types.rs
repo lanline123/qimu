@@ -931,6 +931,17 @@ impl CanonicalUnit {
         }
     }
 
+    /// Card actions use the visible selection only when it includes this card.
+    pub(crate) fn card_reference_ids(&self, reference_id: &str) -> Vec<String> {
+        if !self.selected_refs.iter().any(|id| id == reference_id) {
+            return vec![reference_id.to_owned()];
+        }
+        self.selected_in_shown_order()
+            .into_iter()
+            .map(|page| page.reference_id.clone())
+            .collect()
+    }
+
     /// The selected pages in the shown group's
     /// presentation order (line YA): the one order every
     /// selection consumer works in, now that the

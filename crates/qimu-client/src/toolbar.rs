@@ -143,10 +143,9 @@ impl App {
                             }
                             let lang_options = self.mark_lang_options();
                             import_resp.context_menu(|ui| {
-                                ui.set_min_width(140.0);
+                                prepare_context_menu(ui, 176.0);
                                 for (code, label) in &lang_options {
-                                    if ui
-                                        .button(format!("导入为{label}"))
+                                    if context_row(ui, &format!("导入为{label}"), true, MenuTone::Normal)
                                         .clicked()
                                     {
                                         self.act_import_ppt_as(code);

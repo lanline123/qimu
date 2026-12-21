@@ -443,6 +443,9 @@ impl App {
         mode: DcMode,
         from: usize,
     ) -> bool {
+        if matches!(mode, DcMode::Play | DcMode::Presenter) && !self.showroom_skip_allowed(item_id) {
+            return true;
+        }
         // The direct road first (when its switch is on): a
         // local item resolves to its page entities and opens
         // with no export at all — no assembled file, no
@@ -455,6 +458,7 @@ impl App {
             .as_ref()
             .and_then(|l| l.showroom_deck_spec(item_id, &self.presentation_language(item_id), true));
         if let Some(Ok(spec)) = spec {
+            let from = from.min(spec.pages.len().saturating_sub(1));
             if self.try_direct_show(title, &spec, mode, from) {
                 return true;
             }
@@ -473,7 +477,7 @@ impl App {
                 return true;
             }
         };
-        self.open_deck_views_path(title, &path, page_count, mode, from)
+        self.open_deck_views_path(title, &path, page_count, mode, from.min((page_count.max(1) - 1) as usize))
     }
 
     /// THE unified view opener (views unification, user ruling
@@ -810,6 +814,7 @@ impl App {
     /// (present_via_deckcraft); this stays for PowerPoint/WPS, and
     /// now shares the notes-carrying export with the jump path.
     pub(crate) fn present_showroom(&mut self, item_id: &str, title: &str) {
+        if !self.showroom_skip_allowed(item_id) { return; }
         match self.export_for_present(item_id) {
             Ok((path, _)) => match spawn_open(&path) {
                 Ok(_) => self.msg = format!("已打开演示：{title}（系统默认演示应用）"),

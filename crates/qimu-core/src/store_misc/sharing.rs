@@ -408,7 +408,10 @@ impl Store {
         };
         Self::push_share_content_fact(facts, &version.id);
         Self::push_share_content_fact(facts, &entry.language);
-        match self.list_module_pages(&version.id, &entry.language) {
+        let resolved = crate::module_model::ModuleIndexEntry {
+            version_id: version.id.clone(), ..entry.clone()
+        };
+        match crate::module_model::ordered_entry_pages(&self.conn, &resolved) {
             Ok(pages) => {
                 Self::push_share_content_fact(facts, &pages.len().to_string());
                 for (index, page) in pages.iter().enumerate() {
@@ -1605,8 +1608,7 @@ impl Store {
             {
                 continue;
             }
-            let pages = self
-                .list_module_pages(&version.id, &entry.language)
+            let pages = crate::module_model::ordered_entry_pages(&self.conn, &entry)
                 .map(|ps| ps.into_iter().map(|pg| pg.id).collect())
                 .unwrap_or_default();
             out.push((version, entry.language, pages));

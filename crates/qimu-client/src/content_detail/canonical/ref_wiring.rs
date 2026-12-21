@@ -181,7 +181,7 @@ pub(crate) enum CanonicalRefAct {
     DeleteSelection {
         reference_ids: Vec<String>,
     },
-    /// Move one shown reference into another language group
+    /// Move shown references into another language group
     /// of the active version (line VB, user ruling
     /// 2026-12-06 23:08 — the page card's 标记语言 menu).
     /// The runner lands it through the unified service's
@@ -189,7 +189,7 @@ pub(crate) enum CanonicalRefAct {
     /// standing language-group creation seat when the
     /// active version has no group for the language yet.
     MoveRefToLanguage {
-        reference_id: String,
+        reference_ids: Vec<String>,
         language: String,
         create_group: bool,
     },

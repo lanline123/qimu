@@ -854,14 +854,15 @@ impl App {
         // this seam first so the action lands at this
         // position (the action drain runs in push order).
         resp.context_menu(|ui| {
-            if ui.button("定位到此插入缝").clicked() {
+            prepare_context_menu(ui, 176.0);
+            if context_row(ui, "定位到此插入缝", true, MenuTone::Normal).clicked() {
                 actions.push(CanonicalAction::ActivateSeam {
                     before: before.clone(),
                     after: after.clone(),
                 });
                 ui.close();
             }
-            if ui.button("从页面库选").clicked() {
+            if context_row(ui, "从页面库选", true, MenuTone::Normal).clicked() {
                 actions.push(CanonicalAction::ActivateSeam {
                     before: before.clone(),
                     after: after.clone(),
@@ -869,7 +870,7 @@ impl App {
                 actions.push(CanonicalAction::OpenPick);
                 ui.close();
             }
-            if ui.button("插入 PPT 文件").clicked() {
+            if context_row(ui, "插入 PPT 文件", true, MenuTone::Normal).clicked() {
                 actions.push(CanonicalAction::ActivateSeam {
                     before: before.clone(),
                     after: after.clone(),
@@ -884,9 +885,7 @@ impl App {
                 self.clip_payload_kind(),
                 Some("entries") | Some("versions") | Some("modules")
             );
-            if ui
-                .add_enabled(paste_ready, egui::Button::new("粘贴到此位"))
-                .clicked()
+            if context_row(ui, "粘贴到此位", paste_ready, MenuTone::Normal).clicked()
             {
                 actions.push(CanonicalAction::ActivateSeam {
                     before: before.clone(),
@@ -895,7 +894,7 @@ impl App {
                 actions.push(CanonicalAction::Paste);
                 ui.close();
             }
-            if active && ui.button("取消定位").clicked() {
+            if active && context_row(ui, "取消定位", true, MenuTone::Normal).clicked() {
                 actions.push(CanonicalAction::ClearTarget);
                 ui.close();
             }
@@ -936,6 +935,35 @@ impl App {
         entry_drag_armed: bool,
         actions: &mut Vec<CanonicalAction>,
     ) -> (egui::Rect, Vec<egui::Rect>) {
+        if let Some((name, restorable)) = self.reference_snapshot().ok()
+            .and_then(|refs| refs.missing.get(&card.module_id).cloned()
+                .map(|name| (name, refs.restorable.contains(&card.module_id))))
+        {
+            let mut blocked = Vec::new();
+            let frame = card_frame().show(ui, |ui| {
+                ui.set_min_width(card_inner_width);
+                ui.set_min_height(100.0);
+                ui.label(egui::RichText::new(format!("{} · {name}  已删除", pos + 1)).weak().strong());
+                ui.small("保留原位置，放映时可跳过此模块。");
+                ui.add_enabled_ui(!entry_drag_armed, |ui| {
+                    ui.horizontal(|ui| {
+                        let restore = ui.add_enabled(restorable, egui::Button::new(
+                            if restorable { "恢复模块" } else { "已彻底删除" }));
+                        blocked.push(restore.rect);
+                        if restore.clicked() { self.restore_missing_module(&card.module_id); }
+                        let replace = ui.button("替换模块");
+                        blocked.push(replace.rect);
+                        if replace.clicked() {
+                            actions.push(CanonicalAction::OpenReplace(canonical_entry_id(&card.stored)));
+                        }
+                        let remove = ui.button("移除引用");
+                        blocked.push(remove.rect);
+                        if remove.clicked() { actions.push(CanonicalAction::DeleteEntry(pos)); }
+                    });
+                });
+            });
+            return (frame.response.rect, blocked);
+        }
         let toggle_block =
             canonical_toggle_block_reason(stored_entries, &card.stored, &card.resolved);
         self.canonical_entry_card_body(
@@ -946,6 +974,7 @@ impl App {
             &card.version_number,
             card.is_latest,
             card.page_count,
+            &s(&card.resolved, "entry_json"),
             card.missing_translation,
             None,
             card_inner_width,
@@ -970,6 +999,7 @@ impl App {
         version_number: &str,
         is_latest: bool,
         page_count: usize,
+        entry_json: &str,
         missing_translation: bool,
         note: Option<&str>,
         card_inner_width: f32,
@@ -1003,7 +1033,7 @@ impl App {
         } else if page_count == 0 {
             vec![0]
         } else {
-            (0..page_count).collect()
+            qimu_core::module_model::entry_page_order(entry_json, page_count)
         };
         // The cover column's width adapts to the list's
         // length, the original's arithmetic verbatim: a
@@ -1038,6 +1068,23 @@ impl App {
                         // tiles wrap inside the cover column.
                         ui.vertical(|ui| {
                             ui.set_width(cover_width);
+                            if page_count > 1 && !tile_pages.iter().copied().eq(0..page_count) {
+                                ui.horizontal(|ui| {
+                                    ui.strong("自定义页序");
+                                    if editable {
+                                        let reset = ui.add_enabled(!entry_drag_armed, egui::Button::new("恢复模块原序").small());
+                                        blocked_rects.push(reset.rect);
+                                        if reset.clicked() {
+                                            if let Some(actions) = actions.as_deref_mut() {
+                                                actions.push(CanonicalAction::SetPageOrder {
+                                                    entry_id: entry_id.clone(), version_id: version_id.into(),
+                                                    order: Vec::new(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                             if version_id.is_empty() {
                                 ui.label(tr("无可用版本"));
                             } else {
@@ -1061,24 +1108,43 @@ impl App {
                                         ui.add_space(thumb_gap);
                                     }
                                     ui.horizontal(|ui| {
-                                        for &page in chunk {
-                                            // A tile's double
-                                            // click opens the
-                                            // page in the
-                                            // lightbox — the
-                                            // canonical
-                                            // counterpart of
-                                            // the original's
-                                            // open_entry_light
-                                            // (open_canonical_
-                                            // light over the
-                                            // resolved version).
-                                            let tile_resp =
-                                                self.thumb_response(ui, &vid, page, tile_w, false);
-                                            blocked_rects.push(tile_resp.rect);
-                                            if tile_resp.double_clicked() && editable && !entry_drag_armed {
-                                                self.open_canonical_light(&vid, page);
-                                            }
+                                        for (col, &page) in chunk.iter().enumerate() {
+                                            let at = row_start * columns + col;
+                                            ui.vertical(|ui| {
+                                                ui.set_width(tile_w);
+                                                let tile = self.thumb_response(ui, &vid, page, tile_w, false);
+                                                blocked_rects.push(tile.rect);
+                                                if tile.double_clicked() && editable && !entry_drag_armed {
+                                                    self.open_canonical_light(&vid, page);
+                                                }
+                                                if editable && page_count > 1 {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        ui.small(format!("原第 {} 页", page + 1));
+                                                        for (label, dest) in [
+                                                            ("前移", at.checked_sub(1)),
+                                                            ("后移", (at + 1 < page_count).then_some(at + 1)),
+                                                        ] {
+                                                            let button = ui.add_enabled(
+                                                                !entry_drag_armed && dest.is_some(),
+                                                                egui::Button::new(label).small(),
+                                                            ).on_hover_text("只调整此索引的页序");
+                                                            blocked_rects.push(button.rect);
+                                                            if button.clicked() {
+                                                                if let (Some(to), Some(actions)) = (dest, actions.as_deref_mut()) {
+                                                                    let mut order = tile_pages.clone();
+                                                                    order.swap(at, to);
+                                                                    actions.push(CanonicalAction::SetPageOrder {
+                                                                        entry_id: entry_id.clone(),
+                                                                        version_id: vid.clone(),
+                                                                        order,
+                                                                    });
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
                                         }
                                     });
                                 }
@@ -1424,6 +1490,7 @@ impl App {
         version_number: &str,
         is_latest: bool,
         page_count: usize,
+        entry_json: &str,
         note: Option<&str>,
         card_inner_width: f32,
     ) {
@@ -1435,6 +1502,7 @@ impl App {
             version_number,
             is_latest,
             page_count,
+            entry_json,
             false,
             note,
             card_inner_width,

@@ -369,13 +369,15 @@ pub fn group_organize_pages(inputs: &[OrganizePageInput]) -> Vec<OrganizeGroup> 
     // derivation this category lifts to groups).
     {
         let mut uf = UnionFind::new(inputs.len());
-        for signal in 0..2 {
+        {
             let mut by_signal: HashMap<&str, Vec<usize>> = HashMap::new();
             for (i, p) in inputs.iter().enumerate() {
                 if claimed.contains(&i) {
                     continue;
                 }
-                let key = if signal == 0 { &p.text_fp } else { &p.loose_fp };
+                // A shared heading or sparse template text alone is not a
+                // visual match. Never link unrelated slides transitively by text.
+                let key = &p.loose_fp;
                 if !key.is_empty() {
                     by_signal.entry(key.as_str()).or_default().push(i);
                 }
@@ -405,7 +407,7 @@ pub fn group_organize_pages(inputs: &[OrganizePageInput]) -> Vec<OrganizeGroup> 
             let reason = if shares_text {
                 "页面文字完全相同，但内容指纹不同（版式或画面有别）"
             } else {
-                "宽松指纹相同，是同一页的另一次保存（序列化漂移）"
+                "版式和内容相似，仅供人工核对，没有自动合并"
             };
             for &i in &members {
                 claimed.insert(i);
@@ -793,12 +795,12 @@ mod tests {
     }
 
     #[test]
-    fn similar_pages_group_by_loose_signal_as_one_component() {
+    fn shared_text_does_not_bridge_distinct_pages() {
         let mut a = input("a", "甲页", "m1", &["v1"]);
         let mut b = input("b", "乙页", "m2", &["v2"]);
         let mut c = input("c", "丙页", "m3", &["v3"]);
         // a-b share the text fingerprint, b-c the loose one:
-        // one component of three, not two pairs.
+        // only b-c have enough evidence to show as visually similar.
         a.text_fp = "text-shared".into();
         b.text_fp = "text-shared".into();
         b.loose_fp = "loose-shared".into();
@@ -806,8 +808,8 @@ mod tests {
         let d = input("d", "丁页", "m4", &["v4"]);
         let groups = group_organize_pages(&[a, b, c, d]);
         assert_eq!(categories(&groups), vec![OrganizeCategory::Similar]);
-        assert_eq!(member_ids(&groups[0]), vec!["a", "b", "c"]);
-        assert!(groups[0].reason.contains("文字完全相同"));
+        assert_eq!(member_ids(&groups[0]), vec!["b", "c"]);
+        assert!(groups[0].reason.contains("人工核对"));
     }
 
     #[test]

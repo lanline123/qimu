@@ -34,12 +34,12 @@
 /// Minimum counted letters before any verdict is allowed:
 /// below this a stray foreign word (a brand name in a title)
 /// could outvote the page's real language.
-const MIN_LETTERS: u32 = 10;
+const MIN_LETTERS: u64 = 10;
 
 /// The winning family's minimum share of the counted letters
 /// (60%): a plurality is not enough — the page must be clearly
 /// OF one language, not merely leaning toward it.
-fn dominates(part: u32, total: u32) -> bool {
+fn dominates(part: u64, total: u64) -> bool {
     part * 5 >= total * 3
 }
 
@@ -49,49 +49,63 @@ fn dominates(part: u32, total: u32) -> bool {
 /// script family dominates — the caller then keeps the
 /// standing import default for the page.
 pub fn detect_page_language(text: &str) -> Option<&'static str> {
-    let (mut kana, mut hangul, mut han, mut latin) = (0u32, 0u32, 0u32, 0u32);
-    for ch in text.chars() {
-        match ch {
-            // Hiragana, katakana, and the halfwidth katakana
-            // block some decks carry.
-            '\u{3040}'..='\u{30ff}' | '\u{ff66}'..='\u{ff9d}' => kana += 1,
-            // Hangul syllables plus the jamo blocks.
-            '\u{ac00}'..='\u{d7a3}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' => {
-                hangul += 1
-            }
-            // CJK unified ideographs (ext A + the main block).
-            '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' => han += 1,
-            // ASCII letters and the Latin-1 / Extended-A letter
-            // ranges (é, ü, ł … all read as the Latin family).
-            'a'..='z' | 'A'..='Z' | '\u{c0}'..='\u{ff}' | '\u{100}'..='\u{17f}' => {
-                if ch.is_alphabetic() {
-                    latin += 1;
+    let (mut kana, mut hangul, mut han, mut latin, mut other) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut words = 0usize;
+    let mut prose_words = 0usize;
+    for token in text.split_whitespace() {
+        // URL/email fragments, file paths, IDs and model numbers often
+        // account for most of the Latin characters on a short Chinese slide.
+        // Still count any Chinese label attached to the same token.
+        let lower = token.to_ascii_lowercase();
+        let technical = lower.contains("://") || lower.contains("www.")
+            || token.contains('@') || token.contains('\\')
+            || token.chars().any(|ch| ch.is_ascii_digit());
+        for ch in token.chars().filter(|c| c.is_alphabetic()) {
+            match ch {
+                // Exclude Japanese punctuation, interpuncts and vowel marks.
+                '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'
+                | '\u{ff66}'..='\u{ff6f}' | '\u{ff71}'..='\u{ff9d}' => kana += 1,
+                '\u{ac00}'..='\u{d7a3}' | '\u{1100}'..='\u{11ff}'
+                | '\u{3130}'..='\u{318f}' => hangul += 1,
+                '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+                | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}' => han += 1,
+                _ if is_latin(ch) => {
+                    if !technical { latin += 1; }
                 }
+                _ => other += 1,
             }
-            _ => {}
+        }
+        if !technical {
+            for word in token.split(|ch| !is_latin(ch)) {
+                if word.chars().count() < 2 { continue; }
+                words += 1;
+                if word.chars().any(char::is_lowercase) { prose_words += 1; }
+            }
         }
     }
-    let total = kana + hangul + han + latin;
-    if total < MIN_LETTERS {
-        return None;
-    }
-    // Japanese first: kana in force (≥2 — a single stray kana
-    // proves nothing) with the kana+kanji family dominant and
-    // hangul negligible. A Chinese page has no kana at all, so
-    // it can never land here.
-    if kana >= 2 && dominates(kana + han, total) && hangul * 10 <= total {
+    let total = kana + hangul + han + latin + other;
+    if total < MIN_LETTERS { return None; }
+    // A quoted Japanese term on a Chinese page is weak evidence.
+    if kana >= 3 && kana * 8 >= kana + han && dominates(kana + han, total)
+        && hangul * 10 <= total
+    {
         return Some("ja");
     }
-    if dominates(hangul, total) {
-        return Some("ko");
-    }
-    if dominates(han, total) {
-        return Some("zh");
-    }
-    if dominates(latin, total) {
+    if dominates(hangul, total) { return Some("ko"); }
+    if dominates(han, total) { return Some("zh"); }
+    // English letters are counted individually, while each Han character
+    // can represent a word. Require actual prose on mixed-script pages.
+    if dominates(latin, total) && words >= 2
+        && (han + kana + hangul == 0 || (prose_words >= 3 && latin >= 4 * (han + kana + hangul)))
+    {
         return Some("en");
     }
     None
+}
+
+fn is_latin(ch: char) -> bool {
+    matches!(ch, 'a'..='z' | 'A'..='Z' | '\u{c0}'..='\u{24f}'
+        | '\u{ff21}'..='\u{ff3a}' | '\u{ff41}'..='\u{ff5a}') && ch.is_alphabetic()
 }
 
 #[cfg(test)]
@@ -116,6 +130,20 @@ mod tests {
             detect_page_language("This is an English slide describing the whole plan"),
             Some("en")
         );
+    }
+
+    #[test]
+    fn mixed_slide_noise_does_not_change_chinese_to_another_language() {
+        for text in [
+            "企业介绍 https://www.example.com/technology contact@example.com",
+            "产品方案 AI GPU CPU SSD NVIDIA RTX4090",
+            "公司概况 ・ 核心产品 ・ 研发体系 ・ 服务能力",
+            "项目介绍 Product Overview",
+            "这是中文产品介绍页面，只有一个日文品牌名テスト，其余文字都是中文",
+        ] {
+            assert!(matches!(detect_page_language(text), Some("zh") | None), "{text}");
+        }
+        assert_eq!(detect_page_language("SuperLongBrandName"), None);
     }
 
     #[test]

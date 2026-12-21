@@ -998,7 +998,7 @@ impl App {
                                                 min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
                                                 title: &name,
                                                 cover,
-                                                cover_page: 0,
+                                                cover_page: fact.map_or(0, |f| f.cover_page),
                                                 cover_lang: None,
                                                 cover_presentation: None,
                                                 selected,
@@ -1023,6 +1023,7 @@ impl App {
                                                     );
                                                 }
                                                 card_tag_row(ui, &tags, |ui| {
+                                                    app.missing_chip(ui, &id, false);
                                                     // Bottom-to-top
                                                     // (ruling
                                                     // 2026-12-12): any
@@ -1842,7 +1843,7 @@ impl App {
                             DragFloatFace {
                                 title: title.clone(),
                                 cover: cover.to_string(),
-                                cover_page: 0,
+                                cover_page: fact.map_or(0, |f| f.cover_page),
                                 cover_lang: None,
                                 cover_presentation: None,
                                 tags: CardTags {

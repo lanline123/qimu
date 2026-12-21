@@ -1896,6 +1896,24 @@ impl App {
                     tr("及其回收站中的全部版本将被永久删除，不可恢复。")
                 )
             };
+            let mut body = body;
+            match self.reference_snapshot() {
+                Ok(refs) => {
+                    for (kind, map) in [("索引", &refs.indexes), ("演示", &refs.shows)] {
+                        let names = map.values()
+                            .filter(|(_, ids)| confirm.rows.iter().any(|r| ids.contains(&r.module_id)))
+                            .map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+                        if !names.is_empty() {
+                            body.push_str(&format!("\n仍有引用的{kind}：{}", names.join("、")));
+                        }
+                    }
+                    body.push_str("\n引用位置将保留模块名称，之后只能替换或移除。");
+                }
+                Err(e) => {
+                    self.say(format!("无法读取引用，已取消彻底删除：{e}"));
+                    return;
+                }
+            }
             crate::modal_kit::confirm(
                 ui.ctx(),
                 egui::Id::new("canon_trash_module_confirm"),

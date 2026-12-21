@@ -1101,20 +1101,10 @@ impl LocalStore {
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty());
         let store = self.store.lock().unwrap();
-        let entries = store
-            .read_showroom_canon_entries(index_id, commit_id, None)
-            .ok()?;
-        if entries.is_empty() {
-            return None;
-        }
-        let mut fingerprints = Vec::new();
-        for entry in &entries {
-            let pages = store
-                .list_module_pages(&entry.version_id, &entry.language)
-                .ok()?;
-            fingerprints.extend(pages.iter().map(|page| page.fingerprint.clone()));
-        }
-        Some(fingerprints)
+        let pres = store.read_canon_presentation(index_id, commit_id, None).ok()?;
+        if pres.entries.is_empty() { return None; }
+        Some(pres.entries.into_iter().flat_map(|entry| entry.pages)
+            .map(|page| page.fingerprint).collect())
     }
 
     /// The (version, language group, slot) address one page
@@ -1163,6 +1153,8 @@ impl LocalStore {
         // Resolve + read (reads only): any failure here
         // leaves the store untouched.
         let mut entity_ids: Vec<String> = Vec::new();
+        let mut blocks = Vec::new();
+        let mut cursor = 0;
         {
             let store = self.store.lock().unwrap();
             for (version_id, slot) in pages {
@@ -1184,8 +1176,33 @@ impl LocalStore {
                     .get(*slot)
                     .ok_or_else(|| "页序与内容不一致，请重新打开演示后再试".to_string())?;
                 entity_ids.push(page.id.clone());
+                if entity_ids.len() == cursor + 1 {
+                    let end = cursor + group.len();
+                    if let Some(slice) = pages.get(cursor..end) {
+                        let order: Vec<_> = slice.iter().map(|(_, slot)| *slot).collect();
+                        if slice.iter().all(|(id, _)| id == version_id)
+                            && qimu_core::module_model::valid_page_order(&order, group.len())
+                        {
+                            let v = store.get_module_version(version_id)?.ok_or("版本不存在")?;
+                            blocks.push(qimu_core::module_model::ImportAutoIndexBlock {
+                                module_id: v.module_id, version_id: version_id.clone(), language,
+                                reused: v.kind == qimu_core::module_model::VersionKind::Formal,
+                                page_order: order,
+                            });
+                            cursor = end;
+                        }
+                    }
+                }
             }
         }
+        if cursor == pages.len() {
+            let index_id = self.lock_timed("save_reordered_index").create_ordered_copy_index(
+                title, &self.owner.display_name, &self.default_group_id, &blocks,
+            )?;
+            return self.save_canonical_showroom_copy(title, intro, &index_id);
+        }
+        // Partial selections or pages interleaved across modules cannot
+        // be represented as a permutation of whole groups.
         let (module_id, version_id) = {
             let mut store = self.store.lock().unwrap();
             let module = store.create_module_in_group(title, "", &self.default_group_id, "")?;

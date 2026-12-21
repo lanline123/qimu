@@ -44,6 +44,7 @@ impl App {
             Some(body),
         ) {
             Ok(_) => {
+                self.content.refs_cache = None;
                 self.msg = "已提交".to_string();
                 true
             }
@@ -452,6 +453,7 @@ impl App {
         let first = entries.first();
         let fact = CanonicalWallFact {
             head_commit_id: head_now,
+            cover_page: first.map(|e| qimu_core::module_model::entry_cover_slot(&s(e, "entry_json"))).unwrap_or(0),
             cover_version_id: first.map(|e| s(e, "version_id")).unwrap_or_default(),
             entry_version_ids: entries
                 .iter()

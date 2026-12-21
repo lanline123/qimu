@@ -218,6 +218,8 @@ impl App {
                         if s(&d.item, "id") == id && d.view_lang.is_some()
                 );
                 if switched {
+                    let missing = self.missing_names(&id, true);
+                    if !self.confirm_skip(&missing, pages.len()) { return; }
                     self.present_switched_pages(&title, &pages, mode, from);
                     return;
                 }

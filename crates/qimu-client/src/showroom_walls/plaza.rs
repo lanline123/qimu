@@ -346,11 +346,13 @@ impl App {
             width,
             &title,
             &cover,
+            &id,
             presentation.as_deref(),
             selected,
             self.card_mine(&s(item, "submitted_by")),
             self.showroom_cut(&id),
             |app, ui| {
+                app.missing_chip(ui, &id, true);
                 let intro = s(item, "intro");
                 if !intro.is_empty() {
                     ui.add(
@@ -520,25 +522,19 @@ impl App {
         let cur = self.plaza_folder_of(&id);
         let options = self.plaza_folder_options();
         let mut folder_targets: Vec<String> = vec![String::new()];
-        let mut folder_labels: Vec<String> = vec![if cur.is_empty() {
-            "✓ 无文件夹（仅在「全部」显示）".to_string()
-        } else {
-            "无文件夹（仅在「全部」显示）".to_string()
-        }];
+        let mut folder_labels = vec!["无文件夹（仅在「全部」显示）".to_string()];
         for (fid, name, depth) in &options {
             folder_targets.push(fid.clone());
-            folder_labels.push(format!(
-                "{}{}{name}",
-                if cur == *fid { "✓ " } else { "" },
-                "　".repeat(*depth)
-            ));
+            folder_labels.push(format!("{}{name}", "　".repeat(*depth)));
         }
         let mut folder_nodes: Vec<CardMenuNode> = Vec::new();
         for (row, label) in folder_labels.iter().enumerate() {
             if row == 1 {
                 folder_nodes.push(CardMenuNode::Separator);
             }
-            folder_nodes.push(CardMenuNode::item(usize::MAX - row, label));
+            folder_nodes.push(CardMenuNode::choice(
+                usize::MAX - row, label, cur == folder_targets[row], false,
+            ));
         }
         nodes.push(CardMenuNode::submenu("移动到文件夹", folder_nodes));
         match card_context_menu(&response, 160.0, &nodes) {

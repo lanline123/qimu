@@ -673,6 +673,7 @@ async fn module_index_pptx_request(
                     store.read_module_index_entries_resolved_for_language(&commit_id, requested)
                         .map_err(bad)?
                 };
+                let (entries, missing_modules) = store.playable_index_entries(&index_id, req.pins, entries).map_err(bad)?;
                 let (pkgs, bindings, scripts) = if req.pins {
                     store.strategy_export_material(&index_id, &entries).map_err(bad)?
                 } else {
@@ -690,7 +691,7 @@ async fn module_index_pptx_request(
                 let snapshot = json!({
                     "branch": if req.pins || req.commit_id.is_some() { commit.branch.as_str() } else { branch },
                     "commit_id": commit_id.clone(),
-                    "entries": rows,
+                    "entries": rows, "missing_modules": missing_modules,
                     "image_quality": image_quality_key(image_quality)?,
                 });
                 let source = SourceRef {

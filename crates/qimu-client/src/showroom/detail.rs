@@ -114,6 +114,29 @@ impl App {
     /// in entry order; clicking a page opens the large preview.
     pub(crate) fn showroom_deck(&mut self, ui: &mut egui::Ui, st: &mut DeckState) {
         let item = st.item.clone();
+        let id = s(&item, "id");
+        if let Ok(refs) = self.reference_snapshot() {
+            if let Some((_, modules)) = refs.shows.get(&id) {
+                for mid in modules {
+                    if let Some(name) = refs.missing.get(mid) {
+                        ui.horizontal(|ui| {
+                            ui.weak(format!("已删除 · {name}　放映时可跳过"));
+                            if refs.restorable.contains(mid) && ui.small_button("恢复模块").clicked() {
+                                self.restore_missing_module(mid);
+                                let lang = st.view_lang.clone().unwrap_or_else(|| self.pref_lang());
+                                if let Some(pres) = self.canon_item_presentation_at(&item, &lang) {
+                                    let (pages, titles, _) = canon_presentation_rows(&pres);
+                                    st.pages = pages;
+                                    st.titles = titles;
+                                    st.item["canon_entries"] = json!(pres.resolved_entries());
+                                }
+                            }
+                            ui.small("可在来源索引中替换或移除引用后重新发布");
+                        });
+                    }
+                }
+            }
+        }
         // No crumb row on this page (prototype parity +
         // top-height unification, user ruling 2026-11-28): the
         // prototype deck detail starts at the title. Return

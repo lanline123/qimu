@@ -316,6 +316,20 @@
     }
 
     #[test]
+    fn card_actions_keep_selected_references_in_page_order() {
+        let mut cu = CanonicalUnit::not_found(String::new());
+        cu.pages = vec![
+            page_row("p1", "r1"),
+            page_row("p2", "r2"),
+            page_row("p1", "r3"),
+        ];
+        cu.toggle_ref_selection("r3");
+        cu.toggle_ref_selection("r1");
+        assert_eq!(cu.card_reference_ids("r3"), ["r1", "r3"]);
+        assert_eq!(cu.card_reference_ids("r2"), ["r2"]);
+    }
+
+    #[test]
     fn session_preservation_keeps_editor_for_a_standing_page() {
         // Line YA's regression pin: the snapshot reload
         // validates the page editor against the FILLED

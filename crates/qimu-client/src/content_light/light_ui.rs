@@ -2321,25 +2321,16 @@ impl App {
                             Ok(())
                         };
                         created.and_then(|_| {
-                            // Batch move-in (S5): each
-                            // reference lands after the
-                            // previous, so the batch keeps
-                            // its order at the seam.
-                            let mut prev = before;
-                            let mut last = None;
-                            for rid in &reference_ids {
-                                last = Some(self.page_ref_move_to_language_at(
-                                    rid,
-                                    &version_id,
-                                    &code,
-                                    prev.clone(),
-                                    after.clone(),
-                                    false,
-                                    &pages,
-                                )?);
-                                prev = Some(rid.clone());
-                            }
-                            Ok(last)
+                            self.page_ref_move_to_language_at(
+                                &reference_ids,
+                                &version_id,
+                                &code,
+                                before,
+                                after,
+                                false,
+                                &pages,
+                            )
+                            .map(Some)
                         })
                     }
                     RailAct::Six {

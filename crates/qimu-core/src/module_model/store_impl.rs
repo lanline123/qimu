@@ -5,6 +5,13 @@
 use super::*;
 
 impl crate::store::Store {
+    pub fn create_ordered_copy_index(
+        &mut self, title: &str, author: &str, group_id: &str, blocks: &[ImportAutoIndexBlock],
+    ) -> Result<String, String> {
+        create_import_auto_index(&mut self.conn, title, title, author, group_id, "", blocks)
+            .map_err(|e| e.to_string())?.ok_or_else(|| "没有可保存的页面".into())
+    }
+
     pub fn create_module_record(&self, name: &str, description: &str) -> Result<Module, String> {
         create_module(&self.conn, name, description).map_err(|e| e.to_string())
     }
@@ -2055,7 +2062,8 @@ impl crate::store::Store {
         if let Some(rows) = self.frozen_presentation_entries(index_id)? {
             return Ok(rows);
         }
-        self.standing_showroom_entries(index_id, commit_id, requested_language)
+        self.playable_entries(self.standing_showroom_entries(index_id, commit_id, requested_language)?)
+            .map(|(entries, _)| entries)
     }
 
     fn frozen_presentation_entries(&self, index_id: &str) -> Result<Option<Vec<ModuleIndexEntry>>, String> {
@@ -2146,8 +2154,8 @@ impl crate::store::Store {
             let version = get_resolved_version(&self.conn, &entry.version_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
-            let pages =
-                list_pages(&self.conn, &version.id, &entry.language).map_err(|e| e.to_string())?;
+            let resolved = ModuleIndexEntry { version_id: version.id.clone(), ..entry.clone() };
+            let pages = ordered_entry_pages(&self.conn, &resolved).map_err(|e| e.to_string())?;
             let mut fps = Vec::with_capacity(pages.len());
             let mut scripts = Vec::with_capacity(pages.len());
             for (position, page) in pages.iter().enumerate() {

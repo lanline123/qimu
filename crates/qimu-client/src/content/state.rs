@@ -80,6 +80,9 @@ pub(crate) struct ContentState {
     /// confirmed answer runs the module-bin route. Entries
     /// are (module id, display name, active version count),
     /// in selection order.
+    pub(crate) refs_cache: Option<(std::time::Instant, std::sync::Arc<qimu_core::module_model::ModuleReferences>)>,
+    pub(crate) replacement: Option<String>,
+    pub(crate) replacement_choices: Option<Vec<(String, String)>>,
     pub(crate) module_delete_confirm: Option<Vec<(String, String, usize)>>,
     /// A module merge standing at its three-choice review
     /// (user ruling 2026-12-20: merge popups stand — the
@@ -169,6 +172,9 @@ impl Default for ContentState {
             module_multi: Vec::new(),
             module_rename: None,
             module_name_focus: false,
+            refs_cache: None,
+            replacement: None,
+            replacement_choices: None,
             module_delete_confirm: None,
             merge_review: None,
             module_card_drag: None,

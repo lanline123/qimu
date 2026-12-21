@@ -65,6 +65,7 @@ impl App {
             width,
             &title,
             &cover,
+            &id,
             presentation.as_deref(),
             selection_contains(
                 &self.showroom.selected_card,
@@ -102,6 +103,7 @@ impl App {
                     ..Default::default()
                 };
                 card_tag_row(ui, &tags, |ui| {
+                    app.missing_chip(ui, &id, true);
                     src_zone_chip(ui, item);
                     // Bottom-to-top review chip (ruling
                     // 2026-12-12): referenced versions, the

@@ -14,6 +14,7 @@ mod canon_present;
 mod chrome_icons;
 mod community;
 mod content;
+mod module_refs;
 mod content_detail;
 mod unit_create;
 mod unit_header;
@@ -2701,7 +2702,7 @@ impl eframe::App for App {
         // Drain import worker events for the current generation.
         while let Ok(ev) = self.import_rx.try_recv() {
             match ev {
-                ImportEvent::Done(g, Ok((m, landed_modules))) => {
+                ImportEvent::Done(g, Ok((m, landed_modules, imported_index))) => {
                     if g == self.import_gen {
                         self.importing = None;
                         self.open_refresh_pending = false;
@@ -2725,7 +2726,7 @@ impl eframe::App for App {
                         // the standing insertion here — the
                         // composition's second half, spent
                         // only when its ticket stands.
-                        self.canonical_import_insert_finish(&m, &landed_modules);
+                        self.canonical_import_insert_finish(&m, &landed_modules, imported_index.as_deref());
                     }
                     // A LAN share save that imported cleanly
                     // leaves 待保存 (lan_share.rs).

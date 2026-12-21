@@ -433,6 +433,7 @@ impl App {
                         number,
                         *is_latest,
                         *page_count,
+                        &s(&entries[pos], "entry_json"),
                         None,
                         card_inner_width,
                     );
@@ -524,7 +525,8 @@ impl App {
             let removed = rows_of("removed");
             let slot_changes = rows_of("slot_changes");
             let moved = rows_of("moved");
-            if added.is_empty() && removed.is_empty() && slot_changes.is_empty() && moved.is_empty() {
+            let orders = rows_of("page_order_changes");
+            if added.is_empty() && removed.is_empty() && slot_changes.is_empty() && moved.is_empty() && orders.is_empty() {
                 sections.push(("".to_string(), vec!["两个提交的条目完全一致。".to_string()]));
             } else {
                 let number_of = |version_id: &str| -> String {
@@ -605,6 +607,12 @@ impl App {
                         })
                         .collect();
                     sections.push((format!("版本槽变化（{}）", slot_changes.len()), lines));
+                }
+                if !orders.is_empty() {
+                    let lines = orders.iter().map(|row| {
+                        format!("第 {} 个条目 · {}", pos(row, "position_to"), name_of(&s(row, "module_id")))
+                    }).collect();
+                    sections.push((format!("模块内部页序变化（{}）", orders.len()), lines));
                 }
                 if !moved.is_empty() {
                     let lines = moved
@@ -830,6 +838,7 @@ impl App {
                         number,
                         *is_latest,
                         *page_count,
+                        &s(&entries[pos], "entry_json"),
                         note.as_deref(),
                         card_inner_width,
                     );

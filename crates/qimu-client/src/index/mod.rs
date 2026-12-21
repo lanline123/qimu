@@ -831,6 +831,7 @@ pub(super) struct CanonicalIndexMerge {
 pub(super) struct CanonicalWallFact {
     pub(super) head_commit_id: String,
     pub(super) cover_version_id: String,
+    pub(super) cover_page: usize,
     /// Every entry's resolved version id, in entry order —
     /// the wall card's review chip reads the marks fresh
     /// each frame over this list (a version mark shows on

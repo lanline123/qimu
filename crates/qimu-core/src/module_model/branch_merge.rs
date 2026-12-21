@@ -888,28 +888,23 @@ pub(super) fn merge_index_branches_checked(
         entry_count: ordered.len(),
     })
 }
-/// §5.2): the module a plan block created, the fresh draft the
-/// block landed as (the entry's anchor), and the language the
-/// block's first page actually landed in. The entry follows the
-/// module's latest formal version (policy latest); the anchor is
-/// the fallback the resolution presents while the module has no
-/// formal version yet, so the index shows the imported draft
-/// until the module is first formalized, and follows it from
-/// then on. A fixed entry is never minted here: fixed entries
-/// may only reference formal versions (fixed-purity ruling,
-/// 2026-12-06 00:12) and an import product is a draft.
+/// §5.2): a matched version and its index-local page order, or a newly
+/// imported module whose first version is followed by the index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportAutoIndexBlock {
+    #[serde(default)]
+    pub reused: bool,
+    #[serde(default)]
+    pub page_order: Vec<usize>,
     pub module_id: String,
     pub version_id: String,
     pub language: String,
 }
 
 /// Build the index a finished new-modules import leaves behind
-/// (design §5.2): one follow-latest entry per block, in block
-/// order, committed through the standing commit path so every
-/// commit-time validation (version slots included) applies
-/// unchanged. The name is the file stem; a name another index
+/// with fixed entries for matches and latest entries for new modules, in source
+/// order. Repeated slides keep their separate positions.
+/// The name is the file stem; a name another index
 /// already holds defers to "stem（2）", "stem（3）"… — the
 /// legacy naming rule, minus the legacy adoption shortcut: the
 /// whole-deck duplicate prompt (§2) already offered the
@@ -989,16 +984,23 @@ pub fn create_import_auto_index(
         .map(|block| ModuleIndexEntry {
             version_id: block.version_id.clone(),
             language: block.language.clone(),
-            policy_json: r#"{"mode":"latest"}"#.to_string(),
+            // Reproduce an exact match, even if it is historical. Newly
+            // created modules keep the normal follow-latest policy.
+            policy_json: if block.reused {
+                r#"{"mode":"fixed"}"#.to_string()
+            } else {
+                r#"{"mode":"latest"}"#.to_string()
+            },
             entry_json: serde_json::json!({
                 "origin": "import",
                 "filename": filename,
+                "page_order": block.page_order,
             })
             .to_string(),
         })
         .collect();
     let message = format!("导入自 {filename}");
-    if let Err(error) = commit_index_entries(conn, &index.id, "main", author, &message, &entries) {
+    if let Err(error) = super::commits::commit_import_sequence(conn, &index.id, author, &message, &entries) {
         // The build is best-effort (design §5.2): the caller
         // reports the failure and keeps a retry record; the
         // empty shell must not stay behind as a phantom index.

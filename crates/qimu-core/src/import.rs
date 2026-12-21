@@ -14,6 +14,14 @@
 //! now rolls its own writes back on failure and is idempotent
 //! across retries, and the messages say what actually happens.
 
+mod reuse;
+
+#[derive(Clone, Debug, Default)]
+pub struct ImportPlacement {
+    pub reused: bool,
+    pub page_order: Vec<usize>,
+}
+
 use crate::auth::{new_id, now_ms};
 use crate::pptx::{self, Package};
 use crate::store::Store;
@@ -589,59 +597,18 @@ fn land_pages_tx(
     Ok((landed, first_language))
 }
 
-/// The canonical language recheck, as a landing rule for ONE
-/// new reference (fingerprint port design §6.2 -- the canonical
-/// equivalent of the legacy chain's recheck-and-restamp: the
-/// canonical model has no standing home to restamp, and no
-/// existing reference is ever moved by it). `planned` is this
-/// import's per-page outcome without an explicit language (the
-/// auto-detection result, or "zh" when detection earned
-/// nothing); `existing` is the entity's standing fact base --
-/// (group language, provenance) for every live reference, in
-/// landing order (see `reference_group_languages`).
-///
-/// - No standing references: the planned language stands.
-/// - Upgrade: detection named a non-default language, every
-///   standing reference sits in the default (zh) group, and no
-///   standing reference is a human decision (explicit /
-///   manual) -- the new reference lands in the detected
-///   language. This is the legacy "a page first misjudged as
-///   zh heals on re-import" rule, scoped to the new placement.
-/// - Otherwise the facts win: the new reference lands in the
-///   standing references' most common group language (ties
-///   keep the earliest-landed language). A settled placement
-///   -- above all a human one -- outranks re-running detection
-///   over the same text (design V2 §5.2: explicit / manual >
-///   auto detection; V1 §6.2: 人工修正必须赢).
+/// An explicit choice on the current import bypasses this function.
+/// A corrected reference outranks an old explicit import. Automatic
+/// guesses are re-evaluated instead of accumulating votes over time.
 fn recheck_landing_language(planned: &str, existing: &[(String, String)]) -> String {
-    if existing.is_empty() {
-        return planned.to_string();
-    }
-    let detected = if planned == "zh" { None } else { Some(planned) };
-    let all_default = existing.iter().all(|(language, _)| language == "zh");
-    let human_decided = existing
-        .iter()
-        .any(|(_, provenance)| provenance == "explicit" || provenance == "manual");
-    if let Some(language) = detected {
-        if all_default && !human_decided {
-            return language.to_string();
+    for source in ["manual", "explicit"] {
+        if let Some((language, _)) = existing.iter().rev()
+            .find(|(lang, provenance)| provenance == source && !lang.is_empty())
+        {
+            return language.clone();
         }
     }
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for (language, _) in existing {
-        match counts.iter_mut().find(|(l, _)| *l == language.as_str()) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((language.as_str(), 1)),
-        }
-    }
-    let mut best: Option<(&str, usize)> = None;
-    for (language, n) in counts {
-        if best.is_none_or(|(_, bn)| n > bn) {
-            best = Some((language, n));
-        }
-    }
-    best.map(|(language, _)| language.to_string())
-        .unwrap_or_else(|| planned.to_string())
+    planned.to_owned()
 }
 
 /// The outcome of an import's auto-index completion step
@@ -935,21 +902,31 @@ impl Store {
             return Err("PPT 中没有可导入的幻灯片".to_string());
         }
         let mut plans = Vec::with_capacity(slide_refs.len());
+        let configured = self.configured_lang_codes();
+        let explicit_language = explicit_language.map(str::trim).filter(|code| !code.is_empty());
         for slide in &slide_refs {
             let xml = package.get_text(&slide.part)?;
             // One parse for title/desc/full text (P4); the
             // values are the three separate reads' exactly.
             let (title, description, full_text) = crate::text::slide_text_bundle(&xml);
-            let language = explicit_language
-                .map(str::to_string)
-                .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
-                .unwrap_or_else(|| "zh".to_string());
+            let detected = explicit_language.or_else(|| {
+                crate::langdetect::detect_page_language(&full_text)
+                    .filter(|code| configured.iter().any(|item| item.as_str() == *code))
+            }).unwrap_or("zh");
             let notes = crate::text::notes_text(&package, &slide.part);
             let known_page_id = crate::module_model::find_page_id_by_fingerprint(
                 &self.conn,
                 &slide.fingerprint,
             )
             .map_err(|e| e.to_string())?;
+            // The preview and commit must agree on human corrections.
+            let language = if let (None, Some(id)) = (explicit_language, known_page_id.as_deref()) {
+                let existing = crate::module_model::reference_group_languages(&self.conn, id)
+                    .map_err(|e| e.to_string())?;
+                recheck_landing_language(detected, &existing)
+            } else {
+                detected.to_owned()
+            };
             plans.push(ModuleImportPagePlan {
                 index: slide.index,
                 fingerprint: slide.fingerprint.clone(),
@@ -1066,12 +1043,17 @@ impl Store {
         // failure leaves the earlier fragments as
         // content-addressed blobs for the file GC, exactly
         // like a rolled-back commit always did.
+        reuse::upgrade_keys(self, &package, &slide_refs, opened)?;
         let ctx = pptx::split_context(&package)?;
         if ctx.slide_count() != slide_refs.len() {
             return Err("拆分页数与幻灯片数不符".to_string());
         }
         let mut fragments = Vec::with_capacity(ctx.slide_count());
         for index in 0..ctx.slide_count() {
+            if let Some(fragment) = reuse::existing_fragment(self, &slide_refs[index].fingerprint)? {
+                fragments.push(fragment);
+                continue;
+            }
             let single = ctx.split_one(&package, index)?;
             let fragment = single.to_bytes()?;
             let hash = self.put_pptx(&fragment)?;
@@ -1384,10 +1366,17 @@ impl Store {
             return Err("模块不存在".to_string());
         }
         validate_import_plan(opened, plan)?;
+        let facts = self.deck_landing_facts(opened, plan)?;
         let fragments = self.prepare_commit_fragments(opened, bytes)?;
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
-        for block in plan {
+        let mut placements = Vec::with_capacity(plan.len());
+        for (block, hit) in reuse::plan(&tx, opened, plan, &facts, Some(module_id))? {
+            if let Some(hit) = hit {
+                placements.push((hit.language, hit.order));
+                landed.push((hit.version, hit.pages.len()));
+                continue;
+            }
             let draft = crate::module_model::create_version(
                 &tx,
                 module_id,
@@ -1395,7 +1384,7 @@ impl Store {
                 None,
             )
             .map_err(|e| e.to_string())?;
-            let (count, _first_language) = land_pages_tx(
+            let (count, first_language) = land_pages_tx(
                 &tx,
                 &draft.id,
                 opened,
@@ -1405,9 +1394,22 @@ impl Store {
                 None,
             )?;
             let version = formalize_import_version_tx(&tx, &draft.id)?;
+            placements.push((first_language.unwrap_or_else(|| "zh".into()), Vec::new()));
             landed.push((version, count));
         }
         tx.commit().map_err(|e| e.to_string())?;
+        // A module itself has no alternative order. Save the imported
+        // sequence as a separate index only when a permutation is needed.
+        if placements.iter().any(|(_, order)| !order.is_empty()) {
+            let module = self.get_module_record(module_id)?.ok_or("模块不存在")?;
+            let stem = opened.plan.first().map(|b| b.name.trim()).filter(|s| !s.is_empty())
+                .unwrap_or(module.name.as_str());
+            let items: Vec<_> = landed.iter().zip(placements)
+                .map(|((v, n), (lang, order))| (module.clone(), v.clone(), *n, lang,
+                    ImportPlacement { reused: true, page_order: order })).collect();
+            let outcome = self.build_import_auto_index(&items, stem, stem, "import", &module.group_id, "");
+            if let Some(warning) = outcome.warning { return Err(warning); }
+        }
         Ok(landed)
     }
 
@@ -1443,14 +1445,21 @@ impl Store {
             crate::module_model::ModuleVersion,
             usize,
             String,
+            ImportPlacement,
         )>,
         String,
     > {
         validate_import_plan(opened, plan)?;
+        let facts = self.deck_landing_facts(opened, plan)?;
         let fragments = self.prepare_commit_fragments(opened, bytes)?;
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
-        for block in plan {
+        for (block, hit) in reuse::plan(&tx, opened, plan, &facts, None)? {
+            if let Some(hit) = hit {
+                landed.push((hit.module, hit.version, hit.pages.len(), hit.language,
+                    ImportPlacement { reused: true, page_order: hit.order }));
+                continue;
+            }
             let name = if block.name.trim().is_empty() {
                 stem.trim()
             } else {
@@ -1474,7 +1483,7 @@ impl Store {
             // landing language always exists; the fallback is
             // defensive only.
             let language = first_language.unwrap_or_else(|| "zh".to_string());
-            landed.push((module, version, count, language));
+            landed.push((module, version, count, language, ImportPlacement::default()));
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(landed)
@@ -1510,6 +1519,7 @@ impl Store {
             crate::module_model::ModuleVersion,
             usize,
             String,
+            ImportPlacement,
         )],
         filename: &str,
         stem: &str,
@@ -1519,8 +1529,10 @@ impl Store {
     ) -> ImportAutoIndexOutcome {
         let blocks: Vec<crate::module_model::ImportAutoIndexBlock> = landed
             .iter()
-            .map(|(module, version, _count, language)| {
+            .map(|(module, version, _count, language, placement)| {
                 crate::module_model::ImportAutoIndexBlock {
+                    reused: placement.reused,
+                    page_order: placement.page_order.clone(),
                     module_id: module.id.clone(),
                     version_id: version.id.clone(),
                     language: language.clone(),
@@ -1756,6 +1768,7 @@ impl Store {
                 return Err("提交的页面指纹与打开时不一致".to_string());
             }
         }
+        reuse::upgrade_keys(self, &package, &slide_refs, opened)?;
         // Landing facts under the caller's (possibly
         // adjusted) plan: each page's block and the language
         // it will land in — the target positions below are
@@ -1767,11 +1780,11 @@ impl Store {
         let duplicate = if acknowledge_duplicate {
             None
         } else {
-            let sequence = opened
-                .pages
-                .iter()
-                .zip(&facts)
-                .map(|(page, (block, language))| {
+            let sequence = plan.iter()
+                .flat_map(|block| block.pages.iter().copied())
+                .map(|index| {
+                    let page = &opened.pages[index];
+                    let (block, language) = &facts[index];
                     crate::module_model::DeckSequencePage {
                         fingerprint: page.fingerprint.clone(),
                         language: language.clone(),
@@ -1802,8 +1815,6 @@ impl Store {
             }
             None => String::new(),
         };
-        let plan_json =
-            serde_json::to_string(&plan).map_err(|e| format!("导入计划序列化失败：{e}"))?;
         let opened_json =
             serde_json::to_string(opened).map_err(|e| format!("导入打开状态序列化失败：{e}"))?;
         // Placeholders + record, one transaction (design V2
@@ -1812,7 +1823,40 @@ impl Store {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut blocks: Vec<crate::module_model::ModulePendingImportBlock> = Vec::new();
         let mut pages: Vec<crate::module_model::ModulePendingImportPage> = Vec::new();
-        for (ordinal, block) in plan.iter().enumerate() {
+        let destination = match &target {
+            LazyTarget::NewModules { .. } => None,
+            LazyTarget::ExistingModule(id) => Some(id.as_str()),
+        };
+        let carriers = reuse::plan(&tx, opened, &plan, &facts, destination)?;
+        let effective_plan: Vec<_> = carriers.iter().map(|(block, _)| block).collect();
+        let plan_json = serde_json::to_string(&effective_plan).map_err(|e| e.to_string())?;
+        for (ordinal, (block, hit)) in carriers.into_iter().enumerate() {
+            if let Some(hit) = hit {
+                for (position, &index) in block.pages.iter().enumerate() {
+                    let slot = hit.order.get(position).copied().unwrap_or(position);
+                    let page = &hit.pages[slot];
+                    let incoming = &opened.pages[index];
+                    pages.push(crate::module_model::ModulePendingImportPage {
+                        slide_index: index as i64,
+                        fingerprint: incoming.fingerprint.clone(),
+                        title: incoming.title.clone(),
+                        description: incoming.description.clone(),
+                        language: hit.language.clone(),
+                        block_ordinal: ordinal as i64,
+                        target_position: page.position,
+                        version_id: hit.version.id.clone(),
+                        state: "landed".into(),
+                        page_id: page.id.clone(),
+                        reference_id: page.reference_id.clone(),
+                    });
+                }
+                blocks.push(crate::module_model::ModulePendingImportBlock {
+                    module_id: hit.module.id, version_id: hit.version.id,
+                    created_module: false, reused_version: true, first_language: Some(hit.language),
+                    page_order: hit.order,
+                });
+                continue;
+            }
             let (module_id, created_module) = match &target {
                 LazyTarget::NewModules { group_id, folder_id } => {
                     let name = if block.name.trim().is_empty() {
@@ -1854,6 +1898,8 @@ impl Store {
                 module_id: module_id.clone(),
                 version_id: version.id.clone(),
                 created_module,
+                reused_version: false,
+                page_order: Vec::new(),
                 first_language: None,
             });
             // Target positions: within this block, pages
@@ -2319,12 +2365,16 @@ impl Store {
         deck: &LazyDeck,
         target: &crate::module_model::ModulePendingImportPage,
     ) -> Result<LazyFragment, String> {
+        if let Some(fragment) = reuse::existing_fragment(self, &target.fingerprint)? {
+            return Ok(LazyFragment::Ready(fragment));
+        }
         let single = deck
             .ctx
             .split_one(&deck.package, target.slide_index as usize)?;
         let parts = pptx::slide_parts(&single)?;
         if parts.len() != 1
-            || pptx::page_fingerprint(&single, &parts[0].0) != target.fingerprint
+            || (pptx::page_fingerprint(&single, &parts[0].0) != target.fingerprint
+                && pptx::legacy_page_fingerprint(&single, &parts[0].0) != target.fingerprint)
         {
             return Ok(LazyFragment::GateFailed);
         }
@@ -2442,6 +2492,10 @@ impl Store {
         {
             let tx = self.conn.transaction().map_err(|e| e.to_string())?;
             for (ordinal, block) in rec.blocks.iter().enumerate() {
+                if block.reused_version {
+                    reuse::check_pending(&tx, rec, ordinal, block)?;
+                    continue;
+                }
                 let landed_count = rec
                     .pages
                     .iter()
@@ -2465,9 +2519,8 @@ impl Store {
             tx.commit().map_err(|e| e.to_string())?;
         }
         if rec.index_id.is_empty() && rec.index_failure_id.is_empty() {
-            // No outcome recorded yet: run the build (the
-            // into-existing-module carrier never builds).
-            if rec.target_module_id.is_empty() {
+            let reordered = rec.blocks.iter().any(|b| !b.page_order.is_empty());
+            if rec.target_module_id.is_empty() || reordered {
                 let mut landed = Vec::with_capacity(rec.blocks.len());
                 for (ordinal, block) in rec.blocks.iter().enumerate() {
                     let count = rec
@@ -2491,7 +2544,9 @@ impl Store {
                         .first_language
                         .clone()
                         .unwrap_or_else(|| "zh".to_string());
-                    landed.push((module, version, count, language));
+                    landed.push((module, version, count, language, ImportPlacement {
+                        reused: block.reused_version || !rec.target_module_id.is_empty(), page_order: block.page_order.clone(),
+                    }));
                 }
                 if !landed.is_empty() {
                     let built = self.build_import_auto_index(
@@ -2796,14 +2851,15 @@ impl Store {
         opened: &ModuleImportOpened,
         plan: &[ImportBlockSpec],
     ) -> Result<Vec<(usize, String)>, String> {
+        let mut carriers = vec![(0, None); opened.pages.len()];
+        for (ordinal, spec) in plan.iter().enumerate() {
+            for &i in &spec.pages {
+                let slot = carriers.get_mut(i).ok_or("导入计划包含越界页码")?;
+                *slot = (ordinal, spec.lang.clone());
+            }
+        }
         let mut facts = Vec::with_capacity(opened.pages.len());
-        for page in &opened.pages {
-            let (block, block_lang) = plan
-                .iter()
-                .enumerate()
-                .find(|(_, spec)| spec.pages.contains(&page.index))
-                .map(|(ordinal, spec)| (ordinal, spec.lang.clone()))
-                .unwrap_or((0, None));
+        for (page, (block, block_lang)) in opened.pages.iter().zip(carriers) {
             let language = if let Some(language) = block_lang {
                 language
             } else if page.language_explicit {
@@ -2821,42 +2877,21 @@ impl Store {
         Ok(facts)
     }
 
-    /// Import language auto-detection (user ruling
-    /// 2026-12-02): the language a page's text earns it at
-    /// import, or None to keep the standing resolution.
-    /// Every gate must pass:
-    /// - the page is NEW to the library — a fingerprint-known
-    ///   page's existing marks are never re-decided by an
-    ///   import (the ruling's stock boundary; the known-page
-    ///   re-check of the 2026-12-03 ruling lives in
-    ///   `recheck_lang_for`, gated on the page still standing
-    ///   at the default);
-    /// - no explicit language governs the page — a plan
-    ///   spec's language or the deck's 导入为{语言} choice;
-    ///   a human choice always outranks the detector;
-    /// - detection is confident (langdetect's conservative
-    ///   thresholds — a text-less or genuinely mixed page
-    ///   earns nothing and keeps the default);
-    /// - the verdict is not Chinese (the standing default;
-    ///   marking it would be noise) and IS on the configured
-    ///   content-language list — the marking caliber's own
-    ///   rule (`set_rendition_language` /
-    ///   `move_pages_to_language` refuse unlisted targets),
-    ///   so an unlisted verdict (Korean under the default
-    ///   [中文，英语，日语] list) leaves the default in place
-    ///   until the language joins the list; this gate is the
-    ///   one place that decision would change.
-    fn auto_lang_for(&self, text: &str, fresh: bool, explicit: bool) -> Option<String> {
-        if !fresh || explicit {
-            return None;
-        }
-        let code = crate::langdetect::detect_page_language(text)?;
-        if code == "zh" {
-            return None;
-        }
-        if !self.configured_lang_codes().iter().any(|c| c == code) {
-            return None;
-        }
-        Some(code.to_string())
+}
+
+#[cfg(test)]
+mod language_priority_tests {
+    use super::recheck_landing_language;
+
+    #[test]
+    fn manual_correction_beats_automatic_votes_and_old_import_defaults() {
+        let refs = vec![
+            ("en".into(), "explicit".into()),
+            ("zh".into(), "manual".into()),
+            ("en".into(), "auto".into()),
+            ("en".into(), "auto".into()),
+        ];
+        assert_eq!(recheck_landing_language("en", &refs), "zh");
+        assert_eq!(recheck_landing_language("zh", &refs[2..]), "zh");
     }
 }

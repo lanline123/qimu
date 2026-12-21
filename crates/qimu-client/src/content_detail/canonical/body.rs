@@ -158,7 +158,10 @@ impl App {
             // menu marks it, the runner arms it); the shown
             // language itself is the cards' current seat and
             // stands disabled in the menu.
-            let mut mark_languages: Vec<String> = Vec::new();
+            // A wrongly tagged single-language module must be correctable
+            // even if its intended language has no group yet.
+            let mut mark_languages: Vec<String> = self.mark_lang_options().into_iter()
+                .map(|(code, _)| code).filter(|code| !code.is_empty()).collect();
             for v in cu.versions.iter() {
                 for g in v.languages.iter() {
                     if !mark_languages.contains(&g.language) {
@@ -170,6 +173,7 @@ impl App {
                 mark_languages.push(cu.pages_language.clone());
             }
             mark_languages.sort();
+            mark_languages.dedup();
             let active_languages: Vec<String> = version
                 .languages
                 .iter()
@@ -207,19 +211,10 @@ impl App {
             // The 标记语言 labels, built once for the
             // whole grid (perf P2): identical on every
             // card, they were rebuilt per card per frame.
-                let lang_labels: Vec<String> = mark_languages
-                    .iter()
-                    .map(|lang| {
-                        let lang_name = lang_display_name(lang);
-                        if lang == &cu.pages_language {
-                            format!("{lang_name} · {}", tr("当前"))
-                        } else if active_languages.contains(lang) {
-                            lang_name
-                        } else {
-                            format!("{lang_name} · {}", tr("新建组"))
-                        }
-                    })
-                    .collect();
+            let lang_labels: Vec<String> = mark_languages
+                .iter()
+                .map(|lang| lang_display_name(lang))
+                .collect();
             let version_id = version.id.clone();
             let (_, page_cell_w) = showroom_columns_for_width(wall_w, 280.0);
             // The placeholder order (drag-float batch, user
@@ -490,18 +485,7 @@ impl App {
                         // a fresh press seats the shared
                         // long-press watch.
                         if let Some((origin, now)) = press_hit(ui, resp.response.rect) {
-                            let drag_ids: Vec<String> = if cu
-                                .selected_refs
-                                .iter()
-                                .any(|r| r == &reference_id)
-                            {
-                                cu.selected_in_shown_order()
-                                    .iter()
-                                    .map(|p| p.reference_id.clone())
-                                    .collect()
-                            } else {
-                                vec![reference_id.clone()]
-                            };
+                            let drag_ids = cu.card_reference_ids(&reference_id);
                             cu.page_drag = Some(CanonCardDrag {
                                 id: reference_id.clone(),
                                 seat: CardDragSeat::new(
@@ -524,7 +508,7 @@ impl App {
                     // precedent — the card face carries no
                     // buttons). The 标记语言 submenu
                     // (line VB, user ruling 2026-12-06
-                    // 23:08) moves this reference into
+                    // 23:08) moves the selected references into
                     // another language group of the active
                     // version: the landing goes through the
                     // unified service's move (the runner
@@ -555,10 +539,11 @@ impl App {
                             .iter()
                             .enumerate()
                             .map(|(n, lang)| {
-                                CardMenuNode::item_enabled(
-                                    n,
+                                CardMenuNode::choice(
+                                    1000 + n,
                                     &lang_labels[n],
-                                    lang != &cu.pages_language,
+                                    lang == &cu.pages_language,
+                                    !active_languages.contains(lang),
                                 )
                             })
                             .collect();
@@ -592,7 +577,7 @@ impl App {
                                 slot + 1 < refs.len(),
                             ),
                             CardMenuNode::item(102, tr("编辑…")),
-                            CardMenuNode::item(103, tr("移除引用")),
+                            CardMenuNode::danger(103, tr("移除引用"), true),
                         ];
                         // 页面合并是本地库操作（身份模型
                         // 2026-12-20）：恒显，任何身份/角色
@@ -662,11 +647,11 @@ impl App {
                             ),
                         ));
                         match card_context_menu(&signals.response, 160.0, &page_nodes) {
-                            Some(n) if n < 100 => {
-                                let lang = &mark_languages[n];
+                            Some(n) if n >= 1000 && n - 1000 < mark_languages.len() => {
+                                let lang = &mark_languages[n - 1000];
                                 ref_acts.push(
                                     CanonicalRefAct::MoveRefToLanguage {
-                                        reference_id: reference_id.clone(),
+                                        reference_ids: cu.card_reference_ids(&reference_id),
                                         language: lang.clone(),
                                         create_group: !active_languages
                                             .contains(lang),
@@ -774,14 +759,7 @@ impl App {
                                 ref_acts.push(CanonicalRefAct::PasteRefs);
                             }
                             Some(n) if n == 200 + SIX_DELETE => {
-                                let reference_ids: Vec<String> = if is_selected {
-                                    cu.selected_in_shown_order()
-                                        .into_iter()
-                                        .map(|p| p.reference_id.clone())
-                                        .collect()
-                                } else {
-                                    vec![reference_id.clone()]
-                                };
+                                let reference_ids = cu.card_reference_ids(&reference_id);
                                 ref_acts.push(CanonicalRefAct::DeleteSelection {
                                     reference_ids,
                                 });

@@ -821,7 +821,7 @@ impl Store {
                 let mut pages = Vec::new();
                 for entry in &entries {
                     let group_pages =
-                        crate::module_model::list_pages(&self.conn, &entry.version_id, &entry.language)
+                        crate::module_model::ordered_entry_pages(&self.conn, entry)
                             .map_err(db_err)?;
                     for page in group_pages {
                         pages.push(ProductMaterialPage {

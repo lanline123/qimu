@@ -189,6 +189,7 @@ pub(in crate::index) enum CanonicalAction {
     /// group's seats by position in one transaction.
     ReseatIndexes(Vec<String>),
     DeleteEntry(usize),
+    SetPageOrder { entry_id: String, version_id: String, order: Vec<usize> },
     OpenReplace(String),
     OpenVersion(String),
     CopyEntry(String),

@@ -1100,29 +1100,19 @@ impl App {
                     p.cur = (p.cur + 1).min(p.pages.len() - 1);
                 }
                 let menu_resp = resp.context_menu(|ui| {
-                    if ui
-                        .button(if p.blackout {
-                            tr("黑屏 ✓")
-                        } else {
-                            tr("黑屏")
-                        })
-                        .clicked()
-                    {
-                        toggle_black = true;
-                        ui.close();
+                    prepare_context_menu(ui, 176.0);
+                    for (label, selected, toggle) in [
+                        (tr("黑屏"), p.blackout, &mut toggle_black),
+                        (tr("演讲者视图"), p.speaker, &mut toggle_speaker),
+                    ] {
+                        let tone = if selected { MenuTone::Selected } else { MenuTone::Normal };
+                        if context_row(ui, label, true, tone).clicked() {
+                            *toggle = true;
+                            ui.close();
+                        }
                     }
-                    if ui
-                        .button(if p.speaker {
-                            tr("演讲者视图 ✓")
-                        } else {
-                            tr("演讲者视图")
-                        })
-                        .clicked()
-                    {
-                        toggle_speaker = true;
-                        ui.close();
-                    }
-                    if ui.button(tr("结束放映")).clicked() {
+                    ui.separator();
+                    if context_row(ui, tr("结束放映"), true, MenuTone::Danger).clicked() {
                         exit = true;
                         ui.close();
                     }

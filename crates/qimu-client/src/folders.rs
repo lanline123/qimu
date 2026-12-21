@@ -887,20 +887,22 @@ impl App {
                 );
                 let mut color_pick: Option<Option<String>> = None;
                 resp.context_menu(|ui| {
-                    if ui.button("新建子文件夹").clicked() {
+                    prepare_context_menu(ui, 176.0);
+                    if context_row(ui, "新建子文件夹", true, MenuTone::Normal).clicked() {
                         action = Some(Act::NewChild(a.clone()));
                         ui.close();
                     }
-                    if ui.button("新建文件夹").clicked() {
+                    if context_row(ui, "新建文件夹", true, MenuTone::Normal).clicked() {
                         action = Some(Act::NewSibling(b.clone(), Some(a.clone())));
                         ui.close();
                     }
-                    if ui.button("重命名").clicked() {
+                    if context_row(ui, "重命名", true, MenuTone::Normal).clicked() {
                         action = Some(Act::Rename(dd.clone(), c.clone()));
                         ui.close();
                     }
                     ui.separator();
-                    ui.menu_button("颜色", |ui| {
+                    let colors = context_row(ui, "颜色", true, MenuTone::Branch);
+                    egui::menu::SubMenu::new().show(ui, &colors, |ui| {
                         ui.horizontal(|ui| {
                             if ui.button("默认").clicked() {
                                 color_pick = Some(None);
@@ -929,7 +931,7 @@ impl App {
                             }
                         });
                     });
-                    if ui.button("删除").clicked() {
+                    if context_row(ui, "删除", true, MenuTone::Danger).clicked() {
                         action = Some(Act::Delete(dd.clone(), c.clone()));
                         ui.close();
                     }
@@ -982,7 +984,8 @@ impl App {
             egui::Sense::click(),
         );
         blank.context_menu(|ui| {
-            if ui.button("新建文件夹").clicked() {
+            prepare_context_menu(ui, 176.0);
+            if context_row(ui, "新建文件夹", true, MenuTone::Normal).clicked() {
                 action = Some(Act::NewSibling(None, None));
                 ui.close();
             }

@@ -369,6 +369,9 @@ fn duplicate_hit_imported_anyway_builds_a_deferred_name_index() {
     let landed2 = store
         .commit_module_import_new_modules(&reopened, &reopened.plan.clone(), &deck, "重导稿", "grp-a", "")
         .unwrap();
+    assert_eq!(landed2[0].0.id, landed[0].0.id);
+    assert_eq!(landed2[0].1.id, landed[0].1.id);
+    assert!(landed2[0].4.reused);
     let second = store.build_import_auto_index(
         &landed2,
         "重导稿.pptx",
@@ -384,7 +387,7 @@ fn duplicate_hit_imported_anyway_builds_a_deferred_name_index() {
     assert_eq!(entries.len(), 1);
     assert_eq!(
         entries[0].version_id, landed2[0].1.id,
-        "the new index anchors on the new import's formal versions, never the old ones"
+        "the second index reuses the exact formal version"
     );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
@@ -419,4 +422,57 @@ fn db_count(root: &Path, sql: &str) -> i64 {
 
 fn db_content_record_count(root: &Path) -> i64 {
     db_count(root, "SELECT COUNT(*) FROM module_page_contents")
+}
+
+#[test]
+fn reordered_group_reuses_version_and_orders_only_the_new_index() {
+    let root = temp_root("ordered-reuse");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["甲", "乙", "丙"], None);
+    let opened = store.open_module_import(&deck, Some("zh"), "原稿").unwrap();
+    let first = store.commit_module_import_new_modules(
+        &opened, &opened.plan, &deck, "原稿", "", "",
+    ).unwrap();
+    let original = store.list_module_pages(&first[0].1.id, "zh").unwrap();
+    let mut reversed = opened.plan.clone();
+    reversed[0].pages.reverse();
+    let other = store.commit_module_import_new_modules(
+        &opened, &reversed, &deck, "重排", "", "",
+    ).unwrap();
+    assert_eq!(first[0].0.id, other[0].0.id);
+    assert_eq!(first[0].1.id, other[0].1.id);
+    assert_eq!(other[0].4.page_order, vec![2, 1, 0]);
+    let index = store.build_import_auto_index(&other, "重排.pptx", "重排", "tester", "", "")
+        .index_id.unwrap();
+    let head = store.get_module_index_branch_head(&index, "main").unwrap().unwrap();
+    for pinned in [false, true] {
+        if pinned { store.set_module_index_pins(&index, &head).unwrap(); }
+        let show = store.read_canon_presentation(&index, Some(&head), Some("zh")).unwrap();
+        let pages = &show.entries[0].pages;
+        assert_eq!(pages.len(), 3);
+        assert!(original.iter().rev().zip(pages).all(|(a, b)| a.id == b.page_id));
+    }
+    assert_eq!(store.list_module_pages(&first[0].1.id, "zh").unwrap(), original);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn repeated_import_occurrences_survive_as_distinct_index_entries() {
+    let root = temp_root("repeat-slots");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["甲"], None);
+    let opened = store.open_module_import(&deck, Some("zh"), "单页").unwrap();
+    let first = store.commit_module_import_new_modules(
+        &opened, &opened.plan, &deck, "单页", "", "",
+    ).unwrap();
+    let repeated = vec![first[0].clone(), first[0].clone()];
+    let index = store.build_import_auto_index(&repeated, "重复.pptx", "重复", "tester", "", "")
+        .index_id.unwrap();
+    let rows = head_entries(&store, &index);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].version_id, rows[1].version_id);
+    assert_ne!(rows[0].entry_json, rows[1].entry_json);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -223,8 +223,8 @@ pub fn resolve_page_merge_winner(conn: &Connection, page_id: &str) -> rusqlite::
 /// The import path's fingerprint reuse lookup (fingerprint
 /// port design §1.3/§1.4): the earliest-created live entity
 /// whose canonical content record carries this exact
-/// fingerprint, merge-followed -- a hit on a merge loser
-/// resolves to its winner, so a loser is never a reuse target.
+/// fingerprint. A merge winner qualifies only through its own
+/// current content, never through the former loser's bytes.
 /// An empty fingerprint never matches: it marks a record whose
 /// fingerprint is pending recompute (§1.4), not a page
 /// identity. Read-only; creating entities is the caller's
@@ -237,13 +237,12 @@ pub fn find_page_id_by_fingerprint(conn: &Connection, fingerprint: &str) -> rusq
     }
     let hit: Option<String> = conn.query_row(
         "SELECT p.id FROM module_page_contents c JOIN module_pages p ON p.id=c.page_id
-         WHERE c.fingerprint=?1 ORDER BY p.created_ms ASC, p.id ASC LIMIT 1",
+         WHERE c.fingerprint=?1
+           AND NOT EXISTS (SELECT 1 FROM module_page_merges m WHERE m.loser_id=p.id)
+         ORDER BY p.created_ms ASC, p.id ASC LIMIT 1",
         params![fingerprint], |r| r.get(0),
     ).optional()?;
-    match hit {
-        Some(id) => Ok(Some(resolve_page_merge_winner(conn, &id)?)),
-        None => Ok(None),
-    }
+    Ok(hit)
 }
 
 /// One recorded page-entity merge: the row of
@@ -1089,6 +1088,8 @@ pub fn reference_group_languages(
          JOIN module_page_groups g ON g.id=r.group_id
          JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE r.page_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=l.version_id)
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=l.version_id)
          ORDER BY r.created_ms, r.id",
     )?;
     let rows = stmt.query_map(params![page_id], |r| {

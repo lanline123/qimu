@@ -175,16 +175,83 @@ impl App {
                 ),
             )
         };
-        let outcome = crate::modal_kit::confirm(
-            ui.ctx(),
-            egui::Id::new("module_delete_confirm"),
-            crate::modal_kit::ConfirmSpec::danger(
-                &title,
-                &body,
-                &tr("移入回收站"),
-            ),
-        );
-        use crate::modal_kit::ConfirmOutcome;
+        use crate::modal_kit::{ConfirmOutcome, ModalSpec};
+        let refs = match self.reference_snapshot() {
+            Ok(refs) => refs,
+            Err(e) => {
+                self.content.module_delete_confirm = None;
+                self.say(format!("无法读取模块引用，已取消删除：{e}"));
+                return;
+            }
+        };
+        let affected = |ids: &std::collections::BTreeSet<String>| {
+            pending.iter().any(|(id, _, _)| ids.contains(id))
+        };
+        let indexes: Vec<_> = refs.indexes.values().filter(|(_, ids)| affected(ids)).collect();
+        let shows: Vec<_> = refs.shows.values().filter(|(_, ids)| affected(ids)).collect();
+        let replaceable = pending.len() == 1 && refs.editable.contains(&pending[0].0);
+        let mut outcome = ConfirmOutcome::Pending;
+        let response = crate::modal_kit::show(ui.ctx(),
+            ModalSpec::new(egui::Id::new("module_delete_confirm"), &title, ChromeIcon::Bell).width(530.0),
+            |ui| {
+                egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+                    ui.label(&body);
+                    if !indexes.is_empty() || !shows.is_empty() {
+                        ui.add_space(8.0);
+                        ui.strong(format!("本地库中受影响的索引 {} 个，演示 {} 个", indexes.len(), shows.len()));
+                        for (label, rows) in [("索引", &indexes), ("演示", &shows)] {
+                            for (name, ids) in rows {
+                                let modules = pending.iter().filter(|(id, _, _)| ids.contains(id))
+                                    .map(|(_, name, _)| name.as_str()).collect::<Vec<_>>().join("、");
+                                ui.label(format!("{label} · {name}（{modules}）"));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.label("保留原位置并标记缺失。放映前可选择跳过，恢复模块后引用自动生效。");
+                    }
+                });
+                if replaceable {
+                    let mut enabled = self.content.replacement_choices.is_some();
+                    if ui.checkbox(&mut enabled, "删除前替换工作分支中的引用").changed() {
+                        self.content.replacement = None;
+                        if self.content.replacement_choices.is_some() {
+                            self.content.replacement_choices = None;
+                        } else if let Some(local) = &self.local {
+                            let store = local.lock_timed("replacement_choices");
+                            let choices = store.list_module_records().unwrap_or_default().into_iter()
+                                .filter(|m| m.id != pending[0].0 && store.latest_active_formal_module_version(&m.id).ok().flatten().is_some())
+                                .map(|m| (m.id, m.name)).collect();
+                            self.content.replacement_choices = Some(choices);
+                        }
+                    }
+                    if let Some(choices) = &self.content.replacement_choices {
+                        let selected = &mut self.content.replacement;
+                        let name = choices.iter().find(|(id, _)| selected.as_ref() == Some(id))
+                            .map(|(_, name)| name.as_str()).unwrap_or("请选择有正式版的模块");
+                        egui::ComboBox::from_id_salt("replacement_module").selected_text(name).show_ui(ui, |ui| {
+                            for (id, name) in choices {
+                                ui.selectable_value(selected, Some(id.clone()), name.as_str());
+                            }
+                        });
+                        ui.small("保留顺序和跟随策略，同步更新与当前分支一致、仅由本人发布的本地最新演示。历史、审核版及组织演示需另行发布。恢复旧模块不会撤销替换。");
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() { outcome = ConfirmOutcome::Cancelled; }
+                    let replacing = replaceable && self.content.replacement_choices.is_some();
+                    if ui.add_enabled(!replacing || self.content.replacement.is_some(),
+                        egui::Button::new(if replacing { "替换引用并删除" } else { "移入回收站" })).clicked() {
+                        outcome = ConfirmOutcome::Confirmed;
+                    }
+                });
+            });
+        if response.should_close() { outcome = ConfirmOutcome::Cancelled; }
+        let mut replacement = None;
+        if outcome != ConfirmOutcome::Pending {
+            self.content.replacement_choices = None;
+            replacement = self.content.replacement.take().filter(|_| replaceable);
+        }
         match outcome {
             ConfirmOutcome::Pending => {}
             ConfirmOutcome::Cancelled | ConfirmOutcome::Alt => {
@@ -196,11 +263,14 @@ impl App {
                 let mut ok_ids: Vec<String> = Vec::new();
                 let mut failures: Vec<String> = Vec::new();
                 for (id, name, _) in &pending {
-                    match self.call_work(
-                        "DELETE",
-                        &format!("/v1/modules/{id}"),
-                        None,
-                    ) {
+                    let result = if let Some(target) = &replacement {
+                        self.local.as_ref().ok_or_else(|| "本地库未打开".to_string()).and_then(|local| {
+                            local.lock_timed("replace_module").replace_module_and_trash(id, target, &local.owner.id)
+                        })
+                    } else {
+                        self.call_work("DELETE", &format!("/v1/modules/{id}"), None).map(|_| ())
+                    };
+                    match result {
                         Ok(_) => {
                             ok += 1;
                             ok_ids.push(id.clone());
@@ -227,6 +297,7 @@ impl App {
                     );
                     self.trash.loaded = false;
                     self.changed(Change::Trash);
+                    self.changed(Change::LocalWork);
                     // 搜索页武装的同一确认（旧尾 T2）：已进
                     // 回收站的模块命中、及其页面命中一并摘除，
                     // 位置身份的选择随之清空（页命中删除的
@@ -253,7 +324,9 @@ impl App {
                     }
                 }
                 let mut lines: Vec<String> = Vec::new();
-                if pending.len() == 1 && ok == 1 {
+                if replacement.is_some() && ok == 1 {
+                    lines.push("已替换工作分支引用并将旧模块移入回收站，请检查仍需重新发布的演示".to_string());
+                } else if pending.len() == 1 && ok == 1 {
                     lines.push(craft_i18n::fmt(
                         tr("「{name}」已整体移入回收站"),
                         &[("name", pending[0].1.as_str())],
@@ -1380,6 +1453,9 @@ impl App {
                             (mid.clone(), name_of(mid), count)
                         })
                         .collect();
+                    self.content.refs_cache = None;
+                    self.content.replacement = None;
+                    self.content.replacement_choices = None;
                     self.content.module_delete_confirm = Some(armed);
                 }
                 ModuleWallAct::MergeInto { source, target } => {
@@ -3488,42 +3564,25 @@ impl App {
                                                             lang_labels = ctx
                                                                 .lang_options
                                                                 .iter()
-                                                                .map(|(code, _name)| {
-                                                                    let name =
-                                                                        lang_display_name(code);
-                                                                    if code == current {
-                                                                        format!("{name} · 当前")
-                                                                    } else {
-                                                                        name
-                                                                    }
-                                                                })
+                                                                .map(|(code, _)| lang_display_name(code))
                                                                 .collect();
                                                             if !ctx
                                                                 .lang_options
                                                                 .iter()
                                                                 .any(|(code, _)| code == current)
                                                             {
-                                                                lang_labels.push(format!(
-                                                                    "{} · 当前",
-                                                                    lang_display_name(current)
-                                                                ));
+                                                                lang_labels.push(lang_display_name(current));
                                                             }
                                                             let mut lang_nodes: Vec<CardMenuNode> =
                                                                 Vec::new();
                                                             for (row, label) in
                                                                 lang_labels.iter().enumerate()
                                                             {
-                                                                let enabled = row
-                                                                    < ctx.lang_options.len()
-                                                                    && ctx.lang_options[row].0
-                                                                        != *current;
-                                                                lang_nodes.push(
-                                                                    CardMenuNode::item_enabled(
-                                                                        200 + row,
-                                                                        label,
-                                                                        enabled,
-                                                                    ),
-                                                                );
+                                                                let selected = ctx.lang_options.get(row)
+                                                                    .map_or(true, |(code, _)| code == current);
+                                                                lang_nodes.push(CardMenuNode::choice(
+                                                                    200 + row, label, selected, false,
+                                                                ));
                                                             }
                                                             wall_nodes.push(CardMenuNode::submenu(
                                                                 "修订语言",

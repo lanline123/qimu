@@ -129,7 +129,7 @@ pub fn commit_index_entries_tx(
     message: &str,
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<String> {
-    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, &std::collections::HashSet::new())
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, &std::collections::HashSet::new(), false)
 }
 
 /// The branch-merge form of [`commit_index_entries_tx`]
@@ -151,7 +151,7 @@ pub fn commit_index_entries_merging_tx(
     entries: &[ModuleIndexEntry],
     honored_ids: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<String> {
-    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, honored_ids)
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, honored_ids, false)
 }
 
 /// The history-restore form of [`commit_index_entries_tx`]
@@ -172,7 +172,19 @@ pub fn commit_index_entries_restoring_tx(
     message: &str,
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<String> {
-    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, true, &std::collections::HashSet::new())
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, true, &std::collections::HashSet::new(), false)
+}
+
+/// An imported PPT may intentionally repeat a slide. Each occurrence
+/// receives its own entry ID. Ordinary commits retain the uniqueness check.
+pub(super) fn commit_import_sequence(
+    conn: &mut Connection, index_id: &str, author: &str, message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    commit_index_entries_tx_impl(&tx, index_id, "main", author, message, entries,
+        false, &std::collections::HashSet::new(), true)?;
+    tx.commit()
 }
 
 fn commit_index_entries_tx_impl(
@@ -184,6 +196,7 @@ fn commit_index_entries_tx_impl(
     entries: &[ModuleIndexEntry],
     honor_restored_ids: bool,
     extra_honored_ids: &std::collections::HashSet<String>,
+    import_sequence: bool,
 ) -> rusqlite::Result<String> {
     // A binned index takes no commits in any form —
     // ordinary, branch-merge, history-restore and the
@@ -245,7 +258,25 @@ fn commit_index_entries_tx_impl(
     let mut claimed_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut committed_slots: Vec<(String, String, String)> = Vec::new();
     for (position, entry) in entries.iter().enumerate() {
-        let version = get_version(conn, &entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        // A purged entry may survive a reorder or repair of a sibling. Copy
+        // only an exact parent row, once. Never admit a new dangling identity.
+        let Some(version) = get_version(conn, &entry.version_id)? else {
+            let payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
+                .map_err(|_| rusqlite::Error::QueryReturnedNoRows)?;
+            let id = payload["entry_id"].as_str().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let (mid, slot) = parent_slots.get(id).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            if !claimed_entry_ids.insert(id.to_owned()) || conn.execute(
+                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                 SELECT ?1,?2,module_id,version_id,language,policy_json,entry_json FROM module_index_entries
+                 WHERE commit_id=?3 AND version_id=?4 AND language=?5 AND policy_json=?6 AND entry_json=?7",
+                params![commit_id, position as i64, parent, entry.version_id, entry.language,
+                        entry.policy_json, entry.entry_json],
+            )? != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            committed_slots.push((id.to_owned(), mid.clone(), slot.clone()));
+            continue;
+        };
         if resolve_version_id(conn, &entry.version_id)? != entry.version_id {
             return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
         }
@@ -282,6 +313,14 @@ fn commit_index_entries_tx_impl(
             .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
         let object = payload.as_object_mut()
             .ok_or_else(|| rusqlite::Error::InvalidParameterName("entry_json must be a JSON object".into()))?;
+        if let Some(value) = object.get("page_order") {
+            let order: Vec<usize> = serde_json::from_value(value.clone())
+                .map_err(|_| rusqlite::Error::InvalidParameterName("索引页序格式错误".into()))?;
+            if !valid_page_order(&order, order.len()) {
+                return Err(rusqlite::Error::InvalidParameterName("索引页序包含重复或越界页码".into()));
+            }
+            if order.iter().copied().eq(0..order.len()) { object.remove("page_order"); }
+        }
         object.insert("module_id".into(), serde_json::Value::String(version.module_id.clone()));
         object.insert("version_id".into(), serde_json::Value::String(entry.version_id.clone()));
         object.insert("language".into(), serde_json::Value::String(language.clone()));
@@ -331,7 +370,7 @@ fn commit_index_entries_tx_impl(
             .push(inherited);
     }
     for ((module_id, slot), holders) in &slot_holders {
-        if holders.len() > 1 && holders.iter().any(|inherited| !*inherited) {
+        if !import_sequence && holders.len() > 1 && holders.iter().any(|inherited| !*inherited) {
             return Err(rusqlite::Error::InvalidParameterName(if slot == "latest" {
                 format!("index entries contain more than one follow-latest entry for module {module_id}")
             } else {

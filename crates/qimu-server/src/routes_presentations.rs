@@ -196,6 +196,7 @@ pub(crate) async fn list_presentations(
                             presentation.languages(),
                             cover,
                             presentation.resolved_entries(),
+                            presentation.missing_modules,
                         )
                     }
                     // Broken anchor (fix-forward A-D5): the
@@ -220,6 +221,7 @@ pub(crate) async fn list_presentations(
                                 lang,
                             )
                             .unwrap_or_default(),
+                        Vec::new(),
                     ),
                 }
             }).clone();
@@ -234,7 +236,7 @@ pub(crate) async fn list_presentations(
         (kept, summaries, submitter_names, total, names)
     };
     let mut rows = Vec::with_capacity(kept.len());
-    for (item, (entry_count, page_count, languages, cover_page_id, canon_entries)) in
+    for (item, (entry_count, page_count, languages, cover_page_id, canon_entries, missing_modules)) in
         kept.iter().zip(summaries)
     {
         let mut value = presentation_item_value(names.get(&item.id), item, &submitter_names);
@@ -243,6 +245,7 @@ pub(crate) async fn list_presentations(
         value["languages"] = json!(languages);
         value["cover_page_id"] = json!(cover_page_id);
         value["canon_entries"] = json!(canon_entries);
+        value["missing_modules"] = json!(missing_modules);
         rows.push(value);
     }
     Ok(Json(json!({ "items": rows, "total": total })))
