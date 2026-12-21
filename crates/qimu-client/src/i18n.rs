@@ -8,7 +8,7 @@ use super::*;
 /// IconPark action icons (James 2026-11-15: icon-only actions on the
 /// showroom deck header). Official SVGs from github.com/bytedance/IconPark
 /// (Apache-2.0), re-themed to IconPark's outline style and pre-rendered
-/// to PNG — provenance and icon names in assets/icons/README.md.
+/// to PNG.
 /// craft-i18n (storytold/craft-libs, MIT OR Apache-2.0): source-keyed
 /// localization. The client's source language is Chinese; lookups fall
 /// back to the source string, so unrouted or untranslated text renders
