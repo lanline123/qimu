@@ -1566,8 +1566,6 @@
 	AI 组装	AI assembly
 	用 AI 组装演示	Assemble a deck with AI
 	组装要求	Assembly brief
-	开始组装	Start assembly
-	组装中…	Assembling…
 	组装结果	Assembly result
 	重新组装	Reassemble
 	采用组装结果	Use assembly result
@@ -1606,34 +1604,16 @@
 # assembly, parameter library, statistics). Source-keyed:
 # construction lines get these by passing the Chinese source
 # verbatim to tr(). Register: qimu-quality-q4/I18N-KEYS.md.
-	AI 快速组装	AI quick assembly
 	修复材料引用	Repair material references
-	关键词降级	Keyword fallback
 	只读	Read-only
-	填拜访需求, 从本地已审核模块中选编排成新索引; AI 只选不编造, 生成后可人工调整。未登录/未配 AI 渠道时降级关键词检索。	Describe the visit need and modules are picked from locally reviewed modules and arranged into a new index; the AI only selects, never invents, and you can adjust the result by hand. When signed out or no AI channel is configured, it falls back to keyword search.
-	如: PACK 产线安全	e.g. PACK line safety
-	如: 某电池厂	e.g. a battery plant
-	如: 锂电池	e.g. lithium batteries
 	客户	Customer
 	展开	Expand
-	已生成索引, 可在索引面人工调整	Index generated; adjust it by hand on the Indexes page
 	恢复默认策略	Restore default policy
 	拜访	Visit
-	拜访演示	Visit deck
 	收起	Collapse
-	时长(分钟)	Duration (minutes)
-	本地库未打开, 无法生成	The local library is not open; cannot generate
-	本地库未打开, 无法组装	The local library is not open; cannot assemble
-	没有选到模块: 换个关键词, 或先导入/正式化模块。	No module was selected: try another keyword, or import / promote modules first.
 	治理策略	Governance policy
-	生成索引	Generate index
-	生成索引失败	Could not generate the index
-	留空自动命名	Leave blank for an automatic name
 	索引名	Index name
-	组装失败: 后台任务中断	Assembly failed: the background task was interrupted
-	组装计划	Assembly plan
 	行业	Industry
-	重点	Focus
 	默认（沿现行为）	Default (current behavior)
 	撤销	Undo
 	重做	Redo
@@ -1783,8 +1763,6 @@
 	未登录：本次操作不会访问服务器，请先登录	Not logged in: this action will not access the server. Please log in first
 	未登录：附件不在本机，登录后才能从服务器下载	Not logged in: the attachment is not on this machine; log in to download it from the server
 	本地库未打开，无法检查	The local library is not open; cannot check
-	本地库真实计数；自动更新尚无记录，按 0 计	Real local-library counts; no auto-update records yet, counted as 0
-	本地库真实计数；自动更新自	Real local-library counts; auto-updates recorded since 
 	本月更新页	Pages updated this month
 	本月自动更新产品	Products auto-updated this month
 	本月自动更新演示	Decks auto-updated this month
@@ -1828,7 +1806,6 @@
 	请先勾选要带去拜访的索引或产品	Select the indexes or products to take on the visit first
 	读取产品失败	Could not read products
 	读取索引失败	Could not read indexes
-	起记录，此前无数据按 0 计	 ; earlier data is counted as 0
 	跟随最新被新版带动	carried by new versions via follow-latest
 	过期页	Outdated pages
 	返回	Back

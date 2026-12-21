@@ -427,7 +427,7 @@ pub(super) fn tool_vsep(ui: &mut egui::Ui) {
     ui.add_space(5.0);
 }
 
-pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive: bool) -> egui::Response {
+pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 3], interactive: bool) -> egui::Response {
     let sense = if interactive {
         egui::Sense::click()
     } else {
@@ -439,8 +439,8 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive
         painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
     }
     let mut x = rect.min.x + 2.0;
-    for (index, (text, fraction)) in columns.into_iter().zip([2.2, 1.1, 1.0, 1.0]).enumerate() {
-        let width = rect.width() * fraction / 5.3;
+    for (index, (text, fraction)) in columns.into_iter().zip([0.55, 0.30, 0.15]).enumerate() {
+        let width = rect.width() * fraction;
         let color = if interactive && index == 0 {
             palette_color(TEXT_MAIN)
         } else {

@@ -27,7 +27,6 @@ pub(crate) struct ReleaseUi {
     undo: Vec<BuildIndexSession>,
     redo: Vec<BuildIndexSession>,
     next_save: Option<Instant>,
-    welcome: Option<bool>,
     disconnected: bool,
 }
 
@@ -153,27 +152,6 @@ impl App {
             else if self.named_session_active() { self.say("组织连接已恢复"); }
         }
         if offline { ctx.request_repaint_after(Duration::from_secs(1)); }
-        let mut welcome = *self.release_ui.welcome.get_or_insert_with(|| !qimu_home().join(".welcome-done").exists());
-        if welcome {
-            // Existing users predate .welcome-done: a saved
-            // connection or a library already holding content
-            // files counts as welcomed, permanently — so a
-            // later logout cannot spring the window either.
-            let library_used = self.local.as_ref().is_some_and(|l| {
-                std::fs::read_dir(l.root.join("files")).is_ok_and(|entries| {
-                    entries.flatten().any(|entry| {
-                        entry.path().is_file() || std::fs::read_dir(entry.path())
-                            .is_ok_and(|mut sub| sub.next().is_some())
-                    })
-                })
-            });
-            if !self.conns.is_empty() || library_used {
-                self.release_ui.welcome = Some(false);
-                let _ = std::fs::create_dir_all(qimu_home());
-                let _ = std::fs::write(qimu_home().join(".welcome-done"), b"1");
-                welcome = false;
-            }
-        }
         if self.release_ui.recover.is_some() &&
             self.local.as_ref().map(|l| &l.root) == self.release_ui.draft_root.as_ref() && self.local.is_some() {
             // Never hide an undecided recovery behind a new
@@ -195,24 +173,6 @@ impl App {
                     });
                 });
             if self.build_index.is_none() { return; }
-        }
-        if welcome && self.conns.is_empty() && !self.login_open && self.build_index.is_none() {
-            egui::Window::new("欢迎使用启幕").collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-                    ui.label("本地整理和放映无需登录。共享与审核需要连接组织。");
-                    ui.horizontal(|ui| {
-                        let local = ui.button("使用本地库").clicked();
-                        let org = ui.button("连接组织").clicked();
-                        if local || org {
-                            self.release_ui.welcome = Some(false);
-                            let _ = std::fs::create_dir_all(qimu_home());
-                            let _ = std::fs::write(qimu_home().join(".welcome-done"), b"1");
-                            if org { self.login_open = true; }
-                            else if self.page == Page::Home { self.navigate_to(Page::Content); }
-                        }
-                    });
-                });
-            return;
         }
         let (pdf, pptx) = self.single_export_in_flight();
         if self.release_ui.last_export.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 12) {

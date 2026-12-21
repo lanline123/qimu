@@ -27,9 +27,36 @@ fn fmt_bytes(bytes: i64) -> String {
     }
 }
 
-
-
-
+/// Balance rows within the scroll viewport. A short last row shares the full width.
+fn home_grid<T>(
+    ui: &mut egui::Ui,
+    width: f32,
+    items: &[T],
+    min_width: f32,
+    mut draw: impl FnMut(&mut egui::Ui, f32, &T),
+) {
+    if items.is_empty() {
+        return;
+    }
+    let gap = 12.0;
+    let capacity = (((width + gap) / (min_width + gap)).floor() as usize).max(1);
+    let rows = items.len().div_ceil(capacity);
+    let mut remaining = items;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+        for rows_left in (1..=rows).rev() {
+            let count = remaining.len().div_ceil(rows_left);
+            let (row, rest) = remaining.split_at(count);
+            remaining = rest;
+            let card_width = ((width + gap) / count as f32 - gap).max(1.0);
+            ui.horizontal_top(|ui| {
+                for item in row {
+                    draw(ui, card_width, item);
+                }
+            });
+        }
+    });
+}
 
 impl App {
     pub(super) fn home_nav_body(&mut self, ui: &mut egui::Ui) {
@@ -56,7 +83,6 @@ impl App {
 
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.home_sample_ui(ui);
-        let viewport_width = ui.ctx().viewport_rect().width();
         egui::Frame::NONE
             .inner_margin(egui::Margin {
                 left: 40,
@@ -85,31 +111,9 @@ impl App {
                         .color(palette_color(TEXT_WEAK)),
                     );
                     ui.add_space(20.0);
-                    // 身份与工作区呈现（身份模型 2026-12-20）：
-                    // 当前身份明示；销售/内容维护是本地身份
-                    // 下的呈现简化，管理员档即管理员身份的
-                    // 显式切换（非管理员无此座位）。档位不
-                    // 决定入口显隐——本地库操作恒显、管理
-                    // 入口只随身份（role_visibility 单源）；
-                    // 工具栏/底栏/侧栏全集不动。搜索框与
-                    // 工具栏同一个，不新造搜索。
-                    let tier = self.workspace_tier();
-                    self.workspace_switcher_ui(ui, tier);
-                    ui.add_space(12.0);
                     self.home_search_ui(ui);
                     ui.add_space(20.0);
                     let mut action = None;
-                    let columns = if viewport_width <= 1000.0 { 2 } else { 4 };
-                    let width = if viewport_width > 1200.0 {
-                        ui.available_width().min(980.0)
-                    } else {
-                        ui.available_width()
-                    };
-                    let card_width = ((width + 12.0) / columns as f32 - 12.0).floor();
-                    // 销售六项三档全显；内容维护/管理员在此
-                    // 之上保留既有动作（示例/导入）。组装演示
-                    // 即既有新建索引
-                    // 动作（act_new_index），不新造组装面。
                     let unread = self.workspace_controls.unread;
                     let updates_label = if unread > 0 {
                         format!("{} · {unread}", tr("我的资料更新提醒"))
@@ -145,122 +149,23 @@ impl App {
                         ChromeIcon::History,
                     ));
                     actions.push(("updates", updates_label, ChromeIcon::Bell));
-                    if tier >= crate::role_workspace::WorkspaceTier::Content {
-                        actions.push((
-                            "sample",
-                            tr("打开示例项目").to_string(),
-                            ChromeIcon::Showroom,
-                        ));
-                        actions.push((
-                            "import",
-                            tr("导入素材…").to_string(),
-                            ChromeIcon::Import,
-                        ));
-                    }
-                    // 入口显隐不在首页判读：本地库操作恒显、
-                    // 管理入口只随管理员身份，单源在
-                    // role_visibility。
-                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                    for row in actions.chunks(columns) {
-                        ui.horizontal(|ui| {
-                            for (key, label, icon) in row {
-                                if self.home_action_card(ui, card_width, *icon, label) {
-                                    action = Some(*key);
-                                }
-                            }
-                        });
-                    }
+                    actions.push(("sample", tr("打开示例项目").to_string(), ChromeIcon::Showroom));
+                    actions.push(("import", tr("导入素材…").to_string(), ChromeIcon::Import));
+                    home_grid(ui, wall_w, &actions, 202.0, |ui, width, (key, label, icon)| {
+                        if self.home_action_card(ui, width, *icon, label) {
+                            action = Some(*key);
+                        }
+                    });
                     self.run_home_action(action);
                     ui.add_space(28.0);
-                    self.home_smart_ui(ui);
-                    ui.add_space(40.0);
-                    self.home_update_stats_ui(ui, columns, card_width);
-                    ui.add_space(40.0);
-                    self.home_recent_ui(ui);
+                    self.home_update_stats_ui(ui, wall_w);
+                    ui.add_space(28.0);
+                    self.home_recent_ui(ui, action == Some("recent"));
                 });
             });
     }
 
-    /// 生效工作区档：管理员身份恒管理员档；本地身份下
-    /// 手动存档（client-settings `role_workspace`）优先
-    /// 并夹回内容维护，无存档按账号推导。身份判读单源
-    /// 在 role_visibility，纯档位判定在 role_workspace。
-    pub(super) fn workspace_tier(&self) -> crate::role_workspace::WorkspaceTier {
-        let manual = client_settings()["role_workspace"]
-            .as_str()
-            .and_then(crate::role_workspace::WorkspaceTier::from_str);
-        crate::role_workspace::effective_tier(
-            self.user.is_some(),
-            &self.role(),
-            manual,
-            self.in_admin_identity(),
-        )
-    }
-
-    /// 身份明示 + 工作区切换器：当前身份恒明示（本地
-    /// 身份 / 管理员身份·层级）；销售/内容维护是本地
-    /// 身份呈现，人人可切；管理员座位只对管理员账号
-    /// 渲染（非管理员无此入口，不是置灰），点它即显式
-    /// 切入管理员身份，点销售/内容维护即切回本地身份
-    /// ——档位与身份是同一个切换动作，不再两套判读。
-    /// 首页动作卡豁免六能力，切换器同理只是身份/呈现
-    /// 开关。
-    pub(super) fn workspace_switcher_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        tier: crate::role_workspace::WorkspaceTier,
-    ) {
-        use crate::role_workspace::WorkspaceTier;
-        let identity = self.identity();
-        let can_switch = self.can_switch_identity();
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{}：{}",
-                    tr("当前身份"),
-                    tr(identity.label(&self.role()))
-                ))
-                .size(12.5)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-            );
-            ui.add_space(12.0);
-            ui.label(
-                egui::RichText::new(tr("工作区"))
-                    .size(12.5)
-                    .color(palette_color(TEXT_WEAK)),
-            );
-            for candidate in WorkspaceTier::ALL {
-                // 管理员档即管理员身份座位：非管理员不
-                // 渲染，界面无此入口。
-                if candidate == WorkspaceTier::Admin && !can_switch {
-                    continue;
-                }
-                let resp =
-                    ui.selectable_label(candidate == tier, tr(candidate.label()));
-                let resp = if candidate == WorkspaceTier::Admin {
-                    resp.on_hover_text(tr(
-                        "切入管理员身份，管理对应层级及以下组织内容",
-                    ))
-                } else if identity.is_admin() {
-                    resp.on_hover_text(tr("切回本地身份"))
-                } else {
-                    resp
-                };
-                if resp.clicked() && candidate != tier {
-                    // 同一个显式动作写两处存档：身份
-                    // （显隐单源）与呈现档位。
-                    self.set_identity(candidate == WorkspaceTier::Admin);
-                    save_client_settings(json!({
-                        "role_workspace": candidate.as_str()
-                    }));
-                }
-            }
-        });
-    }
-
-    /// 销售首页搜索框：与工具栏搜索同一状态、同一执行
-    /// （run_workspace_search），回车进既有搜索结果面。
+    /// 首页与工具栏复用同一个搜索状态。
     pub(super) fn home_search_ui(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width().min(560.0);
         let response = ui.add_sized(
@@ -287,9 +192,6 @@ impl App {
                 self.page = Page::Content;
                 self.act_import_ppt();
             }
-            // 销售六项：全部跳既有面。产品中心/演示大厅走
-            // navigate_to（产品功能关闭时其既有收口落主页，
-            // 卡片本身也已按 products_enabled 隐藏）。
             Some("products") => self.navigate_to(Page::Products),
             Some("showroom") => self.navigate_to(Page::Showroom),
             // 我的收藏 = 演示厅「我的」库区（收藏组所在面）。
@@ -305,24 +207,7 @@ impl App {
         }
     }
 
-    /// 更新效果 (line C, 我方新增): five real counts over
-    /// the local library — pages updated this month,
-    /// showrooms / products auto-updated this month by a
-    /// new effective-latest formal version, stale
-    /// fixed-pin pages, and content-package de-duplication
-    /// with the space it saved. Built only from the shared
-    /// card family (`card_frame` + `mini_title_text` +
-    /// `dashed_rule`), in the action cards' grid. A
-    /// library with no data shows 0, never a placeholder
-    /// figure; the auto-update counts name the day their
-    /// event ledger started recording, since landings
-    /// before it left no trace to count.
-    pub(super) fn home_update_stats_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        columns: usize,
-        card_width: f32,
-    ) {
+    fn home_update_stats_ui(&mut self, ui: &mut egui::Ui, width: f32) {
         let now = client_now_ms();
         if self.home_update_stats.is_none()
             || now - self.home_update_stats_at_ms >= 30_000
@@ -336,26 +221,6 @@ impl App {
         let count = |key: &str| i(&stats, key).max(0);
         ui.label(mini_title_text(tr("更新效果")));
         ui.add_space(4.0);
-        let since = stats
-            .get("events_since_ms")
-            .and_then(Value::as_i64)
-            .map(|ms| {
-                format!(
-                    "{} {} {}",
-                    tr("本地库真实计数；自动更新自"),
-                    fmt_time(ms).split(' ').next().unwrap_or_default(),
-                    tr("起记录，此前无数据按 0 计")
-                )
-            })
-            .unwrap_or_else(|| {
-                tr("本地库真实计数；自动更新尚无记录，按 0 计").to_string()
-            });
-        ui.label(
-            egui::RichText::new(since)
-                .size(12.0)
-                .color(palette_color(TEXT_WEAK)),
-        );
-        ui.add_space(12.0);
         let saved = count("dedup_saved_bytes");
         let cards: [(String, String, String); 5] = [
             (
@@ -384,43 +249,27 @@ impl App {
                 format!("{} {}", tr("节约"), fmt_bytes(saved)),
             ),
         ];
-        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-        for row in cards.chunks(columns.max(1)) {
-            ui.horizontal(|ui| {
-                for (label, value, note) in row {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(card_width, 92.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            card_frame().show(ui, |ui| {
-                                ui.set_min_width(card_width - 24.0);
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .size(12.5)
-                                        .color(palette_color(TEXT_WEAK)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(value)
-                                        .size(24.0)
-                                        .strong()
-                                        .color(palette_color(TEXT_MAIN)),
-                                );
-                                dashed_rule(ui);
-                                ui.label(
-                                    egui::RichText::new(note)
-                                        .size(12.0)
-                                        .color(palette_color(TEXT_WEAK)),
-                                );
-                            });
-                        },
-                    );
-                }
+        home_grid(ui, width, &cards, 166.0, |ui, width, (label, value, note)| {
+            let frame = card_frame();
+            let inner_width = (width - frame.total_margin().sum().x).max(1.0);
+            ui.vertical(|ui| {
+                frame.show(ui, |ui| {
+                    ui.set_width(inner_width);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let weak = palette_color(TEXT_WEAK);
+                    ui.add(egui::Label::new(egui::RichText::new(label).size(12.5).color(weak)).truncate())
+                        .on_hover_text(label);
+                    ui.label(egui::RichText::new(value).size(24.0).strong().color(palette_color(TEXT_MAIN)));
+                    dashed_rule(ui);
+                    ui.add(egui::Label::new(egui::RichText::new(note).size(12.0).color(weak)).truncate())
+                        .on_hover_text(note);
+                });
             });
-        }
+        });
     }
 
-    pub(super) fn home_recent_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+    fn home_recent_ui(&mut self, ui: &mut egui::Ui, reveal: bool) {
+        let header = ui.horizontal(|ui| {
             ui.label(mini_title_text(tr("最近使用")));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
@@ -431,10 +280,13 @@ impl App {
                 );
             });
         });
+        if reveal {
+            header.response.scroll_to_me(Some(egui::Align::Min));
+        }
         ui.spacing_mut().item_spacing.y = 0.0;
         home_recent_row(
             ui,
-            [tr("名称"), tr("打开时间"), tr("大小"), tr("类型")],
+            [tr("名称"), tr("打开时间"), tr("类型")],
             false,
         );
 
@@ -460,7 +312,7 @@ impl App {
             }
             found = true;
             let time = fmt_time(i(&r, "ms"));
-            let response = home_recent_row(ui, [&title, &time, "—", kind], true);
+            let response = home_recent_row(ui, [&title, &time, kind], true);
             // Q7: register the focused row as the chords'
             // selection (copy / cut / Delete read it in
             // deck_bar/keys.rs; the widget id is re-checked
@@ -586,7 +438,7 @@ impl App {
         icon.image(22.0, palette_color(TEXT_MAIN)).paint_at(ui, ir);
         let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
         let g = painter.layout_no_wrap(label.to_string(), font, palette_color(TEXT_MAIN));
-        painter.galley(
+        painter.with_clip_rect(painter.clip_rect().intersect(rect.shrink(6.0))).galley(
             egui::pos2(rect.min.x + 50.0, rect.center().y - g.size().y / 2.0),
             g,
             palette_color(TEXT_MAIN),
@@ -594,7 +446,7 @@ impl App {
         // Q7: the action cards are exempt from the six
         // abilities, not from visible keyboard focus.
         paint_focus_ring(ui, &resp, 6.0);
-        resp.clicked()
+        resp.on_hover_text(label).clicked()
     }
 
     /// A disposable offline walkthrough, isolated from the user's library.

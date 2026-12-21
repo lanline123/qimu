@@ -1008,6 +1008,8 @@ impl App {
                 phone: &phone,
                 server: &server,
                 signed_in: self.user.is_some(),
+                identity: self.identity(),
+                can_switch_identity: self.can_switch_identity(),
             };
             let controls = &mut self.workspace_controls;
             if let Some(action) =
@@ -1015,8 +1017,11 @@ impl App {
                     .account_menu
                     .show(ctx, egui::Id::unique("workspace-account-menu"), &entry)
             {
-                controls.account_menu.close();
+                if !matches!(action, AccountMenuAction::SetIdentity(_)) {
+                    controls.account_menu.close();
+                }
                 match action {
+                    AccountMenuAction::SetIdentity(target) => self.set_identity(target.is_admin()),
                     AccountMenuAction::OpenProfile => {
                         if let Some(section) = self
                             .settings_sections()

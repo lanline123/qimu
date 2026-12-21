@@ -62,14 +62,12 @@ mod remote;
 mod review;
 mod review_mark;
 mod role_visibility;
-mod role_workspace;
 mod select;
 mod seq_thumbs;
 mod server_menu;
 mod session;
 mod settings_ui;
 mod shell;
-mod smart_ui;
 mod showroom;
 mod showroom_walls;
 mod sidebar;
@@ -725,7 +723,6 @@ struct App {
     review: ReviewState,
     nav_home: NavStack<HomeFrame>,
     home_recent_query: String,
-    smart: smart_ui::SmartAssembleState,
     /// Home update-effect counts (line C): the last
     /// `/v1/update-effect-stats` payload and when it was
     /// read, refreshed at most every 30s while the home
@@ -1520,7 +1517,6 @@ impl App {
             review: ReviewState::new(),
             nav_home: NavStack::new(HomeFrame::Root),
             home_recent_query: String::new(),
-            smart: smart_ui::SmartAssembleState::default(),
             home_update_stats: None,
             home_update_stats_at_ms: 0,
             overlays: vec![],

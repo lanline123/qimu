@@ -218,46 +218,6 @@ impl App {
                         Page::Settings => {}
                     }
                     self.index_toolbar(ui);
-                    // 身份明示签（身份模型 2026-12-20）：
-                    // 当前身份恒在工具栏右端明示，不删不
-                    // 挤任何既有座位（右对齐追加）。管理员
-                    // 账号点签即显式切换身份（与首页切换
-                    // 器同一动作）；非管理员只有明示、无
-                    // 切换入口。
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let identity = self.identity();
-                            let label = tr(identity.label(&self.role()));
-                            if self.can_switch_identity() {
-                                let tip = if identity.is_admin() {
-                                    tr("点击切回本地身份")
-                                } else {
-                                    tr("点击切入管理员身份，管理对应层级及以下组织内容")
-                                };
-                                if ui
-                                    .button(
-                                        egui::RichText::new(label).size(12.0),
-                                    )
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    // 只写身份存档：呈现档位
-                                    // 存档不覆盖，管理员身份
-                                    // 下档位恒管理员、切回本地
-                                    // 恢复原呈现（effective_tier
-                                    // 夹回兜底）。
-                                    self.set_identity(!identity.is_admin());
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .size(12.0)
-                                        .color(palette_color(TEXT_WEAK)),
-                                );
-                            }
-                        },
-                    );
                 });
             });
     }

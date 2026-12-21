@@ -1,3 +1,4 @@
+use super::role_visibility::Identity;
 use super::{
     palette_color, tr, ACCENT, CARD_BORDER, FIELD_BG, PANEL_BG, ROSE, TEXT_MAIN, TEXT_WEAK,
 };
@@ -5,6 +6,7 @@ use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AccountMenuAction {
+    SetIdentity(Identity),
     OpenProfile,
     Logout,
     Login,
@@ -18,6 +20,8 @@ pub(super) struct AccountMenuEntry<'a> {
     pub phone: &'a str,
     pub server: &'a str,
     pub signed_in: bool,
+    pub identity: Identity,
+    pub can_switch_identity: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +113,7 @@ impl AccountMenu {
             ui.separator();
             ui.add_space(7.0);
             for (label, value) in [
+                (tr("当前身份"), tr(entry.identity.label(entry.role))),
                 (tr("用户名"), entry.username),
                 (tr("邮箱"), entry.email),
                 (tr("手机"), entry.phone),
@@ -158,6 +163,21 @@ impl AccountMenu {
                 });
             }
             ui.add_space(12.0);
+            if entry.can_switch_identity {
+                let (target, label) = if entry.identity.is_admin() {
+                    (Identity::Local, tr("切回本地身份"))
+                } else {
+                    (Identity::Admin, tr("切换到管理员身份"))
+                };
+                if ui
+                    .add_sized([ui.available_width(), 30.0], egui::Button::new(label))
+                    .on_hover_text(tr(target.label(entry.role)))
+                    .clicked()
+                {
+                    action = Some(AccountMenuAction::SetIdentity(target));
+                }
+                ui.add_space(6.0);
+            }
             if entry.signed_in {
                 if ui
                     .add_sized(

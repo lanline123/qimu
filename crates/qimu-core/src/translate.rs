@@ -318,13 +318,6 @@ impl OpenAiCompat {
         }
     }
 
-    /// One chat completion over the configured channel — the
-    /// shared seat other AI features (smart assemble) reuse
-    /// instead of hand-rolling a second provider call.
-    pub fn chat_complete(&self, system: &str, user: &str) -> Result<String, String> {
-        self.complete(system, user)
-    }
-
     fn complete(&self, system: &str, user: &str) -> Result<String, String> {
         use craft_ai_core::{
             CapabilityId, CapabilitySpec, Features, InputRole, JobState, ModelId, ModelInfo,
