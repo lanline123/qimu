@@ -42,6 +42,7 @@
 //! hash and is scanned fresh, a vanished fragment's rows are
 //! pruned.
 
+mod import_quality;
 use crate::auth::now_ms;
 use crate::pptx::{
     described_part, parse_rels, parse_xml, rels_xml, resolve_target, serialize_xml, slides, Package,
@@ -3400,6 +3401,8 @@ impl Store {
                 )
                 .map_err(db_err)?;
             }
+            tx.execute("DELETE FROM media_import_choices WHERE incoming IN (?1, ?2)",
+                params![media_hash, plan.new_media_hash]).map_err(db_err)?;
             tx.execute(
                 "INSERT INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes,
                  new_bytes, created_ms, author, keep_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)
@@ -3548,6 +3551,8 @@ impl Store {
             )
             .map_err(db_err)?;
         }
+        tx.execute("DELETE FROM media_import_choices WHERE incoming IN (?1, ?2)",
+                params![media_hash, plan.new_media_hash]).map_err(db_err)?;
         tx.execute(
             "INSERT OR REPLACE INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes, new_bytes, created_ms, author) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![

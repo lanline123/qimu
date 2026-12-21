@@ -1072,10 +1072,15 @@ impl Store {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| filename.to_string());
         let mut timer = ImportTimer::new("open");
-        let deck_hash = self.put_pptx(bytes)?;
-        timer.lap("file_put");
-        let package = Package::load(bytes)?;
+        let mut package = Package::load(bytes)?;
+        let normalized = self.apply_import_quality(&mut package)?;
         timer.lap("package_load");
+        let deck_hash = if normalized {
+            self.put_pptx(&package.to_bytes()?)?
+        } else {
+            self.put_pptx(bytes)?
+        };
+        timer.lap("file_put");
         let slide_refs = pptx::slides(&package)?;
         timer.lap("slides_fingerprint");
         if slide_refs.is_empty() {
@@ -1222,7 +1227,8 @@ impl Store {
         bytes: &[u8],
     ) -> Result<Vec<(String, String, String)>, String> {
         let mut timer = ImportTimer::new("commit_prepare");
-        let package = Package::load(bytes)?;
+        let mut package = Package::load(bytes)?;
+        self.apply_import_quality(&mut package)?;
         timer.lap("package_load");
         let slide_refs = pptx::slides(&package)?;
         timer.lap("slides_fingerprint");
@@ -2081,7 +2087,8 @@ impl Store {
         // commit carriers' standing guard): the pending
         // record points at these bytes in the file store,
         // and every split re-reads them from there.
-        let package = Package::load(bytes)?;
+        let mut package = Package::load(bytes)?;
+        let normalized = self.apply_import_quality(&mut package)?;
         let slide_refs = pptx::slides(&package)?;
         if slide_refs.len() != opened.pages.len() {
             return Err("提交的页面数与打开时不一致".to_string());
@@ -2145,7 +2152,11 @@ impl Store {
         // with no row marking it, so under the 30-second
         // byte grace it may already be reclaimed; the
         // pending record below registers this hash.
-        let deck_hash = self.put_pptx(bytes)?;
+        let deck_hash = if normalized {
+            self.put_pptx(&package.to_bytes()?)?
+        } else {
+            self.put_pptx(bytes)?
+        };
         // Placeholders + record, one transaction (design V2
         // §4.2): a crash inside leaves neither behind, so a
         // retry can never double-create the placeholders.

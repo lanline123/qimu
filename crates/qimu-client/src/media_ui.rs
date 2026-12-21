@@ -298,6 +298,57 @@ pub(super) struct MediaOutcomeUi {
 /// 扫描全库图片清单（后台线程调用；核心 list_media 内部
 /// 先跑增量扫描，清单永不旧于库）。核心不提供未拆整稿
 /// 份数：第二元恒 0，左栏「未含未拆分整稿」标注不显示。
+// A dialog must never hold the library mutex. A quality change is
+// independently confirmed and remains in effect if a later import is skipped.
+pub(super) fn review_picture_quality(
+    local: &std::sync::Arc<local_store::LocalStore>,
+    bytes: &[u8],
+    restore: bool,
+) -> Result<usize, String> {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+    let choices = local.store.lock().unwrap().picture_choices(bytes, restore)?;
+    if restore && choices.is_empty() {
+        return Err("没有找到与库内压缩记录完全匹配的原图，请选择压缩前的 PPT。".into());
+    }
+    let mut decisions = Vec::new();
+    for choice in &choices {
+        let upgrade = if restore {
+            true
+        } else {
+            let keep = "复用库内图片";
+            let replace = "升级库内图片…";
+            let separate = "独立导入";
+            let buttons = if choice.can_upgrade {
+                MessageButtons::YesNoCancelCustom(separate.into(), keep.into(), replace.into())
+            } else {
+                MessageButtons::OkCancelCustom(separate.into(), keep.into())
+            };
+            let result = MessageDialog::new().set_title("发现相似图片")
+                .set_description(format!("{}\n页面结构一致，图片可能有细节差异。复用会记住这两张图片的选择。", choice.label))
+                .set_buttons(buttons).show();
+            match result {
+                MessageDialogResult::Custom(ref s) if s == keep => false,
+                MessageDialogResult::Custom(ref s) if s == replace && choice.can_upgrade => true,
+                _ => continue,
+            }
+        };
+        if upgrade {
+            let accept = "确认替换";
+            let result = MessageDialog::new().set_title("恢复或升级库内图片")
+                .set_description(format!("{}\n将立即替换所有引用页的图片，相关版本和演示会受影响。保留修订记录，即使随后取消导入也会生效。", choice.label))
+                .set_buttons(MessageButtons::OkCancelCustom(accept.into(), "跳过".into())).show();
+            if result != MessageDialogResult::Ok
+                && !matches!(result, MessageDialogResult::Custom(ref s) if s == accept)
+            {
+                continue;
+            }
+        }
+        decisions.push((choice, upgrade));
+    }
+    local.store.lock().unwrap().choose_pictures(&decisions)?;
+    Ok(decisions.len())
+}
+
 fn core_media_scan(
     local: &std::sync::Arc<local_store::LocalStore>,
 ) -> Result<(Vec<MediaRowUi>, i64), String> {
@@ -635,6 +686,7 @@ pub(super) enum MediaJobKind {
 /// 后台线程 → UI 的事件（全部带代次；代次由每次开页/重置
 /// 推进，旧代次结果一律丢弃——与 folder_del_gen 同纪律）。
 pub(super) enum MediaEvent {
+    Restored(u64, Result<usize, String>),
     ScanDone(u64, Result<(Vec<MediaRowUi>, i64), String>),
     Thumb(u64, String, Option<(usize, usize, Vec<u8>)>),
     ImpactDone(u64, Vec<(String, Result<MediaImpactUi, String>)>),
@@ -833,6 +885,16 @@ impl App {
     fn media_poll(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.media.rx.try_recv() {
             match ev {
+                MediaEvent::Restored(gen, result) => {
+                    if gen != self.media.gen { continue; }
+                    self.media.scanning = false;
+                    self.msg = match result {
+                        Ok(n) => format!("已恢复 {n} 张原图"),
+                        Err(error) => error,
+                    };
+                    self.media_start_scan();
+                    self.refresh_all();
+                }
                 MediaEvent::ScanDone(gen, r) => {
                     if gen != self.media.gen {
                         continue;
@@ -1262,6 +1324,27 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(std_title_text(tr("媒体压缩")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if btn_default_enabled(
+                        ui,
+                        !self.media.scanning && self.media.job.is_none() && self.local.is_some(),
+                        tr("从 PPT 恢复原图…"),
+                    ).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PowerPoint", &["pptx"]).pick_file()
+                        {
+                            let local = self.local.clone().unwrap();
+                            let tx = self.media.tx.clone();
+                            let gen = self.media.gen;
+                            self.media.scanning = true;
+                            let wake = ui.ctx().clone();
+                            std::thread::spawn(move || {
+                                let result = std::fs::read(path).map_err(|e| e.to_string())
+                                    .and_then(|data| review_picture_quality(&local, &data, true));
+                                let _ = tx.send(MediaEvent::Restored(gen, result));
+                                wake.request_repaint();
+                            });
+                        }
+                    }
                     if btn_default_enabled(
                         ui,
                         !self.media.scanning && self.media.job.is_none() && self.local.is_some(),

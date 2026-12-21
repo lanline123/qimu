@@ -1224,6 +1224,11 @@ CREATE TABLE IF NOT EXISTS fragment_media(fragment_hash TEXT NOT NULL, media_has
 CREATE TABLE IF NOT EXISTS media_derivatives(orig_hash TEXT NOT NULL, tier TEXT NOT NULL, derived_hash TEXT NOT NULL, format TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, derived_bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY(orig_hash, tier));
 CREATE TABLE IF NOT EXISTS media_inplace_log(orig_hash TEXT NOT NULL, new_hash TEXT NOT NULL, tier TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, new_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', keep_source INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(orig_hash, new_hash));
 CREATE INDEX IF NOT EXISTS idx_media_inplace_new ON media_inplace_log(new_hash);
+CREATE TABLE IF NOT EXISTS media_slide_shapes(fragment_hash TEXT PRIMARY KEY, shape TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS media_slide_shape ON media_slide_shapes(shape);
+CREATE TABLE IF NOT EXISTS media_import_choices(
+    incoming TEXT PRIMARY KEY, preferred TEXT NOT NULL, CHECK(incoming<>preferred)
+);
 CREATE TABLE IF NOT EXISTS client_installs(install_id TEXT PRIMARY KEY, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, last_ip TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '', last_username TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_client_installs_last_seen ON client_installs(last_seen_ms);
 CREATE TABLE IF NOT EXISTS client_install_ips(install_id TEXT NOT NULL, ip TEXT NOT NULL, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (install_id, ip));

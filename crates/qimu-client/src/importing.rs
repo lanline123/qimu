@@ -1131,6 +1131,13 @@ impl App {
                     return;
                 }
             };
+            if let Some(library) = &local {
+                if let Err(error) = crate::media_ui::review_picture_quality(library, &bytes, false) {
+                    let _ = tx.send(ImportEvent::Failed(gen, error));
+                    if let Some(ctx) = &wake { ctx.request_repaint(); }
+                    return;
+                }
+            }
             let mut body = json!({ "filename": name, "data_base64": b64e(&bytes) });
             if let Some(l) = &lang {
                 body["language"] = json!(l);

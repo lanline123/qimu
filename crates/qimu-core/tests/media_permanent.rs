@@ -193,3 +193,59 @@ fn permanent_precheck_rejects_retired_tiers_and_png() {
             .contains("图片品质只能选原图、150 PPI 或 220 PPI。"));
     }
 }
+
+#[test]
+fn original_reimport_respects_compression_until_explicit_restore() {
+    let (mut store, draft, id, hash) = fixture("media-import-quality");
+    let read = |s: &Store| {
+        let row = &s.list_module_pages(&draft, "zh").unwrap()[0];
+        s.file_get(&row.content_hash).unwrap()
+    };
+    let source = read(&store);
+    let preview = store.media_permanent_impact(&hash, "150").unwrap();
+    store.compress_media_permanent(&hash, "150", "test", &preview.confirmation).unwrap();
+    let small = read(&store);
+    let photo = |data: &[u8]| Package::load(data).unwrap().parts["ppt/media/photo.jpg"].clone();
+    assert_ne!(photo(&source), photo(&small));
+    assert!(store.picture_choices(&source, false).unwrap().is_empty());
+    let opened = store.open_module_import(&source, Some("zh"), "original.pptx").unwrap();
+    assert_eq!(opened.pages[0].known_page_id.as_ref(), Some(&id));
+    assert_eq!(photo(&store.file_get(&opened.deck_hash).unwrap()), photo(&small));
+    assert_eq!(read(&store), small);
+
+    let choices = store.picture_choices(&source, true).unwrap();
+    assert_eq!(choices.len(), 1);
+    store.choose_pictures(&[(&choices[0], true)]).unwrap();
+    assert_eq!(photo(&read(&store)), photo(&source));
+    assert!(store.choose_pictures(&[(&choices[0], true)]).is_err());
+    let opened = store.open_module_import(&small, Some("zh"), "small.pptx").unwrap();
+    assert_eq!(opened.pages[0].known_page_id.as_ref(), Some(&id));
+    assert_eq!(photo(&store.file_get(&opened.deck_hash).unwrap()), photo(&source));
+    assert_eq!(store.list_module_page_revisions(&id).unwrap().len(), 2);
+}
+
+#[test]
+fn similar_picture_requires_matching_structure_and_confirmation() {
+    let (mut store, draft, id, _) = fixture("media-quality-similarity");
+    let page = &store.list_module_pages(&draft, "zh").unwrap()[0];
+    let bytes = store.file_get(&page.content_hash).unwrap();
+    let mut pkg = Package::load(&bytes).unwrap();
+    let photo = pkg.parts.get_mut("ppt/media/photo.jpg").unwrap();
+    let enlarged = image::load_from_memory(photo).unwrap()
+        .resize_exact(1200, 800, image::imageops::FilterType::Triangle);
+    photo.clear();
+    JpegEncoder::new_with_quality(photo, 98).encode_image(&enlarged).unwrap();
+    let big = pkg.to_bytes().unwrap();
+    let choices = store.picture_choices(&big, false).unwrap();
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0].can_upgrade);
+    assert_eq!(store.list_module_pages(&draft, "zh").unwrap()[0].content_hash, page.content_hash);
+    let slide = pkg.parts.get_mut("ppt/slides/slide1.xml").unwrap();
+    *slide = String::from_utf8(std::mem::take(slide)).unwrap()
+        .replace("1371600", "1371601").into_bytes();
+    assert!(store.picture_choices(&pkg.to_bytes().unwrap(), false).unwrap().is_empty());
+
+    store.choose_pictures(&[(&choices[0], true)]).unwrap();
+    let opened = store.open_module_import(&bytes, Some("zh"), "original-small.pptx").unwrap();
+    assert_eq!(opened.pages[0].known_page_id.as_ref(), Some(&id));
+}
