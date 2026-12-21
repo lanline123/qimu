@@ -66,9 +66,16 @@ fn fixture(label: &str) -> (Store, String, String, String) {
         </p:pic></p:spTree>"#,
         )
         .into_bytes();
+    // Record the page's real fingerprint, as every production
+    // write path does; a placeholder would make the page
+    // unfindable by fingerprint until some later edit happens
+    // to recompute it.
+    let fingerprint = qimu_core::pptx::slides(&pkg).unwrap()[0]
+        .fingerprint
+        .clone();
     let bytes = pkg.to_bytes().unwrap();
     let page = store
-        .append_module_page_content(&draft.id, "zh", &bytes, "test-fp", "", "")
+        .append_module_page_content(&draft.id, "zh", &bytes, &fingerprint, "", "")
         .unwrap();
     (store, draft.id, page.id, hash)
 }
@@ -273,7 +280,7 @@ fn enlarged_deck(store: &Store, draft: &str) -> (Vec<u8>, String) {
         .unwrap()
         .resize_exact(1200, 800, image::imageops::FilterType::Triangle);
     photo.clear();
-    JpegEncoder::new_with_quality(photo, 98)
+    JpegEncoder::new_with_quality(&mut *photo, 98)
         .encode_image(&enlarged)
         .unwrap();
     let hash = format!("{:x}", Sha256::digest(&*photo));
