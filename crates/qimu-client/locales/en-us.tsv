@@ -1953,3 +1953,40 @@
 	本地库真实计数；自动更新自	Real local-library counts; auto-updates recorded since 
 	起记录，此前无数据按 0 计	 ; earlier data is counted as 0
 	已取消剪贴板中的待粘贴内容	Cancelled the pending clipboard contents
+	缺失 {n} 个模块	{n} module(s) missing
+	无法读取演示：{e}	Could not read the presentation: {e}
+	无法确认缺失模块，已取消放映：{e}	Could not verify missing modules; playback cancelled: {e}
+	引用快照不可用	reference snapshot unavailable
+	没有可放映的页面，请恢复或替换缺失模块	No pages can be presented; restore or replace the missing modules
+	放映前检查	Pre-playback check
+	跳过这些模块，继续放映其余 {pages} 页？	Skip these modules and present the remaining {pages} page(s)?
+	取消后可在索引中恢复、替换或移除引用。	Cancel to restore, replace, or remove the references in the index.
+	跳过并放映	Skip and present
+	已恢复模块及其引用	Module and its references restored
+	恢复失败：{e}	Restore failed: {e}
+	无法读取模块引用，已取消删除：{e}	Could not read module references; deletion cancelled: {e}
+	本地库中受影响的索引 {a} 个，演示 {b} 个	Affected in the local library: {a} index(es), {b} presentation(s)
+	保留原位置并标记缺失。放映前可选择跳过，恢复模块后引用自动生效。	The original positions are kept and marked missing. You can skip them before presenting; references take effect again once the module is restored.
+	删除前替换工作分支中的引用	Replace references in working branches before deleting
+	请选择有正式版的模块	Choose a module with a formal version
+	保留跟随策略，但不保留自定义页序（替换后按新模块原序）；同步更新与当前分支一致、仅由本人发布的本地最新演示。历史、审核版及组织演示需另行发布。恢复旧模块不会撤销替换。	The follow policy is kept, but the custom page order is not (pages return to the new module's own order). Local latest presentations published by you that match the current branch are updated too. Historical, reviewed, and organization presentations must be republished. Restoring the old module does not undo the replacement.
+	替换引用并删除	Replace references and delete
+	{pos} · {name}  已删除	{pos} · {name}  Deleted
+	保留原位置，放映时可跳过此模块。	The original position is kept; this module can be skipped when presenting.
+	替换模块	Replace module
+	自定义页序	Custom page order
+	恢复模块原序	Restore module order
+	原第 {n} 页	Originally page {n}
+	只调整此索引的页序	Adjusts only this index's page order
+	已删除 · {name}　放映时可跳过	Deleted · {name}  Can be skipped when presenting
+	可在来源索引中替换或移除引用后重新发布	Replace or remove the reference in the source index, then republish
+	没有可用页面，请恢复或替换缺失模块	No usable pages; restore or replace the missing modules
+	导入索引尚未生成，请先重试建索引	The import index has not been generated yet; retry creating the index first
+	导入索引没有条目	The import index has no entries
+	插入位置已失效	The insertion position is no longer valid
+	仍有引用的索引：{names}	Indexes still referencing it: {names}
+	仍有引用的演示：{names}	Presentations still referencing it: {names}
+	引用位置将保留模块名称，之后只能替换或移除。	Referencing positions will keep the module name; afterwards they can only be replaced or removed.
+	无法读取引用，已取消彻底删除：{e}	Could not read references; permanent deletion cancelled: {e}
+	标记语言（{n} 页）	Mark language ({n} pages)
+	已将 {n} 页标记为 {lang}	Marked {n} page(s) as {lang}

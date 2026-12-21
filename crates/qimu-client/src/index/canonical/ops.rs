@@ -44,7 +44,7 @@ impl App {
             Some(body),
         ) {
             Ok(_) => {
-                self.content.refs_cache = None;
+                self.invalidate_refs_cache();
                 self.msg = "已提交".to_string();
                 true
             }
@@ -451,9 +451,31 @@ impl App {
             .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
         let first = entries.first();
+        // The cover slot is validated against the first
+        // entry's resolved page count (one pages read, only
+        // when the entry carries a custom order and only on
+        // the memo-miss path this function already pays).
+        let cover_page = first
+            .filter(|e| s(e, "entry_json").contains("page_order"))
+            .map(|e| {
+                let count = self.call_work(
+                    "GET",
+                    &format!(
+                        "/v1/module-versions/{}/pages?language={}",
+                        s(e, "version_id"),
+                        s(e, "language")
+                    ),
+                    None,
+                )
+                .ok()
+                .and_then(|v| v.get("pages").and_then(Value::as_array).map(|a| a.len()))
+                .unwrap_or(0);
+                qimu_core::module_model::entry_cover_slot(&s(e, "entry_json"), count)
+            })
+            .unwrap_or(0);
         let fact = CanonicalWallFact {
             head_commit_id: head_now,
-            cover_page: first.map(|e| qimu_core::module_model::entry_cover_slot(&s(e, "entry_json"))).unwrap_or(0),
+            cover_page,
             cover_version_id: first.map(|e| s(e, "version_id")).unwrap_or_default(),
             entry_version_ids: entries
                 .iter()

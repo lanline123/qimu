@@ -129,10 +129,22 @@ impl crate::store::Store {
             for (index, branch, head) in heads {
                 let mut entries = read_index_entries(&tx, &head)?;
                 for entry in &mut entries {
-                    let payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
+                    let mut payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
                         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
                     if payload["module_id"].as_str() == Some(source) {
                         entry.version_id = version.id.clone();
+                        // The entry-local page order addresses
+                        // slots of the SOURCE module's group;
+                        // carried onto the replacement module it
+                        // would silently reorder different
+                        // slides whenever the page counts happen
+                        // to match. The replacement starts in
+                        // its native order.
+                        if let Some(object) = payload.as_object_mut() {
+                            if object.remove("page_order").is_some() {
+                                entry.entry_json = payload.to_string();
+                            }
+                        }
                     }
                 }
                 let next = commit_index_entries_tx(&tx, &index, &branch, author, "替换模块引用", &entries)?;

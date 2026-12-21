@@ -25,11 +25,17 @@ pub fn entry_page_order(json: &str, count: usize) -> Vec<usize> {
     (0..count).collect()
 }
 
-pub fn entry_cover_slot(json: &str) -> usize {
+/// The cover slot an entry's page order presents first,
+/// validated against the RESOLVED version's page count: an
+/// order authored against a longer group (a later revision
+/// or another language landed shorter) is not a permutation
+/// of `count`, so the cover falls back to slot 0 instead of
+/// naming a page the resolved version does not have.
+pub fn entry_cover_slot(json: &str, count: usize) -> usize {
     #[derive(Deserialize)]
     struct Payload { page_order: Vec<usize> }
     serde_json::from_str::<Payload>(json).ok()
-        .filter(|p| valid_page_order(&p.page_order, p.page_order.len()))
+        .filter(|p| valid_page_order(&p.page_order, count))
         .and_then(|p| p.page_order.first().copied()).unwrap_or_default()
 }
 

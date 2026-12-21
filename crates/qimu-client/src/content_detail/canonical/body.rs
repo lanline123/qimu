@@ -567,8 +567,18 @@ impl App {
                             }
                             ids
                         };
+                        // The batch size rides the submenu name:
+                        // marking acts on the whole selection
+                        // when this card is part of it.
+                        let mark_count = cu.card_reference_ids(&reference_id).len();
+                        let mark_label = if mark_count > 1 {
+                            craft_i18n::fmt(tr("标记语言（{n} 页）"),
+                                &[("n", &mark_count.to_string())])
+                        } else {
+                            tr("标记语言").to_string()
+                        };
                         let mut page_nodes: Vec<CardMenuNode> = vec![
-                            CardMenuNode::submenu(tr("标记语言"), lang_nodes),
+                            CardMenuNode::submenu(&mark_label, lang_nodes),
                             CardMenuNode::Separator,
                             CardMenuNode::item_enabled(100, tr("上移"), slot > 0),
                             CardMenuNode::item_enabled(
@@ -658,7 +668,7 @@ impl App {
                                     },
                                 );
                             }
-                            Some(100) => {
+                            Some(100) if slot > 0 && slot < refs.len() => {
                                 let mut ids = refs.clone();
                                 ids.swap(slot, slot - 1);
                                 acts.push(CanonicalAct::ReorderPages {
@@ -667,7 +677,7 @@ impl App {
                                     ordered_reference_ids: ids,
                                 });
                             }
-                            Some(101) => {
+                            Some(101) if slot + 1 < refs.len() => {
                                 let mut ids = refs.clone();
                                 ids.swap(slot, slot + 1);
                                 acts.push(CanonicalAct::ReorderPages {
@@ -1761,7 +1771,7 @@ impl App {
                             increment: TIERS[n - 100],
                         });
                     }
-                    Some(n) if (200..203).contains(&n) => {
+                    Some(n) if (200..203).contains(&n) && idx > 0 && idx < order.len() => {
                         let mut ids = order.clone();
                         ids.swap(idx, idx - 1);
                         acts.push(CanonicalAct::MoveVersion {
@@ -1770,7 +1780,7 @@ impl App {
                             increment: Some(TIERS[n - 200]),
                         });
                     }
-                    Some(210) => {
+                    Some(210) if idx > 0 && idx < order.len() => {
                         let mut ids = order.clone();
                         ids.swap(idx, idx - 1);
                         acts.push(CanonicalAct::MoveVersion {
@@ -1779,7 +1789,7 @@ impl App {
                             increment: None,
                         });
                     }
-                    Some(n) if (300..303).contains(&n) => {
+                    Some(n) if (300..303).contains(&n) && idx + 1 < order.len() => {
                         let mut ids = order.clone();
                         ids.swap(idx, idx + 1);
                         acts.push(CanonicalAct::MoveVersion {
@@ -1788,7 +1798,7 @@ impl App {
                             increment: Some(TIERS[n - 300]),
                         });
                     }
-                    Some(310) => {
+                    Some(310) if idx + 1 < order.len() => {
                         let mut ids = order.clone();
                         ids.swap(idx, idx + 1);
                         acts.push(CanonicalAct::MoveVersion {

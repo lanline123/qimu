@@ -65,9 +65,16 @@ fn longest(
         if !order.is_empty() && best.as_ref().is_some_and(|b| b.pages.len() == count) {
             continue;
         }
+        // A candidate whose module/version row vanished
+        // under the match is skipped, never fatal to the
+        // whole import: the next candidate -- or a fresh
+        // split -- still lands the pages.
+        let (Ok(Some(module)), Ok(Some(version))) =
+            (model::get_module(conn, &mid), model::get_version(conn, &vid))
+        else { continue };
         best = Some(Existing {
-            module: model::get_module(conn, &mid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
-            version: model::get_version(conn, &vid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+            module,
+            version,
             language: language.clone(),
             order,
             pages,
@@ -200,7 +207,12 @@ pub(super) fn existing_fragment(
         .map_err(|e| e.to_string())? else { return Ok(None) };
     let Some(hash) = model::page_content_hash(&store.conn, &id)
         .map_err(|e| e.to_string())? else { return Ok(None) };
-    if store.file_reader(&hash).is_err() { return Ok(None); }
+    // file_reader only reads the recipe row: it succeeds
+    // even when the blob itself is gone. Probe the local
+    // bytes for real, so a missing fragment falls back to
+    // splitting the source deck (self-healing re-store)
+    // instead of landing a reference to absent content.
+    if !store.file_available_locally(&hash) { return Ok(None); }
     let signals = store.conn.query_row(
         "SELECT text_fp,loose_fp FROM module_page_contents WHERE page_id=?1 AND content_hash=?2",
         rusqlite::params![id, hash], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),

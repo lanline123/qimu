@@ -272,10 +272,10 @@ impl App {
         enrich.extend(enrichment_from_pages(&fresh_pages));
         let record = move_record_from_outcome(&resp, &enrich);
         PAGE_REF_HISTORY.lock().unwrap().record(record);
-        Ok(format!(
-            "{} {}",
-            tr("已标记为"),
-            lang_display_name(language)
+        Ok(craft_i18n::fmt(
+            tr("已将 {n} 页标记为 {lang}"),
+            &[("n", &reference_ids.len().to_string()),
+              ("lang", &lang_display_name(language))],
         ))
     }
 
@@ -402,6 +402,9 @@ impl App {
         let Some(record) = record else {
             return Ok(None);
         };
+        // A replay writes the store directly (no call_work,
+        // no changed() on every path): invalidate here.
+        self.invalidate_refs_cache();
         if record.is_external() {
             self.apply_external_history(&record, undo)?;
             let mut history = PAGE_REF_HISTORY.lock().unwrap();
@@ -1135,6 +1138,13 @@ impl App {
                         &language,
                         &pages,
                     )?;
+                    // The moved references have new ids in the
+                    // target group; drop them from the selection
+                    // now instead of leaving stale ids for the
+                    // next draw's reconcile to prune.
+                    if let Some(cu) = st.canonical.as_mut() {
+                        cu.selected_refs.retain(|id| !reference_ids.contains(id));
+                    }
                     Ok(Some(msg))
                 }
                 CanonicalRefAct::MoveRefToVersion {
@@ -1158,6 +1168,9 @@ impl App {
                         &target_label,
                         &pages,
                     )?;
+                    if let Some(cu) = st.canonical.as_mut() {
+                        cu.selected_refs.retain(|id| !reference_ids.contains(id));
+                    }
                     Ok(Some(msg))
                 }
                 CanonicalRefAct::UndoHistory => {

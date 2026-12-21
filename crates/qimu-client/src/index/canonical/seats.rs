@@ -136,8 +136,8 @@ impl App {
         };
         if packages.is_empty() {
             return Err(if snapshot["missing_modules"].as_array().is_some_and(|v| !v.is_empty()) {
-                "没有可用页面，请恢复或替换缺失模块".to_string()
-            } else { "没有可导出的页面".to_string() });
+                tr("没有可用页面，请恢复或替换缺失模块").to_string()
+            } else { tr("没有可导出的页面").to_string() });
         }
         let mut deck = qimu_core::assemble::assemble(&packages)?;
         for (slot, script) in scripts.iter().flatten().enumerate() {
@@ -1019,15 +1019,15 @@ impl App {
                 // its pages. Copy the actual entries instead of looking up
                 // today's latest version by module ID.
                 let insert = (|| -> Result<(), String> {
-                    let source = imported_index.ok_or("导入索引尚未生成，请先重试建索引")?;
+                    let source = imported_index.ok_or_else(|| tr("导入索引尚未生成，请先重试建索引"))?;
                     let (incoming, _) = self.canonical_read_head(source)?;
-                    if incoming.is_empty() { return Err("导入索引没有条目".into()); }
+                    if incoming.is_empty() { return Err(tr("导入索引没有条目").into()); }
                     let (stored, _) = self.canonical_read_head(&ticket.index_id)?;
                     let ids: Vec<_> = stored.iter().map(canonical_entry_id).collect();
                     let at = match ticket.anchor.resolve_for_copy(&ids) {
                         crate::page_ref_state::AnchorResolution::Exact(at)
                         | crate::page_ref_state::AnchorResolution::Degraded(at) => at,
-                        crate::page_ref_state::AnchorResolution::Invalid => return Err("插入位置已失效".into()),
+                        crate::page_ref_state::AnchorResolution::Invalid => return Err(tr("插入位置已失效").into()),
                     };
                     let mut rows: Vec<_> = stored.iter().map(canonical_commit_row).collect();
                     rows.splice(at..at, incoming.iter().map(canonical_commit_row));

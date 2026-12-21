@@ -1430,10 +1430,7 @@ impl App {
                 title,
                 cover,
                 cover_page: if presentation.is_some() { 0 } else {
-                    self.local_showroom.iter().find(|row| s(row, "id") == item_id)
-                        .and_then(|row| row["canon_entries"].as_array()?.first())
-                        .map(|entry| qimu_core::module_model::entry_cover_slot(&s(entry, "entry_json")))
-                        .unwrap_or(0)
+                    self.local_showroom_cover.get(item_id).copied().unwrap_or(0)
                 },
                 cover_lang: None,
                 cover_presentation: presentation,

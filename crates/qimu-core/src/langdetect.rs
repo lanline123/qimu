@@ -92,7 +92,15 @@ pub fn detect_page_language(text: &str) -> Option<&'static str> {
         return Some("ja");
     }
     if dominates(hangul, total) { return Some("ko"); }
-    if dominates(han, total) { return Some("zh"); }
+    if dominates(han, total) {
+        // Kanji-heavy Japanese: kana is present in force
+        // (>= 2; a single quoted kana stays Chinese, see the
+        // tests) but below the ja gate's share, so the kanji
+        // around it cannot be read as Chinese with any
+        // confidence. No verdict beats a wrong zh -- the
+        // caller falls back to standing facts / the default.
+        return if kana >= 2 { None } else { Some("zh") };
+    }
     // English letters are counted individually, while each Han character
     // can represent a word. Require actual prose on mixed-script pages.
     if dominates(latin, total) && words >= 2
@@ -163,6 +171,19 @@ mod tests {
         assert_eq!(
             detect_page_language("这是中文页面，引用了一个日语词「の」，其余都是中文内容说明"),
             Some("zh")
+        );
+        // Kanji-heavy Japanese whose kana share misses the
+        // ja gate: no verdict, never a confident zh.
+        assert_eq!(
+            detect_page_language("売上実績報告資料経営会議用参考資料です"),
+            None
+        );
+        // Short English over a Chinese footer: neither side
+        // earns a verdict (the import recheck then decides
+        // from standing facts instead of defaulting to zh).
+        assert_eq!(
+            detect_page_language("Product Overview 公司概况与核心产品介绍说明"),
+            None
         );
     }
 }

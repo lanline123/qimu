@@ -218,7 +218,14 @@ impl App {
                         if s(&d.item, "id") == id && d.view_lang.is_some()
                 );
                 if switched {
-                    let missing = self.missing_names(&id, true);
+                    // Unknown (snapshot failure) fails closed:
+                    // an empty list must not pass as none missing.
+                    let Some(missing) = self.missing_names_known(&id, true) else {
+                        self.say(craft_i18n::fmt(
+                            tr("无法确认缺失模块，已取消放映：{e}"),
+                            &[("e", tr("引用快照不可用"))]));
+                        return;
+                    };
                     if !self.confirm_skip(&missing, pages.len()) { return; }
                     self.present_switched_pages(&title, &pages, mode, from);
                     return;

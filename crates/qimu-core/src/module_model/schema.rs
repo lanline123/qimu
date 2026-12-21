@@ -278,9 +278,10 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          -- Page-entity merge records (fingerprint port design
          -- §1.5): a merge repoints references from the loser to
          -- the winner; the loser entity stays as the traceable
-         -- variant. The import path consults this table when a
-         -- fingerprint hit lands on a loser: the winner is the
-         -- reuse target, never the loser. No foreign keys, like
+         -- variant. The import fingerprint lookup excludes
+         -- losers recorded here: a winner qualifies for reuse
+         -- only through its own current content, never through
+         -- the former loser's bytes. No foreign keys, like
          -- the consumption records above: a merge row is history
          -- and keeps its stored IDs even if an entity is later
          -- reclaimed. The table is created with the fingerprint

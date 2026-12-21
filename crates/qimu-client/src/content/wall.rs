@@ -180,7 +180,7 @@ impl App {
             Ok(refs) => refs,
             Err(e) => {
                 self.content.module_delete_confirm = None;
-                self.say(format!("无法读取模块引用，已取消删除：{e}"));
+                self.say(craft_i18n::fmt(tr("无法读取模块引用，已取消删除：{e}"), &[("e", &e)]));
                 return;
             }
         };
@@ -198,21 +198,23 @@ impl App {
                     ui.label(&body);
                     if !indexes.is_empty() || !shows.is_empty() {
                         ui.add_space(8.0);
-                        ui.strong(format!("本地库中受影响的索引 {} 个，演示 {} 个", indexes.len(), shows.len()));
+                        ui.strong(craft_i18n::fmt(
+                            tr("本地库中受影响的索引 {a} 个，演示 {b} 个"),
+                            &[("a", &indexes.len().to_string()), ("b", &shows.len().to_string())]));
                         for (label, rows) in [("索引", &indexes), ("演示", &shows)] {
                             for (name, ids) in rows {
                                 let modules = pending.iter().filter(|(id, _, _)| ids.contains(id))
                                     .map(|(_, name, _)| name.as_str()).collect::<Vec<_>>().join("、");
-                                ui.label(format!("{label} · {name}（{modules}）"));
+                                ui.label(format!("{} · {name}（{modules}）", tr(label)));
                             }
                         }
                         ui.add_space(6.0);
-                        ui.label("保留原位置并标记缺失。放映前可选择跳过，恢复模块后引用自动生效。");
+                        ui.label(tr("保留原位置并标记缺失。放映前可选择跳过，恢复模块后引用自动生效。"));
                     }
                 });
                 if replaceable {
                     let mut enabled = self.content.replacement_choices.is_some();
-                    if ui.checkbox(&mut enabled, "删除前替换工作分支中的引用").changed() {
+                    if ui.checkbox(&mut enabled, tr("删除前替换工作分支中的引用")).changed() {
                         self.content.replacement = None;
                         if self.content.replacement_choices.is_some() {
                             self.content.replacement_choices = None;
@@ -227,21 +229,21 @@ impl App {
                     if let Some(choices) = &self.content.replacement_choices {
                         let selected = &mut self.content.replacement;
                         let name = choices.iter().find(|(id, _)| selected.as_ref() == Some(id))
-                            .map(|(_, name)| name.as_str()).unwrap_or("请选择有正式版的模块");
+                            .map(|(_, name)| name.as_str()).unwrap_or_else(|| tr("请选择有正式版的模块"));
                         egui::ComboBox::from_id_salt("replacement_module").selected_text(name).show_ui(ui, |ui| {
                             for (id, name) in choices {
                                 ui.selectable_value(selected, Some(id.clone()), name.as_str());
                             }
                         });
-                        ui.small("保留顺序和跟随策略，同步更新与当前分支一致、仅由本人发布的本地最新演示。历史、审核版及组织演示需另行发布。恢复旧模块不会撤销替换。");
+                        ui.small(tr("保留跟随策略，但不保留自定义页序（替换后按新模块原序）；同步更新与当前分支一致、仅由本人发布的本地最新演示。历史、审核版及组织演示需另行发布。恢复旧模块不会撤销替换。"));
                     }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() { outcome = ConfirmOutcome::Cancelled; }
+                    if ui.button(tr("取消")).clicked() { outcome = ConfirmOutcome::Cancelled; }
                     let replacing = replaceable && self.content.replacement_choices.is_some();
                     if ui.add_enabled(!replacing || self.content.replacement.is_some(),
-                        egui::Button::new(if replacing { "替换引用并删除" } else { "移入回收站" })).clicked() {
+                        egui::Button::new(if replacing { tr("替换引用并删除") } else { tr("移入回收站") })).clicked() {
                         outcome = ConfirmOutcome::Confirmed;
                     }
                 });
@@ -1453,7 +1455,7 @@ impl App {
                             (mid.clone(), name_of(mid), count)
                         })
                         .collect();
-                    self.content.refs_cache = None;
+                    self.invalidate_refs_cache();
                     self.content.replacement = None;
                     self.content.replacement_choices = None;
                     self.content.module_delete_confirm = Some(armed);

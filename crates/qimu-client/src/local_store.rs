@@ -420,6 +420,18 @@ impl LocalStore {
                         item.canon_commit_id.as_deref(),
                         present,
                     ) {
+                        // The wall card's cover slot, validated
+                        // against the first entry's resolved
+                        // page count here where the store is in
+                        // hand; the wall reads it through the
+                        // precomputed id map, never a row scan.
+                        value["cover_page"] = json!(canon_entries.first()
+                            .filter(|entry| entry.entry_json.contains("page_order"))
+                            .map(|entry| qimu_core::module_model::entry_cover_slot(
+                                &entry.entry_json,
+                                store.list_module_pages(&entry.version_id, &entry.language)
+                                    .map(|pages| pages.len()).unwrap_or(0)))
+                            .unwrap_or(0));
                         value["canon_entries"] = json!(canon_entries);
                     }
                 }

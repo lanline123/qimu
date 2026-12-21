@@ -1,10 +1,11 @@
 //! Manual page merge, end to end (line P5-7, design V2 §2 /
 //! §7 P5-7 checklist): after two entities are merged by hand,
-//! re-importing the loser's deck hits the WINNER through the
-//! fingerprint lookup's merge following (P5-1 embedded the
-//! following; this is the end-to-end proof), and the merge /
-//! undo cycle runs through the Store surface the routes call.
-//! All judged on the final DB state.
+//! re-importing the loser's deck recreates the loser's exact
+//! page as a fresh entity -- the fingerprint lookup excludes
+//! merge losers (9133ee54 dedup design), so the winner is
+//! never silently substituted for different exact content --
+//! and the merge / undo cycle runs through the Store surface
+//! the routes call. All judged on the final DB state.
 //!
 //! The deck scaffold is shared from
 //! tests/common (generated minimal
@@ -34,7 +35,7 @@ fn db_count(root: &Path, sql: &str) -> i64 {
 }
 
 #[test]
-fn import_after_merge_hits_the_winner_by_the_losers_fingerprint() {
+fn import_after_merge_recreates_the_losers_exact_content() {
     let root = temp_root("e2e");
     let mut store = Store::open(&root).unwrap();
     let module_a = store.create_module_record("模块甲", "").unwrap();
@@ -72,28 +73,33 @@ fn import_after_merge_hits_the_winner_by_the_losers_fingerprint() {
         "the loser entity is kept as the traceable variant"
     );
 
-    // Re-importing the loser's deck must now hit the WINNER:
-    // the fingerprint belongs to the loser's content record,
-    // and the import lookup follows the merge mapping.
+    // Re-importing the loser's deck recreates the loser's
+    // exact page as a fresh entity: the fingerprint lookup
+    // excludes merge losers, and the winner's different bytes
+    // must not be silently substituted for the exact content
+    // being imported.
     let (vc, _) = store
         .import_module_pptx(&module_c.id, "c.pptx", &deck_loser, Some("zh"))
         .unwrap();
-    assert_eq!(page_ids_of(&store, &vc.id), vec![winner.clone()]);
+    let recreated = page_ids_of(&store, &vc.id);
+    assert_eq!(recreated.len(), 1);
+    assert_ne!(recreated[0], winner);
+    assert_ne!(recreated[0], loser);
     assert_eq!(
         db_count(&root, "SELECT COUNT(*) FROM module_page_contents"),
-        2,
-        "no third entity was created by the re-import"
+        3,
+        "the re-import created a third entity with the exact content"
     );
 
     // Undo through the same surface: module A's draft holds
     // the loser again (its recorded reference still pointed at
-    // the winner); module C's import-born reference also still
-    // points at the winner and is NOT part of the recorded
-    // merge, so it stays on the winner.
+    // the winner); module C's import-born reference points at
+    // the recreated entity and is NOT part of the recorded
+    // merge, so it stays where it is.
     let undone = store.unmerge_module_pages(&outcome.record.id).unwrap();
     assert_eq!(undone.restored_reference_ids.len(), 1);
     assert_eq!(page_ids_of(&store, &va.id), vec![loser.clone()]);
-    assert_eq!(page_ids_of(&store, &vc.id), vec![winner.clone()]);
+    assert_eq!(page_ids_of(&store, &vc.id), recreated);
     assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_page_merges"), 0);
 
     drop(store);

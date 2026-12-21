@@ -761,6 +761,9 @@ struct App {
     /// never mixed into showroom_live, which stays the
     /// organization wall's single data face.
     local_showroom: Vec<Value>,
+    /// Cover page slot per local showroom row id, rebuilt
+    /// with `local_showroom` in reread_local_showroom.
+    local_showroom_cover: std::collections::HashMap<String, usize>,
     /// Inbox share → inbox-folder assignments (client-side
     /// mapping; see load_inbox_item_folders). A share with no
     /// entry is unfiled and appears only under the inbox
@@ -1531,6 +1534,7 @@ impl App {
             grants: vec![],
             showroom_live: vec![],
             local_showroom: vec![],
+            local_showroom_cover: std::collections::HashMap::new(),
             showroom_pending: vec![],
             submissions_pending: vec![],
             my_submissions: vec![],

@@ -251,6 +251,14 @@ impl App {
     /// save chain, and best-effort constructor reads.
     /// Remote-first work belongs to the TaskManager.
     pub(super) fn call_work(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        // Any mutating call may move module references
+        // (delete/restore/publish/pin/commit/rename…); the
+        // reference snapshot has no TTL, so this seat — with
+        // changed() — is its invalidation. A refused write
+        // costs one re-query, nothing more.
+        if method != "GET" {
+            self.invalidate_refs_cache();
+        }
         if let Some(local) = &self.local {
             // call_work is App's seat, i.e. the UI thread: the
             // no-retry dispatch seat — a busy verdict surfaces

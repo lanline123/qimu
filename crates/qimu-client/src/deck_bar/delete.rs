@@ -1503,7 +1503,7 @@ impl App {
                 (t.id.clone(), t.label.clone(), count)
             })
             .collect();
-        self.content.refs_cache = None;
+        self.invalidate_refs_cache();
         self.content.replacement = None;
         self.content.replacement_choices = None;
         self.content.module_delete_confirm = Some(armed);

@@ -2066,6 +2066,30 @@ impl crate::store::Store {
             .map(|(entries, _)| entries)
     }
 
+    /// The same read as `read_showroom_canon_entries`, but the
+    /// missing-module names ride along instead of being
+    /// dropped. Presentation/export faces may skip a missing
+    /// module after the user confirms; doors that materialize
+    /// a copy or a bundle (copy presentation, submission
+    /// packaging) must refuse the whole operation instead of
+    /// silently producing a partial result, so they read
+    /// through here and check the second element. A frozen
+    /// manifest owns its captured list, so it reports no
+    /// missing modules even after the source is deleted.
+    pub(crate) fn read_showroom_canon_entries_with_missing(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        requested_language: Option<&str>,
+    ) -> Result<(Vec<ModuleIndexEntry>, Vec<String>), String> {
+        if let Some(rows) = self.frozen_presentation_entries(index_id)? {
+            return Ok((rows, Vec::new()));
+        }
+        self.playable_entries(
+            self.standing_showroom_entries(index_id, commit_id, requested_language)?,
+        )
+    }
+
     fn frozen_presentation_entries(&self, index_id: &str) -> Result<Option<Vec<ModuleIndexEntry>>, String> {
         if self.get_module_index_publish_strategy(index_id)? != PublishStrategy::Frozen {
             return Ok(None);

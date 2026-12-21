@@ -943,20 +943,22 @@ impl App {
             let frame = card_frame().show(ui, |ui| {
                 ui.set_min_width(card_inner_width);
                 ui.set_min_height(100.0);
-                ui.label(egui::RichText::new(format!("{} · {name}  已删除", pos + 1)).weak().strong());
-                ui.small("保留原位置，放映时可跳过此模块。");
+                ui.label(egui::RichText::new(craft_i18n::fmt(
+                    tr("{pos} · {name}  已删除"),
+                    &[("pos", &(pos + 1).to_string()), ("name", name.as_str())])).weak().strong());
+                ui.small(tr("保留原位置，放映时可跳过此模块。"));
                 ui.add_enabled_ui(!entry_drag_armed, |ui| {
                     ui.horizontal(|ui| {
                         let restore = ui.add_enabled(restorable, egui::Button::new(
-                            if restorable { "恢复模块" } else { "已彻底删除" }));
+                            if restorable { tr("恢复模块") } else { tr("已彻底删除") }));
                         blocked.push(restore.rect);
                         if restore.clicked() { self.restore_missing_module(&card.module_id); }
-                        let replace = ui.button("替换模块");
+                        let replace = ui.button(tr("替换模块"));
                         blocked.push(replace.rect);
                         if replace.clicked() {
                             actions.push(CanonicalAction::OpenReplace(canonical_entry_id(&card.stored)));
                         }
-                        let remove = ui.button("移除引用");
+                        let remove = ui.button(tr("移除引用"));
                         blocked.push(remove.rect);
                         if remove.clicked() { actions.push(CanonicalAction::DeleteEntry(pos)); }
                     });
@@ -1070,9 +1072,9 @@ impl App {
                             ui.set_width(cover_width);
                             if page_count > 1 && !tile_pages.iter().copied().eq(0..page_count) {
                                 ui.horizontal(|ui| {
-                                    ui.strong("自定义页序");
+                                    ui.strong(tr("自定义页序"));
                                     if editable {
-                                        let reset = ui.add_enabled(!entry_drag_armed, egui::Button::new("恢复模块原序").small());
+                                        let reset = ui.add_enabled(!entry_drag_armed, egui::Button::new(tr("恢复模块原序")).small());
                                         blocked_rects.push(reset.rect);
                                         if reset.clicked() {
                                             if let Some(actions) = actions.as_deref_mut() {
@@ -1120,15 +1122,17 @@ impl App {
                                                 if editable && page_count > 1 {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                                        ui.small(format!("原第 {} 页", page + 1));
+                                                        ui.small(craft_i18n::fmt(
+                                                            tr("原第 {n} 页"),
+                                                            &[("n", &(page + 1).to_string())]));
                                                         for (label, dest) in [
-                                                            ("前移", at.checked_sub(1)),
-                                                            ("后移", (at + 1 < page_count).then_some(at + 1)),
+                                                            (tr("前移"), at.checked_sub(1)),
+                                                            (tr("后移"), (at + 1 < page_count).then_some(at + 1)),
                                                         ] {
                                                             let button = ui.add_enabled(
                                                                 !entry_drag_armed && dest.is_some(),
                                                                 egui::Button::new(label).small(),
-                                                            ).on_hover_text("只调整此索引的页序");
+                                                            ).on_hover_text(tr("只调整此索引的页序"));
                                                             blocked_rects.push(button.rect);
                                                             if button.clicked() {
                                                                 if let (Some(to), Some(actions)) = (dest, actions.as_deref_mut()) {

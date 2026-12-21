@@ -332,11 +332,18 @@ impl Store {
         group_id: &str,
         author: &str,
     ) -> Result<(String, String), String> {
-        let resolved = self.read_showroom_canon_entries(
-            source_index_id,
-            source_commit_id,
-            None,
-        )?;
+        let (resolved, missing_modules) = self
+            .read_showroom_canon_entries_with_missing(
+                source_index_id,
+                source_commit_id,
+                None,
+            )?;
+        if !missing_modules.is_empty() {
+            return Err(format!(
+                "存在缺失模块，不能复制演示：{}。请先修复缺失模块",
+                missing_modules.join("、")
+            ));
+        }
         if resolved.is_empty() {
             return Err("这份演示没有可复制的条目".to_string());
         }
@@ -393,6 +400,12 @@ impl Store {
     ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
         let presentation =
             self.read_canon_presentation(index_id, commit_id, requested_language)?;
+        if !presentation.missing_modules.is_empty() {
+            return Err(format!(
+                "存在缺失模块，不能取用完整演示：{}。请先修复缺失模块",
+                presentation.missing_modules.join("、")
+            ));
+        }
         let mut modules: Vec<crate::store::CanonSubmissionModule> = Vec::new();
         let mut versions: Vec<crate::store::CanonSubmissionVersion> = Vec::new();
         let mut entries: Vec<crate::store::CanonSubmissionEntry> = Vec::new();
@@ -584,7 +597,14 @@ impl Store {
                     return Ok((manifest, files));
                 }
                 let id = Some(set.commit_id);
-                let rows = self.read_showroom_canon_entries(index_id, id.as_deref(), None)?;
+                let (rows, missing_modules) =
+                    self.read_showroom_canon_entries_with_missing(index_id, id.as_deref(), None)?;
+                if !missing_modules.is_empty() {
+                    return Err(format!(
+                        "存在缺失模块，不能投稿：{}。请先修复缺失模块",
+                        missing_modules.join("、")
+                    ));
+                }
                 (id, rows)
             }
             None => match commit_id {
@@ -594,8 +614,14 @@ impl Store {
                 ),
                 None => {
                     let id = self.get_module_index_branch_head(index_id, "main")?;
-                    let rows =
-                        self.read_showroom_canon_entries(index_id, id.as_deref(), None)?;
+                    let (rows, missing_modules) = self
+                        .read_showroom_canon_entries_with_missing(index_id, id.as_deref(), None)?;
+                    if !missing_modules.is_empty() {
+                        return Err(format!(
+                            "存在缺失模块，不能投稿：{}。请先修复缺失模块",
+                            missing_modules.join("、")
+                        ));
+                    }
                     (id, rows)
                 }
             },
@@ -604,6 +630,19 @@ impl Store {
             Some(id) => self.get_module_index_commit(id)?,
             None => None,
         };
+        // The explicit-commit branch above resolves without the
+        // playable filter, so a missing module would otherwise
+        // reach the packaging loop as a bare version lookup
+        // failure (or, for a trashed version, package content
+        // the presentation face already skips). Refuse the
+        // whole submission by name, like the other branches.
+        let (resolved, missing_modules) = self.playable_entries(resolved)?;
+        if !missing_modules.is_empty() {
+            return Err(format!(
+                "存在缺失模块，不能投稿：{}。请先修复缺失模块",
+                missing_modules.join("、")
+            ));
+        }
         if resolved.is_empty() {
             return Err("投稿的索引没有任何条目".into());
         }

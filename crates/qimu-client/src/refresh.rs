@@ -227,6 +227,7 @@ impl App {
     /// the startup modal has already told the user the
     /// library is closed.
     pub(super) fn refresh_all(&mut self) {
+        self.invalidate_refs_cache();
         // M3 summary line (kind=all); a no-op unless perf is on.
         let perf_t = std::time::Instant::now();
         let perf_before = perf_rest_snapshot();
@@ -669,6 +670,11 @@ impl App {
     /// here; the canonical walls read their own lists per
     /// frame).
     pub(super) fn refresh_local(&mut self) {
+        // A local re-read sweep follows writes the changed()
+        // seats may not have named (background import/translate
+        // completions drain through here): the reference
+        // snapshot re-queries after it.
+        self.invalidate_refs_cache();
         let Some(local) = self.local.clone() else {
             return;
         };
@@ -711,6 +717,14 @@ impl App {
             let head = self.pref_lang();
             self.local_showroom =
                 local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
+            // The wall cards' cover slots, precomputed with
+            // the rows (each row stamps its validated
+            // cover_page) so a card frame never linear-scans
+            // local_showroom to find its own row.
+            self.local_showroom_cover = self.local_showroom.iter()
+                .filter_map(|row| row["cover_page"].as_u64()
+                    .map(|page| (s(row, "id"), page as usize)))
+                .collect();
         }
     }
 
@@ -1422,7 +1436,7 @@ impl App {
     /// Mark slices dirty; consumed at the frame point
     /// (`apply_dirty` in `ui`, after the channel drains).
     pub(super) fn changed(&mut self, c: Change) {
-        self.content.refs_cache = None;
+        self.invalidate_refs_cache();
         if refresh_v2_enabled() {
             self.dirty.mark(c);
         } else {
@@ -1434,6 +1448,7 @@ impl App {
     /// the refreshed fields later in the same function (design
     /// §2.3's read-after-write rule).
     pub(super) fn changed_now(&mut self, c: Change) {
+        self.invalidate_refs_cache();
         if refresh_v2_enabled() {
             self.dirty.mark(c);
             self.apply_dirty_inner(true);
@@ -1445,6 +1460,7 @@ impl App {
     /// Mark only (composition helper: multi-slice points mark
     /// each slice, then flush once through `flush_dirty_now`).
     pub(super) fn mark(&mut self, c: Change) {
+        self.invalidate_refs_cache();
         if refresh_v2_enabled() {
             self.dirty.mark(c);
         }
@@ -1453,6 +1469,7 @@ impl App {
     /// Consume everything marked so far, immediately (or, with
     /// the gray switch off, the legacy full refresh).
     pub(super) fn flush_dirty_now(&mut self) {
+        self.invalidate_refs_cache();
         if refresh_v2_enabled() {
             self.apply_dirty_inner(true);
         } else {

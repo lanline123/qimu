@@ -609,11 +609,16 @@ fn page_merge_repoints_every_surface_and_unmerge_restores_them() {
         material_page_ids(&s.store, &s.material_version, "zh"),
         vec![s.q.clone(), s.r.clone()]
     );
-    // The loser's fingerprint now resolves to the winner.
+    // The loser's fingerprint does not resolve to the winner
+    // (9133ee54 dedup design): the winner qualifies for reuse
+    // only through its own current content, never through the
+    // former loser's bytes, so an exact re-import of the
+    // loser's content recreates that page instead of silently
+    // substituting the winner's different slide.
     let conn = Connection::open(s.root.join("qimu.db")).unwrap();
     assert_eq!(
         find_page_id_by_fingerprint(&conn, &s.p_fingerprint).unwrap(),
-        Some(s.q.clone())
+        None
     );
 
     // Editing the winner after the merge, then unmerging:

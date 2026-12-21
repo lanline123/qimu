@@ -1285,9 +1285,13 @@ fn card_menu_rows(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut Op
             }
             CardMenuNode::Submenu { label, enabled, items } => {
                 let row = context_row(ui, label, *enabled, MenuTone::Branch);
-                egui::menu::SubMenu::new().show(ui, &row, |ui| {
-                    card_menu_nodes(ui, 176.0, items, picked);
-                });
+                // A disabled branch is greyed AND inert: its
+                // submenu never opens.
+                if *enabled {
+                    egui::menu::SubMenu::new().show(ui, &row, |ui| {
+                        card_menu_nodes(ui, 176.0, items, picked);
+                    });
+                }
             }
             CardMenuNode::Label(text) => {
                 ui.label(egui::RichText::new(*text).size(12.0).color(palette_color(TEXT_FAINT)));

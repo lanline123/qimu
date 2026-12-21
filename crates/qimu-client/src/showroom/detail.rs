@@ -120,8 +120,10 @@ impl App {
                 for mid in modules {
                     if let Some(name) = refs.missing.get(mid) {
                         ui.horizontal(|ui| {
-                            ui.weak(format!("已删除 · {name}　放映时可跳过"));
-                            if refs.restorable.contains(mid) && ui.small_button("恢复模块").clicked() {
+                            ui.weak(craft_i18n::fmt(
+                                tr("已删除 · {name}　放映时可跳过"),
+                                &[("name", name.as_str())]));
+                            if refs.restorable.contains(mid) && ui.small_button(tr("恢复模块")).clicked() {
                                 self.restore_missing_module(mid);
                                 let lang = st.view_lang.clone().unwrap_or_else(|| self.pref_lang());
                                 if let Some(pres) = self.canon_item_presentation_at(&item, &lang) {
@@ -131,7 +133,7 @@ impl App {
                                     st.item["canon_entries"] = json!(pres.resolved_entries());
                                 }
                             }
-                            ui.small("可在来源索引中替换或移除引用后重新发布");
+                            ui.small(tr("可在来源索引中替换或移除引用后重新发布"));
                         });
                     }
                 }

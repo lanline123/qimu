@@ -187,6 +187,39 @@ pub(super) fn commit_import_sequence(
     tx.commit()
 }
 
+/// Page count of the language group an entry resolves to in
+/// its stored language: a fixed entry's own group, a
+/// follow-latest entry's currently resolved formal version's
+/// group (the same per-language resolution the read chain
+/// runs, without a base-order walk -- the stored language is
+/// the entry's own). `None` when no such group can be found
+/// (a follow-latest entry whose language no active formal
+/// version carries and whose anchor version does not carry
+/// it either): the caller then refuses to persist a
+/// page_order it cannot verify, rather than storing a
+/// permutation that may silently reorder a group it was
+/// never written for.
+fn entry_resolved_group_page_count(
+    conn: &Connection,
+    version: &ModuleVersion,
+    is_latest: bool,
+    language: &str,
+    anchor_has_language: bool,
+) -> rusqlite::Result<Option<usize>> {
+    if !is_latest {
+        return Ok(Some(list_pages(conn, &version.id, language)?.len()));
+    }
+    match latest_active_formal_version_for_language(conn, &version.module_id, language, &[])? {
+        Some(resolution) => Ok(Some(
+            list_pages(conn, &resolution.version.id, &resolution.language)?.len(),
+        )),
+        None if anchor_has_language => {
+            Ok(Some(list_pages(conn, &version.id, language)?.len()))
+        }
+        None => Ok(None),
+    }
+}
+
 fn commit_index_entries_tx_impl(
     conn: &Connection,
     index_id: &str,
@@ -233,23 +266,42 @@ fn commit_index_entries_tx_impl(
     // pair the commit itself would create.
     let mut parent_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut parent_slots: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+    // Each parent entry's identity plus its stored page_order,
+    // for the page_order length check below: an order carried
+    // unchanged on the very same entry identity is inherited,
+    // not newly authored by this commit.
+    let mut parent_page_orders: std::collections::HashMap<
+        String,
+        (String, String, String, bool, Option<serde_json::Value>),
+    > = std::collections::HashMap::new();
     if let Some(parent_id) = &parent {
         let mut stmt = conn.prepare(
-            "SELECT module_id,version_id,policy_json,entry_json FROM module_index_entries WHERE commit_id=?1"
+            "SELECT module_id,version_id,language,policy_json,entry_json FROM module_index_entries WHERE commit_id=?1"
         )?;
         let rows = stmt.query_map(params![parent_id], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?,
             r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
         )))?.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        for (module_id, version_id, policy_json, entry_json) in &rows {
-            let entry_id = serde_json::from_str::<serde_json::Value>(entry_json).ok()
+        for (module_id, version_id, language, policy_json, entry_json) in &rows {
+            let payload = serde_json::from_str::<serde_json::Value>(entry_json).ok();
+            let entry_id = payload.as_ref()
                 .and_then(|value| value.get("entry_id")
                     .and_then(|id| id.as_str()).map(str::to_string));
             if let Some(entry_id) = entry_id {
                 parent_slots.insert(entry_id.clone(), (
                     module_id.clone(),
                     entry_slot_key(entry_policy_is_latest(policy_json), version_id),
+                ));
+                parent_page_orders.insert(entry_id.clone(), (
+                    module_id.clone(),
+                    version_id.clone(),
+                    normalize_language_code(language)
+                        .unwrap_or_else(|| language.trim().to_ascii_lowercase()),
+                    entry_policy_is_latest(policy_json),
+                    payload.as_ref()
+                        .and_then(|value| value.get("page_order").cloned()),
                 ));
                 parent_entry_ids.insert(entry_id);
             }
@@ -313,13 +365,63 @@ fn commit_index_entries_tx_impl(
             .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
         let object = payload.as_object_mut()
             .ok_or_else(|| rusqlite::Error::InvalidParameterName("entry_json must be a JSON object".into()))?;
-        if let Some(value) = object.get("page_order") {
+        if let Some(value) = object.get("page_order").cloned() {
             let order: Vec<usize> = serde_json::from_value(value.clone())
                 .map_err(|_| rusqlite::Error::InvalidParameterName("索引页序格式错误".into()))?;
             if !valid_page_order(&order, order.len()) {
                 return Err(rusqlite::Error::InvalidParameterName("索引页序包含重复或越界页码".into()));
             }
-            if order.iter().copied().eq(0..order.len()) { object.remove("page_order"); }
+            if order.iter().copied().eq(0..order.len()) {
+                object.remove("page_order");
+            } else {
+                // A permutation alone is not enough: its length
+                // must equal the page count of the language
+                // group this entry resolves to, or the stored
+                // order would silently reorder a group it was
+                // never written for (a same-count replacement
+                // module, a stale order from another group).
+                // The one exemption is inheritance: the exact
+                // order already stored on this same entry
+                // identity (same module, version, language and
+                // policy) in the parent head. A follow-latest
+                // entry's resolved group can drift after the
+                // order was authored; the read chain already
+                // falls back to native order on a length
+                // mismatch, so re-committing the unchanged
+                // entry (an unrelated edit, a sibling repair)
+                // must not lock the whole index out. Any change
+                // to the order or the identity re-arms the
+                // strict check.
+                let inherited = object.get("entry_id")
+                    .and_then(|id| id.as_str())
+                    .filter(|id| !claimed_entry_ids.contains(*id))
+                    .and_then(|id| parent_page_orders.get(id))
+                    .is_some_and(|(module_id, version_id, parent_language, parent_is_latest, parent_order)| {
+                        module_id == &version.module_id
+                            && version_id == &entry.version_id
+                            && parent_language == &language
+                            && *parent_is_latest == is_latest
+                            && parent_order.as_ref() == Some(&value)
+                    });
+                if !inherited {
+                    match entry_resolved_group_page_count(
+                        conn, &version, is_latest, &language, has_language,
+                    )? {
+                        Some(count) if count == order.len() => {}
+                        Some(count) => {
+                            return Err(rusqlite::Error::InvalidParameterName(format!(
+                                "索引页序页数与条目解析语言组不一致（页序 {} 页，语言组 {} 页）",
+                                order.len(), count
+                            )));
+                        }
+                        None => {
+                            return Err(rusqlite::Error::InvalidParameterName(
+                                "索引页序无法校验：条目解析语言组不存在".into(),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         object.insert("module_id".into(), serde_json::Value::String(version.module_id.clone()));
         object.insert("version_id".into(), serde_json::Value::String(entry.version_id.clone()));

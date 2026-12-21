@@ -4339,11 +4339,17 @@
         assert_eq!(loser_rows, 1);
         let stored = get_page_merge(&conn, &outcome.record.id).unwrap().unwrap();
         assert_eq!(stored, outcome.record);
-        // The fingerprint lookup follows the loser to the
-        // winner (P5-1's embedded following, end to end at the
-        // core layer).
+        // The fingerprint lookup does NOT follow the loser to
+        // the winner (9133ee54 dedup design): a fingerprint is
+        // an exact-content identity, and the winner's bytes are
+        // not the loser's, so reusing the winner for the
+        // loser's exact content would silently substitute a
+        // different slide. The winner qualifies only through
+        // its own current content; the loser's fingerprint
+        // resolves to nothing and an import recreates the
+        // exact page.
         set_page_content(&conn, &l.id, "hash-l", "fp-loser").unwrap();
-        assert_eq!(find_page_id_by_fingerprint(&conn, "fp-loser").unwrap(), Some(w.id.clone()));
+        assert_eq!(find_page_id_by_fingerprint(&conn, "fp-loser").unwrap(), None);
     }
 
     #[test]

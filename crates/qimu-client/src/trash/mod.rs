@@ -1899,18 +1899,27 @@ impl App {
             let mut body = body;
             match self.reference_snapshot() {
                 Ok(refs) => {
-                    for (kind, map) in [("索引", &refs.indexes), ("演示", &refs.shows)] {
+                    let mut referenced = false;
+                    for (label, map) in [(tr("仍有引用的索引：{names}"), &refs.indexes),
+                                         (tr("仍有引用的演示：{names}"), &refs.shows)] {
                         let names = map.values()
                             .filter(|(_, ids)| confirm.rows.iter().any(|r| ids.contains(&r.module_id)))
                             .map(|(name, _)| name.as_str()).collect::<Vec<_>>();
                         if !names.is_empty() {
-                            body.push_str(&format!("\n仍有引用的{kind}：{}", names.join("、")));
+                            referenced = true;
+                            body.push('\n');
+                            body.push_str(&craft_i18n::fmt(
+                                label, &[("names", &names.join("、"))]));
                         }
                     }
-                    body.push_str("\n引用位置将保留模块名称，之后只能替换或移除。");
+                    if referenced {
+                        body.push('\n');
+                        body.push_str(tr("引用位置将保留模块名称，之后只能替换或移除。"));
+                    }
                 }
                 Err(e) => {
-                    self.say(format!("无法读取引用，已取消彻底删除：{e}"));
+                    self.say(craft_i18n::fmt(
+                        tr("无法读取引用，已取消彻底删除：{e}"), &[("e", &e)]));
                     return;
                 }
             }

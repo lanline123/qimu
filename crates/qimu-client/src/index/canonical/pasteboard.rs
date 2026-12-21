@@ -739,7 +739,10 @@ impl App {
             &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
             Some(body),
         ) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.invalidate_refs_cache();
+                true
+            }
             Err(e) => {
                 self.msg = format!("提交失败：{e}");
                 false

@@ -80,7 +80,12 @@ pub(crate) struct ContentState {
     /// confirmed answer runs the module-bin route. Entries
     /// are (module id, display name, active version count),
     /// in selection order.
-    pub(crate) refs_cache: Option<(std::time::Instant, std::sync::Arc<qimu_core::module_model::ModuleReferences>)>,
+    /// The module-reference snapshot behind the missing
+    /// chips and the delete/purge confirms. No TTL: it is
+    /// invalidated by `changed()` and by every mutating
+    /// `call_work` (see module_refs), so a wall frame never
+    /// re-queries it. RefCell because `call_work` is &self.
+    pub(crate) refs_cache: std::cell::RefCell<Option<std::sync::Arc<qimu_core::module_model::ModuleReferences>>>,
     pub(crate) replacement: Option<String>,
     pub(crate) replacement_choices: Option<Vec<(String, String)>>,
     pub(crate) module_delete_confirm: Option<Vec<(String, String, usize)>>,
@@ -172,7 +177,7 @@ impl Default for ContentState {
             module_multi: Vec::new(),
             module_rename: None,
             module_name_focus: false,
-            refs_cache: None,
+            refs_cache: std::cell::RefCell::new(None),
             replacement: None,
             replacement_choices: None,
             module_delete_confirm: None,
