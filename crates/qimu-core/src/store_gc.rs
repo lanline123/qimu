@@ -472,7 +472,7 @@ impl Store {
         // registered by the publishing caller yet.
         let mut fresh: Option<HashSet<String>> = None;
         let mut deletions_since_fresh = 0usize;
-        for hash in stored {
+        for hash in &stored {
             report.scanned += 1;
             if refs.contains(&hash) {
                 // Referenced (again): never a
@@ -544,7 +544,7 @@ impl Store {
                 }
                 Some(_) => {}
                 None => {
-                    candidates.insert(hash, now);
+                    candidates.insert(hash.clone(), now);
                     report.new_candidates += 1;
                 }
             }

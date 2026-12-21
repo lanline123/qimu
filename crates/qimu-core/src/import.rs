@@ -2140,6 +2140,12 @@ impl Store {
         };
         let opened_json =
             serde_json::to_string(opened).map_err(|e| format!("导入打开状态序列化失败：{e}"))?;
+        // Re-put the deck before the transaction opens:
+        // the preview held `opened.deck_hash` in memory
+        // with no row marking it, so under the 30-second
+        // byte grace it may already be reclaimed; the
+        // pending record below registers this hash.
+        let deck_hash = self.put_pptx(bytes)?;
         // Placeholders + record, one transaction (design V2
         // §4.2): a crash inside leaves neither behind, so a
         // retry can never double-create the placeholders.
@@ -2267,12 +2273,6 @@ impl Store {
                 (module_id.clone(), String::new(), String::new())
             }
         };
-        // The preview held `opened.deck_hash` in memory
-        // with no database row marking it; under the
-        // 30-second byte grace the deck may already be
-        // reclaimed. Re-put from the bytes in hand before
-        // the pending row registers the hash.
-        let deck_hash = self.put_pptx(bytes)?;
         let rec = crate::module_model::ModulePendingImport {
             id: pending_id.clone(),
             filename: filename.to_string(),
