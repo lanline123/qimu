@@ -270,12 +270,8 @@ impl App {
                 .into_iter()
                 .map(|(id, rect)| (id, rect.height()))
                 .collect();
-        let entry_display_id = |slot: &Option<usize>| -> Option<String> {
-            match slot {
-                Some(i) => entry_order.get(*i).cloned(),
-                None => entry_dragged_ids.first().cloned(),
-            }
-        };
+        let active_slot = active_seam_slot(&self.page_ref.target, Some(&list_id), &entry_order);
+        let mut requested_slot = None;
         egui::ScrollArea::vertical()
             .id_salt("canonical-entry-list")
             // Right reserve (the original detail faces'
@@ -297,17 +293,15 @@ impl App {
                 // original wall's rhythm: card, 4px, seam,
                 // 4px). A seam's anchor is the neighbouring
                 // entry IDs, never the index i.
-                let seam_rect = self.canonical_seam_ui(
+                let seam_rect = self.entry_insert_strip(
                     ui,
-                    &list_id,
-                    None,
-                    entry_display.first().and_then(entry_display_id),
+                    entry_seam_rects.len(),
+                    active_slot,
+                    &mut requested_slot,
                     actions,
                 );
                 entry_seam_rects.push(seam_rect);
-                for (display_at, display_slot) in
-                    entry_display.iter().enumerate()
-                {
+                for display_slot in &entry_display {
                     let Some(i) = *display_slot else {
                         // The placeholder slot at the pressed
                         // card's height (a batch collapses
@@ -331,13 +325,11 @@ impl App {
                             .unwrap_or(0);
                         entry_card_rects.push((at, rect));
                         ui.add_space(4.0);
-                        let seam_rect = self.canonical_seam_ui(
+                        let seam_rect = self.entry_insert_strip(
                             ui,
-                            &list_id,
-                            entry_dragged_ids.first().cloned(),
-                            entry_display
-                                .get(display_at + 1)
-                                .and_then(entry_display_id),
+                            entry_seam_rects.len(),
+                            active_slot,
+                            &mut requested_slot,
                             actions,
                         );
                         entry_seam_rects.push(seam_rect);
@@ -569,24 +561,7 @@ impl App {
                                 actions.push(CanonicalAction::DeleteEntry(i));
                             }
                             Some(n @ (10 | 11)) => {
-                                let group_ids: Vec<String> = cards
-                                    .iter()
-                                    .map(|c| canonical_entry_id(&c.stored))
-                                    .collect();
-                                // Seam located from the card
-                                // menu: the entry selection
-                                // yields, exactly as the
-                                // ActivateSeam action clears
-                                // it -- card and seam never
-                                // stand lit together.
-                                self.index.canonical_entry_anchor = None;
-                                self.index.canonical_entry_multi.clear();
-                                locate_seam_before(
-                                    &mut self.page_ref.target,
-                                    list_id.clone(),
-                                    &group_ids,
-                                    &entry_id,
-                                );
+                                requested_slot = Some(i);
                                 if seam_menu_pick(Some(n), 10)
                                     == Some(SeamMenuPick::Paste)
                                 {
@@ -597,13 +572,11 @@ impl App {
                         }
                     }
                     ui.add_space(4.0);
-                    let seam_rect = self.canonical_seam_ui(
+                    let seam_rect = self.entry_insert_strip(
                         ui,
-                        &list_id,
-                        Some(entry_id),
-                        entry_display
-                            .get(display_at + 1)
-                            .and_then(entry_display_id),
+                        entry_seam_rects.len(),
+                        active_slot,
+                        &mut requested_slot,
                         actions,
                     );
                     entry_seam_rects.push(seam_rect);
@@ -613,24 +586,41 @@ impl App {
                     index_notice(ui, "从第一个模块开始", "选择模块组成索引，也可以右键上方插入线，导入 PPT 或粘贴条目。");
                     ui.add_space(6.0);
                     if q_primary_button(ui, "从页面库选择模块").clicked() {
-                        actions.push(CanonicalAction::ActivateSeam {
-                            before: None,
-                            after: None,
-                        });
+                        requested_slot = Some(0);
                         actions.push(CanonicalAction::OpenPick);
                     }
                 }
-                if !self.index.canonical_pick_open
-                    && self.index.canonical_entry_press.is_none()
-                    && !cards.is_empty()
-                    && wall_click_points(ui).is_some_and(|(start, end)| {
-                        !entry_card_rects.iter().map(|(_, r)| r)
-                            .chain(entry_seam_rects.iter())
-                            .any(|r| r.contains(start) || r.contains(end))
-                    })
-                {
-                    actions.push(CanonicalAction::ClearTarget);
-                    ui.ctx().request_repaint();
+                let state = if entry_drag_armed || self.index.canonical_pick_open {
+                    SeamInteraction { active: active_slot, ..Default::default() }
+                } else {
+                    let mut content: Vec<_> = entry_card_rects.iter().map(|(_, r)| *r).collect();
+                    let state = list_seam_interaction(
+                        ui,
+                        &content,
+                        &entry_order,
+                        Some(&list_id),
+                        &mut self.page_ref.target,
+                        requested_slot,
+                        |pos| entry_seam_rects.iter().position(|r| r.contains(pos)),
+                    );
+                    if state.located_now {
+                        actions.retain(|a| !matches!(a, CanonicalAction::ActivateCard(_)));
+                        clear_wall_selection(
+                            ui,
+                            &mut self.index.canonical_entry_anchor,
+                            &mut self.index.canonical_entry_multi,
+                        );
+                    } else if !cards.is_empty() && self.index.canonical_entry_press.is_none() {
+                        content.extend_from_slice(&entry_seam_rects);
+                        if blank_click_clear(ui, &content) {
+                            actions.push(CanonicalAction::ClearTarget);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    state
+                };
+                for (slot, rect) in entry_seam_rects.iter().enumerate() {
+                    paint_insert_affordance(ui, *rect, state.active.or(state.preview) == Some(slot));
                 }
             });
         // Leave the layout rects for the next frame's
@@ -801,100 +791,46 @@ impl App {
         }
     }
 
-    /// One insertion seam (spec SS3.1): the circular + and the
-    /// seam body are two different interaction zones — the +
-    /// opens the module picker for this position, the body only
-    /// activates the position as the paste/insert target.
-    /// Returns the seam line's rect — the entry drag's target
-    /// painting (line WJ) keys on it.
-    fn canonical_seam_ui(
+    /// Lay out the entry-specific controls. The whole list resolves clicks
+    /// and paints the shared active/preview state after collecting the rects.
+    fn entry_insert_strip(
         &self,
         ui: &mut egui::Ui,
-        list_id: &crate::page_ref_state::ListId,
-        before: Option<String>,
-        after: Option<String>,
+        slot: usize,
+        active_slot: Option<usize>,
+        requested: &mut Option<usize>,
         actions: &mut Vec<CanonicalAction>,
     ) -> egui::Rect {
-        let anchor = crate::page_ref_state::SeamAnchor {
-            list: list_id.clone(),
-            before: before.clone(),
-            after: after.clone(),
-        };
-        let active = matches!(
-            self.page_ref.target.current(),
-            crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 28.0),
+            egui::Sense::click(),
         );
-        let width = ui.available_width();
-        // Clicking a seam only locates it (user ruling
-        // 2026-12-11): the seam becomes the activation
-        // target and stays lit in the accent form — the
-        // one seam behaviour site-wide — and whatever
-        // comes next (paste by Ctrl+V / the bottom bar,
-        // the picker by the circular +) lands at this
-        // position. The strip never expands into a choice
-        // row; the seats that row carried （从页面库选 /
-        // 插入 PPT 文件 / 粘贴到此位 / 取消定位） live on
-        // the seam's right-click menu below, each first
-        // locating this seam so its landing is this
-        // position.
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-        paint_insert_affordance(ui, rect, resp.hovered() || active);
-        // The circular + is a distinct hit target. It alone
-        // claims the seam and opens the module picker; the
-        // surrounding strip only activates this seam as the
-        // paste / insert target (spec SS3.1 — the original
-        // kept the same two zones apart for the same reason).
-        let plus_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
         let plus = ui.interact(
-            plus_rect,
-            ui.id()
-                .with(("canonical-insert-plus", before.clone(), after.clone())),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0)),
+            resp.id.with("insert-plus"),
             egui::Sense::click(),
         );
         if plus.clicked() {
-            // The + claims its own seam as the insertion
-            // position and opens the picker; the position is
-            // kept through the whole pick flow (spec SS3.5).
-            actions.push(CanonicalAction::ActivateSeam {
-                before: before.clone(),
-                after: after.clone(),
-            });
+            *requested = Some(slot);
             actions.push(CanonicalAction::OpenPick);
-        } else if resp.clicked() {
-            // The seam body only locates this seam as the
-            // activation target (spec SS3.1) — no picker,
-            // no expansion; a later paste lands here.
-            actions.push(CanonicalAction::ActivateSeam {
-                before: before.clone(),
-                after: after.clone(),
-            });
+        } else if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
+            // Keyboard / accessibility activation has no pointer coordinates.
+            *requested = Some(slot);
         }
-        // The seam's right-click menu: the seats the old
-        // activated choice row carried, each locating
-        // this seam first so the action lands at this
-        // position (the action drain runs in push order).
+        let active = active_slot == Some(slot);
         resp.context_menu(|ui| {
             prepare_context_menu(ui, 176.0);
             if context_row(ui, "定位到此插入缝", true, MenuTone::Normal).clicked() {
-                actions.push(CanonicalAction::ActivateSeam {
-                    before: before.clone(),
-                    after: after.clone(),
-                });
+                *requested = Some(slot);
                 ui.close();
             }
             if context_row(ui, "从页面库选", true, MenuTone::Normal).clicked() {
-                actions.push(CanonicalAction::ActivateSeam {
-                    before: before.clone(),
-                    after: after.clone(),
-                });
+                *requested = Some(slot);
                 actions.push(CanonicalAction::OpenPick);
                 ui.close();
             }
             if context_row(ui, "插入 PPT 文件", true, MenuTone::Normal).clicked() {
-                actions.push(CanonicalAction::ActivateSeam {
-                    before: before.clone(),
-                    after: after.clone(),
-                });
+                *requested = Some(slot);
                 actions.push(CanonicalAction::ImportPptAtSeam);
                 ui.close();
             }
@@ -907,10 +843,7 @@ impl App {
             );
             if context_row(ui, "粘贴到此位", paste_ready, MenuTone::Normal).clicked()
             {
-                actions.push(CanonicalAction::ActivateSeam {
-                    before: before.clone(),
-                    after: after.clone(),
-                });
+                *requested = Some(slot);
                 actions.push(CanonicalAction::Paste);
                 ui.close();
             }

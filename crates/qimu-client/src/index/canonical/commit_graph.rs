@@ -1,6 +1,32 @@
 use super::*;
 use std::collections::HashMap;
 
+pub(super) fn release_tag(row: &Value) -> Option<&str> {
+    row["tag"]
+        .as_str()
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+}
+
+// Keep the full graph for ancestry and publishing. Only the rows rendered
+// as versions are filtered, including in the topology view.
+fn tagged_rows(rows: &[Value]) -> Vec<&Value> {
+    rows.iter()
+        .filter(|row| release_tag(row).is_some())
+        .collect()
+}
+
+fn tagged_ancestor<'a>(by_id: &HashMap<&'a str, &'a Value>, mut id: &'a str) -> Option<&'a str> {
+    for _ in 0..by_id.len() {
+        let row = by_id.get(id)?;
+        if release_tag(row).is_some() {
+            return Some(id);
+        }
+        id = row["parent_commit_id"].as_str()?;
+    }
+    None
+}
+
 impl App {
     /// Shared commit-graph read (audit B5): one cached copy
     /// for the graph / lineage / compare faces instead of a
@@ -81,6 +107,11 @@ impl App {
             empty_note(ui, "服务器未返回提交列表");
             return;
         };
+        let by_id: HashMap<_, _> = rows
+            .iter()
+            .filter_map(|row| Some((row["id"].as_str()?, row)))
+            .collect();
+        let rows = tagged_rows(rows);
         let current = self.index.canonical_branch.clone();
         let mut branches = Vec::new();
         let mut heads: HashMap<String, Vec<String>> = HashMap::new();
@@ -94,7 +125,11 @@ impl App {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{} 次提交 · {} 条分支", rows.len(), branches.len()));
+            ui.strong(format!(
+                "{} 个标签版本 · {} 条分支",
+                rows.len(),
+                branches.len()
+            ));
             if ui.button(format!("从 {current} 新建分支")).clicked() {
                 actions.push(CanonicalAction::OpenBranchCreate {
                     existing: branches.clone(),
@@ -105,7 +140,10 @@ impl App {
             }
         });
         if rows.is_empty() {
-            empty_note(ui, "编辑条目后，首次提交将显示在这里。");
+            empty_note(
+                ui,
+                "暂无已打 Tag 的版本。请返回提交列表，选择「打 Tag 发布」。",
+            );
             return;
         }
         let published = s(graph, "published");
@@ -141,7 +179,12 @@ impl App {
                     let lane = lanes[&s(row, "branch")];
                     let node = point(lane, i);
                     for key in ["parent_commit_id", "merge_parent_id"] {
-                        let Some(&(other, j)) = positions.get(&s(row, key)) else {
+                        let Some(ancestor) =
+                            row[key].as_str().and_then(|id| tagged_ancestor(&by_id, id))
+                        else {
+                            continue;
+                        };
+                        let Some(&(other, j)) = positions.get(ancestor) else {
                             continue;
                         };
                         let end = point(other, j);
@@ -186,7 +229,7 @@ impl App {
                                 ui.strong("已发布");
                             }
                             let message = s(row, "message");
-                            let short: String = id.chars().take(10).collect();
+                            let short = release_tag(row).unwrap_or_default();
                             if ui
                                 .add(
                                     egui::Label::new(format!("{short}  {message}"))
@@ -335,7 +378,7 @@ fn commit_row(
     } else {
         &msg
     };
-    let tag = s(row, "tag");
+    let tag = release_tag(row).unwrap_or_default().to_owned();
     let mut chips = Vec::new();
     if !tag.is_empty() {
         chips.push((tag, palette_color(TEXT_MAIN), palette_color(APP_BG)));
@@ -454,6 +497,14 @@ impl App {
         let Some(rows) = graph["commits"].as_array().filter(|r| !r.is_empty()) else {
             return empty_note(ui, "编辑条目后，首次提交将显示在这里。");
         };
+        let all_rows = rows;
+        if graph["commit_actions"] == true {
+            self.commit_tag_picker(ui, index_id, all_rows, key, refresh_key);
+        }
+        let rows = tagged_rows(all_rows);
+        if rows.is_empty() {
+            return empty_note(ui, "暂无已打 Tag 的版本。");
+        }
         let mut heads: HashMap<String, Vec<String>> = HashMap::new();
         let mut branches = Vec::new();
         let mut head = None;
@@ -474,15 +525,18 @@ impl App {
         }
         let selection = key.with(&self.index.canonical_branch);
         let old = ui.data_mut(|d| d.get_temp::<String>(selection));
-        let desired = old.as_deref().or(head);
-        // No preselection when the current branch has no
-        // commit (or its head fell out of the truncated
-        // window): falling back to the newest row would
-        // silently present another branch's commit as the
-        // standing selection.
-        let mut selected = desired.and_then(|want| {
-            rows.iter().position(|row| row["id"].as_str() == Some(want))
-        });
+        let mut selected = old
+            .as_deref()
+            .and_then(|want| rows.iter().position(|row| row["id"].as_str() == Some(want)))
+            .or_else(|| {
+                let by_id = all_rows
+                    .iter()
+                    .filter_map(|row| Some((row["id"].as_str()?, row)))
+                    .collect();
+                let nearest = tagged_ancestor(&by_id, head?)?;
+                rows.iter()
+                    .position(|row| row["id"].as_str() == Some(nearest))
+            });
         let published = graph["published"].as_str();
         let available = ui.available_height();
         if graph["truncated"] == true {
@@ -516,7 +570,7 @@ impl App {
                 if head.is_none() {
                     "当前分支尚无提交。点击上方任意提交可查看其详情。"
                 } else {
-                    "当前分支的最新提交不在显示范围内。点击上方任意提交可查看其详情。"
+                    "当前分支暂无可见的标签版本。点击上方任意版本可查看详情。"
                 },
             );
             return;
@@ -571,8 +625,8 @@ impl App {
                         ui.set_min_width(ui.available_width());
                         ui.label(
                             egui::RichText::new(format!(
-                                "提交 {} · {}",
-                                short_id(&id),
+                                "{} · {}",
+                                release_tag(row).unwrap_or_default(),
                                 s(row, "message")
                             ))
                             .strong()
@@ -582,7 +636,7 @@ impl App {
                             "变更：{}",
                             summary.as_deref().unwrap_or("读取失败，请刷新重试")
                         ));
-                        let tag = s(row, "tag");
+                        let tag = release_tag(row).unwrap_or_default();
                         let count = row["entry_count"]
                             .as_i64()
                             .map(|n| format!("{n} 个条目"))
@@ -590,16 +644,10 @@ impl App {
                         ui.label(format!(
                             "条目快照：{count} · 分支：{} · {}",
                             s(row, "branch"),
-                            if tag.is_empty() {
-                                "未打 Tag".to_owned()
-                            } else {
-                                format!("Tag {tag}")
-                            }
+                            format!("Tag {tag}")
                         ));
                         ui.add_space(6.0);
                         let supported = graph["commit_actions"] == true;
-                        let draft_key = detail_key.with("draft");
-                        let mut draft = ui.data_mut(|d| d.get_temp::<String>(draft_key));
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(supported, egui::Button::new("从此提交拉分支"))
@@ -609,15 +657,6 @@ impl App {
                                     commit: id.clone(),
                                     existing: branches,
                                 });
-                            }
-                            if ui
-                                .add_enabled(
-                                    supported && tag.is_empty(),
-                                    egui::Button::new("打 Tag 发布"),
-                                )
-                                .clicked()
-                            {
-                                draft = Some(String::new());
                             }
                             if btn_default(ui, "快照").clicked() {
                                 actions.push(CanonicalAction::OpenHistory(id.clone()));
@@ -642,53 +681,127 @@ impl App {
                         if !supported {
                             ui.weak("请更新服务器以启用指定提交拉分支和标签发布。");
                         }
-                        if let Some(text) = draft.as_mut().filter(|_| tag.is_empty() && supported) {
-                            ui.label(
-                                "确认后将此提交发布到钉板并保留现有发布策略。发布后标签不能修改。",
-                            );
-                            let mut close = false;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(text)
-                                        .hint_text("版本标签，例如 V1.2.0")
-                                        .char_limit(32),
-                                );
-                                if ui
-                                    .add_enabled(
-                                        !text.trim().is_empty(),
-                                        egui::Button::new("确认发布"),
-                                    )
-                                    .clicked()
-                                {
-                                    let body = json!({"commit_id":id,"tag":text.trim()});
-                                    match self.call_work(
-                                        "POST",
-                                        &format!("/v1/module-indexes/{index_id}/pins"),
-                                        Some(body),
-                                    ) {
-                                        Ok(v) if canonical_publish_response_ok(&v, &id, None) => {
-                                            close = true;
-                                            self.msg = format!("已发布标签 {}", text.trim());
-                                            ui.data_mut(|d| d.insert_temp(refresh_key, true));
-                                            ui.ctx().request_repaint();
-                                        }
-                                        Ok(_) => self.msg = "发布结果未确认，请刷新核对".into(),
-                                        Err(e) => self.msg = format!("发布失败：{e}"),
-                                    }
-                                }
-                                if btn_default(ui, "取消").clicked() {
-                                    close = true;
-                                }
-                            });
-                            ui.data_mut(|d| {
-                                if close {
-                                    d.remove::<String>(draft_key);
-                                } else {
-                                    d.insert_temp(draft_key, text.clone());
-                                }
-                            });
-                        }
                     });
             });
+    }
+}
+
+impl App {
+    fn commit_tag_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        rows: &[Value],
+        key: egui::Id,
+        refresh_key: egui::Id,
+    ) {
+        let draft_key = key.with(("new-tag", &self.index.canonical_branch));
+        let mut draft = ui.data_mut(|d| d.get_temp::<(String, String)>(draft_key));
+        ui.menu_button("打 Tag 发布", |ui| {
+            let mut any = false;
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for row in rows.iter().filter(|row| release_tag(row).is_none()) {
+                        let Some(id) = row["id"].as_str() else {
+                            continue;
+                        };
+                        any = true;
+                        let label = format!(
+                            "{} · {} · {}",
+                            s(row, "branch"),
+                            short_id(id),
+                            s(row, "message")
+                        );
+                        if ui.button(label).clicked() {
+                            draft = Some((id.into(), String::new()));
+                            ui.close();
+                        }
+                    }
+                });
+            if !any {
+                ui.weak("所有提交都已有 Tag。");
+            }
+        });
+        let Some((id, mut text)) = draft else { return };
+        let Some(row) = rows
+            .iter()
+            .find(|r| r["id"] == id && release_tag(r).is_none())
+        else {
+            ui.data_mut(|d| d.remove::<(String, String)>(draft_key));
+            return;
+        };
+        ui.label(format!(
+            "{} · {} · {}",
+            s(row, "branch"),
+            short_id(&id),
+            s(row, "message")
+        ));
+        ui.weak("确认后将此提交发布到钉板并保留现有发布策略。发布后标签不能修改。");
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("版本标签，例如 V1.2.0")
+                    .char_limit(32),
+            );
+            if ui
+                .add_enabled(!text.trim().is_empty(), egui::Button::new("确认发布"))
+                .clicked()
+            {
+                let body = json!({"commit_id":id,"tag":text.trim()});
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/module-indexes/{index_id}/pins"),
+                    Some(body),
+                ) {
+                    Ok(v) if canonical_publish_response_ok(&v, &id, None) => {
+                        close = true;
+                        self.msg = format!("已发布标签 {}", text.trim());
+                        ui.data_mut(|d| d.insert_temp(refresh_key, true));
+                        ui.ctx().request_repaint();
+                    }
+                    Ok(_) => self.msg = "发布结果未确认，请刷新核对".into(),
+                    Err(e) => self.msg = format!("发布失败：{e}"),
+                }
+            }
+            if btn_default(ui, "取消").clicked() {
+                close = true;
+            }
+        });
+        ui.data_mut(|d| {
+            if close {
+                d.remove::<(String, String)>(draft_key);
+            } else {
+                d.insert_temp(draft_key, (id, text));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    #[test]
+    fn only_nonblank_tags_become_versions_and_hidden_parents_connect() {
+        let rows = [
+            json!({"id":"head", "parent_commit_id":"space"}),
+            json!({"id":"space", "tag":"  ", "parent_commit_id":"empty"}),
+            json!({"id":"empty", "tag":"", "parent_commit_id":"pin"}),
+            json!({"id":"pin", "tag":null, "parent_commit_id":"release"}),
+            json!({"id":"release", "tag":" V1.0.0 "}),
+            json!({"id":"cycle", "parent_commit_id":"cycle"}),
+        ];
+        let visible = tagged_rows(&rows);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(release_tag(visible[0]), Some("V1.0.0"));
+        let by_id = rows
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap(), r))
+            .collect();
+        assert_eq!(tagged_ancestor(&by_id, "head"), Some("release"));
+        assert_eq!(tagged_ancestor(&by_id, "missing"), None);
+        assert_eq!(tagged_ancestor(&by_id, "cycle"), None);
     }
 }

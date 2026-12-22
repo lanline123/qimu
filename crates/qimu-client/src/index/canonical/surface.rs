@@ -112,10 +112,6 @@ pub(in crate::index) enum CanonicalAction {
     /// Close the comparison, back to the commit list
     /// (line YV).
     CloseCompare,
-    ActivateSeam {
-        before: Option<String>,
-        after: Option<String>,
-    },
     ActivateCard(String),
     ClearTarget,
     TogglePolicy(usize),

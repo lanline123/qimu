@@ -207,6 +207,7 @@ impl App {
                 // deep-jump's return when its marker stands,
                 // as on the other two walls.
                 if self.index.canonical_compare.is_some()
+                    || self.index.viewing_pins()
                     || self.index.history().is_some_and(|id| !id.is_empty()) {
                     Some("返回历史列表")
                 } else if self.index.canonical_selected_id.is_some() {
@@ -442,6 +443,7 @@ impl App {
                     // one level, before the frame itself moves.
                     self.close_normal_slot();
                 } else if self.index.canonical_compare.is_some()
+                    || self.index.viewing_pins()
                     || self.index.history().is_some_and(|id| !id.is_empty()) {
                     // A history detail folds to its list —
                     // the landing its own ‹ 返回历史列表

@@ -886,20 +886,19 @@ pub(super) struct CanonicalWallDragDisplay {
 /// destination at this depth. Only history snapshots add a back step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum IndexPage {
-    Details, Submissions, History, Pins, Exports, Lineage,
+    Details, Submissions, History, Exports, Lineage,
 }
 
 impl IndexPage {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Details, Self::Submissions, Self::History,
-        Self::Pins, Self::Exports, Self::Lineage,
+        Self::Exports, Self::Lineage,
     ];
 
     pub(crate) fn identity(self) -> (&'static str, &'static str) {
         match self {
             Self::Details => ("20.1.1", "索引详情"),
             Self::Submissions => ("20.1.2", "提交图"),
-            Self::Pins => ("20.1.3", "钉板"),
             Self::History => ("20.1.4", "历史版本"),
             Self::Exports => ("20.1.5", "导出记录"),
             Self::Lineage => ("20.1.7", "派生关系"),
@@ -916,13 +915,18 @@ impl IndexState {
         }
     }
 
+    pub(crate) fn viewing_pins(&self) -> bool {
+        self.page == IndexPage::History && self.history_pins
+    }
+
     pub(crate) fn history(&self) -> Option<&String> {
-        (self.page == IndexPage::History).then_some(&self.history_commit)
+        (self.page == IndexPage::History && !self.history_pins).then_some(&self.history_commit)
     }
 
     pub(crate) fn route_to(&mut self, page: IndexPage) {
         self.page = page;
         self.history_commit.clear();
+        self.history_pins = false;
         self.canonical_compare = None;
         self.canonical_compare_picks.clear();
         self.canonical_merge = None;
@@ -985,6 +989,7 @@ pub(super) struct IndexState {
     // switch.
     pub(crate) page: IndexPage,
     pub(crate) history_commit: String,
+    history_pins: bool,
     // Session-scoped, short-lived ledger. The cache key holds a
     // hash of the server token, never the token itself.
     pub(super) submission_ledger: Option<(egui::Id, std::time::Instant, Result<Value, String>)>,
@@ -1176,6 +1181,7 @@ impl Default for IndexState {
             canonical_branch: "main".to_string(),
             page: IndexPage::Details,
             history_commit: String::new(),
+            history_pins: false,
             submission_ledger: None,
             canonical_template_pick_open: false,
             canonical_compare: None,

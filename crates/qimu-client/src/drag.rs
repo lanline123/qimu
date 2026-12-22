@@ -897,6 +897,60 @@ pub(super) fn seam_slot_of(
     0
 }
 
+/// A list has one persistent insertion target. A hover preview never moves it.
+#[derive(Default)]
+pub(super) struct SeamInteraction {
+    pub located_now: bool,
+    pub active: Option<usize>,
+    pub preview: Option<usize>,
+}
+
+pub(super) fn active_seam_slot(
+    target: &crate::page_ref_state::TargetManager,
+    list: Option<&crate::page_ref_state::ListId>,
+    ids: &[String],
+) -> Option<usize> {
+    match target.current() {
+        crate::page_ref_state::ActivationTarget::Seam(anchor)
+            if list == Some(&anchor.list) =>
+        {
+            Some(seam_slot_of(ids, &anchor.before, &anchor.after))
+        }
+        _ => None,
+    }
+}
+
+/// Layouts provide only their hit geometry. A menu, keyboard command or
+/// embedded button can request the same slot without a background click.
+pub(super) fn list_seam_interaction(
+    ui: &egui::Ui,
+    cards: &[egui::Rect],
+    ids: &[String],
+    list: Option<&crate::page_ref_state::ListId>,
+    target: &mut crate::page_ref_state::TargetManager,
+    requested: Option<usize>,
+    resolve: impl Fn(egui::Pos2) -> Option<usize>,
+) -> SeamInteraction {
+    let clicked = gap_click_pos(ui, cards).and_then(&resolve);
+    let mut located_now = false;
+    if let (Some(list), Some(slot)) = (list, requested.or(clicked).filter(|&i| i <= ids.len())) {
+        target.activate_seam(crate::page_ref_state::SeamAnchor {
+            list: list.clone(),
+            before: slot.checked_sub(1).and_then(|i| ids.get(i).cloned()),
+            after: ids.get(slot).cloned(),
+        });
+        located_now = true;
+        ui.ctx().request_repaint();
+    }
+    let active = active_seam_slot(target, list, ids);
+    let preview = if active.is_none() {
+        gap_hover_pos(ui, cards).and_then(resolve)
+    } else {
+        None
+    };
+    SeamInteraction { located_now, active, preview }
+}
+
 /// The grid walls' insertion-seam seat whole (user
 /// rulings 2026-12-11 / 2026-12-12; converge batch 6
 /// gathered the two hand-rolled copies — the #31 page
@@ -939,46 +993,19 @@ pub(super) fn grid_seam_seat_cfg(
     if slots.is_empty() {
         return empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
     }
-    let mut located_now = false;
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
     // The band widens 12px on every side (user ruling
     // 2026-12-15): the first card's left seam and the
     // last card's right seam get the same hit room the
     // card gaps between cards already had.
     let in_band = |pos| card_rects.iter().any(|r| r.expand(12.0).contains(pos));
-    if let Some(pos) = gap_click_pos(ui, &card_rects) {
-        if in_band(pos) {
-            if let Some(list) = &list {
-                let seam = deck_drag_target(slots, pos);
-                target.activate_seam(crate::page_ref_state::SeamAnchor {
-                    list: list.clone(),
-                    before: seam
-                        .checked_sub(1)
-                        .and_then(|i| ids.get(i).cloned()),
-                    after: ids.get(seam).cloned(),
-                });
-                located_now = true;
-            }
-        }
+    let state = list_seam_interaction(ui, &card_rects, ids, list.as_ref(), target, None, |pos| {
+        in_band(pos).then(|| deck_drag_target(slots, pos))
+    });
+    if let Some(seam) = state.active.or(state.preview) {
+        paint_grid_seam(ui.painter(), slots, seam, ui.clip_rect(), state.active.is_some());
     }
-    let clip = ui.clip_rect();
-    let located = match target.current() {
-        crate::page_ref_state::ActivationTarget::Seam(anchor)
-            if list.as_ref() == Some(&anchor.list) =>
-        {
-            Some(seam_slot_of(ids, &anchor.before, &anchor.after))
-        }
-        _ => None,
-    };
-    if let Some(seam) = located {
-        paint_grid_seam(ui.painter(), slots, seam, clip, true);
-    } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
-        if in_band(pos) {
-            let seam = deck_drag_target(slots, pos);
-            paint_grid_seam(ui.painter(), slots, seam, clip, false);
-        }
-    }
-    located_now
+    state.located_now
 }
 
 /// The empty list's seam seat (user ruling 2026-12-15):
@@ -999,23 +1026,11 @@ fn empty_seam_seat(
     let (Some(area), Some(list)) = (empty_area, list) else {
         return false;
     };
-    let mut located_now = false;
-    if let Some(pos) = gap_click_pos(ui, &[]) {
-        if area.contains(pos) {
-            target.activate_seam(crate::page_ref_state::SeamAnchor {
-                list: list.clone(),
-                before: None,
-                after: None,
-            });
-            located_now = true;
-        }
-    }
-    let located = matches!(
-        target.current(),
-        crate::page_ref_state::ActivationTarget::Seam(anchor)
-            if anchor.list == list
-    );
-    let hover = gap_hover_pos(ui, &[]).is_some_and(|pos| area.contains(pos));
+    let state = list_seam_interaction(ui, &[], &[], Some(&list), target, None, |pos| {
+        area.contains(pos).then_some(0)
+    });
+    let located = state.active.is_some();
+    let hover = state.preview.is_some();
     if located || hover {
         let y = area.center().y;
         let a = egui::pos2(area.left() + 4.0, y);
@@ -1028,7 +1043,7 @@ fn empty_seam_seat(
             paint_seam_endpoints(ui.painter(), a, b);
         }
     }
-    located_now
+    state.located_now
 }
 
 /// The seam slot a pointer indicates in a single-column
@@ -1131,7 +1146,6 @@ pub(super) fn column_seam_seat_cfg(
     if slots.is_empty() {
         return empty_seam_seat(ui, cfg.empty_area, list.clone(), target);
     }
-    let mut located_now = false;
     let card_rects: Vec<egui::Rect> = slots.iter().map(|(_, r)| *r).collect();
     let band_top = slots.first().map(|(_, r)| r.top() - 12.0);
     let band_bottom = slots.last().map(|(_, r)| r.bottom() + 12.0);
@@ -1143,39 +1157,13 @@ pub(super) fn column_seam_seat_cfg(
             && pos.x >= band_left
             && pos.x <= band_right
     };
-    if let Some(pos) = gap_click_pos(ui, &card_rects) {
-        if in_band(pos) {
-            if let Some(list) = &list {
-                let seam = column_seam_slot(slots, pos);
-                target.activate_seam(crate::page_ref_state::SeamAnchor {
-                    list: list.clone(),
-                    before: seam
-                        .checked_sub(1)
-                        .and_then(|i| ids.get(i).cloned()),
-                    after: ids.get(seam).cloned(),
-                });
-                located_now = true;
-            }
-        }
+    let state = list_seam_interaction(ui, &card_rects, ids, list.as_ref(), target, None, |pos| {
+        in_band(pos).then(|| column_seam_slot(slots, pos))
+    });
+    if let Some(seam) = state.active.or(state.preview) {
+        paint_column_seam(ui.painter(), slots, seam, ui.clip_rect(), state.active.is_some());
     }
-    let clip = ui.clip_rect();
-    let located = match target.current() {
-        crate::page_ref_state::ActivationTarget::Seam(anchor)
-            if list.as_ref() == Some(&anchor.list) =>
-        {
-            Some(seam_slot_of(ids, &anchor.before, &anchor.after))
-        }
-        _ => None,
-    };
-    if let Some(seam) = located {
-        paint_column_seam(ui.painter(), slots, seam, clip, true);
-    } else if let Some(pos) = gap_hover_pos(ui, &card_rects) {
-        if in_band(pos) {
-            let seam = column_seam_slot(slots, pos);
-            paint_column_seam(ui.painter(), slots, seam, clip, false);
-        }
-    }
-    located_now
+    state.located_now
 }
 
 /// The flat (single-list, folder-less) wall's drag seam
@@ -1893,6 +1881,49 @@ mod seat_tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn list_seam_uses_the_same_anchor_for_click_and_menu() {
+        use crate::page_ref_state::{ActivationTarget, ListId, TargetManager};
+        let ctx = egui::Context::default();
+        let list = ListId::index_entries("index", "main");
+        let order = ids(&["a", "b"]);
+        let mut target = TargetManager::default();
+        target.activate_card(list.clone(), "a");
+        let pos = egui::pos2(80.0, 50.0);
+        for pressed in [true, false] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let state = list_seam_interaction(
+                    ui, &[], &order, Some(&list), &mut target, None,
+                    |p| (p == pos).then_some(1),
+                );
+                assert_eq!(state.located_now, !pressed);
+                assert_eq!(state.active, (!pressed).then_some(1));
+            });
+            output.textures_delta.clear();
+        }
+        let clicked = target.clone();
+        assert!(matches!(clicked.current(), ActivationTarget::Seam(anchor)
+            if anchor.before.as_deref() == Some("a") && anchor.after.as_deref() == Some("b")));
+        target.activate_card(list.clone(), "b");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let state = list_seam_interaction(
+                ui, &[], &order, Some(&list), &mut target, Some(1), |_| None,
+            );
+            assert_eq!(state.active, Some(1));
+            assert_eq!(target, clicked);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

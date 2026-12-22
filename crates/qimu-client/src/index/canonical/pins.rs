@@ -79,7 +79,7 @@ impl App {
                 Ok(_) => { ui.label("当前分支还没有可发布的内容。"); }
                 Err(_) => { ui.label("当前分支读取失败，暂时无法发布。"); }
             }
-            if btn_default(ui, "选择历史版本").clicked() {
+            if btn_default(ui, "返回历史版本").clicked() {
                 actions.push(CanonicalAction::OpenHistoryList);
             }
             if !current.is_empty() {

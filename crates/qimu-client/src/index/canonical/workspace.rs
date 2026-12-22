@@ -248,9 +248,6 @@ impl App {
         if self.index.canonical_submission.is_some() {
             self.canonical_submission_panel(ui, &mut actions);
         }
-        // The new-branch dialog (line YT) stands with them:
-        // face-level state opened from the drill header's
-        // branch menu, holding a name draft alone.
         if self.index.canonical_branch_create.is_some() {
             self.canonical_branch_create_panel(ui, &mut actions);
         }
@@ -2002,26 +1999,6 @@ impl App {
             // margins 22 on both sides), top 12 with the
             // backbar's own 8 below it making the standard
             // title baseline of 20.
-            // The header branch menu's feed (line YT): the
-            // open index's branch names, read with the frame
-            // like every read on this face. The working face
-            // below already keys its reads on the standing
-            // branch; this list is what the header's switch
-            // menu renders and what the new-branch dialog
-            // snapshots for its duplicate check.
-            let branch_names: Vec<String> = self
-                .call_work(
-                    "GET",
-                    &format!("/v1/module-indexes/{index_id}/branches"),
-                    None,
-                )
-                .ok()
-                .and_then(|v| v.get("branches").and_then(Value::as_array).cloned())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|b| b.get(0).and_then(Value::as_str).map(str::to_string))
-                .filter(|n| !n.is_empty())
-                .collect();
             body_frame()
                 .inner_margin(egui::Margin {
                     left: 22,
@@ -2047,7 +2024,7 @@ impl App {
             // menu pill (the four DF4 dialogs one click from
             // the header), then the face tabs in pill form —
             // reading order 索引详情 / 提交图 / 历史版本 /
-            // 钉板 / 导出记录 / 派生关系. The row rides the
+            // 导出记录 / 派生关系. The row rides the
             // reserve hand-back frame (right margin 10), so
             // the cluster's right edge lands on the mount's
             // 22 line like every face below it.
@@ -2179,91 +2156,6 @@ impl App {
                                     },
                                 );
                             });
-                            // The branch menu (line YT): the
-                            // working branch's name stands on
-                            // the header, one glance away —
-                            // weak text on main like the 管理
-                            // pill beside it, accent off main,
-                            // so a non-default branch can never
-                            // pass unnoticed. The menu lists
-                            // the index's branches (the standing
-                            // one ticked) and the new-branch
-                            // door under them. The pill form is
-                            // the 管理 menu's scoped recipe
-                            // repeated: menu_button takes text,
-                            // not a Button widget, so the form
-                            // is scoped style here too, and the
-                            // items take the same C07 form.
-                            ui.scope(|ui| {
-                                let style = ui.style_mut();
-                                style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-                                style.visuals.widgets.inactive.weak_bg_fill =
-                                    egui::Color32::TRANSPARENT;
-                                for w in [
-                                    &mut style.visuals.widgets.inactive,
-                                    &mut style.visuals.widgets.hovered,
-                                    &mut style.visuals.widgets.active,
-                                    &mut style.visuals.widgets.open,
-                                ] {
-                                    w.corner_radius = egui::CornerRadius::same(5);
-                                }
-                                style.spacing.interact_size.y = 26.0;
-                                let current_branch = app.index.canonical_branch.clone();
-                                let branch_color = if current_branch == "main" {
-                                    palette_color(TEXT_WEAK)
-                                } else {
-                                    ACCENT
-                                };
-                                ui.menu_button(
-                                    egui::RichText::new(format!("分支：{current_branch}"))
-                                        .size(12.5)
-                                        .color(branch_color),
-                                    |ui| {
-                                        for name in &branch_names {
-                                            let label = if *name == current_branch {
-                                                format!("✓ {name}")
-                                            } else {
-                                                name.clone()
-                                            };
-                                            if btn_default(ui, &label).clicked() {
-                                                if *name != current_branch {
-                                                    actions.push(CanonicalAction::SwitchBranch(
-                                                        name.clone(),
-                                                    ));
-                                                }
-                                                ui.close();
-                                            }
-                                        }
-                                        // 分支新建/合并是本地库
-                                        // 操作（身份模型
-                                        // 2026-12-20）：恒显，
-                                        // 与工具栏发起合并同口径。
-                                        if app.shows_advanced(AdvancedEntry::BranchMerge) {
-                                        ui.separator();
-                                        if btn_default(ui, "新建分支").clicked() {
-                                            actions.push(CanonicalAction::OpenBranchCreate {
-                                                existing: branch_names.clone(),
-                                            });
-                                            ui.close();
-                                        }
-                                        // The branch merge seat
-                                        // (line YU): merging
-                                        // another branch into the
-                                        // standing one is branch
-                                        // management, so its entry
-                                        // stands in this menu
-                                        // beside 新建分支 — the
-                                        // branch menu line YT
-                                        // landed is the merge
-                                        // face's home.
-                                        if btn_default(ui, "合并分支").clicked() {
-                                            actions.push(CanonicalAction::OpenMergeFace);
-                                            ui.close();
-                                        }
-                                        }
-                                    },
-                                );
-                            });
                             for page in IndexPage::ALL.into_iter().rev() {
                                 let active = app.index.page == page && app.index.canonical_merge.is_none();
                                 if canonical_pill_button(ui, tr(page.identity().1), active) {
@@ -2271,7 +2163,6 @@ impl App {
                                         IndexPage::Details => CanonicalAction::OpenWorkFace,
                                         IndexPage::Submissions => CanonicalAction::OpenSubmissionsFace,
                                         IndexPage::History => CanonicalAction::OpenHistoryList,
-                                        IndexPage::Pins => CanonicalAction::OpenPinsFace,
                                         IndexPage::Exports => CanonicalAction::OpenExportsFace,
                                         IndexPage::Lineage => CanonicalAction::OpenLineageFace,
                                     });
@@ -2293,9 +2184,6 @@ impl App {
             let page = self.index.page;
             ui.push_id(("index-page", &index_id, page), |ui| {
                 match page {
-                    IndexPage::Pins => {
-                        self.canonical_pins_face(ui, &index_id, &module_names, &mut actions)
-                    }
                     IndexPage::History if self.index.canonical_compare.is_some() => {
                         self.canonical_compare_face(ui, &index_id, &module_names, &mut actions)
                     }

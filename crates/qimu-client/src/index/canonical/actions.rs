@@ -17,7 +17,7 @@ impl App {
                 }
                 CanonicalAction::OpenWorkFace => self.navigate_index_page(IndexPage::Details),
                 CanonicalAction::OpenHistoryList => self.navigate_index_page(IndexPage::History),
-                CanonicalAction::OpenPinsFace => self.navigate_index_page(IndexPage::Pins),
+                CanonicalAction::OpenPinsFace => self.open_history_pins(),
                 CanonicalAction::OpenSubmissionsFace => self.navigate_index_page(IndexPage::Submissions),
                 CanonicalAction::OpenExportsFace => self.navigate_index_page(IndexPage::Exports),
                 CanonicalAction::OpenLineageFace => self.navigate_index_page(IndexPage::Lineage),
@@ -42,7 +42,6 @@ impl App {
                 CanonicalAction::OpenBranchCreate { existing } => self.canonical_action_open_branch_create(existing),
                 CanonicalAction::ConfirmBranchCreate => self.canonical_action_confirm_branch_create(),
                 CanonicalAction::CancelBranchCreate => self.canonical_action_cancel_branch_create(),
-                CanonicalAction::ActivateSeam { before, after } => self.canonical_action_activate_seam(before, after),
                 CanonicalAction::ActivateCard(entry_id) => self.canonical_action_activate_card(entry_id),
                 CanonicalAction::ClearTarget => self.canonical_action_clear_target(),
                 CanonicalAction::TogglePolicy(i) => self.canonical_action_toggle_policy(i),
@@ -136,6 +135,11 @@ impl App {
 
     pub(crate) fn canonical_entry_wall_active(&self) -> bool {
         self.index.page == IndexPage::Details && self.index.canonical_merge.is_none()
+    }
+
+    pub(crate) fn open_history_pins(&mut self) {
+        self.navigate_index_page(IndexPage::History);
+        self.index.history_pins = true;
     }
 
     pub(crate) fn navigate_index_page(&mut self, page: IndexPage) {
@@ -520,17 +524,6 @@ impl App {
     }
 
     // --- Entry cards: target, policy, order, replace, insert ---
-
-    fn canonical_action_activate_seam(&mut self, before: Option<String>, after: Option<String>) {
-        self.index.canonical_entry_anchor = None;
-        self.index.canonical_entry_multi.clear();
-        let anchor = crate::page_ref_state::SeamAnchor {
-            list: self.canonical_list_id(),
-            before,
-            after,
-        };
-        self.page_ref.target.activate_seam(anchor);
-    }
 
     fn canonical_action_activate_card(&mut self, entry_id: String) {
         let list = self.canonical_list_id();

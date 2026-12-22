@@ -3,31 +3,8 @@
 use super::*;
 
 impl App {
-    /// The history face (#20.1.1 历史版本）, rebuilt on the
-    /// original HTML prototype's version band （版本带 ·
-    /// 发布版本（tag)): a grid of version cards — big version
-    /// chip, state badge, one big thumbnail (the snapshot's
-    /// first entry's cover page, user ruling 2026-12-12),
-    /// and a caption block — each card opening that
-    /// commit's read-only snapshot wall under the prototype's
-    /// amber old-page banner. Canonical commits carry no
-    /// release tag, so the card's big chip is the commit's
-    /// short id and the newest commit wears 当前提交 where
-    /// the prototype's newest tag wears 当前发布版. The
-    /// two-commit comparison pick (line YV) and 发布此提交到
-    /// 钉板 are canonical capabilities the prototype face
-    /// does not carry; their seats stay — the pick toggle on
-    /// each card's head row, the publish button in the
-    /// snapshot banner where the prototype puts 导出当时整稿
-    /// (no canonical export-this-commit seat exists). The
-    /// snapshot read resolves through the same chain as the
-    /// working face (ruling 2026-12-06 00:16 — a trashed
-    /// fixed target lands on the latest formal here too, so
-    /// published content can drift with deletions). No back
-    /// link in the banner: the fold back to the list is the
-    /// bottom bar's back button (back convergence, user
-    /// ruling 2026-12-06 17:50), where the prototype's
-    /// banner carries 返回当前版.
+    /// History cards are tagged releases of the selected branch. Fetch
+    /// their snapshots only after filtering the shared graph.
     pub(super) fn canonical_history_face(
         &mut self,
         ui: &mut egui::Ui,
@@ -35,27 +12,58 @@ impl App {
         module_names: &std::collections::HashMap<String, String>,
         actions: &mut Vec<CanonicalAction>,
     ) {
+        if self.index.viewing_pins() {
+            self.canonical_pins_face(ui, index_id, module_names, actions);
+            return;
+        }
         let branch = self.index.canonical_branch.clone();
         let lang = self.pref_lang();
         let open = self.index.history().cloned().unwrap_or_default();
+        let refresh_key = ui.scope_id().with(("history-pins", index_id));
+        let refresh = ui.data_mut(|d| d.remove_temp::<bool>(refresh_key)).unwrap_or(false);
+        let response = self.canonical_commit_graph_cached(ui, index_id, refresh);
         if open.is_empty() {
-            let Some(commits) = self.canonical_detail_rows(
-                ui,
-                &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
-                "commits", "历史版本读取失败",
-            ) else { return };
-            // The two-commit comparison's pick bar (line
-            // YV): each card below carries a pick toggle;
-            // with two commits picked, this bar opens the
-            // diff.
-            let graph = self.canonical_commit_graph_cached(ui, index_id, false);
-            let tags: std::collections::HashMap<&str,&str> = graph.as_ref().as_ref().ok()
-                .and_then(|g| g["commits"].as_array()).into_iter().flatten()
-                .filter_map(|row| Some((row["id"].as_str()?, row["tag"].as_str()?))).collect();
+            // Publishing does not require a tag. Keep management reachable
+            // even when the filtered version list is empty.
+            let graph = response.as_ref().as_ref().ok();
+            let published = graph.and_then(|g| g["published"].as_str());
+            let tag = graph.and_then(|g| g["commits"].as_array())
+                .and_then(|rows| rows.iter().find(|r| r["id"].as_str() == published))
+                .and_then(super::commit_graph::release_tag);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tr("当前发布版"));
+                if let Some(tag) = tag {
+                    chip(ui, tag, palette_color(ACCENT_DEEP), CHIP_BLUE_BG);
+                } else if graph.is_some() {
+                    ui.weak(if published.is_some() { "未打 Tag" } else { "尚未发布" });
+                }
+                if btn_default(ui, "管理发布").clicked() {
+                    ui.data_mut(|d| d.insert_temp(refresh_key, true));
+                    actions.push(CanonicalAction::OpenPinsFace);
+                }
+            });
+            ui.separator();
+        }
+        let graph = match response.as_ref() {
+            Ok(graph) => graph,
+            Err(error) => return empty_note(ui, &format!("历史版本读取失败：{error}")),
+        };
+        let graph_rows = graph["commits"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if open.is_empty() {
+            let commits: Vec<_> = graph_rows.iter()
+                .filter(|row| row["branch"] == branch)
+                .filter_map(|row| Some((row, super::commit_graph::release_tag(row)?)))
+                .collect();
+            if graph["truncated"] == true {
+                ui.weak("仅展示最近 5000 条提交中的标签版本。");
+            }
+            if commits.is_empty() {
+                return empty_note(ui, "当前分支暂无已打 Tag 的历史版本。");
+            }
             let picks = self.index.canonical_compare_picks.clone();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("勾选两个提交，对比它们的条目差异")
+                    egui::RichText::new("勾选两个标签版本，对比它们的条目差异")
                         .color(palette_color(TEXT_WEAK)),
                 );
                 if picks.len() == 2 && btn_default(ui, "开始对比").clicked() {
@@ -63,18 +71,14 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            if commits.is_empty() {
-                empty_note(ui, "这个分支还没有提交。");
-                return;
-            }
             // Each card's snapshot facts (entry count and
             // the cover version — the snapshot's first
             // entry as resolved for the presentation
             // language, the wall card's cover derivation)
             // are read ahead of the render, like the
             // snapshot wall's rows.
-            let mut cards: Vec<(String, String, String, usize, String)> = Vec::new();
-            for commit in &commits {
+            let mut cards: Vec<(String, String, String, usize, String, &str)> = Vec::new();
+            for (commit, tag) in commits {
                 let commit_id = s(commit, "id");
                 let mut path =
                     format!("/v1/module-indexes/{index_id}/commits/{commit_id}");
@@ -96,6 +100,7 @@ impl App {
                     fmt_time(i(commit, "created_ms")),
                     entries.len(),
                     cover,
+                    tag,
                 ));
             }
             let body_w = ui.available_width() - 10.0;
@@ -119,14 +124,10 @@ impl App {
                     let prev_spacing = ui.spacing().item_spacing;
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                     let (columns, card_w) = showroom_columns_for_width(body_w, 280.0);
-                    for (row_no, row) in cards.chunks(columns).enumerate() {
+                    for row in cards.chunks(columns) {
                         ui.horizontal_top(|ui| {
-                            for (col_no, (commit_id, message, time, entry_count, cover)) in
-                                row.iter().enumerate()
-                            {
-                                let is_current = row_no == 0 && col_no == 0;
-                                let caption = tags.get(commit_id.as_str()).copied()
-                                    .unwrap_or_else(|| &commit_id[..commit_id.len().min(8)]);
+                            for (commit_id, message, time, entry_count, cover, caption) in row {
+                                let is_current = graph["published"].as_str() == Some(commit_id.as_str());
                                 let pick_no =
                                     picks.iter().position(|pick| pick == commit_id);
                                 let mut blocked_rects: Vec<egui::Rect> = Vec::new();
@@ -153,7 +154,7 @@ impl App {
                                                     );
                                                     chip(
                                                         ui,
-                                                        tr("当前提交"),
+                                                        tr("当前发布版"),
                                                         palette_color(CHIP_GREEN_FG),
                                                         CHIP_GREEN_BG,
                                                     );
@@ -366,7 +367,10 @@ impl App {
                     ui.label(
                         egui::RichText::new(format!(
                             "历史版本 {} · 只读",
-                            &open[..open.len().min(8)]
+                            graph_rows.iter()
+                                .find(|row| row["id"] == open)
+                                .and_then(super::commit_graph::release_tag)
+                                .unwrap_or("快照")
                         ))
                         .strong()
                         .size(13.5)
@@ -477,7 +481,7 @@ impl App {
                         "{} · {} · {} · {}",
                         s(commit, "branch"),
                         s(commit, "message"),
-                        &commit_id[..commit_id.len().min(8)],
+                        super::commit_graph::release_tag(commit).unwrap_or("未打 Tag"),
                         fmt_time(
                             commit
                                 .get("created_ms")

@@ -518,7 +518,7 @@ impl App {
     /// normal open path, async reads included).
     fn control_open(&mut self, kind: &str, id: &str) -> Result<(), String> {
         match kind {
-            route if route == "index" || IndexPage::ALL.iter().any(|p| p.identity().0 == route) => {
+            route if matches!(route, "index" | "20.1.3") || IndexPage::ALL.iter().any(|p| p.identity().0 == route) => {
                 let page = IndexPage::ALL.into_iter().find(|p| p.identity().0 == route)
                     .unwrap_or(IndexPage::Details);
                 if !self
@@ -536,7 +536,11 @@ impl App {
                     self.index.canonical_enter_branch("main".into());
                     self.index.canonical_selected_id = Some(id.to_string());
                 }
-                self.navigate_index_page(page);
+                if route == "20.1.3" {
+                    self.open_history_pins();
+                } else {
+                    self.navigate_index_page(page);
+                }
                 self.open_index_face();
             }
             "unit" => {
