@@ -866,9 +866,12 @@ fn rels_part_name(part: &str) -> String {
 /// slide of the deck for every single page landed, an
 /// O(pages²) hash walk over all media. The context holds no
 /// part bytes, so keeping it beside the deck package costs
-/// only the two small XML trees. It is valid only for the
+/// the bookkeeping trees and template relationship targets. It is valid only for the
 /// package it was prepared from.
 pub struct SplitContext {
+    // Layouts point back to masters, which list all their layouts. Parse
+    // each shared table once, without caching the template payloads.
+    template_edges: BTreeMap<String, std::sync::OnceLock<Vec<String>>>,
     pres_root: El,
     ct_root: El,
     sld_elements: Vec<El>,
@@ -895,7 +898,14 @@ fn split_context_with_parts(
         return Err("sldId count mismatch while parsing presentation.xml".into());
     }
     let ct_root = parse_xml(&pkg.get_text(CONTENT_TYPES)?, CONTENT_TYPES)?;
+    let template_edges = pkg.parts.keys()
+        .filter(|name| name.ends_with(".xml") && (
+            name.starts_with("ppt/slideMasters/") || name.starts_with("ppt/slideLayouts/")
+            || name.starts_with("ppt/notesMasters/")))
+        .map(|name| (name.clone(), std::sync::OnceLock::new()))
+        .collect();
     Ok(SplitContext {
+        template_edges,
         pres_root,
         ct_root,
         sld_elements,
@@ -918,6 +928,7 @@ impl SplitContext {
             &self.pres_root,
             &self.ct_root,
             &self.sld_elements[index],
+            &self.template_edges,
             part,
         )
     }
@@ -958,6 +969,7 @@ fn split_slide_at(
     pres_root: &El,
     ct_root: &El,
     sld_el: &El,
+    template_edges: &BTreeMap<String, std::sync::OnceLock<Vec<String>>>,
     slide_part: &str,
 ) -> PptxResult<Package> {
         // Keep only what this slide actually reaches through its
@@ -981,6 +993,17 @@ fn split_slide_at(
             let rels_name = rels_part_name(&p);
             if let Some(bytes) = pkg.parts.get(&rels_name) {
                 keep.insert(rels_name.clone());
+                if let Some(slot) = template_edges.get(&p) {
+                    let edges = slot.get_or_init(|| {
+                        parse_rels(&String::from_utf8_lossy(bytes)).into_iter()
+                            .filter(|r| !r.external)
+                            .map(|r| resolve_target(&p, &r.target))
+                            .filter(|target| pkg.parts.contains_key(target))
+                            .collect()
+                    });
+                    stack.extend(edges.iter().filter(|target| !keep.contains(*target)).cloned());
+                    continue;
+                }
                 let text = String::from_utf8_lossy(bytes);
                 for r in parse_rels(&text) {
                     if !r.external {

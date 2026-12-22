@@ -630,6 +630,8 @@ pub(crate) async fn get_module_index_lineage_v2(
 #[derive(Deserialize, Default)]
 pub(crate) struct ModuleIndexExportDeckReq {
     #[serde(default)]
+    keep_layouts: Option<bool>,
+    #[serde(default)]
     branch: Option<String>,
     #[serde(default)]
     commit_id: Option<String>,
@@ -668,6 +670,7 @@ async fn module_index_pptx_request(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let req = body.map(|Json(req)| req).unwrap_or_default();
+    let keep_layouts = req.keep_layouts.unwrap_or(true);
     let image_quality = parse_image_quality(req.image_quality.as_ref())?;
     let estimate_slot = reserve_pptx_estimate(estimate_only, &user.id)?;
     let estimate_cancel = estimate_slot.as_ref().map(|g| g.cancel.clone());
@@ -785,7 +788,7 @@ async fn module_index_pptx_request(
         };
         check_estimate_cancelled(&estimate_slot)?;
         let Json(mut response) = finish_material_deck(
-            pkgs, bindings, source, binding_scripts, derivative_plan, estimate_only, image_quality,
+            pkgs, bindings, source, binding_scripts, derivative_plan, estimate_only, keep_layouts, image_quality,
         )?;
         if !estimate_only {
             response["snapshot"] = snapshot;

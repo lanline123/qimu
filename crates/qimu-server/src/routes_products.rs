@@ -285,6 +285,9 @@ async fn product_material_pptx_request(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string);
+    // This endpoint also supplies editable source material to older clients.
+    let keep_layouts = body.as_ref().and_then(|Json(v)| v.get("keep_layouts"))
+        .and_then(Value::as_bool).unwrap_or(true);
     let image_quality = parse_image_quality(
         body.as_ref().and_then(|Json(v)| v.get("image_quality")),
     )?;
@@ -311,7 +314,7 @@ async fn product_material_pptx_request(
         };
         check_estimate_cancelled(&estimate_slot)?;
         finish_material_deck(
-            pkgs, bindings, None, binding_scripts, derivative_plan, estimate_only, image_quality,
+            pkgs, bindings, None, binding_scripts, derivative_plan, estimate_only, keep_layouts, image_quality,
         )
     });
     await_export_worker(estimate_only, estimate_cancel, handle).await?

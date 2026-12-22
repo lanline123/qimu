@@ -54,6 +54,7 @@ impl WallExportItem {
 /// export_batch_step), so the bar shows progress and the
 /// two export buttons stay greyed until it finishes.
 pub(super) struct ExportBatch {
+    pub(super) keep_layouts: bool,
     /// "pptx" | "pdf" — every file in a batch shares a kind.
     pub(super) kind: &'static str,
     pub(super) image_quality: qimu_core::store_media::ExportImageQuality,

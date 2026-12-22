@@ -1402,7 +1402,7 @@ impl LocalStore {
     pub fn assemble_showroom_in_language(
         &self, item_id: &str, include_notes: bool, language: &str,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
-        self.assemble_showroom_deck_inner(item_id, include_notes, None, false, language)
+        self.assemble_showroom_deck_inner(item_id, include_notes, None, false, language, false)
             .map(|result| result.map(|(bytes, pages, _, _, _, _, _)| (bytes, pages)))
     }
 
@@ -1412,11 +1412,12 @@ impl LocalStore {
         language: &str,
         include_notes: bool,
         image_quality: qimu_core::store_media::ExportImageQuality,
+        keep_layouts: bool,
     ) -> Option<Result<(Vec<u8>, i64, usize, Vec<(String, usize)>), String>> {
         if let Err(error) = ensure_export_quality_allowed(image_quality) {
             return Some(Err(error));
         }
-        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), false, language)
+        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), false, language, keep_layouts)
             .map(|result| {
                 result.map(|(bytes, pages, degraded, _, _, _, safety)| {
                     (bytes, pages, degraded, safety)
@@ -1457,7 +1458,7 @@ impl LocalStore {
             String,
         >,
     > {
-        self.estimate_showroom_in_language(item_id, include_notes, "", image_quality)
+        self.estimate_showroom_in_language(item_id, include_notes, "", image_quality, false)
     }
 
     pub fn estimate_showroom_in_language(
@@ -1466,6 +1467,7 @@ impl LocalStore {
         include_notes: bool,
         language: &str,
         image_quality: qimu_core::store_media::ExportImageQuality,
+        keep_layouts: bool,
     ) -> Option<
         Result<
             (
@@ -1480,7 +1482,7 @@ impl LocalStore {
         if let Err(error) = ensure_export_quality_allowed(image_quality) {
             return Some(Err(error));
         }
-        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), true, language)
+        self.assemble_showroom_deck_inner(item_id, include_notes, Some(image_quality), true, language, keep_layouts)
             .map(|result| {
                 result.and_then(|(_, pages, _, estimate, bytes, stamp, _)| {
                     match (estimate, bytes, stamp) {
@@ -1500,6 +1502,7 @@ impl LocalStore {
         image_quality: Option<qimu_core::store_media::ExportImageQuality>,
         estimate_only: bool,
         language: &str,
+        keep_layouts: bool,
     ) -> Option<
         Result<
             (
@@ -1637,7 +1640,9 @@ impl LocalStore {
             // slide layouts the exported slides actually use stay
             // in the file; the rest of the master family stays in
             // the library.
-            qimu_core::assemble::prune_unused_layouts(&mut assembled);
+            if !keep_layouts {
+                qimu_core::assemble::prune_unused_layouts(&mut assembled);
+            }
             if include_notes {
                 let mut cursor = 0usize;
                 for scripts in &binding_scripts {
@@ -1963,8 +1968,9 @@ impl LocalStore {
         } else {
             plan.degraded_images()
         };
-        let swapped =
-            qimu_core::store_media::apply_media_derivative_plan(&mut package, &plan);
+        let swapped = qimu_core::manifest::transform_delivery(&mut package, |pkg| {
+            qimu_core::store_media::apply_media_derivative_plan(pkg, &plan)
+        })?;
         let final_bytes = if swapped == 0 {
             bytes.to_vec()
         } else {
@@ -2013,7 +2019,9 @@ impl LocalStore {
                 store.media_derivative_plan(std::slice::from_ref(&package), quality)?
             }
         };
-        if apply_media_derivative_plan(&mut package, &plan) == 0 {
+        if qimu_core::manifest::transform_delivery(&mut package, |pkg| {
+            apply_media_derivative_plan(pkg, &plan)
+        })? == 0 {
             return Ok((None, plan.degraded_images(), plan.safety_kept_reasons()));
         }
         let prepared = package.to_delivery_bytes()?;

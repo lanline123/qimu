@@ -170,6 +170,10 @@ pub fn read_deck_id(deck: &[u8]) -> Option<String> {
 
 pub fn read_manifest(deck: &[u8]) -> Option<Manifest> {
     let pkg = Package::load(deck).ok()?;
+    package_manifest(&pkg)
+}
+
+fn package_manifest(pkg: &Package) -> Option<Manifest> {
     // primary: custom property
     if let Ok(custom) = pkg.get_text(CUSTOM_PART) {
         if let Some(mpos) = custom.find("name=\"qimu_manifest\"") {
@@ -192,6 +196,39 @@ pub fn read_manifest(deck: &[u8]) -> Option<Manifest> {
         }
     }
     None
+}
+
+/// Apply a delivery-only rewrite without treating a user's existing edits
+/// as pristine. Only an exact match to the previous delivered fingerprint
+/// is eligible for replacement. Unmanaged pages can be interleaved.
+pub fn transform_delivery(
+    pkg: &mut Package,
+    transform: impl FnOnce(&mut Package) -> usize,
+) -> Result<usize, String> {
+    let Some(mut manifest) = package_manifest(pkg) else {
+        return Ok(transform(pkg));
+    };
+    let before = crate::pptx::slides(pkg)?;
+    let changed = transform(pkg);
+    if changed == 0 {
+        return Ok(0);
+    }
+    let after = crate::pptx::slides(pkg)?;
+    if before.len() != after.len() || before.iter().zip(&after).any(|(a,b)| a.part != b.part) {
+        return Err("优化导出时页面数量或顺序发生变化".into());
+    }
+    let replacements: std::collections::BTreeMap<_, _> = before.iter().zip(&after)
+        .map(|(a, b)| (&a.fingerprint, &b.fingerprint))
+        .collect();
+    let mut expected = expected_file_fps(&manifest);
+    for fingerprint in &mut expected {
+        if let Some(updated) = replacements.get(fingerprint) {
+            fingerprint.clone_from(updated);
+        }
+    }
+    manifest.exported_page_fps = expected;
+    embed_manifest_into_package(pkg, &manifest)?;
+    Ok(changed)
 }
 
 /// Write the manifest into a deck's three carriers (custom

@@ -3159,7 +3159,7 @@ async fn showroom_pptx_request(
         check_estimate_cancelled(&estimate_slot)?;
         if estimate_only {
             return estimate_export_canon(
-                &st, Some(&user), material, Some(source), kind, include_notes, image_quality,
+                &st, Some(&user), material, Some(source), kind, include_notes, req.keep_layouts, image_quality,
             );
         }
         let (deck, manifest, page_count, degraded, safety) = build_export_canon(
@@ -3169,6 +3169,7 @@ async fn showroom_pptx_request(
             Some(source),
             kind,
             include_notes,
+            req.keep_layouts,
             image_quality,
         )?;
         Ok(Json(json!({
@@ -3277,6 +3278,7 @@ pub(crate) async fn export_showroom_pdf(
                 Some(source),
                 &kind,
                 include_notes,
+                false,
                 image_quality,
             )?;
             if let Some(p) = page_opt {
@@ -3751,6 +3753,7 @@ mod share_route_tests {
     async fn pptx_estimates_obey_export_access_and_measure_the_actual_package() {
         let (st, _, root, _, carol, _, index_id, item_id) = fixture("pptx-estimate");
         let request = || Json(ExportReq {
+            keep_layouts: false,
             language: None,
             kind: Some("company".to_string()),
             include_notes: Some(true),

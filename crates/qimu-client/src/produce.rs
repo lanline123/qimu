@@ -48,7 +48,7 @@ pub(crate) fn scrub_empty_language(body: &mut Value) {
 pub(super) enum ProduceJob {
     /// deck_pptx_bytes: local assembly, else the server
     /// export (the batch deck step + the share Item road).
-    DeckPptx { item_id: String, image_quality: ExportImageQuality },
+    DeckPptx { keep_layouts: bool, item_id: String, image_quality: ExportImageQuality },
     /// deck_pdf_bytes: local assembly + in-process render,
     /// else the server export-pdf (slides form; a local
     /// TextLoss is a per-item error string, the batch
@@ -56,16 +56,18 @@ pub(super) enum ProduceJob {
     DeckPdf { item_id: String },
     /// Apply image quality to a canonical module, index, or assembly
     /// snapshot off the UI thread, then land through the PPTX save gate.
-    RemoteIndexPptx { id: String, selection: Value, image_quality: ExportImageQuality },
+    RemoteIndexPptx { keep_layouts: bool, id: String, selection: Value, image_quality: ExportImageQuality },
     /// One organization module version through the server
     /// quality leg (the version is not local-held, or its
     /// bytes are organization bytes).
     RemoteVersionPptx {
+        keep_layouts: bool,
         version_id: String,
         language: Option<String>,
         image_quality: ExportImageQuality,
     },
     CanonicalPptx {
+        keep_layouts: bool,
         bytes: std::sync::Arc<Vec<u8>>,
         image_quality: ExportImageQuality,
         /// Provenance of the captured bytes: organization bytes
@@ -73,6 +75,7 @@ pub(super) enum ProduceJob {
         origin: ExportBytesOrigin,
     },
     PptxEstimate {
+        keep_layouts: bool,
         source: PptxEstimateSource,
         image_quality: ExportImageQuality,
         /// Cancellation generation captured at submit; closing
@@ -237,11 +240,13 @@ pub(super) const PPTX_ESTIMATE_CANCELLED: &str = "预估已取消";
 pub(super) enum EstimateCacheKey {
     Canonical {
         source: std::sync::Arc<Vec<u8>>,
+        keep_layouts: bool,
         quality: ExportImageQuality,
     },
     Showroom {
         item_id: String,
         language: String,
+        keep_layouts: bool,
         quality: ExportImageQuality,
         stamp: (u64, i64),
     },
@@ -308,20 +313,37 @@ fn take_estimate_cache(
     Some(cache.remove(position))
 }
 
+/// Only transform the delivery copy, before the image plan and size estimate.
+fn prepare_layouts(bytes: &[u8], keep_layouts: bool) -> Result<Option<Vec<u8>>, String> {
+    if keep_layouts { return Ok(None); }
+    let mut pkg = qimu_core::pptx::Package::load(bytes)?;
+    if qimu_core::manifest::transform_delivery(
+        &mut pkg, qimu_core::assemble::prune_unused_layouts,
+    )? == 0 {
+        return Ok(None);
+    }
+    let deck = pkg.to_delivery_bytes()?;
+    qimu_core::pptx::check_exportable(&deck)?;
+    Ok(Some(deck))
+}
+
 fn take_cached_canonical(
+    keep_layouts: bool,
     source: &std::sync::Arc<Vec<u8>>,
     quality: ExportImageQuality,
 ) -> Option<CachedEstimateDeck> {
     take_estimate_cache(|key| match key {
         EstimateCacheKey::Canonical {
             source: cached,
+            keep_layouts: cached_layouts,
             quality: cached_quality,
-        } => *cached_quality == quality && std::sync::Arc::ptr_eq(cached, source),
+        } => *cached_layouts == keep_layouts && *cached_quality == quality && std::sync::Arc::ptr_eq(cached, source),
         EstimateCacheKey::Showroom { .. } => false,
     })
 }
 
 fn take_cached_showroom(
+    keep_layouts: bool,
     language: &str,
     item_id: &str,
     quality: ExportImageQuality,
@@ -331,9 +353,10 @@ fn take_cached_showroom(
         EstimateCacheKey::Showroom {
             item_id: cached_id,
             language: cached_language,
+            keep_layouts: cached_layouts,
             quality: cached_quality,
             stamp: cached_stamp,
-        } => cached_language == language && cached_id == item_id && *cached_quality == quality && *cached_stamp == stamp,
+        } => *cached_layouts == keep_layouts && cached_language == language && cached_id == item_id && *cached_quality == quality && *cached_stamp == stamp,
         EstimateCacheKey::Canonical { .. } => false,
     })
 }
@@ -891,8 +914,8 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::DeckPptx { item_id, image_quality } => {
-            match deck_bytes(&client, &snap, &item_id, true, image_quality, &mut knocked).await {
+        ProduceJob::DeckPptx { keep_layouts, item_id, image_quality } => {
+            match deck_bytes(keep_layouts, &client, &snap, &item_id, true, image_quality, &mut knocked).await {
                 Ok((bytes, pages, degraded, safety)) => {
                     json!({ "bytes_b64": b64e(&bytes), "page_count": pages, "image_quality_degraded": degraded, "safety_kept_reasons": safety })
                 }
@@ -908,16 +931,17 @@ pub(super) async fn exec_produce(
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::PptxEstimate { source, image_quality, cancel_token } => {
-            match pptx_estimate::run(&client, &snap, source, image_quality, cancel_token, &mut knocked).await {
+        ProduceJob::PptxEstimate { keep_layouts, source, image_quality, cancel_token } => {
+            match pptx_estimate::run(&client, &snap, source, image_quality, keep_layouts, cancel_token, &mut knocked).await {
                 Ok(estimate) => json!({ "estimate": estimate }),
                 Err(e) => json!({ "error": e }),
             }
         }
-        ProduceJob::RemoteIndexPptx { id, mut selection, image_quality } => {
+        ProduceJob::RemoteIndexPptx { keep_layouts, id, mut selection, image_quality } => {
             if let Err(error) = crate::local_store::ensure_export_quality_allowed(image_quality) {
                 json!({ "error": error })
             } else {
+            selection["keep_layouts"] = json!(keep_layouts);
             selection["image_quality"] = json!(image_quality);
             scrub_empty_language(&mut selection);
             knocked = true;
@@ -941,14 +965,14 @@ pub(super) async fn exec_produce(
             }
             }
         }
-        ProduceJob::RemoteVersionPptx { version_id, language, image_quality } => {
+        ProduceJob::RemoteVersionPptx { keep_layouts, version_id, language, image_quality } => {
             if let Err(error) = crate::local_store::ensure_export_quality_allowed(image_quality) {
                 json!({ "error": error })
             } else if snap.server.is_empty() || !snap.may_knock {
                 json!({ "error": tr("这个组织版本需要连接组织服务器才能按所选图片品质导出；连接后重试。").to_string() })
             } else {
                 knocked = true;
-                let mut body = json!({ "image_quality": image_quality });
+                let mut body = json!({ "keep_layouts": keep_layouts, "image_quality": image_quality });
                 if let Some(language) = language.as_deref() {
                     insert_language(&mut body, language);
                 }
@@ -973,10 +997,10 @@ pub(super) async fn exec_produce(
                 }
             }
         }
-        ProduceJob::CanonicalPptx { bytes, image_quality, origin } => {
+        ProduceJob::CanonicalPptx { keep_layouts, bytes, image_quality, origin } => {
             if let Err(error) = crate::local_store::ensure_export_quality_allowed(image_quality) {
                 json!({ "error": error })
-            } else if let Some(cached) = take_cached_canonical(&bytes, image_quality) {
+            } else if let Some(cached) = take_cached_canonical(keep_layouts, &bytes, image_quality) {
                 json!({
                     "bytes_b64": b64e(&cached.bytes),
                     "image_quality": image_quality,
@@ -986,15 +1010,17 @@ pub(super) async fn exec_produce(
             } else {
                 let bytes = std::sync::Arc::try_unwrap(bytes)
                     .unwrap_or_else(|shared| shared.as_ref().clone());
-                let prepared = match &snap.local {
-                    Some(local) => {
-                        local.prepare_export_pptx_with_origin(bytes, image_quality, origin)
-                    }
-                    None if image_quality == ExportImageQuality::Original => {
-                        Ok((bytes, 0, Vec::new()))
-                    }
-                    None => Err(tr("本地库未打开").to_string()),
-                };
+                let prepared = prepare_layouts(&bytes, keep_layouts)
+                    .map(|slim| slim.unwrap_or(bytes))
+                    .and_then(|bytes| match &snap.local {
+                        Some(local) => {
+                            local.prepare_export_pptx_with_origin(bytes, image_quality, origin)
+                        }
+                        None if image_quality == ExportImageQuality::Original => {
+                            Ok((bytes, 0, Vec::new()))
+                        }
+                        None => Err(tr("本地库未打开").to_string()),
+                    });
                 match prepared {
                     Ok((bytes, degraded, safety)) => json!({
                         "bytes_b64": b64e(&bytes),
@@ -1582,6 +1608,7 @@ fn estimate_cache_key_binds_snapshot_and_tier() {
     let source = std::sync::Arc::new(vec![1u8, 2, 3]);
     store_estimate_cache(vec![CachedEstimateDeck::new(
         EstimateCacheKey::Canonical {
+            keep_layouts: false,
             source: std::sync::Arc::clone(&source),
             quality: ExportImageQuality::Ppi150,
         },
@@ -1590,16 +1617,17 @@ fn estimate_cache_key_binds_snapshot_and_tier() {
         2,
         Vec::new(),
     )]);
+    assert!(take_cached_canonical(true, &source, ExportImageQuality::Ppi150).is_none());
     // A different tier misses and leaves the entry in place.
-    assert!(take_cached_canonical(&source, ExportImageQuality::Ppi220).is_none());
+    assert!(take_cached_canonical(false, &source, ExportImageQuality::Ppi220).is_none());
     // A different captured snapshot (new allocation) misses.
     let other = std::sync::Arc::new(vec![1u8, 2, 3]);
-    assert!(take_cached_canonical(&other, ExportImageQuality::Ppi150).is_none());
-    let hit = take_cached_canonical(&source, ExportImageQuality::Ppi150).unwrap();
+    assert!(take_cached_canonical(false, &other, ExportImageQuality::Ppi150).is_none());
+    let hit = take_cached_canonical(false, &source, ExportImageQuality::Ppi150).unwrap();
     assert_eq!(hit.bytes, vec![9u8]);
     assert_eq!(hit.degraded, 2);
     // Consumed: a second export encodes afresh.
-    assert!(take_cached_canonical(&source, ExportImageQuality::Ppi150).is_none());
+    assert!(take_cached_canonical(false, &source, ExportImageQuality::Ppi150).is_none());
     clear_estimate_cache();
 }
 
@@ -1607,6 +1635,7 @@ fn estimate_cache_key_binds_snapshot_and_tier() {
 /// (its failure only logs, exactly like the sync seat), the
 /// server export as the fallback.
 async fn deck_bytes(
+    keep_layouts: bool,
     client: &RemoteClient,
     snap: &RouteSnap,
     item_id: &str,
@@ -1619,7 +1648,7 @@ async fn deck_bytes(
     // at this tier already encoded the final deck.
     if include_notes {
         if let Some(stamp) = snap.local.as_ref().and_then(|local| local.change_stamp()) {
-            if let Some(cached) = take_cached_showroom(snap.presentation_language(item_id), item_id, image_quality, stamp) {
+            if let Some(cached) = take_cached_showroom(keep_layouts, snap.presentation_language(item_id), item_id, image_quality, stamp) {
                 return Ok((
                     cached.bytes,
                     cached.pages,
@@ -1630,7 +1659,7 @@ async fn deck_bytes(
         }
     }
     if let Some(local) = &snap.local {
-        match local.assemble_showroom_deck_with_quality(item_id, snap.presentation_language(item_id), include_notes, image_quality) {
+        match local.assemble_showroom_deck_with_quality(item_id, snap.presentation_language(item_id), include_notes, image_quality, keep_layouts) {
             Some(Ok(pair)) => return Ok(pair),
             Some(Err(e)) => {
                 startup_log(&format!("本地组装稿件失败，回退服务端导出：{e}"));
@@ -1649,7 +1678,7 @@ async fn deck_bytes(
                 .to_string()
         });
     }
-    let mut body = json!({ "kind": "personal", "include_notes": include_notes, "image_quality": image_quality });
+    let mut body = json!({ "kind": "personal", "include_notes": include_notes, "keep_layouts": keep_layouts, "image_quality": image_quality });
     insert_language(&mut body, snap.presentation_language(item_id));
     let v = client
         .call(

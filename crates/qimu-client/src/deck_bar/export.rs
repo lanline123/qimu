@@ -36,6 +36,7 @@ pub(crate) enum PptxExportTarget {
 }
 
 pub(crate) struct PptxExportDialog {
+    keep_layouts: bool,
     target: PptxExportTarget,
     estimate: PptxEstimateUi,
     /// 只剩原图 / 220 / 150 三档（裁定 2026-12-20 第 8 项：
@@ -293,6 +294,7 @@ impl App {
         }
         let quality = load_export_quality_pref();
         self.pptx_export = Some(PptxExportDialog {
+            keep_layouts: false,
             target,
             estimate: PptxEstimateUi::default(),
             quality,
@@ -311,7 +313,7 @@ impl App {
             ctx,
             crate::modal_kit::ModalSpec::new(
                 egui::Id::new("pptx_export_image_quality"),
-                tr("导出 PPTX：图片品质"),
+                tr("导出 PPTX"),
                 ChromeIcon::Export,
             )
             .width(420.0),
@@ -335,6 +337,17 @@ impl App {
                 }
                 ui.label(tr("原始品质使用当前页面中的图片，不恢复历史原图。其他档位按需压缩 JPEG，保留 PNG、裁剪图和组合内图片。"));
                 ui.label(tr("优先复用合格的压缩副本，否则按需生成；无法安全压缩的图片保持不变，完成后会报告保留张数与原因。"));
+                ui.separator();
+                if ui.checkbox(&mut request.keep_layouts, tr("保留完整模板")).changed() {
+                    if let Some(id) = request.estimate.cancel_pending() {
+                        self.cancel_pptx_estimate(id);
+                    }
+                }
+                ui.weak(if request.keep_layouts {
+                    tr("保留所用母版的全部版式，方便在 PowerPoint 中新增页面。")
+                } else {
+                    tr("仅保留使用中的版式，减小文件体积。")
+                });
                 estimate = request.estimate.ui(ui);
                 ui.horizontal(|ui| {
                     start = ui.button(tr("导出")).clicked();
@@ -344,6 +357,7 @@ impl App {
                 });
             },
         );
+        let keep_layouts = request.keep_layouts;
         if request.quality != quality_before {
             save_export_quality_pref(request.quality);
             if let Some(request_id) = request.estimate.select_quality(request.quality) {
@@ -359,13 +373,14 @@ impl App {
                 self.cancel_pptx_estimate(request_id);
             }
             match request.target {
-                PptxExportTarget::Showroom(item) => self.save_showroom_pptx(&item, quality),
-                PptxExportTarget::WallBatch(items) => self.start_wall_export(items, "pptx", quality),
+                PptxExportTarget::Showroom(item) => self.save_showroom_pptx(&item, quality, keep_layouts),
+                PptxExportTarget::WallBatch(items) => self.start_wall_export(items, "pptx", quality, keep_layouts),
                 PptxExportTarget::Canonical { bytes, stem, ledger, origin } => {
                     if let Err(e) = self.submit_produce(
                         RemoteKind::ProducePptx,
                         "canonical-pptx",
                         ProduceJob::CanonicalPptx {
+                            keep_layouts,
                             bytes,
                             image_quality: quality,
                             origin,
@@ -379,7 +394,7 @@ impl App {
                     if let Err(e) = self.submit_produce(
                         RemoteKind::ProducePptx,
                         &format!("index-pptx:{id}"),
-                        ProduceJob::RemoteIndexPptx { id, selection, image_quality: quality },
+                        ProduceJob::RemoteIndexPptx { id, selection, keep_layouts, image_quality: quality },
                         ProduceCtx::PptxExport { title, ledger: None },
                     ) {
                         self.msg = format!("{}：{}", tr("导出失败"), e.into_string());
@@ -390,6 +405,7 @@ impl App {
                         RemoteKind::ProducePptx,
                         &format!("version-pptx:{version_id}"),
                         ProduceJob::RemoteVersionPptx {
+                            keep_layouts,
                             version_id,
                             language,
                             image_quality: quality,
@@ -409,6 +425,7 @@ impl App {
                     RemoteKind::ProducePptxEstimate,
                     "pptx-estimate",
                     ProduceJob::PptxEstimate {
+                        keep_layouts,
                         source: request.target.estimate_source(),
                         image_quality: quality,
                         cancel_token: self.pptx_estimate_cancel_token(),
@@ -521,7 +538,7 @@ impl App {
         } else {
             // PDF 无品质选择，明示原图渲染、不套品质档。
             self.msg = tr("PDF 按原图渲染，不套用图片品质档位。").to_string();
-            self.start_wall_export(items, kind, ExportImageQuality::Original);
+            self.start_wall_export(items, kind, ExportImageQuality::Original, false);
         }
     }
 
@@ -530,6 +547,7 @@ impl App {
         items: Vec<WallExportItem>,
         kind: &'static str,
         image_quality: ExportImageQuality,
+        keep_layouts: bool,
     ) {
         if self.export_batch.is_some() || items.is_empty() {
             return;
@@ -554,6 +572,7 @@ impl App {
         }
         let total = queue.len();
         self.export_batch = Some(ExportBatch {
+            keep_layouts,
             kind,
             image_quality,
             dir,
@@ -582,8 +601,8 @@ impl App {
         {
             return;
         }
-        let (kind, image_quality, next) = match &mut self.export_batch {
-            Some(batch) => (batch.kind, batch.image_quality, batch.queue.pop_front()),
+        let (kind, image_quality, keep_layouts, next) = match &mut self.export_batch {
+            Some(batch) => (batch.kind, batch.image_quality, batch.keep_layouts, batch.queue.pop_front()),
             None => return,
         };
         let Some((item, dest)) = next else {
@@ -592,6 +611,7 @@ impl App {
         let label = item.label();
         let job = match (&item, kind) {
             (WallExportItem::Deck(deck), "pptx") => ProduceJob::DeckPptx {
+                keep_layouts,
                 item_id: s(deck, "id"),
                 image_quality,
             },

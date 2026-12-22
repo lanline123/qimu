@@ -69,13 +69,16 @@ fn finish_export_package(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
+    keep_layouts: bool,
     image_quality: ExportImageQuality,
 ) -> Result<(Package, Manifest), (StatusCode, Json<Value>)> {
     let mut assembled = qimu_core::assemble::assemble(pkgs).map_err(bad)?;
     // Layout pruning (user ruling 2026-12-02): only the slide
     // layouts the exported slides actually use stay in the file;
     // the rest of the master family stays in the library.
-    qimu_core::assemble::prune_unused_layouts(&mut assembled);
+    if !keep_layouts {
+        qimu_core::assemble::prune_unused_layouts(&mut assembled);
+    }
     // Speaker scripts (§3.16): optionally write each version's per-page
     // 讲稿 back into the deck's notes pages.
     if include_notes {
@@ -164,6 +167,7 @@ fn build_export_canon_package(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
+    keep_layouts: bool,
     image_quality: qimu_core::store_media::ExportImageQuality,
     estimate_only: bool,
 ) -> Result<CanonExportPackage, (StatusCode, Json<Value>)> {
@@ -210,6 +214,7 @@ fn build_export_canon_package(
         source,
         kind,
         include_notes,
+        keep_layouts,
         image_quality,
     )?;
     Ok((package, manifest, count, derivative_plan))
@@ -222,13 +227,14 @@ pub(crate) fn build_export_canon(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
+    keep_layouts: bool,
     image_quality: qimu_core::store_media::ExportImageQuality,
 ) -> Result<
     (Vec<u8>, Manifest, i64, usize, Vec<(String, usize)>),
     (StatusCode, Json<Value>),
 > {
     let (mut package, mut manifest, count, plan) =
-        build_export_canon_package(st, user, material, source, kind, include_notes, image_quality, false)?;
+        build_export_canon_package(st, user, material, source, kind, include_notes, keep_layouts, image_quality, false)?;
     qimu_core::store_media::apply_media_derivative_plan(&mut package, &plan);
     qimu_core::manifest::refresh_exported_page_fps(&package, &mut manifest).map_err(bad)?;
     qimu_core::manifest::embed_manifest_into_package(&mut package, &manifest).map_err(bad)?;
@@ -250,10 +256,11 @@ pub(crate) fn estimate_export_canon(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
+    keep_layouts: bool,
     image_quality: qimu_core::store_media::ExportImageQuality,
 ) -> Api<Value> {
     let (mut package, mut manifest, _, plan) =
-        build_export_canon_package(st, user, material, source, kind, include_notes, image_quality, true)?;
+        build_export_canon_package(st, user, material, source, kind, include_notes, keep_layouts, image_quality, true)?;
     embed_estimate_manifest(&mut package, &mut manifest)?;
     finish_pptx_estimate(package, &plan, image_quality)
 }
@@ -609,10 +616,14 @@ pub(crate) fn finish_material_deck(
     binding_scripts: Vec<Vec<String>>,
     derivative_plan: qimu_core::store_media::MediaDerivativePlan,
     estimate_only: bool,
+    keep_layouts: bool,
     image_quality: ExportImageQuality,
 ) -> Api<Value> {
     let page_count = pkgs.len();
     let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
+    if !keep_layouts {
+        qimu_core::assemble::prune_unused_layouts(&mut assembled);
+    }
     let mut cursor = 0;
     for scripts in &binding_scripts {
         for script in scripts {
@@ -657,6 +668,8 @@ pub(crate) fn finish_material_deck(
 /// fields from older clients are ignored by serde.)
 #[derive(Deserialize)]
 pub(crate) struct ExportReq {
+    #[serde(default)]
+    pub(crate) keep_layouts: bool,
     pub(crate) language: Option<String>,
     pub(crate) kind: Option<String>,
     pub(crate) include_notes: Option<bool>,

@@ -513,7 +513,7 @@ fn is_master_part(part: &str) -> bool {
 /// here touches the library, and the caller's structural gate
 /// (`check_exportable`) still runs on the result.
 pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
-    let Ok(deck_slides) = slides(pkg) else {
+    let Ok(deck_slides) = crate::pptx::slide_parts(pkg) else {
         return 0;
     };
     if deck_slides.is_empty() {
@@ -521,13 +521,13 @@ pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
     }
     // The layouts this deck's slides actually use.
     let mut used_layouts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for s in &deck_slides {
-        let rels_name = craft_opc::rels_path(&s.part);
+    for (part, _) in &deck_slides {
+        let rels_name = craft_opc::rels_path(part);
         if let Some(bytes) = pkg.parts.get(&rels_name) {
             let text = String::from_utf8_lossy(bytes);
             for r in parse_rels(&text) {
                 if !r.external && r.ty.ends_with("/slideLayout") {
-                    used_layouts.insert(resolve_target(&s.part, &r.target));
+                    used_layouts.insert(resolve_target(part, &r.target));
                 }
             }
         }
@@ -538,8 +538,8 @@ pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
     // followed: that single cut is the whole pruning.
     let mut keep: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut stack: Vec<String> = vec![PRESENTATION.to_string()];
-    for s in &deck_slides {
-        stack.push(s.part.clone());
+    for (part, _) in &deck_slides {
+        stack.push(part.clone());
     }
     for name in pkg.parts.keys() {
         if name.starts_with("ppt/notesMasters/") && name.ends_with(".xml") {
@@ -577,6 +577,7 @@ pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
     for name in pkg.parts.keys() {
         if name == CONTENT_TYPES
             || name == "_rels/.rels"
+            || name == "qimu/manifest.json"
             || name.starts_with("docProps/")
             || name == PRESENTATION
             || name == PRESENTATION_RELS

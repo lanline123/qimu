@@ -734,6 +734,7 @@ impl App {
         &mut self,
         item: &Value,
         image_quality: qimu_core::store_media::ExportImageQuality,
+        keep_layouts: bool,
     ) {
         // The same job serves single and batch PPTX. Worker assembly is
         // local-first, then falls back to the server; the landing opens the
@@ -742,6 +743,7 @@ impl App {
             RemoteKind::ProducePptx,
             &format!("showroom-pptx:{}", s(item, "id")),
             ProduceJob::DeckPptx {
+                keep_layouts,
                 item_id: s(item, "id"),
                 image_quality,
             },

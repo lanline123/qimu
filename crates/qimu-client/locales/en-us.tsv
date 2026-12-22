@@ -2093,3 +2093,6 @@
 	西班牙语	Spanish
 	阿拉伯语	Arabic
 	韩语	Korean
+	保留完整模板	Keep full template
+	保留所用母版的全部版式，方便在 PowerPoint 中新增页面。	Keep every layout of the masters in use for adding slides in PowerPoint.
+	仅保留使用中的版式，减小文件体积。	Keep only the layouts in use to reduce file size.

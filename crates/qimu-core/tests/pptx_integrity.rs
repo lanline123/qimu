@@ -539,6 +539,52 @@ fn design_ids_remain_unique_when_sources_reuse_layout_numbers_at_u32_limit() {
     assert_eq!(slides(&merged).unwrap().len(), 4);
 }
 
+#[test]
+fn slim_copy_keeps_used_layout_and_leaves_full_template_reusable() {
+    let original = deck_b();
+    let singles = split(&original).unwrap();
+    let full = assemble(&singles).unwrap();
+    let count = |p: &Package| p.parts.keys()
+        .filter(|n| n.starts_with("ppt/slideLayouts/") && n.ends_with(".xml")).count();
+    let mut slim = full.clone();
+    assert_eq!(count(&full), 2);
+    assert!(qimu_core::assemble::prune_unused_layouts(&mut slim) > 0);
+    assert_eq!(count(&slim), 1);
+    assert_eq!(qimu_core::assemble::prune_unused_layouts(&mut slim), 0);
+    assert_export_clean(&slim, "slim delivery copy");
+    assert_eq!(count(&assemble(&singles).unwrap()), 2);
+    assert_export_clean(&full, "full template");
+    for page in slides(&full).unwrap() {
+        assert_eq!(full.get(&page.part).unwrap(), slim.get(&page.part).unwrap());
+    }
+}
+
+#[test]
+fn slimming_refreshes_exported_fingerprints_but_does_not_claim_a_local_edit() {
+    use qimu_core::manifest::{Binding, Manifest, embed_manifest_into_package, read_manifest, transform_delivery};
+    let mut deck = deck_b();
+    let pages = slides(&deck).unwrap();
+    let original = vec![pages[0].fingerprint.clone(), "prior-to-local-edit".to_string()];
+    let binding = Binding {
+        unit_id: "unit".into(), rendition_id: "zh".into(), version_id: "v".into(),
+        version_semver: "1.0.0".into(), page_fps: original.clone(),
+    };
+    let manifest = Manifest {
+        deck_id: "layout-regression".into(), kind: "personal".into(),
+        source: None, exported_ms: 1, image_quality: "original".into(),
+        exported_page_fps: vec![], bindings: vec![binding],
+    };
+    embed_manifest_into_package(&mut deck, &manifest).unwrap();
+    transform_delivery(&mut deck, qimu_core::assemble::prune_unused_layouts).unwrap();
+    let saved = read_manifest(&deck.to_delivery_bytes().unwrap()).unwrap();
+    let after = slides(&deck).unwrap();
+    assert_ne!(after[0].fingerprint, original[0]);
+    assert_eq!(saved.bindings[0].page_fps, original);
+    assert_eq!(saved.exported_page_fps[0], after[0].fingerprint);
+    assert_eq!(saved.exported_page_fps[1], "prior-to-local-edit");
+    assert!(deck.parts.contains_key("qimu/manifest.json"));
+}
+
 /// 含图片与备注的合并： media and notes survive, wired.
 #[test]
 fn merge_media_and_notes_stay_wired() {

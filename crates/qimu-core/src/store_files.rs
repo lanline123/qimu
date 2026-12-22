@@ -205,7 +205,27 @@ fn resource_ranges(bytes: &[u8]) -> Option<Vec<(std::ops::Range<usize>, String)>
     if !pptx || ranges.is_empty() || ranges.windows(2).any(|w| w[0].0.end > w[1].0.start) {
         return None;
     }
-    Some(ranges)
+    // The split writer sorts parts by path. Share a contiguous template
+    // directory (including the intervening ZIP headers) across all pages
+    // instead of storing one recipe row and reading one blob per layout.
+    // Keep media independent. Never absorb an unknown part or an extra
+    // field from another ZIP writer into the shared range.
+    let mut grouped: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (range, name) in ranges {
+        if let Some((previous, first)) = grouped.last_mut() {
+            let gap = &bytes[previous.end..range.start];
+            let same_folder = name.rsplit_once('/').map(|v| v.0) == first.rsplit_once('/').map(|v| v.0);
+            if same_folder && (name.starts_with("ppt/slideLayouts/") || name.starts_with("ppt/slideMasters/"))
+                && gap.len() == 30 + name.len() && gap.starts_with(b"PK\x03\x04")
+                && gap[30..] == *name.as_bytes() && range.end - previous.start <= 2 * 1024 * 1024
+            {
+                previous.end = range.end;
+                continue;
+            }
+        }
+        grouped.push((range, name));
+    }
+    Some(grouped)
 }
 
 impl Store {
@@ -467,6 +487,32 @@ mod resource_tests {
         parts.insert("ppt/slideLayouts/slideLayout1.xml".into(), b"<layout/>".to_vec());
         parts.insert("ppt/theme/theme1.xml".into(), b"<theme/>".to_vec());
         crate::pptx::Package { parts }.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn contiguous_layouts_share_one_range_and_reconstruct_exactly() {
+        let root = std::env::temp_dir().join(crate::auth::new_id("layout-recipe"));
+        let store = Store::open(&root).unwrap();
+        let mut hashes = Vec::new();
+        for n in 1..=2 {
+            let mut pkg = crate::pptx::Package::load(&slide(n)).unwrap();
+            for j in 2..=12 {
+                pkg.parts.insert(format!("ppt/slideLayouts/slideLayout{j}.xml"),
+                    format!("<layout n='{j}'/>").into_bytes());
+            }
+            let bytes = pkg.to_bytes().unwrap();
+            let key = store.put_pptx(&bytes).unwrap();
+            let reader = store.file_reader(&key).unwrap();
+            assert_eq!(reader.read().unwrap(), bytes);
+            let layouts: Vec<_> = reader.recipe.unwrap().resources.into_iter()
+                .filter(|r| r.name.as_deref().unwrap_or("").starts_with("ppt/slideLayouts/"))
+                .collect();
+            assert_eq!(layouts.len(), 1);
+            hashes.push(layouts[0].hash.clone());
+        }
+        assert_eq!(hashes[0], hashes[1]);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

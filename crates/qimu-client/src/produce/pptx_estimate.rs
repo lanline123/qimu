@@ -89,6 +89,7 @@ pub(super) async fn run(
     snap: &RouteSnap,
     source: PptxEstimateSource,
     quality: ExportImageQuality,
+    keep_layouts: bool,
     cancel_token: u64,
     knocked: &mut bool,
 ) -> Result<PptxSizeEstimate, String> {
@@ -101,27 +102,32 @@ pub(super) async fn run(
             }
             let local = snap.local.clone();
             let captured = Arc::clone(&bytes);
-            let (estimate, final_bytes) = tokio::task::spawn_blocking(move || match local {
-                Some(local) => local.estimate_export_pptx_with_bytes(&captured, quality, origin),
-                None if quality == ExportImageQuality::Original => {
-                    qimu_core::pptx::check_exportable(&captured)?;
-                    Ok((
-                        PptxSizeEstimate {
-                            original_bytes: captured.len() as u64,
-                            estimated_bytes: captured.len() as u64,
-                            image_quality_degraded: 0,
-                            safety_kept_reasons: Vec::new(),
-                        },
-                        captured.as_ref().clone(),
-                    ))
+            let (estimate, final_bytes) = tokio::task::spawn_blocking(move || {
+                let slim = super::prepare_layouts(&captured, keep_layouts)?;
+                let payload = slim.as_deref().unwrap_or(&captured);
+                match local {
+                    Some(local) => local.estimate_export_pptx_with_bytes(payload, quality, origin),
+                    None if quality == ExportImageQuality::Original => {
+                        qimu_core::pptx::check_exportable(payload)?;
+                        Ok((
+                            PptxSizeEstimate {
+                                original_bytes: payload.len() as u64,
+                                estimated_bytes: payload.len() as u64,
+                                image_quality_degraded: 0,
+                                safety_kept_reasons: Vec::new(),
+                            },
+                            slim.unwrap_or_else(|| captured.as_ref().clone()),
+                        ))
+                    }
+                    None => Err(tr("本地库未打开").to_string()),
                 }
-                None => Err(tr("本地库未打开").to_string()),
             })
             .await
             .map_err(|e| e.to_string())??;
             check_cancelled(cancel_token)?;
             store_estimate_cache(vec![CachedEstimateDeck::new(
                 EstimateCacheKey::Canonical {
+                    keep_layouts,
                     source: bytes,
                     quality,
                 },
@@ -136,6 +142,7 @@ pub(super) async fn run(
             if !snap.may_knock || snap.server.is_empty() {
                 return Err(unavailable());
             }
+            selection["keep_layouts"] = json!(keep_layouts);
             selection["image_quality"] = json!(quality);
             scrub_empty_language(&mut selection);
             *knocked = true;
@@ -162,7 +169,7 @@ pub(super) async fn run(
                 return Err(unavailable());
             }
             *knocked = true;
-            let mut body = json!({ "image_quality": quality });
+            let mut body = json!({ "image_quality": quality, "keep_layouts": keep_layouts });
             if let Some(language) = language.as_deref() {
                 insert_language(&mut body, language);
             }
@@ -183,7 +190,7 @@ pub(super) async fn run(
         }
         PptxEstimateSource::Showroom(id) => {
             let (estimate, cached) =
-                showroom(client, snap, id, quality, cancel_token, knocked).await?;
+                showroom(client, snap, id, quality, keep_layouts, cancel_token, knocked).await?;
             check_cancelled(cancel_token)?;
             store_estimate_cache(cached.into_iter().collect());
             Ok(estimate)
@@ -208,7 +215,7 @@ pub(super) async fn run(
             for id in ids {
                 check_cancelled(cancel_token)?;
                 let (part, entry) =
-                    showroom(client, snap, id, quality, cancel_token, knocked).await?;
+                    showroom(client, snap, id, quality, keep_layouts, cancel_token, knocked).await?;
                 add_estimate(&mut total, part)?;
                 cached.extend(entry);
             }
@@ -224,6 +231,7 @@ async fn showroom(
     snap: &RouteSnap,
     id: String,
     quality: ExportImageQuality,
+    keep_layouts: bool,
     cancel_token: u64,
     knocked: &mut bool,
 ) -> Result<(PptxSizeEstimate, Option<CachedEstimateDeck>), String> {
@@ -231,7 +239,7 @@ async fn showroom(
         let local_id = id.clone();
         let language = snap.presentation_language(&id).to_owned();
         let estimate = tokio::task::spawn_blocking(move || {
-            local.estimate_showroom_in_language(&local_id, true, &language, quality)
+            local.estimate_showroom_in_language(&local_id, true, &language, quality, keep_layouts)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -250,6 +258,7 @@ async fn showroom(
                 }
                 let entry = CachedEstimateDeck::new(
                     EstimateCacheKey::Showroom {
+                        keep_layouts,
                         language: snap.presentation_language(&id).to_owned(),
                         item_id: id,
                         quality,
@@ -277,7 +286,7 @@ async fn showroom(
     }
     *knocked = true;
     // Keep speaker notes in the preview, like the LAN PPTX export.
-    let mut body = json!({ "kind": "personal", "include_notes": true, "image_quality": quality });
+    let mut body = json!({ "kind": "personal", "include_notes": true, "image_quality": quality, "keep_layouts": keep_layouts });
     insert_language(&mut body, snap.presentation_language(&id));
     let wire = client
         .call(

@@ -797,6 +797,9 @@ pub enum ExportCmd {
         /// 图片品质：original（原始）、150 或 220。
         #[arg(long, default_value = "original", value_parser = parse_image_quality_arg)]
         image_quality: ExportImageQuality,
+        /// 保留所用母版的全部版式，便于在 PowerPoint 中新增页面。
+        #[arg(long)]
+        keep_layouts: bool,
         #[arg(short, long)]
         out: String,
         /// pptx（缺省）| pdf（进程内 DeckCraft 导出，不记台账）。
@@ -826,6 +829,9 @@ pub enum ExportCmd {
         /// 图片品质：original（原始）、150 或 220。
         #[arg(long, default_value = "original", value_parser = parse_image_quality_arg)]
         image_quality: ExportImageQuality,
+        /// 保留所用母版的全部版式，便于在 PowerPoint 中新增页面。
+        #[arg(long)]
+        keep_layouts: bool,
         #[arg(short, long)]
         out: String,
         /// pptx（缺省）| pdf（进程内 DeckCraft 导出，不记台账）。
@@ -1111,6 +1117,7 @@ fn assemble_deck(
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
+    keep_layouts: bool,
     image_quality: ExportImageQuality,
 ) -> Result<(Vec<u8>, Manifest, i64), String> {
     if pkgs.is_empty() {
@@ -1127,7 +1134,9 @@ fn assemble_deck(
     // Layout pruning (user ruling 2026-12-02): the same pruning
     // as the client's export exits — only the slide layouts the
     // exported slides actually use stay in the file.
-    qimu_core::assemble::prune_unused_layouts(&mut assembled);
+    if !keep_layouts {
+        qimu_core::assemble::prune_unused_layouts(&mut assembled);
+    }
     if include_notes {
         let mut cursor = 0usize;
         for scripts in &binding_scripts {
@@ -1912,6 +1921,7 @@ fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String
             lang,
             kind,
             notes,
+            keep_layouts,
             image_quality,
             out: dest,
             format,
@@ -1944,6 +1954,7 @@ fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String
                 Some(source),
                 kind,
                 notes,
+                keep_layouts,
                 image_quality,
             )?;
             finish_export_maybe_pdf(
@@ -1968,6 +1979,7 @@ fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String
             lang,
             kind,
             notes,
+            keep_layouts,
             image_quality,
             out: dest,
             format,
@@ -2004,6 +2016,7 @@ fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String
                 Some(source),
                 kind,
                 notes,
+                keep_layouts,
                 image_quality,
             )?;
             finish_export_maybe_pdf(
