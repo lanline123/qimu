@@ -2127,3 +2127,4 @@
 	放映准备线程已退出	Slide show preparation stopped unexpectedly
 	放映准备失败，正在尝试兼容模式	Could not prepare the slide show. Trying compatibility mode.
 	演示失败：{e}	Slide show failed: {e}
+	服务端未确认模板版式选项，可能版本过旧，请更新服务端后重试。	The server did not confirm the slide-layout option; it may be out of date. Update the server and try again.

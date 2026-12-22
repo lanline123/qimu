@@ -87,7 +87,8 @@ impl BarShow {
             Source::Index { id, selection } => {
                 // Pinned, frozen and historical index snapshots must go through
                 // the exact same resolver as export. Skip the base64 round-trip.
-                let (bytes, _, snapshot) = App::local_index_deck(local, id, selection)?;
+                let (bytes, _, snapshot) =
+                    App::local_index_deck(local, id, selection, cancelled)?;
                 let notice = crate::release_ui::check_show(
                     std::iter::once(bytes.as_slice()),
                     None,
@@ -117,9 +118,29 @@ impl BarShow {
                 }));
             }
         };
+        // A cancelled spec read reports as "no spec" on some
+        // roads; never let that read as a fallback request.
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
         let Some(spec) = spec else { return Ok(None) };
         let read_ms = started.elapsed().as_millis();
         let mut prepared = PreparedShow::build(models, &spec, cancelled)?;
+        // The speculative budgets bound package bytes, not the
+        // decoded media they expand to; drop an oversized
+        // prefetch instead of holding it until the click (the
+        // explicit launch then retries without the limit).
+        if speculative
+            && prepared
+                .doc
+                .media
+                .iter()
+                .map(|m| m.data.len())
+                .sum::<usize>()
+                > 128 << 20
+        {
+            return Err("show preload media budget".into());
+        }
         let from = clamp_start_page(self.from, spec.page_count());
         // Never reveal a later animation step, a media poster or
         // unsubstituted customer fields while the renderer starts.
@@ -214,7 +235,25 @@ impl BarShow {
                     .map(|bytes| (bytes, count))
                 }
             }
-            Source::Index { .. } => return,
+            Source::Index { id, .. } => {
+                // The byte road the direct kill switch promises
+                // every door: assemble (or fetch) the index deck
+                // and start from the same snapshot offset.
+                match app.canonical_index_deck_with_snapshot(id) {
+                    Ok((bytes, count, snapshot)) => {
+                        if let Some(from) =
+                            app.index_show_start(&snapshot, count.max(0) as usize)
+                        {
+                            app.open_deck_views(&self.title, &bytes, count, self.mode, from);
+                        }
+                    }
+                    Err(e) => app.say(craft_i18n::fmt(
+                        tr("演示失败：{e}"),
+                        &[("e", &e.to_string())],
+                    )),
+                }
+                return;
+            }
         };
         match result {
             Ok((bytes, count)) => {
@@ -306,14 +345,20 @@ impl App {
                 mode: DcMode::Play,
                 from,
             };
-            slot.job = PendingShow::spawn(
+            match PendingShow::spawn(
                 local.clone(),
                 request,
                 self.show_models.clone(),
                 ctx.clone(),
                 true,
-            )
-            .ok();
+            ) {
+                Ok(job) => slot.job = Some(job),
+                // Do not retry a failing spawn every frame.
+                Err(_) => {
+                    slot.due = now + std::time::Duration::from_secs(1);
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                }
+            }
             return;
         }
         let delay = std::time::Duration::from_millis(450);
@@ -389,9 +434,13 @@ impl App {
         {
             return;
         }
-        if !matches!(request.source, Source::Index { .. })
-            && (!crate::direct_show::direct_show_enabled() || self.local.is_none())
-        {
+        // A standing module preload belongs to the bar target
+        // it was built for; a Pages/Index launch must not keep
+        // it (and its worker) alive through the show.
+        if !matches!(request.source, Source::Versions(_)) {
+            self.show_preload = None;
+        }
+        if !crate::direct_show::direct_show_enabled() || self.local.is_none() {
             request.fallback(self, ui);
             return;
         }
@@ -527,9 +576,14 @@ impl PendingShow {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
+        // tr() reads a thread-local UI-language flag; carry the
+        // UI thread's value over or worker errors always read
+        // as Chinese under an English UI.
+        let english_ui = crate::workspace_controls::ENGLISH_UI.get();
         std::thread::Builder::new()
             .name("prepare-show".into())
             .spawn(move || {
+                crate::workspace_controls::ENGLISH_UI.set(english_ui);
                 let cancelled = || stop.load(Ordering::Relaxed);
                 // Overlap the first installed-font catalog scan with I/O.
                 deckcraft_fonts::FontDb::global().scan_in_background();

@@ -3177,6 +3177,7 @@ async fn showroom_pptx_request(
             "manifest": manifest,
             "image_quality_degraded": degraded,
             "safety_kept_reasons": safety,
+            "keep_layouts_applied": req.keep_layouts,
             "image_quality_applied": image_quality_key(image_quality)?,
             "data_base64": b64e(&deck),
         })))

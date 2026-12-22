@@ -638,6 +638,13 @@ pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
                 let defined: std::collections::BTreeSet<String> =
                     kept.iter().map(|r| r.0.clone()).collect();
                 prune_unresolved_refs(&mut root, &defined);
+                // A master whose layouts were all unused (an
+                // unused second master in the source deck) is
+                // left with an empty sldLayoutIdLst shell; the
+                // export gate's empty-list family rejects that
+                // shell, so drop it like split/assemble drop
+                // emptied presentation lists.
+                drop_empty_id_lists(&mut root);
                 pkg.parts.insert(master.clone(), serialize_xml(&root));
             }
         }

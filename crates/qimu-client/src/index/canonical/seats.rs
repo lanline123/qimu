@@ -81,12 +81,26 @@ impl App {
             return self.canonical_index_deck_from_server(index_id);
         }
         let local = self.local.as_ref().ok_or("本地库未打开")?;
-        Self::local_index_deck(local, index_id, &self.canonical_index_export_selection(index_id)?)
+        Self::local_index_deck(
+            local,
+            index_id,
+            &self.canonical_index_export_selection(index_id)?,
+            &|| false,
+        )
     }
 
     pub(crate) fn local_index_deck(
-        local: &crate::local_store::LocalStore, index_id: &str, selection: &Value,
+        local: &crate::local_store::LocalStore,
+        index_id: &str,
+        selection: &Value,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<u8>, i64, Value), String> {
+        // A cancelled show preparation must not run the whole
+        // assembly anyway: Esc-then-retry would otherwise stack
+        // full-deck workers behind the store lock.
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
         let requested = selection["language"].as_str();
         let pins = selection["pins"].as_bool().unwrap_or(false);
         let history = selection["commit_id"].as_str();
@@ -139,12 +153,18 @@ impl App {
             });
             (packages, scripts, snapshot)
         };
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
         if packages.is_empty() {
             return Err(if snapshot["missing_modules"].as_array().is_some_and(|v| !v.is_empty()) {
                 tr("没有可用页面，请恢复或替换缺失模块").to_string()
             } else { tr("没有可导出的页面").to_string() });
         }
         let mut deck = qimu_core::assemble::assemble(&packages)?;
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
         for (slot, script) in scripts.iter().flatten().enumerate() {
             if !script.is_empty() {
                 qimu_core::pptx::set_notes_text(&mut deck, slot, script);

@@ -949,7 +949,9 @@ pub(super) async fn exec_produce(
                 &snap.server, snap.token.as_deref(), "POST",
                 &format!("/v1/module-indexes/{id}/export"), Some(selection),
             ).await {
-                Ok(v) => match require_applied_export_quality(&v, image_quality) {
+                Ok(v) => match require_applied_export_quality(&v, image_quality)
+                    .and_then(|()| require_applied_keep_layouts(&v, keep_layouts, true))
+                {
                     Err(error) => json!({ "error": error }),
                     Ok(()) if v["snapshot"].is_object() && v["data_base64"].is_string() => json!({
                         "bytes_b64": v["data_base64"],
@@ -981,7 +983,9 @@ pub(super) async fn exec_produce(
                     &format!("/v1/module-versions/{version_id}/export"),
                     Some(body),
                 ).await {
-                    Ok(v) => match require_applied_export_quality(&v, image_quality) {
+                    Ok(v) => match require_applied_export_quality(&v, image_quality)
+                        .and_then(|()| require_applied_keep_layouts(&v, keep_layouts, true))
+                    {
                         Err(error) => json!({ "error": error }),
                         Ok(()) => match v.get("data_base64").and_then(|x| x.as_str()) {
                             Some(data) => json!({
@@ -1602,6 +1606,53 @@ fn server_export_must_confirm_the_applied_quality_tier() {
     .is_err());
 }
 
+/// The layout-option twin of the quality guard: a server
+/// predating `keep_layouts` ignores the field and answers
+/// with its standing behaviour — full template on the
+/// material legs (index / version), slim on the showroom
+/// leg, which always pruned. A missing
+/// `keep_layouts_applied` echo therefore only confirms a
+/// request that already matches that behaviour; anything
+/// else is refused instead of silently delivering the
+/// opposite layout option from the one the dialog showed.
+pub(super) fn require_applied_keep_layouts(
+    report: &Value,
+    requested: bool,
+    legacy_behaviour: bool,
+) -> Result<(), String> {
+    match report.get("keep_layouts_applied") {
+        Some(applied) if applied.as_bool() == Some(requested) => Ok(()),
+        None if requested == legacy_behaviour => Ok(()),
+        _ => Err(tr(
+            "服务端未确认模板版式选项，可能版本过旧，请更新服务端后重试。",
+        )
+        .to_string()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn server_export_must_confirm_the_applied_layout_option() {
+    assert!(require_applied_keep_layouts(
+        &json!({ "keep_layouts_applied": false }),
+        false,
+        true
+    )
+    .is_ok());
+    assert!(require_applied_keep_layouts(
+        &json!({ "keep_layouts_applied": true }),
+        false,
+        true
+    )
+    .is_err());
+    // Legacy material leg (always full): keep passes, slim refuses.
+    assert!(require_applied_keep_layouts(&json!({}), true, true).is_ok());
+    assert!(require_applied_keep_layouts(&json!({}), false, true).is_err());
+    // Legacy showroom leg (always slim): the mirror image.
+    assert!(require_applied_keep_layouts(&json!({}), false, false).is_ok());
+    assert!(require_applied_keep_layouts(&json!({}), true, false).is_err());
+}
+
 #[cfg(test)]
 #[test]
 fn estimate_cache_key_binds_snapshot_and_tier() {
@@ -1692,6 +1743,9 @@ async fn deck_bytes(
         .map_err(|f| f.into_string())?;
     *knocked = true;
     require_applied_export_quality(&v, image_quality)?;
+    // The showroom leg always pruned before the option
+    // existed, so a missing echo only confirms slim.
+    require_applied_keep_layouts(&v, keep_layouts, false)?;
     let data = v
         .get("data_base64")
         .and_then(|x| x.as_str())

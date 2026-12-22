@@ -766,7 +766,7 @@ impl App {
             }
             .clicked();
             // The local-fix seat (line YN, user ruling
-            // 2026-12-07 13:40): 仅本机演示 stands beside
+            // 2026-12-07 13:40): 发布到演示 stands beside
             // 发布到组织 as a peer icon — same bar, same
             // form, a different road. Publishing pushes the
             // index to the organization for review; this
@@ -776,13 +776,13 @@ impl App {
             // from the #20.1.1 header pill cluster, where
             // line YH first landed it.
             let fix = if fix_ready || !on_index {
-                icons.tool(ui, ChromeIcon::Fix, "仅本机演示", fix_ready, false, true)
+                icons.tool_with_tip(ui, ChromeIcon::Fix, "发布到演示", "发布到演示：冻结为本机演示，存入「我的」，不出本机", fix_ready, false, true)
             } else {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Fix,
-                    "仅本机演示",
-                    "先打开一个索引",
+                    "发布到演示",
+                    "发布到演示：先打开一个索引（冻结为本机演示，不出本机）",
                     false,
                     false,
                     true,
@@ -1010,7 +1010,7 @@ impl App {
                             let mut selected = commit_id.clone();
                             // History face with no version opened,
                             // or compare mode: refuse like the
-                            // 仅本机演示 seat instead of silently
+                            // 发布到演示 seat instead of silently
                             // defaulting to the branch head
                             // (audit B2).
                             let mut history_unselected = false;

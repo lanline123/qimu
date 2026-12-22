@@ -210,6 +210,10 @@ impl App {
             show.request_fullscreen(ctx);
         }
         let d = show.damage;
+        // A live show owns the window; a standing bar preload
+        // for another target must not hold its model (or keep
+        // its worker building) through the show.
+        self.show_preload = None;
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
         self.msg.push_str(&notice);
@@ -282,6 +286,7 @@ impl App {
             show.request_fullscreen(ctx);
         }
         let d = show.damage;
+        self.show_preload = None;
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
         self.msg.push_str(&notice);

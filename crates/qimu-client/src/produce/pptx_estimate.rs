@@ -159,6 +159,7 @@ pub(super) async fn run(
             check_cancelled(cancel_token)?;
             require_applied_export_quality(&response, quality)
                 .map_err(|_| estimate_server_error("image_quality".into()))?;
+            require_applied_keep_layouts(&response, keep_layouts, true)?;
             serde_json::from_value(response["estimate"].clone()).map_err(|_| unavailable())
         }
         PptxEstimateSource::RemoteVersion {
@@ -186,6 +187,7 @@ pub(super) async fn run(
             check_cancelled(cancel_token)?;
             require_applied_export_quality(&response, quality)
                 .map_err(|_| estimate_server_error("image_quality".into()))?;
+            require_applied_keep_layouts(&response, keep_layouts, true)?;
             serde_json::from_value(response["estimate"].clone()).map_err(|_| unavailable())
         }
         PptxEstimateSource::Showroom(id) => {
@@ -301,6 +303,7 @@ async fn showroom(
     check_cancelled(cancel_token)?;
     require_applied_export_quality(&wire, quality)
         .map_err(|_| estimate_server_error("image_quality".into()))?;
+    require_applied_keep_layouts(&wire, keep_layouts, false)?;
     let estimate =
         serde_json::from_value(wire["estimate"].clone()).map_err(|_| unavailable())?;
     Ok((estimate, None))

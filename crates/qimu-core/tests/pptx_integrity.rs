@@ -585,6 +585,74 @@ fn slimming_refreshes_exported_fingerprints_but_does_not_claim_a_local_edit() {
     assert!(deck.parts.contains_key("qimu/manifest.json"));
 }
 
+/// A second master no slide uses: slimming drops its only
+/// layout, and the emptied sldLayoutIdLst shell must go with
+/// it — the export gate's empty-list family rejects the
+/// shell, so leaving it turned a slim export of such a deck
+/// into a blocked export.
+#[test]
+fn slimming_an_unused_master_drops_its_empty_layout_list() {
+    let mut deck = deck_b();
+    deck.parts.insert(
+        "ppt/slideLayouts/slideLayout9.xml".into(),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="{P_NS}" xmlns:r="{R_NS}" type="blank"><p:cSld name="Unused"><p:spTree/></p:cSld></p:sldLayout>"#
+        )
+        .into_bytes(),
+    );
+    deck.parts.insert(
+        "ppt/slideLayouts/_rels/slideLayout9.xml.rels".into(),
+        rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster2.xml")]).into_bytes(),
+    );
+    deck.parts.insert(
+        "ppt/slideMasters/slideMaster2.xml".into(),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree/></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483901" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>"#
+        )
+        .into_bytes(),
+    );
+    deck.parts.insert(
+        "ppt/slideMasters/_rels/slideMaster2.xml.rels".into(),
+        rels_xml(&[
+            ("rId1", "slideLayout", "../slideLayouts/slideLayout9.xml"),
+            ("rId2", "theme", "../theme/theme1.xml"),
+        ])
+        .into_bytes(),
+    );
+    let pres = deck.get_text("ppt/presentation.xml").unwrap().replace(
+        "</p:sldMasterIdLst>",
+        r#"<p:sldMasterId id="2147483900" r:id="rId99"/></p:sldMasterIdLst>"#,
+    );
+    deck.parts.insert("ppt/presentation.xml".into(), pres.into_bytes());
+    let pres_rels = deck
+        .get_text("ppt/_rels/presentation.xml.rels")
+        .unwrap()
+        .replace(
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="rId99" Type="{REL_NS}/slideMaster" Target="slideMasters/slideMaster2.xml"/></Relationships>"#
+            ),
+        );
+    deck.parts
+        .insert("ppt/_rels/presentation.xml.rels".into(), pres_rels.into_bytes());
+    let ct = deck.get_text("[Content_Types].xml").unwrap().replace(
+        "</Types>",
+        concat!(
+            r#"<Override PartName="/ppt/slideMasters/slideMaster2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>"#,
+            r#"<Override PartName="/ppt/slideLayouts/slideLayout9.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/></Types>"#
+        ),
+    );
+    deck.parts.insert("[Content_Types].xml".into(), ct.into_bytes());
+    assert_export_clean(&deck, "two masters, one unused");
+    assert!(qimu_core::assemble::prune_unused_layouts(&mut deck) > 0);
+    assert!(!deck.parts.contains_key("ppt/slideLayouts/slideLayout9.xml"));
+    let master2 = deck.get_text("ppt/slideMasters/slideMaster2.xml").unwrap();
+    assert!(!master2.contains("sldLayoutIdLst"), "{master2}");
+    assert_export_clean(&deck, "slimmed unused master");
+}
+
 /// 含图片与备注的合并： media and notes survive, wired.
 #[test]
 fn merge_media_and_notes_stay_wired() {

@@ -262,7 +262,7 @@ pub(crate) fn estimate_export_canon(
     let (mut package, mut manifest, _, plan) =
         build_export_canon_package(st, user, material, source, kind, include_notes, keep_layouts, image_quality, true)?;
     embed_estimate_manifest(&mut package, &mut manifest)?;
-    finish_pptx_estimate(package, &plan, image_quality)
+    finish_pptx_estimate(package, &plan, keep_layouts, image_quality)
 }
 
 pub(crate) fn export_image_plan(
@@ -594,12 +594,17 @@ fn embed_estimate_manifest(
 fn finish_pptx_estimate(
     mut package: Package,
     plan: &qimu_core::store_media::MediaDerivativePlan,
+    keep_layouts: bool,
     image_quality: ExportImageQuality,
 ) -> Api<Value> {
     check_estimate_budget(&package)?;
     let estimate = qimu_core::store_media::estimate_pptx_size(&mut package, plan).map_err(bad)?;
     Ok(Json(json!({
         "estimate": estimate,
+        // Echoed so a newer client can tell an applied layout
+        // option from an older server silently ignoring it
+        // (the image_quality_applied discipline).
+        "keep_layouts_applied": keep_layouts,
         "image_quality_applied": image_quality_key(image_quality)?,
     })))
 }
@@ -644,7 +649,7 @@ pub(crate) fn finish_material_deck(
     };
     if estimate_only {
         embed_estimate_manifest(&mut assembled, &mut manifest)?;
-        return finish_pptx_estimate(assembled, &derivative_plan, image_quality);
+        return finish_pptx_estimate(assembled, &derivative_plan, keep_layouts, image_quality);
     }
     qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
     qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest).map_err(bad)?;
@@ -657,6 +662,7 @@ pub(crate) fn finish_material_deck(
         "manifest": manifest,
         "image_quality_degraded": derivative_plan.degraded_images(),
         "safety_kept_reasons": derivative_plan.safety_kept_reasons(),
+        "keep_layouts_applied": keep_layouts,
         "image_quality_applied": image_quality_key(image_quality)?,
     })))
 }
