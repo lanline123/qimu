@@ -6,21 +6,9 @@ if ($service) {
     $record = Get-CimInstance Win32_Service -Filter "Name='QimuServer'"
     if ($record.PathName -ne ('"' + $exe + '" --service')) { throw "QimuServer belongs to another installation." }
 }
-if ($Action -ne 'Install') {
-    if ($service) {
-        if ($service.Status -ne "Stopped") { Stop-Service QimuServer -ErrorAction Stop }
-        $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
-        if ($Action -eq 'Remove') {
-            & "$env:WINDIR\System32\sc.exe" delete QimuServer
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot remove QimuServer' }
-        }
-    }
-    return
-}
-$port = if ($env:QIMU_PORT) { [int]$env:QIMU_PORT } else { 8730 }
-if ($service -or $ServiceMode) {
-    $root = Join-Path $env:ProgramData 'QimuServer'
-    if (!$service) {
+$root = Join-Path $env:ProgramData 'QimuServer'
+if ($Action -ne 'Remove') {
+    if (!$service -and $ServiceMode) {
         if ($env:QIMU_SERVER_DATA_DIR -or $env:QIMU_PORT -or $env:QIMU_ADMIN_PASSWORD) {
             throw 'Service mode requires machine defaults. Use console mode for custom settings.'
         }
@@ -40,6 +28,44 @@ if ($service -or $ServiceMode) {
                 throw "Existing Qimu data found at $legacyData, but service mode would start with an empty database under $root\data. Refusing to create the service; migrate the old data first or keep using console mode."
             }
         }
+        if ((Test-Path -LiteralPath $root) -and
+            ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Invalid data directory'
+        }
+    } elseif (!$service -and !$env:QIMU_SERVER_DATA_DIR -and
+        (Test-Path -LiteralPath (Join-Path $root 'data\qimu.db'))) {
+        throw "Existing service database found under $root\data. Reinstall with /SERVICE or explicitly configure QIMU_SERVER_DATA_DIR."
+    }
+
+    # Use the port seen by the server process, even when the installer
+    # account has a different per-user environment.
+    $configuredPort = $env:QIMU_PORT
+    if ($service) {
+        $configuredPort = [Environment]::GetEnvironmentVariable('QIMU_PORT', 'Machine')
+        $settings = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\QimuServer'
+        foreach ($setting in $settings.Environment) {
+            if ($setting -match '^QIMU_PORT=(.+)$') { $configuredPort = $Matches[1] }
+        }
+    }
+    if ($configuredPort -and $configuredPort -notmatch '^[0-9]+$') {
+        throw 'QIMU_PORT must be a decimal integer.'
+    }
+    $port = if ($configuredPort) { [int]$configuredPort } else { 8730 }
+    if ($port -lt 1 -or $port -gt 65535) { throw 'QIMU_PORT must be between 1 and 65535.' }
+}
+if ($Action -ne 'Install') {
+    if ($service) {
+        if ($service.Status -ne "Stopped") { Stop-Service QimuServer -ErrorAction Stop }
+        $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
+        if ($Action -eq 'Remove') {
+            & "$env:WINDIR\System32\sc.exe" delete QimuServer
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot remove QimuServer' }
+        }
+    }
+    return
+}
+if ($service -or $ServiceMode) {
+    if (!$service) {
         if (Test-Path -LiteralPath $root) {
             if ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid data directory' }
         } else {
@@ -52,7 +78,6 @@ if ($service -or $ServiceMode) {
         if ($LASTEXITCODE -ne 0) { throw 'Cannot create QimuServer' }
         New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\QimuServer' -Name Environment -PropertyType MultiString -Value @("QIMU_SERVER_DATA_DIR=$root\data","QIMU_BACKUP_DIR=$root\backups") -Force | Out-Null
     }
-    Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name QimuServer -ErrorAction SilentlyContinue
     Start-Service QimuServer
     $serverPid = (Get-CimInstance Win32_Service -Filter "Name='QimuServer'").ProcessId
 } else {
@@ -66,6 +91,9 @@ while ((Get-Date) -lt $deadline) {
         $reply = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2
         if ($reply.service -eq 'qimu-server' -and $reply.status -eq 'ok' -and
             (Get-NetTCPConnection -State Listen -LocalPort $port -OwningProcess $serverPid -ErrorAction SilentlyContinue)) {
+            if ($service -or $ServiceMode) {
+                Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name QimuServer -ErrorAction SilentlyContinue
+            }
             exit 0
         }
     } catch {}

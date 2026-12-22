@@ -50,6 +50,15 @@ case "$role" in
     server) packages=(-p qimu-server); files=(qimu-server.exe); script=启幕-服务器.nsi; setup=启幕服务端-Setup.exe ;;
     *) exit 2 ;;
 esac
+# Both executables inherit the workspace version.
+version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-rc\.([0-9]+))?$ ]]; then
+    echo "Unsupported Windows package version: $version" >&2
+    exit 2
+fi
+# Final builds sort after release candidates of the same version.
+revision=${BASH_REMATCH[5]:-65535}
+numeric="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.$revision"
 umask 077
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -83,7 +92,7 @@ cp packaging/qimu.ico packaging/win/
 cd packaging
 cp "$script" "$work/installer.nsi"
 # -NOCD keeps paths relative to packaging, including server-host.ps1.
-LC_ALL=C.UTF-8 makensis -NOCD "-DBUILD_ID=$QIMU_BUILD_ID" "$work/installer.nsi"
+LC_ALL=C.UTF-8 makensis -NOCD "-DVERSION=$version" "-DWIN_VERSION=$numeric" "-DBUILD_ID=$QIMU_BUILD_ID" "$work/installer.nsi"
 sign "$setup"
 sha256sum "$setup" > "$setup.sha256"
 

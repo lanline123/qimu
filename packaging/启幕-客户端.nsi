@@ -1,10 +1,8 @@
 ; 启幕 · 独立 Windows 安装包 (NSIS) —— 第一期分开打包 (2026-11-23)
+; 构建入口: bash tools/release.sh client
 ; 与服务器安装包 (启幕-服务器.nsi) 完全独立: 各自安装目录、各自卸载项,
 ; 互不捆绑, 可单独安装/升级/卸载。客户端通过「设置 → 服务器」填写
 ; 服务器地址连接任意一台启幕服务器 (含局域网自动发现)。
-; 构建 (Linux): cp 启幕-客户端.nsi qimu-client-setup.nsi && LC_ALL=C.UTF-8 makensis qimu-client-setup.nsi
-;   - 中文脚本文件名会让 makensis 的 argv 转换失败, 故先拷成 ASCII 名再构建;
-;     产物名仍由 OutFile 决定。
 ;   - SetCompressor 用普通 lzma: /SOLID lzma 在 makensis 3.09 上 SIGBUS (旧包教训)。
 ; 产物: 启幕-Setup.exe
 ; 二进制来源: win\ 子目录 (windows-gnu release 构建的 qimu-client.exe + qimu.exe + 使用说明)
@@ -23,11 +21,10 @@ InstallDirRegKey HKLM "Software\QimuClient" "InstallDir"
 RequestExecutionLevel admin
 
 !define PRODUCT "启幕"
-!define VERSION "1.0.0-rc.1"
+!include "install-common.nsh"
 !ifndef BUILD_ID
 !define BUILD_ID "dev"
 !endif
-VIProductVersion "1.0.0.1"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey "FileVersion" "${VERSION} (${BUILD_ID})"
@@ -40,7 +37,7 @@ VIAddVersionKey "LegalCopyright" "启幕"
 !define MUI_UNICON "qimu.ico"
 
 !insertmacro MUI_PAGE_WELCOME
-!define MUI_PAGE_CUSTOMFUNCTION_LEAVE QimuEnsureClosed
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE QimuCheckDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -52,6 +49,11 @@ Var RestartClient
 
 ; 只检查最终安装目录。OPEN_EXISTING 不截断文件，也不影响其他副本。
 ; $R0 为目标文件，$R1 为 0 表示可写或文件不存在。
+Function QimuCheckDirectory
+  !insertmacro QimuValidateDirectory QimuClient QimuServer qimu-server.exe
+  Call QimuEnsureClosed
+FunctionEnd
+
 Function QimuCheckFile
   StrCpy $R1 0
   IfFileExists "$R0" 0 done
@@ -127,21 +129,13 @@ Function .onInstSuccess
 FunctionEnd
 
 Function .onInit
-  ; 审计 X1: 已装过 (注册表有 InstallDir) 时绝不改道 —— 旧逻辑只要
-  ; D 盘存在就无条件改目录, 升级装进新目录后客户端找不到旧库。
-  ; D 盘默认只对全新安装生效。
-  ReadRegStr $0 HKLM "Software\QimuClient" "InstallDir"
-  ${If} $0 != ""
-    StrCpy $INSTDIR $0
-  ${ElseIf} ${FileExists} "D:\*.*"
-    StrCpy $INSTDIR "D:\Program Files\启幕"
-  ${EndIf}
+  !insertmacro QimuChooseDirectory QimuClient "启幕"
 FunctionEnd
 
 Section "启幕" SEC_CLIENT
   SectionIn RO
-  ; 静默安装跳过目录页。交互安装也在写入前复检，防止应用重新打开。
-  Call QimuEnsureClosed
+  ; 静默安装跳过目录页。交互安装也在写入前复检。
+  Call QimuCheckDirectory
   SetOutPath "$INSTDIR"
   File "win/qimu-client.exe"
   File "win/qimu.exe"
@@ -150,8 +144,11 @@ Section "启幕" SEC_CLIENT
   Delete "$INSTDIR\deckcraft.exe"
   File "win/使用说明.txt"
   File "win/qimu.ico"
-  ; 离线缓存目录预建 (客户端默认 cache 路径 = 安装目录\cache)
-  CreateDirectory "$INSTDIR\cache"
+  ; Clear the installing account's old shortcuts before switching scope.
+  Delete "$DESKTOP\启幕.lnk"
+  Delete "$SMPROGRAMS\启幕\启幕.lnk"
+  Delete "$SMPROGRAMS\启幕\使用说明.lnk"
+  SetShellVarContext all
   ; 快捷方式: 桌面 + 开始菜单
   CreateShortcut "$DESKTOP\启幕.lnk" "$INSTDIR\qimu-client.exe" "" "$INSTDIR\qimu.ico"
   CreateDirectory "$SMPROGRAMS\启幕"
@@ -165,12 +162,13 @@ Section "启幕" SEC_CLIENT
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "DisplayIcon" "$INSTDIR\qimu.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "UninstallString" "$INSTDIR\uninstall.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext all
   Delete "$DESKTOP\启幕.lnk"
   Delete "$SMPROGRAMS\启幕\启幕.lnk"
   Delete "$SMPROGRAMS\启幕\使用说明.lnk"
@@ -180,10 +178,10 @@ Section "Uninstall"
   Delete "$INSTDIR\deckcraft.exe"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\qimu.ico"
-  RMDir /r "$INSTDIR\fonts"
+  RMDir "$INSTDIR\fonts"
   Delete "$INSTDIR\uninstall.exe"
-  ; 离线缓存可重建, 直接清掉
-  RMDir /r "$INSTDIR\cache"
+  ; 旧版安装目录内可能有用户文件，只移除空目录。
+  RMDir "$INSTDIR\cache"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuClient"
   DeleteRegKey HKLM "Software\QimuClient"

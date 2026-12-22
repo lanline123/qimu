@@ -417,63 +417,48 @@ pub(crate) use routes_transfer::*;
 
 // ---------------- main ----------------
 
-fn dir_writable(p: &std::path::Path) -> bool {
-    if std::fs::create_dir_all(p).is_err() {
-        return false;
-    }
-    let probe = p.join(".qimu-write-probe");
-    match std::fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// Use QIMU_SERVER_DATA_DIR first, otherwise a qimu-data
-/// folder beside the executable **that already holds a database**
-/// (installed layouts, e.g. D:\Program Files\启幕); otherwise a
-/// per-user/system fallback so a read-only install dir (C:\Program
-/// Files) still works.
+/// Never replace an existing library with an empty fallback just because
+/// this account cannot write it. The instance lock reports the actual error.
 fn resolve_data_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("QIMU_SERVER_DATA_DIR") {
-        if !d.trim().is_empty() {
-            return std::path::PathBuf::from(d);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("qimu-data");
-            // Audit2 X1: "writable" alone is not enough — the NSI
-            // pre-creates this directory in every fresh install, so
-            // an upgrade redirected to a new install dir used to
-            // adopt the empty folder and seed a brand-new database
-            // (with the default admin password) while the real data
-            // sat untouched in the old directory. Only a folder
-            // that already carries a `qimu.db` is an existing data
-            // root; anything else falls through to the per-user
-            // fallback below.
-            if cand.join("qimu.db").is_file() && dir_writable(&cand) {
-                return cand;
-            }
-        }
-    }
-    #[cfg(windows)]
+    use std::path::PathBuf;
+    if let Some(dir) = std::env::var_os("QIMU_SERVER_DATA_DIR")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
     {
-        if let Ok(pd) = std::env::var("ProgramData") {
-            let cand = std::path::PathBuf::from(pd).join("启幕").join("data");
-            if dir_writable(&cand) {
-                return cand;
+        return PathBuf::from(dir);
+    }
+    let existing = |dir: &std::path::Path| dir.join("qimu.db").try_exists().unwrap_or(true);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let legacy = parent.join("qimu-data");
+            if existing(&legacy) {
+                return legacy;
             }
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home)
-        .join(".qimu")
-        .join("server-data")
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .unwrap_or_else(|| ".".into());
+    let user = PathBuf::from(home).join(".qimu").join("server-data");
+    #[cfg(windows)]
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let shared = PathBuf::from(pd).join("启幕").join("data");
+        if existing(&shared) {
+            return shared;
+        }
+        // An elevated upgrade can now write ProgramData even when the
+        // original installation had to use the current user's directory.
+        if existing(&user) {
+            return user;
+        }
+        if std::fs::create_dir_all(&shared).is_ok() {
+            let probe = shared.join(qimu_core::auth::new_id(".qimu-write-probe"));
+            if std::fs::File::create_new(&probe).is_ok() {
+                let _ = std::fs::remove_file(probe);
+                return shared;
+            }
+        }
+    }
+    user
 }
 
 /// Startup failures of a double-clicked console app vanish together
@@ -484,7 +469,11 @@ fn fatal_startup(msg: &str) -> ! {
     eprintln!("启幕服务器启动失败：{msg}");
     #[cfg(windows)]
     if windows_service::active() {
-        let _ = std::fs::write(resolve_data_dir().join("startup-error.txt"), msg);
+        if let Some(root) = std::env::var_os("QIMU_SERVER_DATA_DIR")
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            let _ = std::fs::write(std::path::PathBuf::from(root).join("startup-error.txt"), msg);
+        }
         windows_service::failed();
         std::process::exit(1);
     }
@@ -658,6 +647,12 @@ fn main() {
 
 #[tokio::main]
 async fn run_server() {
+    #[cfg(windows)]
+    if windows_service::active()
+        && std::env::var_os("QIMU_SERVER_DATA_DIR").is_none_or(|v| v.to_string_lossy().trim().is_empty())
+    {
+        fatal_startup("服务数据目录未配置，已停止初始化");
+    }
     let data_dir = resolve_data_dir();
     // Audit2 X2 ordering: instance lock BEFORE Store::open, so a
     // second instance never re-runs migrations against the live
@@ -666,16 +661,8 @@ async fn run_server() {
     // a graceful exit, and the stale-takeover above covers a kill.
     let _server_lock = match acquire_server_lock(&data_dir) {
         Ok(l) => l,
-        Err(e) => fatal_startup(&e),
+        Err(e) => fatal_startup(&format!("无法锁定数据目录 {}：{e}", data_dir.display())),
     };
-    #[cfg(windows)]
-    // Empty/blank counts as unconfigured: resolve_data_dir would
-    // skip it and fall back to another directory, which is exactly
-    // what this guard exists to prevent in service mode.
-    if windows_service::active()
-        && std::env::var("QIMU_SERVER_DATA_DIR").map(|v| v.trim().is_empty()).unwrap_or(true) {
-        fatal_startup("服务数据目录未配置，已停止初始化");
-    }
     if let Err(e) = release::before_open(&data_dir) {
         fatal_startup(&format!("升级前备份失败，未打开数据库：{e}"));
     }

@@ -1,9 +1,8 @@
 ; 启幕服务端 · 独立 Windows 安装包 (NSIS) —— 第一期分开打包 (2026-11-23)
+; 构建入口: bash tools/release.sh server
 ; 与客户端安装包 (启幕-客户端.nsi) 完全独立: 服务器装在一台常开的电脑上即可,
 ; 客户端不在这台机器上也能用 (从各自的客户端包安装后填本机地址连接)。
 ; 服务器含 qimu-server.exe（内置缩略图渲染）
-; 两个二进制 + 数据目录 qimu-data (exe 同目录优先)。
-; 构建 (Linux): cp 启幕-服务器.nsi qimu-server-setup.nsi && LC_ALL=C.UTF-8 makensis qimu-server-setup.nsi
 ; 产物: 启幕服务端-Setup.exe
 ; 二进制来源: win\ 子目录 (windows-gnu release 构建的 qimu-server.exe)
 
@@ -21,11 +20,10 @@ InstallDirRegKey HKLM "Software\QimuServer" "InstallDir"
 RequestExecutionLevel admin
 
 !define PRODUCT "启幕服务端"
-!define VERSION "1.0.0-rc.1"
+!include "install-common.nsh"
 !ifndef BUILD_ID
 !define BUILD_ID "dev"
 !endif
-VIProductVersion "1.0.0.1"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey "FileVersion" "${VERSION} (${BUILD_ID})"
@@ -38,6 +36,7 @@ VIAddVersionKey "LegalCopyright" "启幕"
 !define MUI_UNICON "qimu.ico"
 
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE QimuCheckDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -54,11 +53,6 @@ Function QimuDetectRunning
     StrCpy $R8 1
     Return
   ${EndIf}
-  nsExec::Exec '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq deckcraft-cli.exe" /NH | find /I "deckcraft-cli.exe" > NUL'
-  Pop $R0
-  ${If} $R0 == "0"
-    StrCpy $R8 1
-  ${EndIf}
 FunctionEnd
 
 Function QimuEnsureClosed
@@ -71,64 +65,54 @@ Function QimuEnsureClosed
   IfSilent QimuSilentAbort
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先通知用户、等待任务完成并正常关闭启幕服务器，再点击重试。取消可稍后继续安装。" IDRETRY QimuWaitForExit
   QimuSilentAbort:
+  SetErrorLevel 1
   Abort
 FunctionEnd
 
+Function QimuCheckDirectory
+  !insertmacro QimuValidateDirectory QimuServer QimuClient qimu-client.exe
+FunctionEnd
+
 Function .onInit
-  ; 审计 X1: 已装过 (注册表有 InstallDir) 时绝不改道 —— 旧逻辑只要
-  ; D 盘存在就无条件改目录, 升级装进新目录后服务器会在新目录开空库
-  ; 并种默认口令管理员, 真数据留在旧目录。D 盘默认只对全新安装生效。
-  ReadRegStr $0 HKLM "Software\QimuServer" "InstallDir"
-  ${If} $0 != ""
-    StrCpy $INSTDIR $0
-  ${ElseIf} ${FileExists} "D:\*.*"
-    StrCpy $INSTDIR "D:\Program Files\启幕服务端"
-  ${EndIf}
+  !insertmacro QimuChooseDirectory QimuServer "启幕服务端"
 FunctionEnd
 
 Section "启幕服务端" SEC_SERVER
   SectionIn RO
+  Call QimuCheckDirectory
   ; A8: remember whether the service already existed before this
   ; install starts; the initial-admin hint at the end is only for
   ; first creation, not for every upgrade. $R5 = sc query exit code
   ; (0 = service already present).
   nsExec::Exec '"$SYSDIR\sc.exe" query QimuServer'
   Pop $R5
-  ; 写文件前最后复检一次: 防向导期间服务器又被拉起 (.onInit 已查
-  ; 过, 没在运行时这里只是百毫秒级静默通过)。仍在运行且关不掉/
-  ; 选否 → Abort, 此刻本段尚未写任何文件。
-  InitPluginsDir
-  File "/oname=$PLUGINSDIR\server-host.ps1" "server-host.ps1"
-  nsExec::ExecToStack /TIMEOUT=100000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\server-host.ps1" -InstallDir "$INSTDIR" -Action Stop'
-  Pop $R0
-  Pop $R1
-  ${If} $R0 != 0
-    MessageBox MB_OK|MB_ICONSTOP "无法正常停止服务。$\r$\n$R1" /SD IDOK
-    Abort
-  ${EndIf}
-  Call QimuEnsureClosed
-  SetOutPath "$INSTDIR"
-  ; X13(修订): 同客户端脚本, File 不接受 /REBOOTOK, 撤下待标准写法验证
-  File "win/qimu-server.exe"
-  File "win/qimu.ico"
+  ; Select the host before stopping an existing service or replacing files.
   StrCpy $R4 ""
+  StrCmp $R5 "0" service_mode
   ${GetParameters} $R2
   ClearErrors
   ${GetOptions} $R2 "/SERVICE" $R3
   IfErrors 0 service_mode
-  nsExec::Exec '"$SYSDIR\sc.exe" query QimuServer'
-  Pop $R3
-  StrCmp $R3 "0" service_mode
-  IfSilent console_mode
+  IfSilent host_selected
   MessageBox MB_YESNO|MB_DEFBUTTON2 "安装为 Windows 服务，开机后无人登录也能运行？选择否将使用当前账户登录自启。" IDYES service_mode
-  console_mode:
-  CreateDirectory "$SMPROGRAMS\启幕"
-  CreateShortcut "$SMPROGRAMS\启幕\启幕服务端.lnk" "$INSTDIR\qimu-server.exe" "" "$INSTDIR\qimu.ico"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "QimuServer" '$\"$INSTDIR\qimu-server.exe$\"'
   Goto host_selected
   service_mode:
   StrCpy $R4 "-ServiceMode"
   host_selected:
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\server-host.ps1" "server-host.ps1"
+  nsExec::ExecToStack /TIMEOUT=100000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\server-host.ps1" -InstallDir "$INSTDIR" -Action Stop $R4'
+  Pop $R0
+  Pop $R1
+  ${If} $R0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "升级前检查或停止服务失败，尚未替换程序文件。$\r$\n$R1" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+  Call QimuEnsureClosed
+  SetOutPath "$INSTDIR"
+  File "win/qimu-server.exe"
+  File "win/qimu.ico"
   ; 卸载登记 (独立于客户端包的 QimuClient 项)
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\QimuServer" "InstallDir" "$INSTDIR"
@@ -137,7 +121,7 @@ Section "启幕服务端" SEC_SERVER
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "DisplayIcon" "$INSTDIR\qimu.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "UninstallString" "$INSTDIR\uninstall.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\QimuServer" "NoRepair" 1
   nsExec::ExecToStack /TIMEOUT=180000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\server-host.ps1" -InstallDir "$INSTDIR" $R4'
@@ -148,6 +132,14 @@ Section "启幕服务端" SEC_SERVER
     MessageBox MB_OK|MB_ICONSTOP "服务端未就绪。请检查端口、数据目录权限及启动信息。$\r$\n$R1" /SD IDOK
     SetErrorLevel 1
     Abort
+  ${EndIf}
+  ; Only enable automatic login startup after a successful health check.
+  ${If} $R4 == ""
+    CreateDirectory "$SMPROGRAMS\启幕"
+    CreateShortcut "$SMPROGRAMS\启幕\启幕服务端.lnk" "$INSTDIR\qimu-server.exe" "" "$INSTDIR\qimu.ico"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "QimuServer" '$\"$INSTDIR\qimu-server.exe$\"'
+  ${Else}
+    Delete "$SMPROGRAMS\启幕\启幕服务端.lnk"
   ${EndIf}
   ${If} $R4 != ""
   ${AndIf} $R5 != "0"
@@ -168,6 +160,7 @@ Section "Uninstall"
   Pop $R1
   ${If} $R0 != 0
     MessageBox MB_OK|MB_ICONSTOP "无法停止并删除 QimuServer 服务，卸载已中止。$\r$\n$R1" /SD IDOK
+    SetErrorLevel 1
     Abort
   ${EndIf}
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "QimuServer"

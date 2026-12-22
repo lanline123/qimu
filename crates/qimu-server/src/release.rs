@@ -23,6 +23,7 @@ pub(crate) fn backup_root(data: &Path) -> Result<PathBuf, String> {
 /// backup.
 fn top_level_excluded(name: &str) -> bool {
     matches!(name, "initial-admin.txt" | "initial-admin.pending" | "qimu-server.lock"
+        | ".qimu-library.lock" | ".qimu-gc.lock" | ".upgrade-pending"
         | "qimu.db-shm" | "thumbs" | "startup-error.txt" | "backups")
         || name.starts_with("qimu.db.bak-")
 }
@@ -68,36 +69,25 @@ fn build() -> String {
 // The server lock is held and SQLite has not yet opened the database.
 // Preserve the WAL and original schema together before any migrations.
 pub(crate) fn before_open(data: &Path) -> Result<(), String> {
-    if !data.join("qimu.db").exists() ||
+    if !data.join("qimu.db").try_exists().map_err(|e| e.to_string())? ||
         fs::read_to_string(data.join(".server-build")).ok().as_deref() == Some(build().as_str()) {
         return Ok(());
     }
     let root = backup_root(data)?;
     let prefix = snapshot_prefix(&build());
-    // `.server-build` is recorded only after a successful bind, so a
-    // failed start (port busy, bad config, ...) retries before_open
-    // on every attempt. A completed snapshot for this same build is
-    // reused instead of copying the whole data directory again each
-    // retry; stale `.partial` leftovers of this build are cleaned.
-    let mut completed = false;
-    if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with(&prefix) { continue; }
-            if name.ends_with(".partial") {
-                if let Err(e) = fs::remove_dir_all(entry.path()) {
-                    eprintln!("清理残留快照 {} 失败：{e}", entry.path().display());
-                }
-            } else if entry.file_type().map(|k| k.is_dir()).unwrap_or(false)
-                && entry.path().join("qimu.db").is_file() {
-                completed = true;
-            }
+    // Multiple libraries may share a backup root. Only a marker in this
+    // library can identify a retry. Do not remove other jobs' partial copies.
+    let _guard = Store::begin_library_maintenance(data)?;
+    let pending = data.join(".upgrade-pending");
+    if let Ok(name) = fs::read_to_string(&pending) {
+        if name.starts_with(&prefix)
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+            && !name.ends_with(".partial")
+            && root.join(&name).join("qimu.db").is_file()
+        {
+            println!("复用本库本次升级前快照：{}", root.join(name).display());
+            return Ok(());
         }
-    }
-    if completed {
-        println!("本版本升级前快照已存在，跳过重复备份（{}）", root.display());
-        return Ok(());
     }
     let final_dir = root.join(format!("{prefix}{}-{}",
         qimu_core::auth::now_ms(), qimu_core::auth::new_id("snapshot")));
@@ -111,11 +101,18 @@ pub(crate) fn before_open(data: &Path) -> Result<(), String> {
         }
         return Err(e);
     }
+    let name = final_dir.file_name().and_then(|n| n.to_str()).ok_or("升级快照目录名无效")?;
+    fs::write(pending, name).map_err(|e| format!("登记升级快照失败：{e}"))?;
     println!("升级前本地数据快照已保存到 {}", final_dir.display());
     Ok(())
 }
 
 pub(crate) fn record_version(data: &Path) -> Result<(), String> {
+    match fs::remove_file(data.join(".upgrade-pending")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("清除升级快照标记失败：{e}")),
+    }
     fs::write(data.join(".server-build"), build()).map_err(|e| e.to_string())
 }
 
