@@ -141,16 +141,6 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     // The base presentation tree, edited in place at the end (imports
     // never touch the shared presentation part itself).
     let mut pres_root = parse_xml(&base.get_text(PRESENTATION)?, PRESENTATION)?;
-    let mut master_id: u64 = pres_root
-        .find(Local("sldMasterIdLst"))
-        .and_then(|lst| {
-            lst.children(Local("sldMasterId"))
-                .filter_map(|el| el.attr("id").and_then(|v| v.parse::<u64>().ok()))
-                .max()
-        })
-        .unwrap_or(2147483648)
-        + 1;
-
     // The base [Content_Types].xml tree; fragment overrides for
     // imported parts are appended to it, and fragment Defaults are
     // unioned in (see the import loop).
@@ -305,9 +295,7 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
                     if let Some(new_master) = map.get(&abs) {
                         let new_rid = fresh_rid()?;
                         let mut item = El::new("p:sldMasterId");
-                        item.set_attr("id", master_id.to_string());
                         item.set_attr("r:id", &new_rid);
-                        master_id += 1;
                         new_master_items.push(item);
                         new_pres_rel_items.push((
                             new_rid,
@@ -395,6 +383,7 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     // emptied list is dropped whole (see drop_empty_id_lists).
     drop_empty_id_lists(&mut pres_root);
     strip_empty_ref_attrs(&mut pres_root);
+    assign_design_ids(&mut out, &mut pres_root, &rel_items)?;
 
     out.parts
         .insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
@@ -415,6 +404,85 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     // is exactly what strict readers send to repair.
     rebuild_app_props(&mut out);
     Ok(out)
+}
+
+/// PowerPoint uses one numeric ID space for slide masters and their layouts.
+/// Reserve existing IDs first, so adding a master cannot steal a layout ID
+/// from a later fragment. Relationship IDs remain local to their own part.
+fn assign_design_ids(
+    pkg: &mut Package,
+    presentation: &mut El,
+    rels: &[(String, String, String, bool)],
+) -> Result<(), String> {
+    const FIRST: u32 = 1 << 31;
+    let Some(list) = presentation.child_mut(Local("sldMasterIdLst")) else {
+        return Ok(());
+    };
+    let targets: BTreeMap<_, _> = rels.iter()
+        .filter(|(_, ty, _, external)| !external && ty.ends_with("/slideMaster"))
+        .map(|(rid, _, path, _)| (rid.as_str(), resolve_target(PRESENTATION, path)))
+        .collect();
+    let mut taken = std::collections::BTreeSet::new();
+    let mut pending = Vec::new();
+    for master in list.elements_mut().filter(|e| e.is(Local("sldMasterId"))) {
+        let Some(path) = master.attr_local("r:id").and_then(|rid| targets.get(rid)) else {
+            return Err("母版条目缺少对应的幻灯片母版关系".into());
+        };
+        let mut root = parse_xml(&pkg.get_text(path)?, path)?;
+        let mut max_layout = 0;
+        let mut rewrite = false;
+        if let Some(layouts) = root.child_mut(Local("sldLayoutIdLst")) {
+            for layout in layouts.elements_mut().filter(|e| e.is(Local("sldLayoutId"))) {
+                let id = layout.attr("id").and_then(|s| s.parse::<u32>().ok());
+                match id {
+                    Some(n) if n >= FIRST && taken.insert(n) => max_layout = max_layout.max(n),
+                    _ => {
+                        layout.remove_attr("id");
+                        rewrite = true;
+                    }
+                }
+            }
+        }
+        // Do not reserialize healthy masters: their bytes affect page fingerprints.
+        pending.push((master, max_layout, path, rewrite.then_some(root)));
+    }
+    // A colliding master can be renumbered in presentation.xml alone.
+    // Prefer this over modifying the original master part.
+    for (master, ..) in &mut pending {
+        let id = master.attr("id").and_then(|s| s.parse::<u32>().ok());
+        if !id.is_some_and(|n| n >= FIRST && taken.insert(n)) {
+            master.remove_attr("id");
+        }
+    }
+    // Follow PowerPoint's order: start the next family after the previous
+    // master and its layouts. Fall back to unused gaps at the u32 boundary.
+    let mut next = FIRST;
+    let mut allocate = |next: &mut u32| -> Result<u32, String> {
+        let id = (*next..=u32::MAX).chain(FIRST..*next)
+            .find(|n| taken.insert(*n))
+            .ok_or_else(|| "母版与版式编号已用尽".to_string())?;
+        *next = id.checked_add(1).unwrap_or(FIRST);
+        Ok(id)
+    };
+    for (master, max_layout, path, rewrite) in pending {
+        if let Some(id) = master.attr("id").and_then(|s| s.parse::<u32>().ok()) {
+            next = next.max(id.saturating_add(1));
+        } else {
+            master.set_attr("id", allocate(&mut next)?);
+        }
+        next = next.max(max_layout.saturating_add(1));
+        if let Some(mut root) = rewrite {
+            if let Some(layouts) = root.child_mut(Local("sldLayoutIdLst")) {
+                for layout in layouts.elements_mut().filter(|e| e.is(Local("sldLayoutId"))) {
+                    if layout.attr("id").is_none() {
+                        layout.set_attr("id", allocate(&mut next)?);
+                    }
+                }
+            }
+            pkg.parts.insert(path.clone(), serialize_xml(&root));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a part is a slide master (its own file, not its .rels):

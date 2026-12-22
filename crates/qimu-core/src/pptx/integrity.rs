@@ -1125,6 +1125,27 @@ fn check_reachability(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
 /// handout masters carry no layout list and are not judged
 /// here.
 fn check_master_layout(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
+    // Numeric IDs are presentation-wide. Checking r:id within each .rels
+    // alone misses collisions between a new master and an existing layout.
+    let mut ids = BTreeMap::new();
+    let mut record = |el: &El, part: &str, issues: &mut Vec<IntegrityIssue>| {
+        let Some(id) = el.attr("id").and_then(|s| s.parse::<u32>().ok()) else { return };
+        let slot = format!("{part} ({})", el.attr_local("r:id").unwrap_or("?"));
+        if let Some(previous) = ids.insert(id, slot.clone()) {
+            issues.push(IntegrityIssue::new(
+                "master-layout",
+                part,
+                format!("母版与版式编号 {id} 重复：{previous} 和 {slot}"),
+            ));
+        }
+    };
+    if let Ok(root) = pkg.get_text(PRESENTATION).and_then(|s| parse_xml(&s, PRESENTATION)) {
+        if let Some(list) = root.find(Local("sldMasterIdLst")) {
+            for el in list.children(Local("sldMasterId")) {
+                record(el, PRESENTATION, issues);
+            }
+        }
+    }
     for name in pkg.parts.keys() {
         if !(name.starts_with("ppt/slideMasters/") && name.ends_with(".xml")) {
             continue;
@@ -1141,6 +1162,7 @@ fn check_master_layout(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
             if let Ok(root) = parse_xml(&text, name) {
                 if let Some(lst) = root.find(Local("sldLayoutIdLst")) {
                     for el in lst.children(Local("sldLayoutId")) {
+                        record(el, name, issues);
                         if let Some(rid) = el.attr_local("r:id") {
                             listed.push(rid.to_string());
                         }

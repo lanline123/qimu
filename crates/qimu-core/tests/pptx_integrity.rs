@@ -479,6 +479,66 @@ fn merge_distinct_masters_and_themes() {
     assert_eq!(split(&merged).unwrap().len(), 4);
 }
 
+/// Three independent masters. The old max(master) + 1 allocator put
+/// the two imported masters on the first master's first two layouts.
+#[test]
+fn three_module_merge_reserves_layout_numbers_before_adding_masters() {
+    let make = |name, layouts, master: u32| {
+        let mut deck = build_deck(&DeckSpec {
+            theme_name: name,
+            accent: "4472C4",
+            titles: vec!["One"],
+            layouts,
+            image_on: None,
+            notes_on: None,
+            chart_on: None,
+            handout: false,
+        });
+        let pres = "ppt/presentation.xml";
+        let xml = deck.get_text(pres).unwrap().replace("2147483648", &master.to_string());
+        deck.parts.insert(pres.into(), xml.into_bytes());
+        let part = "ppt/slideMasters/slideMaster1.xml";
+        let mut xml = deck.get_text(part).unwrap();
+        for n in 1..=layouts as u32 {
+            xml = xml.replace(&(2147483648u32 + n).to_string(), &(master + n).to_string());
+        }
+        deck.parts.insert(part.into(), xml.into_bytes());
+        deck
+    };
+    let decks = [make("A", 12, 2147483685), make("B", 14, 2147483732), make("C", 3, 2147483715)];
+    let merged = assemble(&decks).unwrap();
+    assert_export_clean(&merged, "three independent designs");
+    let pres = merged.get_text("ppt/presentation.xml").unwrap();
+    for id in [2147483685u32, 2147483698, 2147483747] {
+        assert!(pres.contains(&format!("id=\"{id}\"")), "{pres}");
+    }
+    for (deck, prefix) in decks.iter().zip(["", "q1_", "q2_"]) {
+        let part = format!("ppt/slideMasters/{prefix}slideMaster1.xml");
+        assert_eq!(deck.get("ppt/slideMasters/slideMaster1.xml").unwrap(), merged.get(&part).unwrap());
+    }
+    let mut damaged = merged.clone();
+    let bad = pres.replace("2147483698", "2147483686").replace("2147483747", "2147483687");
+    damaged.parts.insert("ppt/presentation.xml".into(), bad.into_bytes());
+    assert!(structural_errors(&damaged).is_empty());
+    let issues = family_issues(&damaged, "master-layout");
+    for id in ["2147483686", "2147483687"] {
+        assert!(issues.iter().any(|e| e.contains(id)), "{issues:?}");
+    }
+    assert!(check_exportable(&damaged.to_bytes().unwrap()).is_err());
+    assert_export_clean(&assemble(&[damaged]).unwrap(), "repair an earlier merge");
+}
+
+#[test]
+fn design_ids_remain_unique_when_sources_reuse_layout_numbers_at_u32_limit() {
+    let mut a = deck_a();
+    let part = "ppt/presentation.xml";
+    let xml = a.get_text(part).unwrap().replace("2147483648", "4294967295");
+    a.parts.insert(part.into(), xml.into_bytes());
+    let merged = assemble(&[a, deck_b()]).unwrap();
+    assert_export_clean(&merged, "overlapping layouts and no larger master id");
+    assert_eq!(slides(&merged).unwrap().len(), 4);
+}
+
 /// 含图片与备注的合并： media and notes survive, wired.
 #[test]
 fn merge_media_and_notes_stay_wired() {
