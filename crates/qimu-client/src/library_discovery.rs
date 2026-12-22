@@ -1,4 +1,5 @@
 //! Resolve the configured library and execute explicit relocation requests.
+use crate::tr;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -94,15 +95,20 @@ pub fn take_relocate_notice() -> Option<String> {
 /// and its move simply never happened.
 fn bootstrap_lock() -> Result<std::fs::File, String> {
     let dir = crate::qimu_home();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        craft_i18n::fmt(tr("无法创建配置目录：{e}"), &[("e", &e.to_string())])
+    })?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join(".bootstrap-move.lock"))
-        .map_err(|e| format!("本地库路径配置未保存：{e}"))?;
-    lock.lock()
-        .map_err(|e| format!("本地库路径配置未保存：{e}"))?;
+        .map_err(|e| {
+            craft_i18n::fmt(tr("本地库路径配置未保存：{e}"), &[("e", &e.to_string())])
+        })?;
+    lock.lock().map_err(|e| {
+        craft_i18n::fmt(tr("本地库路径配置未保存：{e}"), &[("e", &e.to_string())])
+    })?;
     Ok(lock)
 }
 
@@ -140,10 +146,13 @@ fn write_bootstrap_locked(b: &Bootstrap) -> Result<(), String> {
         obj.insert("relocate_notice".to_string(), json!(n));
     }
     let dir = crate::qimu_home();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        craft_i18n::fmt(tr("无法创建配置目录：{e}"), &[("e", &e.to_string())])
+    })?;
     let bytes = serde_json::to_vec_pretty(&obj).map_err(|e| e.to_string())?;
-    craft_atomic::atomic_write(&dir.join("bootstrap.json"), &bytes)
-        .map_err(|e| format!("本地库路径配置未保存：{e}"))
+    craft_atomic::atomic_write(&dir.join("bootstrap.json"), &bytes).map_err(|e| {
+        craft_i18n::fmt(tr("本地库路径配置未保存：{e}"), &[("e", &e.to_string())])
+    })
 }
 
 // ---------------------------------------------------------------------------

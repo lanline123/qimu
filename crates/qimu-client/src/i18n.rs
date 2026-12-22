@@ -107,12 +107,14 @@ pub(super) fn tr(source: &str) -> &str {
 /// in step, and every tr() literal covered.
 ///
 /// The hardcoded-Chinese scan is a ratchet, not a zero
-/// gate: 3092 occurrences (2322 unique strings) of CJK
-/// string literals bypass tr() today — format! templates,
-/// error text, label tables routed dynamically, data
-/// comparisons. Routing them all is a migration of its
-/// own; the baseline below only forbids growth. When a
-/// batch routes more strings through tr(), lower it.
+/// gate: 3105 occurrences of CJK string literals bypass
+/// tr() today — format! templates, error text, label
+/// tables routed dynamically, data comparisons. Routing
+/// them all is a migration of its own; the baseline
+/// below only forbids growth. When a batch routes more
+/// strings through tr(), lower it. The baseline's
+/// composition against its first measurement is recorded
+/// on the constant itself.
 #[cfg(test)]
 mod catalog_tests {
     use super::I18N_EMBEDDED;
@@ -120,9 +122,25 @@ mod catalog_tests {
     use std::path::PathBuf;
 
     /// Hardcoded-CJK occurrences allowed in src/ (tests.rs
-    /// files and #[cfg(test)] modules excluded). Measured
-    /// 2026-12-23; lower as strings move behind tr().
-    const HARDCODED_CJK_BASELINE: usize = 3092;
+    /// and *_tests.rs files and #[cfg(test)] modules
+    /// excluded). Measured 2026-12-23; lower as strings
+    /// move behind tr().
+    ///
+    /// Composition against the first baseline (3092,
+    /// measured on 6ee55c80 plus this batch's wall.rs
+    /// routing, before a9985a5b/a98a254c landed on main):
+    /// +16 net from a9985a5b/a98a254c (local_env.rs +17;
+    /// settings, library_discovery and workspace_controls
+    /// +11; lang.rs, sidebar.rs and workspace.rs -12),
+    /// -1 for canon_presentation_tests.rs, now excluded
+    /// with the other *_tests.rs files, and -2 for the
+    /// pre-existing library_discovery error strings routed
+    /// through tr() alongside this recount. This batch's
+    /// own additions do not enter the baseline: its 3 new
+    /// library_discovery error strings are routed through
+    /// tr(), and fault_tests.rs (4 occurrences) is a test
+    /// file, excluded above. 3092 + 16 - 1 - 2 = 3105.
+    const HARDCODED_CJK_BASELINE: usize = 3105;
 
     type Row = (String, String, String); // context, source, translation
 
@@ -255,8 +273,9 @@ mod catalog_tests {
     // A small lexical scan of src/**/*.rs: comments are
     // blanked (string- and raw-string-aware), string
     // literals are collected, #[cfg(test)] modules and
-    // tests.rs files are excluded. It is deliberately not
-    // a parser; the counts it produces are the baseline's
+    // tests.rs / *_tests.rs files are excluded. It is
+    // deliberately not a parser; the counts it produces
+    // are the baseline's
     // definition, so keep the algorithm stable.
 
     fn strip_comments(src: &[char]) -> Vec<char> {
@@ -474,7 +493,14 @@ mod catalog_tests {
             hardcoded: Vec::new(),
         };
         for file in files {
-            if file.file_name().is_some_and(|name| name == "tests.rs") {
+            // External #[cfg(test)] modules live in
+            // tests.rs / *_tests.rs files; their literals
+            // are test fixtures and assertions, not UI
+            // text, so they never enter the ratchet.
+            if file.file_name().is_some_and(|name| {
+                name == "tests.rs"
+                    || name.to_str().is_some_and(|n| n.ends_with("_tests.rs"))
+            }) {
                 continue;
             }
             let text = std::fs::read_to_string(&file)

@@ -6,18 +6,42 @@
 //! rules for this file: threads rendezvous on a
 //! `Barrier`, interleavings that must be exact are
 //! staged with explicit clocks / held locks / channels,
-//! and nothing sleeps to guess at timing. Where the
-//! product contract is "busy surfaces and the client
-//! throat retries" (store.rs concurrency posture), the
-//! test retries the same way and asserts the landed
-//! state, not the absence of contention.
+//! and nothing sleeps to guess at timing (the retry
+//! backoff below is the product throat's behaviour, not
+//! a timing guess). Where the product contract is "busy
+//! surfaces and the client throat retries" (store.rs
+//! concurrency posture), the test retries the same way
+//! and asserts the landed state, not the absence of
+//! contention.
+//!
+//! Known boundary (CI 2026-12-23: 6 of these 8 tests
+//! red): the 30s `busy_timeout` does not absorb every
+//! concurrent write. A deferred transaction that read a
+//! snapshot and then upgrades to write after another
+//! client committed fails immediately with
+//! SQLITE_BUSY_SNAPSHOT — the busy handler is not
+//! consulted for snapshot upgrades — surfacing as
+//! `DB_BUSY_MESSAGE` ("数据库忙，请稍后重试"), or as the raw
+//! "database is locked" on the few paths that do not map
+//! through `db_err`. That is the product contract, not a
+//! test artifact: a concurrent writer must retry the
+//! whole operation, exactly as the client dispatch
+//! throat does. Every contended write below therefore
+//! goes through `retry_busy` (busy verdicts only,
+//! bounded, with backoff; non-busy errors fail fast),
+//! re-running the whole operation so no stale snapshot
+//! is carried into the retry, and the assertions stay on
+//! the landed state. Fixing this in the product would
+//! mean changing transaction modes wholesale
+//! (BEGIN IMMEDIATE everywhere); that is deliberately
+//! not done here.
 
 mod common;
 
 use common::{deck_bytes_multi, temp_root};
 
 use qimu_core::module_model::{VersionKind, ORPHAN_PAGE_GRACE_MS};
-use qimu_core::store::Store;
+use qimu_core::store::{Store, DB_BUSY_MESSAGE};
 use qimu_core::store_gc::FILE_GC_GRACE_MS;
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -36,20 +60,53 @@ fn count(root: &Path, sql: &str) -> i64 {
     raw(root).query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
-/// Import the way a client does under contention: a
-/// busy verdict is retried whole (fresh open, fresh
-/// import), exactly the throat contract. Bounded so a
-/// real deadlock fails the test instead of hanging CI.
-fn import_with_retry(root: &Path, module_id: &str, deck: &[u8]) -> Result<(), String> {
+/// Whether an error string is a SQLite contention
+/// failure — the same predicate the client dispatch
+/// throat retries on (local_dispatch/dispatch.rs):
+/// `db_err` maps busy/locked failures to the distinct
+/// `DB_BUSY_MESSAGE` wording, and the raw SQLite texts
+/// are matched too, for the few core paths that surface
+/// a rusqlite error without going through `db_err`.
+/// Nothing else is ever retried.
+fn is_busy_error(error: &str) -> bool {
+    error == DB_BUSY_MESSAGE
+        || error.contains("database is locked")
+        || error.contains("database table is locked")
+}
+
+/// Run one whole operation the way a client does under
+/// contention: a busy verdict (see the file header —
+/// SQLITE_BUSY_SNAPSHOT bypasses the 30s busy timeout)
+/// re-runs the operation from the top, with backoff so
+/// snapshot losers do not retry in lockstep and collide
+/// again. Bounded so a real deadlock fails the test
+/// instead of hanging CI; non-busy errors fail fast so
+/// a genuine defect is never retried into a pass.
+fn retry_busy<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let mut last = String::new();
-    for _ in 0..100 {
-        let mut store = Store::open(root)?;
-        match store.import_module_pptx(module_id, "deck.pptx", deck, Some("zh")) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = e,
+    for attempt in 0..200u32 {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_busy_error(&error) => {
+                last = error;
+                let backoff_ms = (1u64 << attempt.min(5)).min(32);
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+            Err(error) => return Err(error),
         }
     }
-    Err(format!("import never landed after retries: {last}"))
+    Err(format!("operation stayed busy after 200 attempts: {last}"))
+}
+
+/// Import under contention: fresh open, fresh import on
+/// every attempt, so no stale snapshot survives a busy
+/// verdict.
+fn import_with_retry(root: &Path, module_id: &str, deck: &[u8]) -> Result<(), String> {
+    retry_busy(|| {
+        let mut store = Store::open(root)?;
+        store.import_module_pptx(module_id, "deck.pptx", deck, Some("zh"))?;
+        Ok(())
+    })
 }
 
 #[test]
@@ -62,12 +119,18 @@ fn eight_clients_writing_folders_concurrently_all_land() {
         let root = root.clone();
         let barrier = Arc::clone(&barrier);
         joins.push(std::thread::spawn(move || {
-            let store = Store::open(&root).unwrap();
+            let store = retry_busy(|| Store::open(&root)).unwrap();
             barrier.wait();
             for i in 0..25 {
-                store
-                    .create_folder(&format!("client{client}-folder{i}"), None, "library", None)
-                    .unwrap();
+                retry_busy(|| {
+                    store.create_folder(
+                        &format!("client{client}-folder{i}"),
+                        None,
+                        "library",
+                        None,
+                    )
+                })
+                .unwrap();
             }
         }));
     }
@@ -198,10 +261,15 @@ fn held_write_lock_blocks_writer_but_not_snapshot_reader() {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let writer_root: PathBuf = root.clone();
     let writer = std::thread::spawn(move || {
-        let store = Store::open(&writer_root).unwrap();
-        store
-            .create_folder("after", None, "library", None)
-            .unwrap();
+        // Whole operation retried on a busy verdict, per
+        // the file-header contract; while A holds the
+        // lock it can neither queue through nor land, so
+        // the empty channel below stays deterministic.
+        retry_busy(|| -> Result<_, String> {
+            let store = Store::open(&writer_root)?;
+            store.create_folder("after", None, "library", None)
+        })
+        .unwrap();
         done_tx.send(()).unwrap();
     });
     assert!(
@@ -209,8 +277,9 @@ fn held_write_lock_blocks_writer_but_not_snapshot_reader() {
         "writer must not complete behind a held write lock"
     );
 
-    // A commits; B's queued write lands (busy timeout
-    // absorbs the contention, nothing is lost).
+    // A commits; B's write lands (queued by the busy
+    // timeout or retried whole on a busy verdict —
+    // either way nothing is lost).
     holder.execute_batch("COMMIT").unwrap();
     drop(holder);
     writer.join().unwrap();
@@ -248,7 +317,7 @@ fn file_gc_candidate_referenced_by_another_client_inside_grace_is_rescued() {
         )
         .unwrap();
     // First sighting: stamped as an orphan candidate.
-    let r = sweeper.sweep_orphan_files_at(T0).unwrap();
+    let r = retry_busy(|| sweeper.sweep_orphan_files_at(T0)).unwrap();
     assert_eq!(r.deleted, 0);
 
     // Inside the grace window another client references
@@ -267,9 +336,7 @@ fn file_gc_candidate_referenced_by_another_client_inside_grace_is_rescued() {
     }
 
     // Past the grace, the sweep must rescue, not delete.
-    let r = sweeper
-        .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
-        .unwrap();
+    let r = retry_busy(|| sweeper.sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)).unwrap();
     assert_eq!(r.deleted, 0, "referenced inside grace: never deleted");
     assert!(sweeper.file_path(&hash).exists());
     assert_eq!(sweeper.file_get(&hash).unwrap(), b"soon-referenced");
@@ -290,7 +357,7 @@ fn orphan_page_referenced_by_another_client_inside_grace_is_rescued() {
                VALUES('pg-orphan','{hash}','fp-orphan');"
         ))
         .unwrap();
-    let r = sweeper.sweep_orphaned_module_pages_at(T0).unwrap();
+    let r = retry_busy(|| sweeper.sweep_orphaned_module_pages_at(T0)).unwrap();
     assert_eq!(r.deleted, 0);
     assert_eq!(r.new_candidates, 1);
 
@@ -315,8 +382,7 @@ fn orphan_page_referenced_by_another_client_inside_grace_is_rescued() {
             .unwrap();
     }
 
-    let r = sweeper
-        .sweep_orphaned_module_pages_at(T0 + ORPHAN_PAGE_GRACE_MS)
+    let r = retry_busy(|| sweeper.sweep_orphaned_module_pages_at(T0 + ORPHAN_PAGE_GRACE_MS))
         .unwrap();
     assert_eq!(r.deleted, 0, "re-referenced inside grace: rescued");
     assert!(r.rescued >= 1);
@@ -353,10 +419,9 @@ fn two_sweepers_racing_one_expired_orphan_both_succeed_file_gone() {
         let root = root.clone();
         let barrier = Arc::clone(&barrier);
         joins.push(std::thread::spawn(move || {
-            let store = Store::open(&root).unwrap();
+            let store = retry_busy(|| Store::open(&root)).unwrap();
             barrier.wait();
-            store
-                .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
+            retry_busy(|| store.sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1))
                 .map(|r| r.deleted)
         }));
     }
@@ -381,9 +446,9 @@ fn concurrent_identical_blob_puts_converge_on_one_object() {
         let root = root.clone();
         let barrier = Arc::clone(&barrier);
         joins.push(std::thread::spawn(move || {
-            let store = Store::open(&root).unwrap();
+            let store = retry_busy(|| Store::open(&root)).unwrap();
             barrier.wait();
-            store.file_put(b"same-bytes-from-eight-clients").unwrap()
+            retry_busy(|| store.file_put(b"same-bytes-from-eight-clients")).unwrap()
         }));
     }
     let hashes: HashSet<String> = joins
