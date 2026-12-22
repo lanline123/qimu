@@ -108,12 +108,23 @@ pub(crate) fn before_open(data: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn record_version(data: &Path) -> Result<(), String> {
+    // Record the version first, then clear the snapshot marker.
+    // The old order could delete the marker and then fail writing
+    // the version: the next start saw a version mismatch with no
+    // marker and snapshotted the already-migrated database as if
+    // it were the pre-upgrade state, orphaning the real snapshot.
+    // In this order a failed version write leaves the marker (and
+    // snapshot reuse) intact, and a failed marker removal leaves
+    // a stale marker that before_open ignores by prefix on the
+    // next upgrade — so that failure only warns instead of
+    // killing an already-listening server.
+    fs::write(data.join(".server-build"), build()).map_err(|e| e.to_string())?;
     match fs::remove_file(data.join(".upgrade-pending")) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("清除升级快照标记失败：{e}")),
+        Err(e) => eprintln!("警告：清除升级快照标记失败（下次升级将自动覆盖）：{e}"),
     }
-    fs::write(data.join(".server-build"), build()).map_err(|e| e.to_string())
+    Ok(())
 }
 
 fn initial_secret(path: &Path, password: &str) -> Result<(), String> {

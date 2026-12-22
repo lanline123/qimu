@@ -54,6 +54,31 @@ if ($Action -ne 'Remove') {
     if ($port -lt 1 -or $port -gt 65535) { throw 'QIMU_PORT must be between 1 and 65535.' }
 }
 if ($Action -ne 'Install') {
+    if ($Action -eq 'Stop') {
+        # Upgrade prechecks, before stopping anything or replacing
+        # files: a disabled service or a third-party listener on
+        # the target port would otherwise surface only after the
+        # new binaries are in place, with no rollback. Remove is
+        # exempt: uninstall must never be blocked by either.
+        if ($service -and $record.StartMode -eq 'Disabled') {
+            throw 'QimuServer service is disabled. Set its startup type to Automatic or Manual, or uninstall it, then retry.'
+        }
+        $servicePid = if ($service) { $record.ProcessId } else { 0 }
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+        foreach ($ownerPid in @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)) {
+            if ($servicePid -gt 0 -and $ownerPid -eq $servicePid) { continue }
+            $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            $ownerPath = $null
+            if ($owner) { try { $ownerPath = $owner.Path } catch {} }
+            # The old console instance of this installation may
+            # still hold the port here; the installer asks the user
+            # to close it before replacing files, so it is not a
+            # third-party conflict.
+            if ($ownerPath -and $ownerPath -eq $exe) { continue }
+            $ownerName = if ($owner) { $owner.ProcessName } else { 'unknown' }
+            throw "Port $port is already in use by $ownerName (PID $ownerPid), not by QimuServer. Free the port or change QIMU_PORT, then retry."
+        }
+    }
     if ($service) {
         if ($service.Status -ne "Stopped") { Stop-Service QimuServer -ErrorAction Stop }
         $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
@@ -78,6 +103,17 @@ if ($service -or $ServiceMode) {
         if ($LASTEXITCODE -ne 0) { throw 'Cannot create QimuServer' }
         New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\QimuServer' -Name Environment -PropertyType MultiString -Value @("QIMU_SERVER_DATA_DIR=$root\data","QIMU_BACKUP_DIR=$root\backups") -Force | Out-Null
     }
+    # Remove the console autostart as soon as the service exists,
+    # not after the health check. Once the service is created its
+    # database lives under $root\data, which a console start does
+    # not know about: a leftover Run entry would open a second,
+    # empty database at the next logon (split-brain), so it is
+    # never a usable fallback. The genuine fallback case --
+    # creation refused because console data exists elsewhere --
+    # throws during validation above, before this point, and
+    # keeps the Run entry. A health-check failure from here is
+    # reported to the installer instead.
+    Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name QimuServer -ErrorAction SilentlyContinue
     Start-Service QimuServer
     $serverPid = (Get-CimInstance Win32_Service -Filter "Name='QimuServer'").ProcessId
 } else {
@@ -91,9 +127,6 @@ while ((Get-Date) -lt $deadline) {
         $reply = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2
         if ($reply.service -eq 'qimu-server' -and $reply.status -eq 'ok' -and
             (Get-NetTCPConnection -State Listen -LocalPort $port -OwningProcess $serverPid -ErrorAction SilentlyContinue)) {
-            if ($service -or $ServiceMode) {
-                Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name QimuServer -ErrorAction SilentlyContinue
-            }
             exit 0
         }
     } catch {}

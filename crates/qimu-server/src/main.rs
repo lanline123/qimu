@@ -441,21 +441,19 @@ fn resolve_data_dir() -> std::path::PathBuf {
     let user = PathBuf::from(home).join(".qimu").join("server-data");
     #[cfg(windows)]
     if let Some(pd) = std::env::var_os("ProgramData") {
+        // The shared directory is recognised only when a legacy
+        // database already lives there; never create it here. A
+        // fresh console install runs elevated, so creating and
+        // probing %ProgramData%\启幕\data succeeds during install —
+        // but the HKCU Run autostart later runs unelevated and
+        // cannot open the admin-created database, locking the
+        // server out on its second start. Fresh installs fall
+        // through to the current user's directory, which the
+        // autostart account can always write. Service mode is
+        // unaffected: it passes QIMU_SERVER_DATA_DIR explicitly.
         let shared = PathBuf::from(pd).join("启幕").join("data");
         if existing(&shared) {
             return shared;
-        }
-        // An elevated upgrade can now write ProgramData even when the
-        // original installation had to use the current user's directory.
-        if existing(&user) {
-            return user;
-        }
-        if std::fs::create_dir_all(&shared).is_ok() {
-            let probe = shared.join(qimu_core::auth::new_id(".qimu-write-probe"));
-            if std::fs::File::create_new(&probe).is_ok() {
-                let _ = std::fs::remove_file(probe);
-                return shared;
-            }
         }
     }
     user
