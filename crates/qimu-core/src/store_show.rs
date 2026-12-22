@@ -413,7 +413,19 @@ impl Store {
             Some((ms, id)) => stmt.query(params![ms, id]),
             None => stmt.query([]),
         }.map_err(db_err)?;
-        let groups = self.visible_groups(user)?;
+        // A visible-groups failure degrades to "no group is
+        // visible" (the old per-item unwrap_or(false) posture),
+        // not a failed page. The direction is fail-closed:
+        // Some(empty) can only see less than the true set —
+        // never the None (unrestricted) arm — and items still
+        // have to pass the independent scope/share checks.
+        let groups = match self.visible_groups(user) {
+            Ok(groups) => groups,
+            Err(e) => {
+                eprintln!("visible groups lookup failed, degrading to none visible: {e}");
+                Some(std::collections::HashSet::new())
+            }
+        };
         let mut scopes = HashMap::new();
         let mut memberships = None;
         let mut shares = None;

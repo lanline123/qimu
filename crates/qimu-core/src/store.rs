@@ -1573,11 +1573,15 @@ pub struct LibraryRestoreOutcome {
 ///    the raw db/-wal/-shm bytes are copied instead, so
 ///    the pre-restore state survives either way; only a
 ///    failure of both aborts.
-/// 3. Backup content files merge into `files/`
-///    additively, repairing damaged objects from verified copies.
-/// 4. The database swaps in via a staged copy, and the
-///    old -wal/-shm sidecars are removed so they can never
-///    replay over the restored database.
+/// 3. The backup snapshot's referenced content files merge
+///    into `files/` additively, repairing damaged objects
+///    from verified copies; unreferenced objects in the
+///    backup are ignored.
+/// 4. The database swaps in via a staged copy. A leftover
+///    current-library WAL is checkpoint-merged into the old
+///    database first (never moved aside), so no committed
+///    transaction is dropped and no stale sidecar can replay
+///    over the restored database.
 pub fn restore_library_backup(
     root: &Path,
     backup: &Path,
@@ -1603,6 +1607,12 @@ pub fn restore_library_backup(
         return Err("备份与当前库是同一个文件，已拒绝恢复".into());
     }
     let _exclusive = crate::store_backup::library_guard(root, true)?;
+    // A publish interrupted under the old move-aside scheme may
+    // have displaced this library's WAL; put it back before the
+    // pre-restore snapshot so the snapshot holds those
+    // transactions too. Publish re-checks, but by then the
+    // snapshot would already have missed them.
+    crate::store_backup::recover_displaced_wal(&db_path)?;
     // Directory backups must be self-contained. A database-only snapshot
     // may rely on objects already present at its destination.
     let mut wal = src_db.as_os_str().to_owned();
@@ -1613,7 +1623,7 @@ pub fn restore_library_backup(
     let object_root = if backup.is_dir() { backup } else { root };
     crate::module_model::verify_backup_file(&src_db)
         .map_err(|e| format!("备份校验失败，已拒绝恢复（当前库未改动）：{e}"))?;
-    crate::store_backup::verify_contents(&src_db, object_root, &mut |_| Ok(()))
+    let referenced = crate::store_backup::verify_contents(&src_db, object_root, &mut |_| Ok(()))
         .map_err(|e| format!("备份内容不完整，已拒绝恢复（当前库未改动）：{e}"))?;
     // 2. Snapshot the current database.
     let mut pre_restore_backup = None;
@@ -1648,10 +1658,13 @@ pub fn restore_library_backup(
             }
         }
     }
-    // Only validated objects may replace damaged copies. Keep every
-    // unrelated object so that the pre-restore snapshot remains usable.
+    // Only the backup snapshot's referenced objects merge in
+    // (exactly the set verified above); a corrupt unreferenced
+    // orphan in the backup cannot block the restore. Keep
+    // every unrelated object already here so that the
+    // pre-restore snapshot remains usable.
     let files_copied = if let Some(src) = src_files {
-        crate::store_backup::merge_objects(&src, root, &mut |_| Ok(()))?
+        crate::store_backup::merge_objects(&src, root, &referenced, &mut |_| Ok(()))?
     } else {
         0
     };

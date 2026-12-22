@@ -1527,39 +1527,57 @@ impl Store {
             if share_expired(&s) {
                 continue;
             }
-            let by_claim = claimed.contains(s["id"].as_str().unwrap_or(""));
-            // Inbox password gate (tail D): a password
-            // share grants no content access to an
-            // identity recipient who has not unlocked
-            // it — the card stands in the inbox, the
-            // content behind it stays shut.
-            if !by_claim && s["has_password"] == true
-                && s["from_user"] != user.id.as_str()
-                && !self.share_unlocked_by(s["id"].as_str().unwrap_or(""), &user.id)?
-            {
-                continue;
-            }
-            let granted = by_claim || match s["target_kind"].as_str() {
-                Some("user") => s["target_id"] == user.id,
-                Some("group") => my_groups.iter().any(|g| Some(g.as_str()) == s["target_id"].as_str()),
-                Some("dept") => {
-                    let mut found = false;
-                    if let Some(t) = s["target_id"].as_str() {
-                        for d in &my_depts {
-                            if self.dept_within(d, t)? {
-                                found = true;
-                                break;
+            // Per-share isolation: an error evaluating one
+            // share (unlock lookup, department walk) skips
+            // that share only — fail-closed for it, since an
+            // errored share grants nothing — instead of
+            // discarding every other share's grant with it.
+            let granted = (|| -> SResult<bool> {
+                let by_claim = claimed.contains(s["id"].as_str().unwrap_or(""));
+                // Inbox password gate (tail D): a password
+                // share grants no content access to an
+                // identity recipient who has not unlocked
+                // it — the card stands in the inbox, the
+                // content behind it stays shut.
+                if !by_claim && s["has_password"] == true
+                    && s["from_user"] != user.id.as_str()
+                    && !self.share_unlocked_by(s["id"].as_str().unwrap_or(""), &user.id)?
+                {
+                    return Ok(false);
+                }
+                Ok(by_claim || match s["target_kind"].as_str() {
+                    Some("user") => s["target_id"] == user.id,
+                    Some("group") => {
+                        my_groups.iter().any(|g| Some(g.as_str()) == s["target_id"].as_str())
+                    }
+                    Some("dept") => {
+                        let mut found = false;
+                        if let Some(t) = s["target_id"].as_str() {
+                            for d in &my_depts {
+                                if self.dept_within(d, t)? {
+                                    found = true;
+                                    break;
+                                }
                             }
                         }
+                        found
                     }
-                    found
+                    _ => false,
+                })
+            })();
+            match granted {
+                Ok(true) => {
+                    reachable.insert(id.to_owned());
+                    if only.is_some() {
+                        break;
+                    }
                 }
-                _ => false,
-            };
-            if granted {
-                reachable.insert(id.to_owned());
-                if only.is_some() {
-                    break;
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!(
+                        "share {} reachability check failed, share skipped: {e}",
+                        s["id"].as_str().unwrap_or("?")
+                    );
                 }
             }
         }

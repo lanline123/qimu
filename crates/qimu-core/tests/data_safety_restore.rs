@@ -45,6 +45,9 @@ fn backup_directory_restores_and_snapshots_the_current_library_first() {
         let store = Store::open(&root).unwrap();
         store.create_folder("before-backup", None, "library", None).unwrap();
         blob_hash = store.file_put(b"content-bytes").unwrap();
+        // Referenced by a row: backups carry the snapshot's
+        // referenced set, not every object on disk.
+        store.insert_export(&delivery(&blob_hash)).unwrap();
         store.backup_to(&backup_dir).unwrap();
         // Mutate after the backup: a new folder, and the
         // content file deleted from the live library.
@@ -384,4 +387,151 @@ fn prepared_snapshot_survives_a_second_writer_and_sweeper() {
     assert_eq!(copy.list_exports(None).unwrap().len(), 1);
     assert_eq!(copy.file_get(&hash).unwrap(), b"export");
     assert!(other.list_exports(None).unwrap().is_empty());
+}
+
+#[test]
+fn corrupt_unreferenced_orphan_blocks_neither_backup_nor_restore() {
+    let root = temp_root("orphan-root");
+    let backup = temp_root("orphan-backup");
+    let orphan_in_backup;
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("before", None, "library", None).unwrap();
+        let hash = store.file_put(b"referenced").unwrap();
+        store.insert_export(&delivery(&hash)).unwrap();
+        // An unreferenced object whose bytes no longer hash to
+        // its address: the local backup copies the snapshot's
+        // referenced set only, so this orphan is never read.
+        let orphan = store.file_put(b"orphan-bytes").unwrap();
+        let orphan_path = store.file_path(&orphan);
+        std::fs::write(&orphan_path, b"corrupt").unwrap();
+        store.backup_to(&backup).unwrap();
+        orphan_in_backup = backup.join(orphan_path.strip_prefix(&root).unwrap());
+        assert!(
+            !orphan_in_backup.exists(),
+            "unreferenced orphan must not be carried into the backup"
+        );
+        // The same corrupt orphan planted in the backup must
+        // not block the restore either.
+        std::fs::create_dir_all(orphan_in_backup.parent().unwrap()).unwrap();
+        std::fs::write(&orphan_in_backup, b"corrupt").unwrap();
+        store.create_folder("after", None, "library", None).unwrap();
+    }
+    restore_library_backup(&root, &backup).unwrap();
+    assert_eq!(
+        folder_names(&Store::open(&root).unwrap()),
+        vec!["before".to_string()]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&backup).unwrap();
+}
+
+#[test]
+fn corrupt_referenced_object_fails_backup_even_when_destination_copy_is_good() {
+    let root = temp_root("refcorrupt-root");
+    let backup = temp_root("refcorrupt-backup");
+    let store = Store::open(&root).unwrap();
+    let hash = store.file_put(b"referenced").unwrap();
+    store.insert_export(&delivery(&hash)).unwrap();
+    store.backup_to(&backup).unwrap();
+    let published = std::fs::read(backup.join("qimu.db")).unwrap();
+    std::fs::write(store.file_path(&hash), b"corrupt").unwrap();
+    assert!(store.backup_to(&backup).is_err());
+    assert_eq!(
+        std::fs::read(backup.join("qimu.db")).unwrap(),
+        published,
+        "failed backup must not replace the previous snapshot"
+    );
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&backup).unwrap();
+}
+
+/// Leave `root` as a crash would: the main database file does
+/// not hold the `wal-only` folder, the returned WAL bytes do.
+fn stage_wal_only_folder(root: &Path) -> Vec<u8> {
+    let db = root.join("qimu.db");
+    let saved_db = std::fs::read(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO folders(id, name, scope) VALUES('fld-wal', 'wal-only', 'library')",
+        [],
+    )
+    .unwrap();
+    let wal = std::fs::read(root.join("qimu.db-wal")).unwrap();
+    assert!(!wal.is_empty(), "insert must land in the WAL");
+    drop(conn);
+    // Undo the checkpoint-on-close: restore the pre-insert
+    // database file and drop any sidecars it left.
+    std::fs::write(&db, saved_db).unwrap();
+    let _ = std::fs::remove_file(root.join("qimu.db-wal"));
+    let _ = std::fs::remove_file(root.join("qimu.db-shm"));
+    wal
+}
+
+fn snapshot_has_wal_only_folder(outcome: &qimu_core::store::LibraryRestoreOutcome) {
+    let pre = outcome.pre_restore_backup.as_ref().unwrap();
+    let conn = Connection::open(pre).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM folders WHERE name='wal-only'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1, "pre-restore snapshot must hold the WAL transaction");
+}
+
+#[test]
+fn restore_checkpoints_a_leftover_wal_instead_of_displacing_it() {
+    let root = temp_root("walckpt-root");
+    let backup = temp_root("walckpt-backup");
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("before", None, "library", None).unwrap();
+        store.backup_to(&backup).unwrap();
+    }
+    let wal = stage_wal_only_folder(&root);
+    std::fs::write(root.join("qimu.db-wal"), &wal).unwrap();
+    let outcome = restore_library_backup(&root, &backup).unwrap();
+    snapshot_has_wal_only_folder(&outcome);
+    assert!(
+        !root.join("qimu.db-wal").exists(),
+        "no stale WAL may sit beside the restored database"
+    );
+    assert_eq!(
+        folder_names(&Store::open(&root).unwrap()),
+        vec!["before".to_string()]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&backup).unwrap();
+}
+
+#[test]
+fn restore_recovers_a_wal_displaced_by_an_interrupted_old_publish() {
+    let root = temp_root("walold-root");
+    let backup = temp_root("walold-backup");
+    {
+        let store = Store::open(&root).unwrap();
+        store.create_folder("before", None, "library", None).unwrap();
+        store.backup_to(&backup).unwrap();
+    }
+    // The old publish moved the WAL aside, then crashed before
+    // the rename: staged file and displaced WAL side by side,
+    // old database still in place without its transactions.
+    let wal = stage_wal_only_folder(&root);
+    std::fs::write(root.join(".qimu.db.partial_deadbeef"), b"staged").unwrap();
+    std::fs::write(root.join(".qimu.db.partial_deadbeef-wal.old"), &wal).unwrap();
+    let outcome = restore_library_backup(&root, &backup).unwrap();
+    snapshot_has_wal_only_folder(&outcome);
+    assert!(
+        !root.join(".qimu.db.partial_deadbeef-wal.old").exists(),
+        "displaced WAL must be put back and merged, not left aside"
+    );
+    assert_eq!(
+        folder_names(&Store::open(&root).unwrap()),
+        vec!["before".to_string()]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&backup).unwrap();
 }
