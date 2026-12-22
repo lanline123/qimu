@@ -1,5 +1,7 @@
 //! 导出组装：墙 / 索引 / 单元三路导出的字节生成与批量导出步进。
 
+mod options;
+
 use crate::*;
 use super::*;
 use crate::produce::{ExportBytesOrigin, PptxEstimateSource};
@@ -71,14 +73,6 @@ fn save_export_quality_pref(quality: ExportImageQuality) {
     save_client_settings(json!({ EXPORT_QUALITY_PREF_KEY: export_quality_pref_value(quality) }));
 }
 
-pub(crate) fn export_quality_label(quality: ExportImageQuality) -> &'static str {
-    match quality {
-        ExportImageQuality::Ppi220 => tr("高清 220 PPI"),
-        ExportImageQuality::Ppi150 => tr("标准 150 PPI"),
-        _ => tr("原始品质"),
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn export_quality_preferences() {
@@ -141,52 +135,6 @@ impl PptxEstimateUi {
             self.pending = None;
             self.result = Some(result);
         }
-    }
-
-    fn ui(&self, ui: &mut egui::Ui) -> bool {
-        let busy = self.pending.is_some();
-        let request = ui.horizontal(|ui| {
-            let clicked = ui.add_enabled(
-                !busy && self.quality.is_some(),
-                egui::Button::new(tr("预估导出大小")),
-            ).clicked();
-            if busy {
-                ui.spinner();
-                ui.label(tr("正在计算大小…"));
-            }
-            clicked
-        }).inner;
-        match &self.result {
-            Some(Ok(estimate)) => {
-                let size = crate::migration::mig_fmt_bytes(estimate.estimated_bytes);
-                let original = crate::migration::mig_fmt_bytes(estimate.original_bytes);
-                ui.label(craft_i18n::fmt(
-                    tr("预计约 {size}（原始品质约 {original}）"),
-                    &[("size", &size), ("original", &original)],
-                ));
-                if estimate.image_quality_degraded > 0 {
-                    ui.label(craft_i18n::fmt(
-                        tr("其中 {n} 张图片此前已压缩，导出时沿用现有画质，未放大。"),
-                        &[("n", &estimate.image_quality_degraded.to_string())],
-                    ));
-                }
-                // 安全识别保留：张数 + 原因分类（core 扩展字段，
-                // 见 REPORT 对接点 A-3）。
-                let kept: usize = estimate.safety_kept_reasons.iter().map(|(_, n)| *n).sum();
-                if kept > 0 {
-                    ui.label(safety_kept_notice(&estimate.safety_kept_reasons));
-                }
-            }
-            Some(Err(error)) => {
-                ui.label(format!(
-                    "{}：{}",
-                    tr("未能估算导出大小"),
-                    humanize_estimate_error(error)
-                ));
-            }
-            None => {}
-        }
-        request
     }
 }
 
@@ -302,69 +250,51 @@ impl App {
     }
 
     pub(crate) fn pptx_export_ui(&mut self, ctx: &egui::Context) {
-        use ExportImageQuality::*;
         let Some(mut request) = self.pptx_export.take() else {
             return;
         };
         let mut start = false;
         let mut estimate = false;
         let quality_before = request.quality;
+        let viewport = ctx.content_rect();
         let dialog = crate::modal_kit::show(
             ctx,
             crate::modal_kit::ModalSpec::new(
-                egui::Id::new("pptx_export_image_quality"),
+                egui::Id::unique("pptx_export_image_quality"),
                 tr("导出 PPTX"),
                 ChromeIcon::Export,
             )
-            .width(420.0),
+            .width((viewport.width() - 72.0).clamp(240.0, 528.0)),
             |ui| {
-                // 当前档醒目：选中项加粗 + 顶部当前选择行。
-                ui.label(
-                    egui::RichText::new(craft_i18n::fmt(
-                        tr("当前选择：{quality}"),
-                        &[("quality", export_quality_label(request.quality))],
-                    ))
-                    .strong(),
-                );
-                for quality in [Original, Ppi220, Ppi150] {
-                    let label = export_quality_label(quality);
-                    let text = if request.quality == quality {
-                        egui::RichText::new(label).strong()
-                    } else {
-                        egui::RichText::new(label)
-                    };
-                    ui.radio_value(&mut request.quality, quality, text);
-                }
-                ui.label(tr("原始品质使用当前页面中的图片，不恢复历史原图。其他档位按需压缩 JPEG，保留 PNG、裁剪图和组合内图片。"));
-                ui.label(tr("优先复用合格的压缩副本，否则按需生成；无法安全压缩的图片保持不变，完成后会报告保留张数与原因。"));
-                ui.separator();
-                if ui.checkbox(&mut request.keep_layouts, tr("保留完整模板")).changed() {
-                    if let Some(id) = request.estimate.cancel_pending() {
-                        self.cancel_pptx_estimate(id);
-                    }
-                }
-                ui.weak(if request.keep_layouts {
-                    tr("保留所用母版的全部版式，方便在 PowerPoint 中新增页面。")
-                } else {
-                    tr("仅保留使用中的版式，减小文件体积。")
-                });
-                estimate = request.estimate.ui(ui);
-                ui.horizontal(|ui| {
-                    start = ui.button(tr("导出")).clicked();
-                    if ui.button(tr("取消")).clicked() {
-                        ui.close();
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .max_height((viewport.height() - 216.0).max(80.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let previous = request.keep_layouts;
+                        request.options_ui(ui);
+                        let pending = request.estimate.select_quality(request.quality);
+                        if let Some(id) = pending {
+                            self.cancel_pptx_estimate(id);
+                        }
+                        if previous != request.keep_layouts {
+                            if let Some(id) = request.estimate.cancel_pending() {
+                                self.cancel_pptx_estimate(id);
+                            }
+                        }
+                        if request.estimate.ui(ui) {
+                            if let Some(id) = request.estimate.cancel_pending() {
+                                self.cancel_pptx_estimate(id);
+                            } else {
+                                estimate = true;
+                            }
+                        }
+                    });
+                start = crate::modal_kit::footer(ui, tr("导出 PPTX"), true);
             },
         );
         let keep_layouts = request.keep_layouts;
-        if request.quality != quality_before {
+        if !start && request.quality != quality_before {
             save_export_quality_pref(request.quality);
-            if let Some(request_id) = request.estimate.select_quality(request.quality) {
-                self.cancel_pptx_estimate(request_id);
-            }
-        } else if let Some(request_id) = request.estimate.select_quality(request.quality) {
-            self.cancel_pptx_estimate(request_id);
         }
         if start {
             let quality = request.quality;
@@ -874,6 +804,21 @@ mod size_preview_tests {
 
     fn preview() -> Result<PptxSizeEstimate, String> {
         Ok(PptxSizeEstimate { original_bytes: 6000, estimated_bytes: 3000, image_quality_degraded: 0, safety_kept_reasons: Vec::new() })
+    }
+
+    #[test]
+    fn stopped_estimate_cannot_replace_same_quality_retry() {
+        let mut ui = PptxEstimateUi::default();
+        let quality = ExportImageQuality::Ppi220;
+        ui.select_quality(quality);
+        ui.pending = Some(18);
+        assert_eq!(ui.cancel_pending(), Some(18));
+        ui.pending = Some(19);
+        ui.finish(18, quality, preview());
+        assert_eq!(ui.pending, Some(19));
+        assert!(ui.result.is_none());
+        ui.finish(19, quality, preview());
+        assert!(matches!(ui.result, Some(Ok(_))));
     }
 
     #[test]
