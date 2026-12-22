@@ -1710,7 +1710,7 @@ impl LocalStore {
                     &mut original_package,
                     &original_manifest,
                 )?;
-                let original_bytes = original_package.to_bytes()?.len() as u64;
+                let original_bytes = original_package.to_delivery_bytes()?.len() as u64;
                 drop(original_package);
                 qimu_core::store_media::apply_media_derivative_plan(
                     &mut assembled,
@@ -1718,7 +1718,7 @@ impl LocalStore {
                 );
                 qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest)?;
                 qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest)?;
-                let deck = assembled.to_bytes()?;
+                let deck = assembled.to_delivery_bytes()?;
                 qimu_core::pptx::check_exportable(&deck)?;
                 let estimate = qimu_core::store_media::PptxSizeEstimate {
                     original_bytes,
@@ -1738,7 +1738,7 @@ impl LocalStore {
             }
             qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest)?;
             qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest)?;
-            let deck = assembled.to_bytes()?;
+            let deck = assembled.to_delivery_bytes()?;
             if estimate_only {
                 let estimate = qimu_core::store_media::PptxSizeEstimate {
                     original_bytes: deck.len() as u64,
@@ -1968,7 +1968,7 @@ impl LocalStore {
         let final_bytes = if swapped == 0 {
             bytes.to_vec()
         } else {
-            let prepared = package.to_bytes()?;
+            let prepared = package.to_delivery_bytes()?;
             qimu_core::pptx::check_exportable(&prepared)?;
             prepared
         };
@@ -2016,7 +2016,7 @@ impl LocalStore {
         if apply_media_derivative_plan(&mut package, &plan) == 0 {
             return Ok((None, plan.degraded_images(), plan.safety_kept_reasons()));
         }
-        let prepared = package.to_bytes()?;
+        let prepared = package.to_delivery_bytes()?;
         qimu_core::pptx::check_exportable(&prepared)?;
         Ok((
             Some(prepared),
@@ -2645,8 +2645,11 @@ impl LocalStore {
     /// Snapshot the local library database (`VACUUM INTO`) and all files
     /// under `files/` into `dest`.
     pub fn backup_to(&self, dest: &std::path::Path) -> Result<usize, String> {
-        let store = self.lock_timed("backup_to");
-        store.backup_to(dest)
+        self.prepare_backup(dest)?.finish(|_| Ok(()))
+    }
+
+    pub fn prepare_backup(&self, dest: &std::path::Path) -> Result<qimu_core::store_backup::LibraryBackup, String> {
+        self.lock_timed("backup_to").prepare_backup(dest)
     }
 
 }

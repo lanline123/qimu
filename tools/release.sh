@@ -47,7 +47,7 @@ if [[ $role == linux ]]; then
 fi
 case "$role" in
     client) packages=(-p qimu-client -p qimu-cli); files=(qimu-client.exe qimu.exe); script=启幕-客户端.nsi; setup=启幕-Setup.exe ;;
-    server) packages=(-p qimu-server); files=(qimu-server.exe deckcraft-cli.exe); script=启幕-服务器.nsi; setup=启幕服务端-Setup.exe ;;
+    server) packages=(-p qimu-server); files=(qimu-server.exe); script=启幕-服务器.nsi; setup=启幕服务端-Setup.exe ;;
     *) exit 2 ;;
 esac
 umask 077
@@ -72,14 +72,11 @@ sign() {
 }
 cargo build "${locked_args[@]}" --release --target "$target" "${packages[@]}"
 mkdir -p packaging/win
-if [[ $role == server ]]; then
-    (cd vendor/deckcraft && cargo build "${locked_args[@]}" --release --target "$target" -p deckcraft-cli)
-    cp "vendor/deckcraft/target/$target/release/deckcraft-cli.exe" packaging/win/
-else
+if [[ $role == client ]]; then
     cp packaging/使用说明.txt packaging/win/
 fi
 for f in "${files[@]}"; do
-    if [[ $f != deckcraft-cli.exe ]]; then cp "target/$target/release/$f" packaging/win/; fi
+    cp "target/$target/release/$f" packaging/win/
     sign "packaging/win/$f"
 done
 cp packaging/qimu.ico packaging/win/

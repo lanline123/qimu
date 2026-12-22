@@ -81,7 +81,7 @@ fn today_stamp() -> String {
 /// `relocate_library` uses: copied, they would name stale pids
 /// and stale shared state for the library's new home).
 fn copy_data_root(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
-    const SKIP: [&str; 3] = ["qimu-local.lock", "qimu-instances", "qimu.db-shm"];
+    const SKIP: [&str; 5] = [".qimu-library.lock", ".qimu-gc.lock", "qimu-local.lock", "qimu-instances", "qimu.db-shm"];
     std::fs::create_dir_all(new)?;
     for entry in std::fs::read_dir(old)? {
         let entry = entry?;
@@ -127,10 +127,15 @@ fn copy_data_root(old: &std::path::Path, new: &std::path::Path) -> std::io::Resu
 /// move the server's data out from under it — in that case the
 /// old home stays in place, untouched, as the backup.
 fn move_to_custom_root(old: &std::path::Path, new: &std::path::Path) -> Result<String, String> {
+    let library = old.join("library");
+    let _guard = library.join("qimu.db").exists()
+        .then(|| qimu_core::store::Store::begin_library_maintenance(&library)).transpose()?;
     copy_data_root(old, new).map_err(|e| format!("复制失败：{e}"))?;
     let skip = |rel: &str| {
         let rel = rel.replace('\\', "/");
         rel == "library/qimu-local.lock"
+            || rel == "library/.qimu-library.lock"
+            || rel == "library/.qimu-gc.lock"
             || rel == "library/qimu.db-shm"
             || rel.starts_with("library/qimu-instances/")
     };
@@ -587,7 +592,11 @@ pub(super) fn platform_cache_default() -> Option<std::path::PathBuf> {
     if std::path::Path::new("D:\\").is_dir() && dir_writable_probe(&cand) {
         Some(cand)
     } else {
-        None
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .map(|path| std::path::PathBuf::from(path).join("Qimu").join("cache"))
+            .filter(|path| dir_writable_probe(path))
+            .or_else(|| Some(std::env::temp_dir().join("Qimu").join("cache")))
     }
 }
 

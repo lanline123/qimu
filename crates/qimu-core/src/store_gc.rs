@@ -431,6 +431,10 @@ impl Store {
         now: i64,
         limit: usize,
     ) -> SResult<FileGcReport> {
+        // A snapshot can still need objects retired after VACUUM INTO.
+        let Some(_sweep) = crate::store_backup::sweep_guard(&self.root)? else {
+            return Ok(FileGcReport::default());
+        };
         // A migration in flight renames received blobs
         // straight into the live file store before the
         // incoming database swaps in at next startup;

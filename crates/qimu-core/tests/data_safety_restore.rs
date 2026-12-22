@@ -253,3 +253,135 @@ fn empty_or_foreign_backup_is_refused_and_library_untouched() {
     std::fs::remove_file(&foreign).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+fn delivery(hash: &str) -> qimu_core::store::ExportRec {
+    qimu_core::store::ExportRec {
+        id: "delivery".into(), index_id: "idx".into(), branch: "main".into(),
+        commit_id: "commit".into(), tag: None, user_id: "owner".into(), created_ms: 1,
+        deck_hash: hash.into(), page_count: 1, kind: "pptx".into(),
+        deck_id: "deck".into(), manifest_json: "{}".into(),
+    }
+}
+
+#[test]
+fn delivery_rolls_back_on_io_error_and_does_not_overwrite_on_duplicate() {
+    let root = temp_root("delivery-rollback");
+    let store = Store::open(&root).unwrap();
+    let rec = delivery(&store.file_put(b"content").unwrap());
+    assert!(store.deliver_export(&rec, &root, b"content").is_err());
+    assert!(store.list_exports(None).unwrap().is_empty());
+    let path = root.join("out.pptx");
+    store.deliver_export(&rec, &path, b"content").unwrap();
+    assert!(store.deliver_export(&rec, &path, b"replacement").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"content");
+    assert_eq!(store.list_exports(None).unwrap().len(), 1);
+}
+
+#[test]
+fn restore_checks_references_repairs_corruption_and_requires_exclusive_access() {
+    let root = temp_root("restore-excl");
+    let backup = temp_root("backup-excl");
+    let store = Store::open(&root).unwrap();
+    let hash = store.file_put(b"content").unwrap();
+    let path = store.file_path(&hash);
+    store.insert_export(&delivery(&hash)).unwrap();
+    store.backup_to(&backup).unwrap();
+    assert!(restore_library_backup(&root, &backup).is_err());
+    store.create_folder("keep", None, "library", None).unwrap();
+    let src = backup.join(path.strip_prefix(&root).unwrap());
+    drop(store);
+    std::fs::remove_file(&src).unwrap();
+    assert!(restore_library_backup(&root, &backup).is_err());
+    std::fs::write(&src, b"broken").unwrap();
+    assert!(restore_library_backup(&root, &backup).is_err());
+    assert!(folder_names(&Store::open(&root).unwrap()).contains(&"keep".to_string()));
+    std::fs::write(&src, b"content").unwrap();
+    std::fs::write(&path, b"broken").unwrap();
+    restore_library_backup(&root, &backup).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"content");
+}
+
+#[test]
+fn cancelled_or_incomplete_backup_preserves_previous_snapshot() {
+    let root = temp_root("backup-fail");
+    let backup = temp_root("backup-good");
+    let store = Store::open(&root).unwrap();
+    store.backup_to(&backup).unwrap();
+    let db = backup.join("qimu.db");
+    let before = std::fs::read(&db).unwrap();
+    let hash = store.file_put(b"new").unwrap();
+    store.insert_export(&delivery(&hash)).unwrap();
+    let job = store.prepare_backup(&backup).unwrap();
+    assert!(job.finish(|_| Err("cancel".into())).is_err());
+    std::fs::remove_file(store.file_path(&hash)).unwrap();
+    assert!(store.backup_to(&backup).is_err());
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn backend_failure_never_publishes_a_partial_backup_or_writes_to_the_source() {
+    use qimu_core::blob::BlobStore;
+    use std::sync::Arc;
+    struct Unavailable;
+    impl BlobStore for Unavailable {
+        fn put(&self, _: &str, _: &[u8]) -> Result<(), String> { panic!("unexpected backfill") }
+        fn get(&self, _: &str) -> Result<Vec<u8>, String> { Err("offline".into()) }
+        fn exists(&self, _: &str) -> Result<bool, String> { Ok(false) }
+        fn delete(&self, _: &str) -> Result<(), String> { panic!("unexpected delete") }
+        fn list(&self) -> Result<Vec<String>, String> { Err("offline".into()) }
+        fn describe(&self) -> String { "remote-test".into() }
+    }
+    let root = temp_root("offline-root");
+    let backup = temp_root("offline-backup");
+    let store = Store::open(&root).unwrap();
+    let hash = store.file_put(b"fallback").unwrap();
+    let local = store.file_path(&hash);
+    store.insert_export(&delivery(&hash)).unwrap();
+    store.replace_blob_backend(Arc::new(Unavailable));
+    store.backup_to(&backup).unwrap();
+    std::fs::remove_file(local).unwrap();
+    let empty = temp_root("offline-missing");
+    assert!(store.backup_to(&empty).unwrap_err().contains("offline"));
+    assert!(!empty.join("qimu.db").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_locked_windows_delivery_keeps_the_original_and_rolls_back_history() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = temp_root("locked-export");
+    let store = Store::open(&root).unwrap();
+    let rec = delivery(&store.file_put(b"replacement").unwrap());
+    let path = root.join("existing.pptx");
+    std::fs::write(&path, b"old presentation").unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert!(store.deliver_export(&rec, &path, b"replacement").is_err());
+    drop(lock);
+    assert_eq!(std::fs::read(path).unwrap(), b"old presentation");
+    assert!(store.list_exports(None).unwrap().is_empty());
+}
+
+#[test]
+fn prepared_snapshot_survives_a_second_writer_and_sweeper() {
+    let root = temp_root("backup-parallel");
+    let backup = temp_root("backup-parallel-dest");
+    let source = Store::open(&root).unwrap();
+    let hash = source.file_put(b"export").unwrap();
+    source.insert_export(&delivery(&hash)).unwrap();
+    let job = source.prepare_backup(&backup).unwrap();
+    let other = Store::open(&root).unwrap();
+    Connection::open(root.join("qimu.db")).unwrap()
+        .execute("DELETE FROM exports", []).unwrap();
+    let now = qimu_core::auth::now_ms();
+    other.sweep_orphan_files_at(now).unwrap();
+    other.sweep_orphan_files_at(now + 365 * 86_400_000).unwrap();
+    job.finish(|_| Ok(())).unwrap();
+    let copy = Store::open_readonly(&backup).unwrap();
+    assert_eq!(copy.list_exports(None).unwrap().len(), 1);
+    assert_eq!(copy.file_get(&hash).unwrap(), b"export");
+    assert!(other.list_exports(None).unwrap().is_empty());
+}

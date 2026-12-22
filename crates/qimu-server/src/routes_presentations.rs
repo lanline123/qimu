@@ -151,26 +151,17 @@ pub(crate) async fn list_presentations(
     // Resolve each distinct anchor once, then serialize outside the lock.
     let (kept, summaries, submitter_names, total, names) = {
         let store = st.store.lock().unwrap();
-        let mut items = store.list_showroom(Some("live")).map_err(bad)?;
-        items.retain(|item| item.canon_index_id.is_some());
-        items.retain(|item| store.showroom_item_access(&user, item).unwrap_or(false));
+        // SQL has already ordered these by creation time and id. Check the
+        // inexpensive scope predicate before resolving membership for each row.
         let mut kept = Vec::new();
-        for item in items {
-            if scope_bucket_matches(&item.scope, bucket)? {
+        for item in store.list_showroom(Some("live")).map_err(bad)? {
+            if item.canon_index_id.is_some()
+                && scope_bucket_matches(&item.scope, bucket)?
+                && store.showroom_item_access(&user, &item).unwrap_or(false)
+            {
                 kept.push(item);
             }
         }
-        // Paginate only after access and scope filtering. Older clients
-        // omit limit and still receive the complete list.
-        // The order is total — newest first, id as the
-        // tiebreak — so same-millisecond rows cannot repeat
-        // or vanish across pages (fix-forward A-D6); the
-        // store list's created_ms order alone is not total.
-        kept.sort_by(|a, b| {
-            b.created_ms
-                .cmp(&a.created_ms)
-                .then_with(|| a.id.cmp(&b.id))
-        });
         let total = kept.len();
         let limit = limit.unwrap_or(kept.len());
         let kept: Vec<_> = kept.into_iter().skip(offset).take(limit).collect();
@@ -408,7 +399,7 @@ pub(crate) async fn presentation_thumb(
     // Resolution, the cache coordinates and the render
     // bytes are settled under the lock; the render itself
     // runs after it drops (version_thumb's pattern).
-    let (cache_dir, cache_file, render_bytes) = {
+    let (cache_dir, cache_file, render_bytes, cached) = {
         let store = st.store.lock().unwrap();
         let presentation = store
             .read_canon_presentation(
@@ -440,7 +431,8 @@ pub(crate) async fn presentation_thumb(
         if pg.content_hash.is_empty() {
             return Err(not_found());
         }
-        let render_bytes = if cache_file.exists() {
+        let cached = qimu_render::read_cached_png(&cache_file);
+        let render_bytes = if cached.is_some() {
             Vec::new()
         } else {
             store.file_get(&pg.content_hash).map_err(|e| {
@@ -450,17 +442,32 @@ pub(crate) async fn presentation_thumb(
                 ))
             })?
         };
-        (cache_dir, cache_file, render_bytes)
+        (cache_dir, cache_file, render_bytes, cached)
     };
-    if !cache_file.exists() {
+    let bytes = if let Some(bytes) = cached {
+        bytes
+    } else {
+        let target = cache_file.clone();
         tokio::task::spawn_blocking(move || {
-            qimu_render::render_frag_thumbs(&render_bytes, &cache_dir)
+            use std::hash::{Hash, Hasher};
+            // Bounded lock table. A concurrent miss for the same cover can
+            // reuse the first worker's result without another render.
+            static RENDERS: [std::sync::Mutex<()>; 64] =
+                [const { std::sync::Mutex::new(()) }; 64];
+            let mut key = std::collections::hash_map::DefaultHasher::new();
+            target.hash(&mut key);
+            let _guard = RENDERS[key.finish() as usize % RENDERS.len()]
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if qimu_render::read_cached_png(&target).is_none() {
+                qimu_render::render_frag_thumbs(&render_bytes, &cache_dir)?;
+            }
+            Ok::<(), String>(())
         })
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
-    }
-    let bytes = std::fs::read(&cache_file).map_err(|_| not_found())?;
+        qimu_render::read_cached_png(&cache_file).ok_or_else(not_found)?
+    };
     Ok(Json(json!({
         "item_id": id,
         "page": page,

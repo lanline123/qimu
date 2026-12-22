@@ -33,11 +33,17 @@ pub(super) fn install_system_fonts(ctx: &egui::Context) {
             continue;
         };
         fonts.font_data.insert(name.clone(), Arc::new(data));
-        // Install the default face before discovering CJK and other fallback glyphs.
-        // egui's private-use control symbols still need their icon face.
-        fonts
-            .families
-            .insert(family, vec![name, "egui-icons".into()]);
+        // Resolve Chinese before the first layout so the initial frame
+        // does not depend on a later fallback request and repaint.
+        let mut chain = vec![name];
+        if let Some(cjk) = provider.font_for(&FallbackRequest { cluster: "幕", family: &family }) {
+            if !chain.contains(&cjk.name) {
+                chain.push(cjk.name.clone());
+                fonts.font_data.entry(cjk.name).or_insert_with(|| Arc::new(cjk.data));
+            }
+        }
+        chain.push("egui-icons".into());
+        fonts.families.insert(family, chain);
     }
     crate::startup_mark("fonts_faces");
     fonts

@@ -232,7 +232,7 @@ pub(crate) fn build_export_canon(
     qimu_core::store_media::apply_media_derivative_plan(&mut package, &plan);
     qimu_core::manifest::refresh_exported_page_fps(&package, &mut manifest).map_err(bad)?;
     qimu_core::manifest::embed_manifest_into_package(&mut package, &manifest).map_err(bad)?;
-    let bytes = package.to_bytes().map_err(bad)?;
+    let bytes = package.to_delivery_bytes().map_err(bad)?;
     qimu_core::pptx::check_exportable(&bytes).map_err(bad)?;
     Ok((
         bytes,
@@ -638,7 +638,7 @@ pub(crate) fn finish_material_deck(
     qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
     qimu_core::manifest::refresh_exported_page_fps(&assembled, &mut manifest).map_err(bad)?;
     qimu_core::manifest::embed_manifest_into_package(&mut assembled, &manifest).map_err(bad)?;
-    let deck = assembled.to_bytes().map_err(bad)?;
+    let deck = assembled.to_delivery_bytes().map_err(bad)?;
     qimu_core::pptx::check_exportable(&deck).map_err(bad)?;
     Ok(Json(json!({
         "data_base64": b64e(&deck),

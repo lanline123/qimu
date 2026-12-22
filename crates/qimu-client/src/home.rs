@@ -102,54 +102,21 @@ impl App {
                     ui.add_space(5.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} · 版本 {}",
+                            "{} · {} {}",
                             tr("PPT 内容管理与索引系统"),
+                            tr("版本"),
                             env!("CARGO_PKG_VERSION")
                         ))
                         .size(13.0)
                         .color(palette_color(TEXT_WEAK)),
                     );
                     ui.add_space(20.0);
-                    self.home_search_ui(ui);
-                    ui.add_space(20.0);
                     let mut action = None;
-                    let unread = self.workspace_controls.unread;
-                    let updates_label = if unread > 0 {
-                        format!("{} · {unread}", tr("我的资料更新提醒"))
-                    } else {
-                        tr("我的资料更新提醒").to_string()
-                    };
-                    let mut actions: Vec<(&str, String, ChromeIcon)> = Vec::new();
-                    if super::settings_ui::products_enabled() {
-                        actions.push((
-                            "products",
-                            tr("产品中心").to_string(),
-                            ChromeIcon::Product,
-                        ));
-                    }
-                    actions.push((
-                        "showroom",
-                        tr("演示大厅").to_string(),
-                        ChromeIcon::Showroom,
-                    ));
-                    actions.push((
-                        "assemble",
-                        tr("组装演示").to_string(),
-                        ChromeIcon::NewIndex,
-                    ));
-                    actions.push((
-                        "favorites",
-                        tr("我的收藏").to_string(),
-                        ChromeIcon::Star,
-                    ));
-                    actions.push((
-                        "recent",
-                        tr("最近使用").to_string(),
-                        ChromeIcon::History,
-                    ));
-                    actions.push(("updates", updates_label, ChromeIcon::Bell));
-                    actions.push(("sample", tr("打开示例项目").to_string(), ChromeIcon::Showroom));
-                    actions.push(("import", tr("导入素材…").to_string(), ChromeIcon::Import));
+                    let actions = [
+                        ("import", tr("导入素材…").to_string(), ChromeIcon::Import),
+                        ("assemble", tr("组装演示").to_string(), ChromeIcon::NewIndex),
+                        ("sample", tr("打开示例项目").to_string(), ChromeIcon::Showroom),
+                    ];
                     home_grid(ui, wall_w, &actions, 202.0, |ui, width, (key, label, icon)| {
                         if self.home_action_card(ui, width, *icon, label) {
                             action = Some(*key);
@@ -157,28 +124,11 @@ impl App {
                     });
                     self.run_home_action(action);
                     ui.add_space(28.0);
-                    self.home_update_stats_ui(ui, wall_w);
-                    ui.add_space(28.0);
-                    self.home_recent_ui(ui, action == Some("recent"));
+                    self.home_recent_ui(ui, false);
+                    ui.add_space(20.0);
+                    ui.collapsing(tr("更新效果"), |ui| self.home_update_stats_ui(ui, wall_w));
                 });
             });
-    }
-
-    /// 首页与工具栏复用同一个搜索状态。
-    pub(super) fn home_search_ui(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width().min(560.0);
-        let response = ui.add_sized(
-            [width, 34.0],
-            egui::TextEdit::singleline(&mut self.workspace_controls.search_text)
-                .desired_width(width)
-                .align(egui::Align2::LEFT_CENTER)
-                .hint_text(tr("搜索模块、索引、页面…")),
-        );
-        if (response.has_focus() || response.lost_focus())
-            && ui.input(|input| input.key_pressed(egui::Key::Enter))
-        {
-            self.run_workspace_search();
-        }
     }
 
     pub(super) fn run_home_action(&mut self, action: Option<&str>) {
@@ -208,17 +158,38 @@ impl App {
 
     fn home_update_stats_ui(&mut self, ui: &mut egui::Ui, width: f32) {
         let now = client_now_ms();
-        if self.home_update_stats.is_none()
-            || now - self.home_update_stats_at_ms >= 30_000
-        {
-            self.home_update_stats_at_ms = now;
-            if let Ok(v) = self.call_work("GET", "/v1/update-effect-stats", None) {
-                self.home_update_stats = v.get("stats").cloned();
+        if let Some(rx) = &self.home_stats_rx {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.home_stats_rx = None;
+                    self.home_update_stats = result.ok().and_then(Result::ok);
+                    self.home_update_stats_at_ms = now;
+                }
             }
         }
-        let stats = self.home_update_stats.clone().unwrap_or_default();
+        if self.home_stats_rx.is_none() && now.saturating_sub(self.home_update_stats_at_ms) >= 30_000 {
+            self.home_update_stats_at_ms = now;
+            if let Some(local) = &self.local {
+                let root = local.root.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.home_stats_rx = Some(rx);
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let stats = qimu_core::store::Store::open_readonly(&root)
+                        .and_then(|store| store.update_effect_stats(now))
+                        .and_then(|stats| serde_json::to_value(stats).map_err(|e| e.to_string()));
+                    let _ = tx.send(stats);
+                    ctx.request_repaint();
+                });
+            }
+        }
+        let Some(stats) = self.home_update_stats.clone() else {
+            ui.label(if self.home_stats_rx.is_some() { tr("加载中…") } else { tr("读取失败") });
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+            return;
+        };
         let count = |key: &str| i(&stats, key).max(0);
-        ui.label(mini_title_text(tr("更新效果")));
         ui.add_space(4.0);
         // Caliber line: the auto-update counts name the day
         // their event ledger started recording, since landings

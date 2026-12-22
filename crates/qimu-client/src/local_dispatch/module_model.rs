@@ -2383,105 +2383,6 @@ fn post_modules_reseat(local: &LocalStore, body: &Value) -> Result<Value, String
     Ok(json!({ "reseated": ids.len() }))
 }
 
-/// The page order an imported fingerprint sequence takes
-/// inside a version's own sequence: for each imported
-/// position, the slot it occupies in the version. An
-/// identity order (same sequence) and a sequence the
-/// version does not hold whole both answer empty — only
-/// a true permutation is reported, which is exactly the
-/// shape a custom-order index would carry. Duplicate
-/// fingerprints consume distinct slots in order.
-fn import_page_order(imported: &[String], version_pages: &[String]) -> Vec<usize> {
-    if imported.len() != version_pages.len() || imported.is_empty() {
-        return Vec::new();
-    }
-    let mut used = vec![false; version_pages.len()];
-    let mut order = Vec::with_capacity(imported.len());
-    for fingerprint in imported {
-        let Some(slot) = version_pages
-            .iter()
-            .enumerate()
-            .find(|(i, fp)| !used[*i] && *fp == fingerprint)
-            .map(|(i, _)| i)
-        else {
-            return Vec::new();
-        };
-        used[slot] = true;
-        order.push(slot);
-    }
-    if order.iter().copied().eq(0..order.len()) {
-        Vec::new()
-    } else {
-        order
-    }
-}
-
-/// Placement facts for one landed into-existing import
-/// block (ruling 2026-12-21): whether the block reused a
-/// standing version (its id already stood in the module
-/// before the commit), the language group the block's
-/// pages match, and the permutation the imported order
-/// takes inside that group. Core's commit returns only
-/// (version, count), so the dispatch derives these from
-/// the pre-commit snapshot and the opened fingerprints —
-/// the completion prompt (reuse wording, custom-order
-/// index offer) reads them off the response.
-fn import_placement(
-    store: &qimu_core::store::Store,
-    pre_version_ids: &[String],
-    version: &qimu_core::module_model::ModuleVersion,
-    imported_fingerprints: &[String],
-) -> (bool, String, Vec<usize>) {
-    let reused = pre_version_ids.iter().any(|id| id == &version.id);
-    let languages = store.list_module_languages(&version.id).unwrap_or_default();
-    for group in &languages {
-        let pages = store
-            .list_module_pages(&version.id, &group.language)
-            .unwrap_or_default();
-        let fingerprints: Vec<String> =
-            pages.iter().map(|p| p.fingerprint.clone()).collect();
-        if fingerprints.len() == imported_fingerprints.len() {
-            let order = import_page_order(imported_fingerprints, &fingerprints);
-            // A whole-set match in any order: the group is
-            // the block's landing group whether the order
-            // came back identity (empty) or a permutation.
-            let mut a = fingerprints.clone();
-            let mut b = imported_fingerprints.to_vec();
-            a.sort();
-            b.sort();
-            if a == b {
-                return (reused, group.language.clone(), order);
-            }
-        }
-    }
-    let language = languages
-        .first()
-        .map(|g| g.language.clone())
-        .unwrap_or_default();
-    (reused, language, Vec::new())
-}
-
-/// Withdraw the permutation index core's into-existing
-/// commit builds on its own (ruling 2026-12-21: a
-/// reordered reuse only gets its custom-order index when
-/// the user confirms the completion prompt — the client
-/// then builds it through the standing index routes).
-/// The index is identified by diffing the index list
-/// across the commit under the store lock; it is binned
-/// and purged, and a failure to withdraw is reported to
-/// the caller instead of silently leaving it standing.
-fn withdraw_auto_permutation_index(
-    store: &mut qimu_core::store::Store,
-    pre_index_ids: &[String],
-) -> Result<(), String> {
-    let now = store.list_module_indexes()?;
-    for index in now.iter().filter(|ix| !pre_index_ids.contains(&ix.id)) {
-        store.delete_module_index(&index.id)?;
-        store.purge_module_index(&index.id)?;
-    }
-    Ok(())
-}
-
 fn post_modules_by_module_id_import_pptx(local: &LocalStore, body: &Value, module_id: &str) -> Result<Value, String> {
     let filename = body
         .get("filename")
@@ -2493,22 +2394,6 @@ fn post_modules_by_module_id_import_pptx(local: &LocalStore, body: &Value, modul
         .filter(|s| !s.trim().is_empty());
     let bytes = b64_field(body, "data_base64")?;
     let mut store = local.store.lock().unwrap();
-    // Placement snapshot (ruling 2026-12-21): the
-    // module's standing version ids and the index list,
-    // read before the commit so the response can name
-    // reuse and withdraw core's auto permutation index.
-    let pre_version_ids: Vec<String> = store
-        .list_module_versions(module_id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|v| v.id)
-        .collect();
-    let pre_index_ids: Vec<String> = store
-        .list_module_indexes()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|ix| ix.id)
-        .collect();
     // Planned commit (line P5-3, design §3): when the
     // caller opened the deck first (module-imports/open)
     // and hands the opened state back with a -- possibly
@@ -2523,48 +2408,7 @@ fn post_modules_by_module_id_import_pptx(local: &LocalStore, body: &Value, modul
             .map_err(|e| format!("导入打开状态无效：{e}"))?;
         let plan: Vec<ImportBlockSpec> = serde_json::from_value(plan_v.clone())
             .map_err(|e| format!("导入计划无效：{e}"))?;
-        let block_fingerprints: Vec<Vec<String>> = plan
-            .iter()
-            .map(|block| {
-                block
-                    .pages
-                    .iter()
-                    .filter_map(|i| opened.pages.get(*i))
-                    .map(|p| p.fingerprint.clone())
-                    .collect()
-            })
-            .collect();
-        let landed =
-            store.commit_module_import_planned(module_id, &opened, &plan, &bytes)?;
-        let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
-        let mut any_permutation = false;
-        let versions: Vec<Value> = landed
-            .into_iter()
-            .enumerate()
-            .map(|(n, (version, count))| {
-                let (reused, lang, order) = import_placement(
-                    &store,
-                    &pre_version_ids,
-                    &version,
-                    block_fingerprints.get(n).map(Vec::as_slice).unwrap_or(&[]),
-                );
-                any_permutation |= !order.is_empty();
-                json!({
-                    "version": version, "page_count": count,
-                    "reused": reused, "language": lang, "page_order": order,
-                })
-            })
-            .collect();
-        let mut warning = String::new();
-        if any_permutation {
-            if let Err(e) = withdraw_auto_permutation_index(&mut store, &pre_index_ids) {
-                warning = format!("自动排列索引未能撤下：{e}");
-            }
-        }
-        return Ok(json!({
-            "versions": versions, "page_count": page_count,
-            "index_warning": warning,
-        }));
+        return store.commit_interactive_import(module_id, &opened, Some(&plan), &bytes);
     }
     // One-shot: open here so the imported fingerprint
     // sequence is known for the placement facts — the
@@ -2577,25 +2421,7 @@ fn post_modules_by_module_id_import_pptx(local: &LocalStore, body: &Value, modul
     // (line A): pass the real filename so the import
     // ledger records it whole.
     let opened = store.open_module_import(&bytes, language, filename)?;
-    let imported: Vec<String> =
-        opened.pages.iter().map(|p| p.fingerprint.clone()).collect();
-    let (version, page_count) = store.commit_module_import(module_id, &opened, &bytes)?;
-    let (reused, lang, order) =
-        import_placement(&store, &pre_version_ids, &version, &imported);
-    let mut warning = String::new();
-    if !order.is_empty() {
-        if let Err(e) = withdraw_auto_permutation_index(&mut store, &pre_index_ids) {
-            warning = format!("自动排列索引未能撤下：{e}");
-        }
-    }
-    Ok(json!({
-        "version": version,
-        "page_count": page_count,
-        "reused": reused,
-        "language": lang,
-        "page_order": order,
-        "index_warning": warning,
-    }))
+    store.commit_interactive_import(module_id, &opened, None, &bytes)
 }
 
 fn post_module_imports_open(local: &LocalStore, body: &Value) -> Result<Value, String> {

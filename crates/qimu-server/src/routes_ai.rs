@@ -1091,9 +1091,11 @@ pub(crate) async fn post_admin_backup(State(st): State<St>, headers: HeaderMap) 
     let dest_blk = dest;
     let path_blk = path_str.clone();
     let files = tokio::task::spawn_blocking(move || -> Result<usize, (StatusCode, Json<Value>)> {
-        let store = st_blk.store.lock().unwrap();
         let staging = std::path::PathBuf::from(format!("{}.partial", dest_blk.display()));
-        let attempt = store.backup_to(&staging).map_err(bad)
+        std::fs::create_dir_all(staging.parent().unwrap()).map_err(|e| bad(e.to_string()))?;
+        std::fs::create_dir(&staging).map_err(|e| bad(e.to_string()))?;
+        let job = st_blk.store.lock().unwrap().prepare_backup(&staging);
+        let attempt = job.and_then(|j| j.finish(|_| Ok(()))).map_err(bad)
             .and_then(|files| std::fs::rename(&staging, &dest_blk)
                 .map(|()| files).map_err(|e| bad(e.to_string())));
         let files = match attempt {
@@ -1106,6 +1108,7 @@ pub(crate) async fn post_admin_backup(State(st): State<St>, headers: HeaderMap) 
                 return Err(e);
             }
         };
+        let store = st_blk.store.lock().unwrap();
         let _ = store.set_setting("last_backup_ms", &ts.to_string());
         let _ = store.set_setting("last_backup_path", &path_blk);
         let _ = store.set_setting("last_backup_files", &files.to_string());

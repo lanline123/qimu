@@ -1323,6 +1323,8 @@ mod snapshot_tests {
 
 pub struct Store {
     pub(crate) conn: Connection,
+    // Drop after the SQLite handle closes.
+    _library_guard: Option<std::fs::File>,
     pub(crate) root: PathBuf,
     /// The content-blob backend behind `file_put`/`file_get`
     /// (object-storage design, 2026-12-04): per-instance by
@@ -1337,6 +1339,7 @@ pub struct Store {
 impl Store {
     pub fn open(root: &Path) -> SResult<Store> {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        let guard = crate::store_backup::library_guard(root, false)?;
         let conn = Connection::open(root.join("qimu.db")).map_err(db_err)?;
         // Concurrency posture (audit L5): several processes may
         // legitimately open one data directory (the server, the
@@ -1435,6 +1438,7 @@ impl Store {
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
         let mut store = Store {
+            _library_guard: Some(guard),
             conn,
             root: root.to_path_buf(),
             blob: std::sync::RwLock::new(std::sync::Arc::new(crate::blob::LocalBlobStore::new(
@@ -1509,8 +1513,15 @@ impl Store {
     /// file is present and current for this connection to
     /// attach to.
     pub fn open_readonly(root: &Path) -> SResult<Store> {
+        let guard = crate::store_backup::reader_guard(root)?;
+        let mut store = Self::snapshot_reader(&root.join("qimu.db"), root)?;
+        store._library_guard = guard;
+        Ok(store)
+    }
+
+    pub(crate) fn snapshot_reader(path: &Path, root: &Path) -> SResult<Store> {
         let conn = Connection::open_with_flags(
-            root.join("qimu.db"),
+            path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(db_err)?;
@@ -1522,6 +1533,7 @@ impl Store {
         let _ = conn.pragma_update(None, "cache_size", -16384);
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
         Ok(Store {
+            _library_guard: None,
             conn,
             root: root.to_path_buf(),
             blob: std::sync::RwLock::new(std::sync::Arc::new(crate::blob::LocalBlobStore::new(
@@ -1551,7 +1563,7 @@ pub struct LibraryRestoreOutcome {
 }
 
 /// Restore a backup directory or a single database snapshot. Callers must
-/// close all connections to the destination first.
+/// close all connections first. The maintenance guard excludes live stores.
 /// 1. Verify integrity and require the current schema before touching the destination.
 /// 2. The current database is snapshotted next to itself
 ///    (`bak-prerestore`, verified). If VACUUM cannot read
@@ -1560,8 +1572,7 @@ pub struct LibraryRestoreOutcome {
 ///    the pre-restore state survives either way; only a
 ///    failure of both aborts.
 /// 3. Backup content files merge into `files/`
-///    additively (content-addressed: existing files are
-///    never overwritten or deleted).
+///    additively, repairing damaged objects from verified copies.
 /// 4. The database swaps in via a staged copy, and the
 ///    old -wal/-shm sidecars are removed so they can never
 ///    replay over the restored database.
@@ -1589,9 +1600,19 @@ pub fn restore_library_backup(
     if same {
         return Err("备份与当前库是同一个文件，已拒绝恢复".into());
     }
-    // 1. Verify the backup before touching anything.
+    let _exclusive = crate::store_backup::library_guard(root, true)?;
+    // Directory backups must be self-contained. A database-only snapshot
+    // may rely on objects already present at its destination.
+    let mut wal = src_db.as_os_str().to_owned();
+    wal.push("-wal");
+    if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+        return Err("备份仍有未合并的 WAL，请关闭库并重新生成快照".into());
+    }
+    let object_root = if backup.is_dir() { backup } else { root };
     crate::module_model::verify_backup_file(&src_db)
         .map_err(|e| format!("备份校验失败，已拒绝恢复（当前库未改动）：{e}"))?;
+    crate::store_backup::verify_contents(&src_db, object_root, &mut |_| Ok(()))
+        .map_err(|e| format!("备份内容不完整，已拒绝恢复（当前库未改动）：{e}"))?;
     // 2. Snapshot the current database.
     let mut pre_restore_backup = None;
     if std::fs::metadata(&db_path).map(|m| m.len() > 0).unwrap_or(false) {
@@ -1615,75 +1636,28 @@ pub fn restore_library_backup(
                 for suffix in ["-wal", "-shm"] {
                     let side = PathBuf::from(format!("{}{suffix}", db_path.display()));
                     if side.is_file() {
-                        let _ = std::fs::copy(
+                        std::fs::copy(
                             &side,
                             PathBuf::from(format!("{}{suffix}", raw.display())),
-                        );
+                        ).map_err(|e| format!("恢复前日志备份失败：{e}"))?;
                     }
                 }
                 pre_restore_backup = Some(raw);
             }
         }
     }
-    // 3. Merge backup content files additively.
-    let mut files_copied = 0usize;
-    if let Some(src) = src_files.filter(|d| d.is_dir()) {
-        fn merge_dir(src: &Path, dst: &Path, copied: &mut usize) -> SResult<()> {
-            std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-            for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let to = dst.join(entry.file_name());
-                if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                    merge_dir(&entry.path(), &to, copied)?;
-                } else if !to.exists() {
-                    std::fs::copy(entry.path(), &to)
-                        .map_err(|e| e.to_string())?;
-                    *copied += 1;
-                }
-            }
-            Ok(())
-        }
-        merge_dir(&src, &root.join("files"), &mut files_copied)?;
-    }
-    // 4. Swap the database in; stale sidecars never replay.
-    let staged = root.join(format!(
-        ".qimu.db.restore-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    std::fs::copy(&src_db, &staged).map_err(|e| e.to_string())?;
-    {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&staged)
-            .map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-    }
-    for suffix in ["-wal", "-shm"] {
-        let side = PathBuf::from(format!("{}{suffix}", db_path.display()));
-        if side.exists() {
-            std::fs::remove_file(&side).map_err(|e| e.to_string())?;
-        }
-    }
-    let displaced = root.join(format!(
-        ".qimu.db.displaced-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let had_db = db_path.exists();
-    if had_db {
-        std::fs::rename(&db_path, &displaced).map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = std::fs::rename(&staged, &db_path) {
-        if had_db {
-            let _ = std::fs::rename(&displaced, &db_path);
-        }
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("恢复换入数据库失败，已还原原库：{e}"));
-    }
-    if had_db {
-        let _ = std::fs::remove_file(&displaced);
-    }
+    // Only validated objects may replace damaged copies. Keep every
+    // unrelated object so that the pre-restore snapshot remains usable.
+    let files_copied = if let Some(src) = src_files {
+        crate::store_backup::merge_objects(&src, root, &mut |_| Ok(()))?
+    } else {
+        0
+    };
+    let staged = crate::store_backup::StagedDatabase::new(root);
+    std::fs::copy(&src_db, &staged.0).map_err(|e| e.to_string())?;
+    crate::module_model::verify_backup_file(&staged.0).map_err(db_err)?;
+    crate::store_backup::verify_contents(&staged.0, root, &mut |_| Ok(()))?;
+    staged.publish(&db_path)?;
     Ok(LibraryRestoreOutcome {
         pre_restore_backup,
         restored_from: src_db,

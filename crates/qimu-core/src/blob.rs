@@ -202,11 +202,18 @@ impl BlobStore for LocalBlobStore {
 pub struct FallbackReadBlobStore {
     primary: Arc<dyn BlobStore>,
     fallback: Arc<dyn BlobStore>,
+    backfill: bool,
 }
 
 impl FallbackReadBlobStore {
     pub fn new(primary: Arc<dyn BlobStore>, fallback: Arc<dyn BlobStore>) -> FallbackReadBlobStore {
-        FallbackReadBlobStore { primary, fallback }
+        FallbackReadBlobStore { primary, fallback, backfill: true }
+    }
+
+    /// A backup must never repopulate the source from an unverified fallback.
+    pub(crate) fn without_backfill(mut self) -> Self {
+        self.backfill = false;
+        self
     }
 }
 
@@ -219,6 +226,7 @@ impl BlobStore for FallbackReadBlobStore {
         match self.primary.get(hash) {
             Ok(bytes) => Ok(bytes),
             Err(primary_err) => match self.fallback.get(hash) {
+                Ok(bytes) if !self.backfill => Ok(bytes),
                 Ok(bytes) => {
                     // Lazy backfill: best effort — the
                     // read has already succeeded, and a

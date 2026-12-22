@@ -70,7 +70,7 @@ jobs:
 
       # 主体：core 的集成测试（tests/ 17 个文件）+ 单元测试。
       - name: Cargo test (qimu-core)
-        run: cargo test --profile staging --no-fail-fast -p qimu-core
+        run: cargo test --locked --profile staging --no-fail-fast -p qimu-core
 
       # 非 GUI 的其余自有 crate：服务端 / CLI / 渲染 / 桥（非
       # Windows 目标是 StubBridge）/ 授权中心。if: always() 让
@@ -78,10 +78,10 @@ jobs:
       # 红 job 仍红、不掩盖。
       - name: Cargo test (server / cli / render / bridge / license-center)
         if: always()
-        run: cargo test --profile staging --no-fail-fast -p qimu-server -p qimu-cli -p qimu-render -p qimu-bridge -p qimu-license-center
+        run: cargo test --locked --profile staging --no-fail-fast -p qimu-server -p qimu-cli -p qimu-render -p qimu-bridge -p qimu-license-center
 
       # GUI 客户端：测试二进制只链接不启窗，单元测试真跑。
       # if: always() 同上。
       - name: Cargo test (qimu-client)
         if: always()
-        run: cargo test --profile staging --no-fail-fast -p qimu-client
+        run: cargo test --locked --profile staging --no-fail-fast -p qimu-client

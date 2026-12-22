@@ -1341,5 +1341,7 @@ fn showroom_estimate_includes_the_manifest_it_would_write() {
         .assemble_product_material_deck("module_index", &index_id)
         .unwrap()
         .unwrap();
+    // Compare both packages using the same compression policy.
+    let material = Package::load(&material).unwrap().to_delivery_bytes().unwrap();
     assert!(deck.len() > material.len());
 }

@@ -509,7 +509,7 @@ impl App {
                     .set_file_name(format!("{stem}.pdf"))
                     .save_file()
                 {
-                    self.msg = match std::fs::write(&path, bytes) {
+                    self.msg = match craft_atomic::atomic_write(std::path::Path::new(&path), &bytes) {
                         Ok(()) => {
                             self.export_saved(&path);
                             format!("已保存{}", crate::deck_bar::pdf_quality_notice(image_quality_degraded(&report)))
@@ -548,7 +548,7 @@ impl App {
                             Ok(bytes)
                         };
                         match gated {
-                            Ok(bytes) => std::fs::write(&dest, bytes)
+                            Ok(bytes) => craft_atomic::atomic_write(std::path::Path::new(&dest), &bytes)
                                 .map_err(|e| format!("保存失败：{e}")),
                             Err(e) => Err(e),
                         }
@@ -663,7 +663,7 @@ impl App {
                     .set_file_name(format!("{stem}.pdf"))
                     .save_file()
                 {
-                    self.msg = match std::fs::write(&path, &bytes) {
+                    self.msg = match craft_atomic::atomic_write(std::path::Path::new(&path), &bytes) {
                         Ok(()) => {
                             self.export_saved(&path);
                             // Line YZ: the export ledger
@@ -1207,7 +1207,7 @@ pub(super) async fn exec_produce(
                                 let dir = cache_dir().join("share");
                                 let path = dir.join(&file_name);
                                 match std::fs::create_dir_all(&dir)
-                                    .and_then(|_| std::fs::write(&path, &bytes))
+                                    .and_then(|_| craft_atomic::atomic_write(std::path::Path::new(&path), &bytes))
                                 {
                                     Ok(()) => {
                                         let ack_error = ack_link_claim_landed(
@@ -1352,7 +1352,7 @@ pub(super) async fn exec_produce(
                                     let path = dir.join(&file_name);
                                     match std::fs::create_dir_all(&dir)
                                         .and_then(|_| {
-                                            std::fs::write(&path, &bytes)
+                                            craft_atomic::atomic_write(std::path::Path::new(&path), &bytes)
                                         })
                                     {
                                         Ok(()) => json!({
@@ -1425,7 +1425,7 @@ pub(super) async fn exec_produce(
                                 let dir = cache_dir().join("share");
                                 let path = dir.join(&file_name);
                                 match std::fs::create_dir_all(&dir)
-                                    .and_then(|_| std::fs::write(&path, &bytes))
+                                    .and_then(|_| craft_atomic::atomic_write(std::path::Path::new(&path), &bytes))
                                 {
                                     Ok(()) => {
                                         let ack_error = ack_link_claim_landed(

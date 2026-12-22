@@ -40,6 +40,16 @@ impl App {
         index_id: &str,
         force_refresh: bool,
     ) -> std::sync::Arc<Result<Value, String>> {
+        self.canonical_panel_cached(ui, index_id, "commit-graph", force_refresh)
+    }
+
+    pub(super) fn canonical_panel_cached(
+        &self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        panel: &str,
+        force_refresh: bool,
+    ) -> std::sync::Arc<Result<Value, String>> {
         type Cached = (std::time::Instant, std::sync::Arc<Result<Value, String>>);
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -58,6 +68,7 @@ impl App {
         };
         let key = egui::Id::new((
             "graph-data",
+            panel,
             &self.server,
             hasher.finish(),
             self.active,
@@ -76,7 +87,7 @@ impl App {
             _ => {
                 let result = std::sync::Arc::new(self.call_work(
                     "GET",
-                    &format!("/v1/module-indexes/{index_id}/commit-graph"),
+                    &format!("/v1/module-indexes/{index_id}/{panel}"),
                     None,
                 ));
                 ui.data_mut(|d| d.insert_temp(key, (std::time::Instant::now(), result.clone())));

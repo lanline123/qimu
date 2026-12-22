@@ -2016,3 +2016,10 @@
 	未创建索引，仅复用正式版	No index created; reused formal version
 	「{filename}」导入的页面与已有正式版相同，但页序不同。是否按这次导入的页序创建一个自定义页序索引？	The pages in “{filename}” match an existing formal version, but in a different order. Create a custom-order index for this import order?
 	「{filename}」已复用正式版 {versions}，但导入页序与该版本的原页序不同。是否按这次导入的页序创建一个自定义页序索引？	“{filename}” reused formal version {versions}, but the import order differs from that version’s order. Create a custom-order index for this import order?
+	还没有演示	No presentations yet
+	当前筛选下没有演示	No presentations match the current filters
+	清除筛选	Clear filters
+	导入素材并组装索引，再将索引固定到本机演示。	Import slides, assemble an index, then pin it to local presentations.
+	版本	Version
+	读取失败	Unable to load
+	加载中…	Loading…

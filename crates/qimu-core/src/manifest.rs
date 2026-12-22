@@ -200,7 +200,7 @@ pub fn read_manifest(deck: &[u8]) -> Option<Manifest> {
 pub fn embed_manifest(deck: &[u8], manifest: &Manifest) -> Result<Vec<u8>, String> {
     let mut pkg = Package::load(deck)?;
     embed_manifest_into_package(&mut pkg, manifest)?;
-    pkg.to_bytes()
+    pkg.to_delivery_bytes()
 }
 
 /// Embed the manifest into a deck already in memory. The regular export and

@@ -737,6 +737,7 @@ struct App {
     /// face is up — the counts are a glance, not a live
     /// feed, and the read walks index entries.
     home_update_stats: Option<Value>,
+    home_stats_rx: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
     home_update_stats_at_ms: i64,
     overlays: Vec<Overlay>,
     msg: String,
@@ -1544,6 +1545,7 @@ impl App {
             nav_home: NavStack::new(HomeFrame::Root),
             home_recent_query: String::new(),
             home_update_stats: None,
+            home_stats_rx: None,
             home_update_stats_at_ms: 0,
             overlays: vec![],
             msg: String::new(),
@@ -2372,6 +2374,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_local_backup(ui);
         // #106 font probe (markers only): bracket the part of the
         // frame that runs BEFORE the editor overlay draws.
         // `editor.probe ui begin` here vs `editor.probe

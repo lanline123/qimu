@@ -123,7 +123,7 @@ pub(crate) async fn get_stats_settings(
     Ok(Json(json!({
         "server_instance_id": instance_id,
         "settings": {
-            "report_enabled": store.stats_flag(STATS_KEY_REPORT_ENABLED, true),
+            "report_enabled": (!qimu_core::intranet_only() && store.stats_flag(STATS_KEY_REPORT_ENABLED, true)),
             "center_url": store
                 .get_setting(STATS_KEY_CENTER_URL)
                 .map_err(bad)?
@@ -394,7 +394,7 @@ pub(crate) fn run_report_once(st: &St, http_port: u16) -> LastReport {
     };
     let prepared: Result<(String, Value), String> = {
         let store = st.store.lock().unwrap();
-        if !store.stats_flag(STATS_KEY_REPORT_ENABLED, true) {
+        if qimu_core::intranet_only() || !store.stats_flag(STATS_KEY_REPORT_ENABLED, true) {
             Err("上报开关已关闭".to_string())
         } else {
             match store.get_setting(STATS_KEY_CENTER_URL) {

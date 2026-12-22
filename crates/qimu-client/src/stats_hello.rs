@@ -93,6 +93,7 @@ fn identity_json_with(install_id: &str, app_version: &str, os: &str) -> Value {
 /// contract §4.1). The org channel (§4.2) is NOT behind this
 /// switch: it is the org server counting its own connections.
 pub(super) fn stats_hello_enabled() -> bool {
+    if qimu_core::intranet_only() { return false; }
     client_settings()["stats_hello_enabled"]
         .as_bool()
         .unwrap_or(true)

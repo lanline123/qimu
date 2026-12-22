@@ -861,12 +861,9 @@ impl App {
                     }
                 });
                 ui.collapsing("来源与派生索引", |ui| {
-                    let lineage = match self.call_work(
-                        "GET",
-                        &format!("/v1/module-indexes/{index_id}/lineage"),
-                        None,
-                    ) {
-                        Ok(mut v) if v["lineage"].is_object() => v["lineage"].take(),
+                    let response = self.canonical_panel_cached(ui, index_id, "lineage", refresh);
+                    let lineage = match response.as_ref() {
+                        Ok(v) if v["lineage"].is_object() => &v["lineage"],
                         Ok(_) => {
                             return index_notice(
                                 ui,
@@ -874,7 +871,7 @@ impl App {
                                 "未收到完整的派生数据，请稍后重试。",
                             )
                         }
-                        Err(e) => return index_notice(ui, "派生关系读取失败", &e),
+                        Err(e) => return index_notice(ui, "派生关系读取失败", e),
                     };
                     let source = lineage.get("source").filter(|s| s.is_object());
                     let children = lineage["derived"]

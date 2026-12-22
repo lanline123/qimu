@@ -919,9 +919,10 @@ impl App {
     /// the wall).
     fn apply_canon_live(&mut self) {
         let mut merged = self.canon_org_rows.clone();
+        let mut seen: std::collections::HashSet<_> = merged.iter().map(|v| s(v, "id")).collect();
         for item in &self.canon_dept_rows {
             let id = s(item, "id");
-            if !id.is_empty() && !merged.iter().any(|x| s(x, "id") == id) {
+            if !id.is_empty() && seen.insert(id) {
                 merged.push(item.clone());
             }
         }

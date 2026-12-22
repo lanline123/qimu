@@ -178,7 +178,7 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
 /// a locked source), the copied sidecars are what let SQLite
 /// recover the last committed state at the target instead of
 /// silently presenting an older database.
-const COPY_SKIP: [&str; 3] = ["qimu-local.lock", "qimu-instances", "qimu.db-shm"];
+const COPY_SKIP: [&str; 5] = [".qimu-library.lock", ".qimu-gc.lock", "qimu-local.lock", "qimu-instances", "qimu.db-shm"];
 
 /// Best-effort fold of a library's write-ahead log (and rollback
 /// of any hot journal) into its `qimu.db`. A plain open performs
@@ -211,6 +211,7 @@ pub fn relocate_library(
     // mid-write can leave committed rows only in its wal — the
     // read-only probe alone could count (and the copy carry) an
     // older state and still "verify".
+    let _guard = qimu_core::store::Store::begin_library_maintenance(src)?;
     checkpoint_db(src);
     let src_counts = probe_library(src)
         .ok_or_else(|| "源目录不是可识别的启幕库（缺少 qimu.db 或核心表）".to_string())?;

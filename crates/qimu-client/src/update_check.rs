@@ -37,6 +37,7 @@ pub(super) fn server_is_loopback(server: &str) -> bool {
 /// protocol layer as the LAN mirror, read from the public
 /// API — prompt only, nothing is downloaded or installed.
 pub(super) fn github_update_check() -> Result<Option<String>, String> {
+    if qimu_core::intranet_only() { return Ok(None); }
     let text = ureq::get("https://api.github.com/repos/lanline123/qimu/releases")
         .timeout(std::time::Duration::from_secs(5))
         .set("User-Agent", "qimu-client")
@@ -66,11 +67,7 @@ pub(super) fn github_update_check() -> Result<Option<String>, String> {
     // The release carries the server installer next to the
     // client's; offer the client's (the parser has already
     // confined every asset URL to this repo's own downloads).
-    let asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name.ends_with(".exe") && !a.name.contains("服务端"))
-        .or_else(|| rel.assets.first());
+    let asset = rel.assets.iter().find(|a| client_installer(&a.name));
     if let Some(asset) = asset {
         note += &format!("；安装包 {} 可从 GitHub 下载：{}", asset.name, asset.url);
     }
@@ -114,7 +111,7 @@ pub(super) fn lan_update_check(server: &str) -> Result<Option<String>, String> {
         env!("CARGO_PKG_VERSION"),
         rel.name
     );
-    if let Some(asset) = rel.assets.first() {
+    if let Some(asset) = rel.assets.iter().find(|a| client_installer(&a.name)) {
         let url = format!("{}{}/{}", base, rel.tag, asset.name);
         if craft_update::release::download_url_under_mirror(&url, &base) {
             note += &format!("；安装包 {} 可从本服务器下载：{}", asset.name, url);
@@ -168,4 +165,17 @@ impl App {
 
     // ---- connection management ----
 
+}
+
+fn client_installer(name: &str) -> bool {
+    ["启幕-Setup.exe", "启幕客户端-Setup.exe", "Qimu-Setup.exe"]
+        .iter().any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+#[test]
+fn release_asset_must_be_a_client_installer() {
+    assert!(client_installer("启幕-Setup.exe"));
+    for name in ["启幕服务端-Setup.exe", "启幕服务器-Setup.exe", "SHA256SUMS", "qimu.exe"] {
+        assert!(!client_installer(name));
+    }
 }

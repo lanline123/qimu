@@ -1,7 +1,7 @@
 //! 离线缓存与数据目录、缓存策略、高级功能与备份分区。
 
-use crate::*;
 use super::*;
+use crate::*;
 
 pub(crate) fn cache_policy_mode(policy: &Value) -> &'static str {
     match policy.get("mode").and_then(|v| v.as_str()) {
@@ -38,7 +38,10 @@ fn relocate_target_blocked(target: &std::path::Path) -> bool {
 
 impl App {
     pub(crate) fn settings_offline_cache(&mut self, ui: &mut egui::Ui) {
-        ui.label(format!("管理员策略：{}", cache_policy_label(cache_policy_mode(&self.cache_policy))));
+        ui.label(format!(
+            "管理员策略：{}",
+            cache_policy_label(cache_policy_mode(&self.cache_policy))
+        ));
         ui.add_space(12.0);
         settings_card(ui, |ui| {
             self.cache_path_ui(ui);
@@ -52,28 +55,67 @@ impl App {
                 "把本机库（qimu.db 与内容文件）完整复制到选定目录作为离线冷备。",
             );
             ui.horizontal(|ui| {
-                if q_primary_button(ui, tr("选择目录立即备份本地库…")).clicked() {
+                if let Some(job) = &self.settings.backup_job {
+                    ui.label(job.progress.lock().unwrap().as_str());
+                    if ui.button(tr("取消")).clicked() {
+                        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else if q_primary_button(ui, tr("选择目录立即备份本地库…")).clicked()
+                {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        let ts = qimu_core::auth::now_ms();
-                        let dest = dir.join(format!("qimu-local-backup-{ts}"));
-                        match self.local.as_ref() {
-                            Some(local) => match local.backup_to(&dest) {
-                                Ok(files) => {
-                                    let note = format!(
-                                        "备份完成：{}（含 {} 个文件）",
-                                        dest.display(),
-                                        files
-                                    );
-                                    self.settings.local_backup_note = note.clone();
-                                    save_client_settings(json!({ "last_local_backup": note }));
-                                    self.say("本地库已备份");
-                                }
-                                Err(e) => {
-                                    self.settings.local_backup_note = format!("备份失败：{e}");
-                                    self.say(format!("本地库备份失败：{e}"));
-                                }
-                            },
-                            None => self.say("本地库尚未打开，无法备份"),
+                        if let Some(local) = self.local.clone() {
+                            let dest = dir
+                                .join(format!("qimu-local-backup-{}", qimu_core::auth::now_ms()));
+                            let staging = dest.with_extension("partial");
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let cancel =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let progress = std::sync::Arc::new(std::sync::Mutex::new(
+                                "正在创建数据库快照…".to_owned(),
+                            ));
+                            self.settings.backup_job = Some(BackupJob {
+                                rx,
+                                cancel: cancel.clone(),
+                                progress: progress.clone(),
+                            });
+                            std::thread::spawn(move || {
+                                let run = || -> Result<String, String> {
+                                    std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
+                                    let result = local
+                                        .prepare_backup(&staging)
+                                        .and_then(|job| {
+                                            job.finish(|step| {
+                                                use qimu_core::store_backup::BackupProgress::*;
+                                                if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                                {
+                                                    return Err("已取消备份".into());
+                                                }
+                                                *progress.lock().unwrap() = match step {
+                                                    Copying(n) => format!("已复制 {n} 个文件"),
+                                                    Verifying(n) => format!("已校验 {n} 个文件"),
+                                                };
+                                                Ok(())
+                                            })
+                                        })
+                                        .and_then(|n| {
+                                            std::fs::rename(&staging, &dest)
+                                                .map(|_| {
+                                                    format!(
+                                                        "备份完成：{}（含 {n} 个文件）",
+                                                        dest.display()
+                                                    )
+                                                })
+                                                .map_err(|e| e.to_string())
+                                        });
+                                    if result.is_err() {
+                                        let _ = std::fs::remove_dir_all(&staging);
+                                    }
+                                    result
+                                };
+                                let _ = tx.send(run());
+                            });
+                        } else {
+                            self.say("本地库尚未打开，无法备份");
                         }
                     }
                 }
@@ -206,9 +248,7 @@ impl App {
 
     /// 本机缓存路径设置。
     pub(crate) fn cache_path_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            section_title_text("缓存路径（本机设置）"),
-        );
+        ui.label(section_title_text("缓存路径（本机设置）"));
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
@@ -276,9 +316,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        ui.label(
-            mini_title_text("本地库"),
-        );
+        ui.label(mini_title_text("本地库"));
         ui.add_space(4.0);
         let local_diag = match &self.local {
             Some(local) => {
@@ -319,9 +357,7 @@ impl App {
                 .color(palette_color(if local_failed { ROSE } else { TEXT_WEAK })),
         );
         ui.add_space(12.0);
-        ui.label(
-            mini_title_text("数据目录"),
-        );
+        ui.label(mini_title_text("数据目录"));
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
@@ -375,9 +411,7 @@ impl App {
             );
         }
         ui.add_space(8.0);
-        ui.label(
-            mini_title_text("自定义数据根目录"),
-        );
+        ui.label(mini_title_text("自定义数据根目录"));
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
@@ -395,7 +429,11 @@ impl App {
                         "{}：{}{}",
                         tr("自定义数据根目录"),
                         c.display(),
-                        if live { "（当前生效）" } else { "（下次启动生效）" }
+                        if live {
+                            "（当前生效）"
+                        } else {
+                            "（下次启动生效）"
+                        }
                     ))
                     .size(11.5)
                     .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
@@ -490,7 +528,9 @@ impl App {
             return;
         }
         if relocate_target_blocked(&target) {
-            self.say("新目录不是空目录：搬迁要求目标不存在或为空目录，不会覆盖或合并；请换一个空目录");
+            self.say(
+                "新目录不是空目录：搬迁要求目标不存在或为空目录，不会覆盖或合并；请换一个空目录",
+            );
             return;
         }
         let mut b = local_store::read_bootstrap();
@@ -597,18 +637,14 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(tr("默认公开方式"));
                 let mode_idx = usize::from(self.settings.pub_default_mode == "auto");
-                if let Some(sel) =
-                    segmented(ui, &["需要审批", "免审直发"], mode_idx)
-                {
+                if let Some(sel) = segmented(ui, &["需要审批", "免审直发"], mode_idx) {
                     self.settings.pub_default_mode =
                         if sel == 1 { "auto" } else { "review" }.into();
                 }
                 ui.add_space(16.0);
                 ui.label(tr("非实质修改"));
                 let minor_idx = usize::from(self.settings.pub_minor_mode == "direct");
-                if let Some(sel) =
-                    segmented(ui, &["跟随审批", "免审直改"], minor_idx)
-                {
+                if let Some(sel) = segmented(ui, &["跟随审批", "免审直改"], minor_idx) {
                     self.settings.pub_minor_mode =
                         if sel == 1 { "direct" } else { "follow" }.into();
                 }
@@ -731,7 +767,10 @@ impl App {
                     ("forbid", "禁止本地缓存"),
                 ] {
                     if ui
-                        .add_enabled(is_super, egui::RadioButton::new(next_mode == val, tr(label)))
+                        .add_enabled(
+                            is_super,
+                            egui::RadioButton::new(next_mode == val, tr(label)),
+                        )
                         .clicked()
                     {
                         next_mode = val.to_string();
@@ -781,10 +820,8 @@ mod relocate_target_tests {
 
     #[test]
     fn registration_guard_mirrors_execution_guard() {
-        let base = std::env::temp_dir().join(format!(
-            "qimu-relocate-target-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("qimu-relocate-target-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         // Missing target: execution creates it.
@@ -806,5 +843,35 @@ mod relocate_target_tests {
         // A plain file is not an empty directory.
         assert!(relocate_target_blocked(&occupied.join("notes.txt")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+pub(crate) struct BackupJob {
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl App {
+    pub(crate) fn poll_local_backup(&mut self, ui: &egui::Ui) {
+        let Some(job) = &self.settings.backup_job else {
+            return;
+        };
+        let note = match job.rx.try_recv() {
+            Ok(Ok(note)) => {
+                save_client_settings(json!({ "last_local_backup": note }));
+                note
+            }
+            Ok(Err(e)) => format!("备份未完成：{e}"),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            Err(_) => "备份线程异常退出".to_owned(),
+        };
+        self.settings.backup_job = None;
+        self.settings.local_backup_note = note.clone();
+        self.say(note);
     }
 }

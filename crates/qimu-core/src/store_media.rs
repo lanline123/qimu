@@ -2169,11 +2169,11 @@ pub fn estimate_pptx_size(
     plan: &MediaDerivativePlan,
 ) -> SResult<PptxSizeEstimate> {
     check_pptx_estimate_budget(std::slice::from_ref(pkg), !plan.pending.is_empty())?;
-    let original = pkg.to_bytes()?;
+    let original = pkg.to_delivery_bytes()?;
     let original_bytes = original.len() as u64;
     let final_deck = if apply_media_derivative_plan_inner(pkg, plan, false) > 0 {
         drop(original);
-        pkg.to_bytes()?
+        pkg.to_delivery_bytes()?
     } else {
         original
     };

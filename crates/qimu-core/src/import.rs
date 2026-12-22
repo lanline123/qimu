@@ -46,6 +46,16 @@ pub struct ImportPlacement {
     pub page_order: Vec<usize>,
 }
 
+/// Exact placement recorded during the import transaction.
+#[derive(serde::Serialize)]
+pub struct ImportedVersion {
+    pub version: crate::module_model::ModuleVersion,
+    pub page_count: usize,
+    pub language: String,
+    pub reused: bool,
+    pub page_order: Vec<usize>,
+}
+
 use crate::auth::{new_id, now_ms};
 use crate::pptx::{self, Package};
 use crate::store::Store;
@@ -1571,6 +1581,63 @@ impl Store {
         plan: &[ImportBlockSpec],
         bytes: &[u8],
     ) -> Result<Vec<(crate::module_model::ModuleVersion, usize)>, String> {
+        let (versions, _) = self.commit_module_import_report(module_id, opened, plan, bytes)?;
+        Ok(versions.into_iter().map(|row| (row.version, row.page_count)).collect())
+    }
+
+    pub fn commit_module_import_report(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+    ) -> Result<(Vec<ImportedVersion>, ImportAutoIndexOutcome), String> {
+        self.commit_import_blocks(module_id, opened, plan, bytes, true)
+    }
+
+    /// Interactive clients ask before creating a permutation index.
+    /// Do not create and then try to identify and purge it by list differences.
+    pub fn commit_interactive_import(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        plan: Option<&[ImportBlockSpec]>,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, String> {
+        let whole;
+        let blocks = match plan {
+            Some(blocks) => blocks,
+            None => {
+                whole = [ImportBlockSpec {
+                    name: String::new(),
+                    pages: (0..opened.pages.len()).collect(),
+                    form: None,
+                    lang: None,
+                }];
+                &whole
+            }
+        };
+        let (mut versions, _) = self.commit_import_blocks(module_id, opened, blocks, bytes, false)?;
+        if plan.is_none() {
+            let row = versions.pop().ok_or("导入计划落地形状异常")?;
+            let mut result = serde_json::json!(row);
+            result["index_warning"] = serde_json::json!("");
+            return Ok(result);
+        }
+        let page_count: usize = versions.iter().map(|row| row.page_count).sum();
+        Ok(serde_json::json!({
+            "versions": versions, "page_count": page_count, "index_warning": "",
+        }))
+    }
+
+    fn commit_import_blocks(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+        auto_index: bool,
+    ) -> Result<(Vec<ImportedVersion>, ImportAutoIndexOutcome), String> {
         if self.get_module_record(module_id)?.is_none() {
             return Err("模块不存在".to_string());
         }
@@ -1623,7 +1690,8 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())?;
         // A module itself has no alternative order. Save the imported
         // sequence as a separate index only when a permutation is needed.
-        if placements.iter().any(|(_, order, _)| !order.is_empty()) {
+        let mut index = ImportAutoIndexOutcome::default();
+        if auto_index && placements.iter().any(|(_, order, _)| !order.is_empty()) {
             // The content transaction has COMMITTED: an
             // index-side failure is a warning, never an
             // import error -- reporting failure here would
@@ -1638,19 +1706,23 @@ impl Store {
                     let stem = opened.plan.first().map(|b| b.name.trim())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(module.name.as_str());
-                    let items: Vec<_> = landed.iter().zip(placements)
+                    let items: Vec<_> = landed.iter().zip(placements.iter().cloned())
                         .map(|((v, n), (lang, order, reused))| (module.clone(), v.clone(), *n, lang,
                             ImportPlacement { reused, page_order: order })).collect();
-                    let outcome = self.build_import_auto_index(
+                    index = self.build_import_auto_index(
                         &items, stem, stem, "import", &module.group_id, "");
-                    if let Some(warning) = outcome.warning {
+                    if let Some(warning) = &index.warning {
                         eprintln!("[qimu-import] 导入已落地，排列索引未建成（已记录待重试）：{warning}");
                     }
                 }
                 _ => eprintln!("[qimu-import] 导入已落地，但目标模块已不存在，跳过排列索引"),
             }
         }
-        Ok(landed)
+        let versions = landed.into_iter().zip(placements)
+            .map(|((version, page_count), (language, page_order, reused))| ImportedVersion {
+                version, page_count, language, page_order, reused,
+            }).collect();
+        Ok((versions, index))
     }
 
     /// Commit an opened import as NEW modules, one per plan

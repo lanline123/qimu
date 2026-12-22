@@ -1210,6 +1210,7 @@ pub(super) struct SettingsState {
     pub(super) contact_picker_open: bool,
     pub(super) org_contacts: Vec<Value>,
     pub(super) org_contacts_loaded: bool,
+    pub(super) backup_job: Option<storage::BackupJob>,
     pub(super) local_backup_note: String,
     pub(super) server_backup_info: Option<Value>,
     pub(super) server_backup_loaded: bool,

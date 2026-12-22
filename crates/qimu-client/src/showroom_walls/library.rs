@@ -118,6 +118,27 @@ impl App {
             |_| {},
         );
         let local_nonempty = !local_sections.is_empty();
+        if !fav_nonempty && !local_nonempty {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                if searching || lib_anchor_set.is_some() {
+                    ui.label(tr("当前筛选下没有演示"));
+                    if ui.button(tr("清除筛选")).clicked() {
+                        self.showroom.wall_search.clear();
+                        self.showroom.library_anchor = None;
+                    }
+                } else {
+                    ui.heading(tr("还没有演示"));
+                    ui.label(tr("导入素材并组装索引，再将索引固定到本机演示。"));
+                    if ui.button(tr("导入素材…")).clicked() {
+                        self.run_home_action(Some("import"));
+                    }
+                    if ui.button(tr("组装演示")).clicked() {
+                        self.run_home_action(Some("assemble"));
+                    }
+                }
+            });
+        }
         // Wall width measured outside the scroll area
         // (the #30 wrap discipline, 2026-12-11): inside,
         // available_width can ratchet wider than the

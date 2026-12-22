@@ -86,6 +86,26 @@ impl Package {
         out.finish().map_err(|e| e.to_string())
     }
 
+    /// Compress markup at the delivery boundary only. Internal content hashes
+    /// and media byte ranges keep the original stored representation.
+    pub fn to_delivery_bytes(&self) -> PptxResult<Vec<u8>> {
+        use craft_opc::Compression;
+        let mut out = craft_opc::ZipOut::new();
+        for (name, bytes) in &self.parts {
+            // The manifest and timestamp carry fresh ids on each export.
+            // Keep metadata stored so those ids cannot perturb size estimates.
+            let method = if !name.starts_with("docProps/")
+                && (name.ends_with(".xml") || name.ends_with(".rels"))
+            {
+                Compression::Deflate
+            } else {
+                Compression::Store
+            };
+            out.add(name, bytes, method).map_err(|e| e.to_string())?;
+        }
+        out.finish().map_err(|e| e.to_string())
+    }
+
     pub fn get(&self, name: &str) -> PptxResult<&[u8]> {
         self.parts
             .get(name)

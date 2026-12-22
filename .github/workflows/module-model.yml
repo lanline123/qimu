@@ -67,7 +67,7 @@ jobs:
           shared-key: qimu-test-core
           cache-all-crates: true
       - name: Test qimu-core
-        run: cargo test -p qimu-core --no-fail-fast
+        run: cargo test --locked -p qimu-core --no-fail-fast
 
   server:
     name: test qimu-server
@@ -88,7 +88,7 @@ jobs:
           shared-key: qimu-test-server
           cache-all-crates: true
       - name: Test qimu-server
-        run: cargo test -p qimu-server --no-fail-fast
+        run: cargo test --locked -p qimu-server --no-fail-fast
 
   client:
     name: test qimu-client
@@ -135,7 +135,7 @@ jobs:
           shared-key: qimu-test-client
           cache-all-crates: true
       - name: Test qimu-client
-        run: cargo test -p qimu-client --no-fail-fast
+        run: cargo test --locked -p qimu-client --no-fail-fast
 
   cli:
     name: test qimu-cli
@@ -156,4 +156,4 @@ jobs:
           shared-key: qimu-test-cli
           cache-all-crates: true
       - name: Test qimu-cli
-        run: cargo test -p qimu-cli --no-fail-fast
+        run: cargo test --locked -p qimu-cli --no-fail-fast

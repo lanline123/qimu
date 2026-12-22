@@ -703,7 +703,7 @@ impl App {
         else {
             return false;
         };
-        match std::fs::write(&path, bytes) {
+        match craft_atomic::atomic_write(std::path::Path::new(&path), &bytes) {
             Ok(()) => {
                 self.export_saved(&path);
                 self.msg = format!("{} {}", tr("已保存"), path.display());

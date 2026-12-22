@@ -72,11 +72,11 @@ jobs:
           shared-key: qimu-check-rust
 
       - name: Cargo check (all own crates, staging profile, windows-gnu)
-        run: cargo check --profile staging --target x86_64-pc-windows-gnu -p qimu-core -p qimu-client -p qimu-server -p qimu-cli
+        run: cargo check --locked --profile staging --target x86_64-pc-windows-gnu -p qimu-core -p qimu-client -p qimu-server -p qimu-cli
 
       # 授权中心是 Linux 侧独立应用 (不进 Windows 包), 用宿主目标单独验编译
       - name: Cargo check (license center, host target)
-        run: cargo check --profile staging -p qimu-license-center
+        run: cargo check --locked --profile staging -p qimu-license-center
 
       # Cargo.lock 导出（用户 2026-12-03 批准的 CI 测试立项配套）：
       # 仓库里的 lock 是远程异步化 L0 之前的旧版（无 tokio/reqwest），

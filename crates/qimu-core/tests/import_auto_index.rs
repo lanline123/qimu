@@ -687,3 +687,29 @@ fn graph_forks_exact_commit_and_rejects_duplicate_tags_atomically() {
     assert_eq!(graph["commits"][1]["tag"], "V1.0.0");
     assert_eq!(graph["commits"][0]["entry_count"], 1);
 }
+
+#[test]
+fn delivery_preserves_parts_and_repeat_import_reports_actual_versions() {
+    let root = temp_root("delivery");
+    let mut store = Store::open(&root).unwrap();
+    let module = store.create_module_record("目标模块", "").unwrap();
+    let original = sectioned_deck();
+    let pkg = qimu_core::pptx::Package::load(&original).unwrap();
+    let deck = pkg.to_delivery_bytes().unwrap();
+    assert!(deck.len() < pkg.to_bytes().unwrap().len());
+    assert_eq!(deck, pkg.to_delivery_bytes().unwrap());
+    assert_eq!(qimu_core::pptx::Package::load(&deck).unwrap().parts, pkg.parts);
+    let mut ids = Vec::new();
+    for repeat in [false, true] {
+        let opened = store.open_module_import(&deck, Some("zh"), "分章稿").unwrap();
+        let (rows, index) = store.commit_module_import_report(&module.id, &opened, &opened.plan, &deck).unwrap();
+        assert!(index.warning.is_none());
+        assert_eq!(rows.len(), 2);
+        for (i, placement) in rows.into_iter().enumerate() {
+            let v = placement.version;
+            assert_eq!(v.kind, VersionKind::Formal);
+            assert_eq!(placement.reused, repeat);
+            if repeat { assert_eq!(v.id, ids[i]); } else { ids.push(v.id); }
+        }
+    }
+}

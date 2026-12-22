@@ -436,8 +436,8 @@ pub enum LibCommand {
         cmd: MessagesCmd,
     },
     /// 导入一个 PPTX 到本地库（canonical：打开→计划→落库）。
-    /// 缺省逐块新建模块落草稿并自动建索引；--module 把整份稿
-    /// 作为一个新草稿导入已有模块；--blocks 给计划 JSON 数组
+    /// 缺省按块新建或复用正式版，自动建索引；--module 把整份稿
+    /// 导入已有模块，生成或复用正式版；--blocks 给计划 JSON 数组
     /// [{name, pages:[0起], form, lang}] 覆盖缺省计划（按节分块）。
     Import {
         path: String,
@@ -1157,7 +1157,7 @@ fn assemble_deck(
     // The managed-file manifest rides inside the product (line
     // ZD rebuilt the family on the canonical model): `deck
     // check` / `deck apply` read it back from the file itself.
-    let deck = assembled.to_bytes()?;
+    let deck = assembled.to_delivery_bytes()?;
     Ok((deck, manifest, page_count))
 }
 
@@ -1327,7 +1327,6 @@ fn dispatch(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String>
         LibCommand::Attachments { cmd } => attachments_cmd(ctx, out, cmd),
         LibCommand::Messages { cmd } => messages_cmd(ctx, out, cmd),
         LibCommand::Import { .. } | LibCommand::ImportPropose { .. } => import_cmd(ctx, out, cmd),
-        LibCommand::ImportPropose { .. } => unreachable!(),
     }
 }
 
@@ -1559,7 +1558,7 @@ fn pages_cmd(ctx: &mut LibCtx, out: &Out, cmd: PagesCmd) -> Result<i32, String> 
                 .ok_or_else(|| "页面实体不存在".to_string())?;
             match dest {
                 Some(path) => {
-                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                    craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| e.to_string())?;
                     out.emit(
                         &json!({ "ok": true, "page": id, "file": path, "bytes": bytes.len() }),
                         format!("已写出 {} 字节到 {path}", bytes.len()),
@@ -2027,7 +2026,7 @@ fn finish_export_maybe_pdf(
                     qimu_render::PdfFail::Other(e) => e,
                 },
             )?;
-            std::fs::write(dest, &pdf).map_err(|e| e.to_string())?;
+            craft_atomic::atomic_write(std::path::Path::new(&dest), &pdf).map_err(|e| e.to_string())?;
             out.emit(
                 &json!({
                     "ok": true, "file": dest, "bytes": pdf.len(),
@@ -2081,10 +2080,9 @@ fn finish_export(
         page_count,
         kind: kind.to_string(),
         deck_id: manifest.deck_id.clone(),
-        manifest_json: serde_json::to_string(&manifest).unwrap_or_default(),
+        manifest_json: serde_json::to_string(&manifest).map_err(|e| e.to_string())?,
     };
-    store.insert_export(&rec)?;
-    std::fs::write(dest, &deck).map_err(|e| e.to_string())?;
+    store.deliver_export(&rec, std::path::Path::new(dest), &deck)?;
     out.emit(
         &json!({
             "ok": true,
@@ -2282,7 +2280,7 @@ fn attachments_cmd(ctx: &LibCtx, out: &Out, cmd: AttachmentsCmd) -> Result<i32, 
                 .get_attachment(&id)
                 .map_err(|_| "附件不存在".to_string())?;
             let bytes = store.file_get(&rec.hash)?;
-            std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+            craft_atomic::atomic_write(std::path::Path::new(&dest), &bytes).map_err(|e| e.to_string())?;
             out.emit(
                 &json!({ "ok": true, "file": dest, "bytes": bytes.len() }),
                 format!("已写出 {} 字节到 {dest}", bytes.len()),
@@ -2409,19 +2407,27 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
                 None => opened.plan.clone(),
             };
             if let Some(module_id) = &module {
-                let landed =
-                    store.commit_module_import_planned(module_id, &opened, &plan, &bytes)?;
-                let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
-                let versions: Vec<Value> = landed
-                    .into_iter()
-                    .map(|(version, count)| json!({ "version": version, "page_count": count }))
-                    .collect();
-                let human = format!(
-                    "已导入 {filename}：{page_count} 页 → 模块 {module_id} 的 {} 个新草稿",
-                    versions.len()
-                );
+                let (versions, index) =
+                    store.commit_module_import_report(module_id, &opened, &plan, &bytes)?;
+                let page_count: usize = versions.iter().map(|row| row.page_count).sum();
+                let labels = versions.iter().map(|row| {
+                    let action = if row.reused { "复用" } else { "新建" };
+                    let v = &row.version;
+                    format!("{action}正式版 {}", v.number.as_deref().unwrap_or(&v.id))
+                }).collect::<Vec<_>>().join("、");
+                let mut human = format!("已导入 {filename}：{page_count} 页 → 模块 {module_id}，{labels}");
+                if versions.iter().any(|row| !row.reused) {
+                    human.push_str(" · 跟随最新的引用可能更新");
+                }
+                if let Some(w) = &index.warning {
+                    human.push_str(&format!(" · 索引警告：{w}"));
+                }
                 let v = json!({
                     "versions": versions,
+                    "index_id": index.index_id,
+                    "index_name": index.index_name,
+                    "index_warning": index.warning,
+                    "index_failure_id": index.failure_id,
                     "page_count": page_count,
                     "duplicate": report.matched,
                 });
@@ -2447,20 +2453,15 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
                 &gid,
                 index_folder.as_deref().unwrap_or(""),
             );
-            let module_count = landed.len();
+            let reused = landed.iter().filter(|item| item.4.reused).count();
+            let module_count = landed.len() - reused;
             let modules: Vec<Value> = landed
                 .into_iter()
                 .map(|(module, version, count, _language, placement)| {
                     json!({ "module": module, "version": version, "page_count": count, "reused": placement.reused, "page_order": placement.page_order })
                 })
                 .collect();
-            let human = format!(
-                "已导入 {filename}：{page_count} 页 → {module_count} 个新模块{}",
-                match &auto_index.index_name {
-                    Some(n) => format!(" · 索引 {n}"),
-                    None => String::new(),
-                }
-            );
+            let human = module_import_summary(&filename, page_count, module_count, reused, &auto_index);
             let v = json!({
                 "modules": modules,
                 "page_count": page_count,
@@ -2479,7 +2480,7 @@ fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, Strin
 
 /// 链接领取的本地落点（`qimu link claim --import` 调用）：
 /// 领取到的分享包按 canonical 普通导入进本机库——逐块新建
-/// 模块落草稿 + 自动建索引（线 I-6 起改走 canonical 链；
+/// 模块落正式版 + 自动建索引（线 I-6 起改走 canonical 链；
 /// 旧 import_blocks 已随批次 1 删除清单退役）。
 pub fn import_package(
     library: &Option<String>,
@@ -2506,7 +2507,8 @@ pub fn import_package(
     )?;
     let page_count: usize = landed.iter().map(|(_, _, n, _, _)| *n).sum();
     let auto_index = store.build_import_auto_index(&landed, filename, &stem, &author, &gid, "");
-    let module_count = landed.len();
+    let reused = landed.iter().filter(|item| item.4.reused).count();
+    let human = module_import_summary(filename, page_count, landed.len() - reused, reused, &auto_index);
     let modules: Vec<Value> = landed
         .into_iter()
         .map(|(module, version, count, _language, placement)| {
@@ -2518,12 +2520,28 @@ pub fn import_package(
         "page_count": page_count,
         "index_id": auto_index.index_id,
         "index_name": auto_index.index_name,
+        "index_warning": auto_index.warning,
+        "index_failure_id": auto_index.failure_id,
     });
-    out.data(
-        &v,
-        format!("已导入 {filename}：{page_count} 页 → {module_count} 个新模块"),
-    );
+    out.data(&v, human);
     Ok(0)
+}
+
+fn module_import_summary(
+    filename: &str,
+    pages: usize,
+    created: usize,
+    reused: usize,
+    index: &qimu_core::import::ImportAutoIndexOutcome,
+) -> String {
+    let mut text = format!("已导入 {filename}：{pages} 页 → 新建 {created} 个模块，复用 {reused} 个版本");
+    if let Some(name) = &index.index_name {
+        text.push_str(&format!(" · 索引 {name}"));
+    }
+    if let Some(warning) = &index.warning {
+        text.push_str(&format!(" · 索引警告：{warning}"));
+    }
+    text
 }
 
 // ---------------- 二期：渲染 ----------------

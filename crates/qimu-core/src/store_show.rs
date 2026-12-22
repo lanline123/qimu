@@ -29,6 +29,15 @@ impl Store {
 
     // ---------- exports / attachments / showroom ----------
 
+    /// Publish the file before committing its history entry. An I/O error
+    /// drops the transaction and leaves the previous delivery intact.
+    pub fn deliver_export(&self, rec: &ExportRec, dest: &std::path::Path, deck: &[u8]) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        self.insert_export(rec)?;
+        craft_atomic::atomic_write(dest, deck).map_err(|e| format!("保存 {} 失败：{e}", dest.display()))?;
+        tx.commit().map_err(|e| format!("文件已保存到 {}，但导出记录提交失败：{e}", dest.display()))
+    }
+
     pub fn insert_export(&self, rec: &ExportRec) -> SResult<()> {
         self.conn
             .execute(
@@ -344,10 +353,10 @@ impl Store {
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, intro, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom ORDER BY created_ms DESC")
+            .prepare("SELECT id, title, intro, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom WHERE (?1 IS NULL OR state = ?1) ORDER BY created_ms DESC, id ASC")
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([state], |r| {
                 Ok(ShowroomRec {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -372,10 +381,7 @@ impl Store {
             .into_iter()
             .filter(|r| !trashed.contains(&r.id))
             .collect();
-        Ok(match state {
-            None => rows,
-            Some(s) => rows.into_iter().filter(|r| r.state == s).collect(),
-        })
+        Ok(rows)
     }
 
     pub fn set_showroom_state(&self, id: &str, state: &str) -> SResult<()> {

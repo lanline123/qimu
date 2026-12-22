@@ -28,6 +28,7 @@ pub mod propose;
 pub mod section_link;
 pub mod semver;
 pub mod store;
+pub mod store_backup;
 pub mod store_files;
 pub mod store_gc;
 pub mod store_media;
@@ -51,3 +52,9 @@ pub mod translate;
 pub mod visit_check;
 
 pub use semver::{Increment, SemVer};
+
+/// Deployment override for client diagnostics, public update checks and
+/// server usage reports. Organization-local operations remain available.
+pub fn intranet_only() -> bool {
+    matches!(std::env::var("QIMU_INTRANET_ONLY").as_deref(), Ok("1" | "true"))
+}

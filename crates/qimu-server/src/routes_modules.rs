@@ -1591,87 +1591,6 @@ pub(crate) async fn open_module_import_v2(
     })))
 }
 
-/// The permutation an imported fingerprint sequence
-/// takes inside a version's own sequence (ruling
-/// 2026-12-21; the local dispatch's twin helper): empty
-/// for the identity order and for a sequence the version
-/// does not hold whole.
-fn import_page_order(imported: &[String], version_pages: &[String]) -> Vec<usize> {
-    if imported.len() != version_pages.len() || imported.is_empty() {
-        return Vec::new();
-    }
-    let mut used = vec![false; version_pages.len()];
-    let mut order = Vec::with_capacity(imported.len());
-    for fingerprint in imported {
-        let Some(slot) = version_pages
-            .iter()
-            .enumerate()
-            .find(|(i, fp)| !used[*i] && *fp == fingerprint)
-            .map(|(i, _)| i)
-        else {
-            return Vec::new();
-        };
-        used[slot] = true;
-        order.push(slot);
-    }
-    if order.iter().copied().eq(0..order.len()) {
-        Vec::new()
-    } else {
-        order
-    }
-}
-
-/// Placement facts for one landed into-existing block
-/// (ruling 2026-12-21; the local dispatch's twin):
-/// reused, landing language, permutation.
-fn import_placement(
-    store: &qimu_core::store::Store,
-    pre_version_ids: &[String],
-    version: &qimu_core::module_model::ModuleVersion,
-    imported_fingerprints: &[String],
-) -> (bool, String, Vec<usize>) {
-    let reused = pre_version_ids.iter().any(|id| id == &version.id);
-    let languages = store.list_module_languages(&version.id).unwrap_or_default();
-    for group in &languages {
-        let pages = store
-            .list_module_pages(&version.id, &group.language)
-            .unwrap_or_default();
-        let fingerprints: Vec<String> =
-            pages.iter().map(|p| p.fingerprint.clone()).collect();
-        if fingerprints.len() == imported_fingerprints.len() {
-            let mut a = fingerprints.clone();
-            let mut b = imported_fingerprints.to_vec();
-            a.sort();
-            b.sort();
-            if a == b {
-                let order = import_page_order(imported_fingerprints, &fingerprints);
-                return (reused, group.language.clone(), order);
-            }
-        }
-    }
-    let language = languages
-        .first()
-        .map(|g| g.language.clone())
-        .unwrap_or_default();
-    (reused, language, Vec::new())
-}
-
-/// Withdraw core's auto permutation index (ruling
-/// 2026-12-21; the local dispatch's twin): the custom-
-/// order index is built only on the user's confirmation
-/// in the client.
-fn withdraw_auto_permutation_index(
-    store: &mut qimu_core::store::Store,
-    pre_index_ids: &[String],
-) -> Result<(), String> {
-    let now = store.list_module_indexes()?;
-    for index in now.iter().filter(|ix| !pre_index_ids.contains(&ix.id)) {
-        store.delete_module_index(&index.id)?;
-        store.purge_module_index(&index.id)?;
-    }
-    Ok(())
-}
-
 /// Import a deck into an existing module (line P5-8):
 /// the planned form when the caller hands back an opened
 /// state with a plan (one formal version per block, one
@@ -1694,60 +1613,7 @@ pub(crate) async fn import_module_pptx_v2(
     if let (Some(opened), Some(plan)) = (req.opened, req.plan) {
         let value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let mut store = st_blk.store.lock().unwrap();
-            let pre_version_ids: Vec<String> = store
-                .list_module_versions(&module_id_blk)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.id)
-                .collect();
-            let pre_index_ids: Vec<String> = store
-                .list_module_indexes()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|ix| ix.id)
-                .collect();
-            let block_fingerprints: Vec<Vec<String>> = plan
-                .iter()
-                .map(|block| {
-                    block
-                        .pages
-                        .iter()
-                        .filter_map(|i| opened.pages.get(*i))
-                        .map(|p| p.fingerprint.clone())
-                        .collect()
-                })
-                .collect();
-            let landed =
-                store.commit_module_import_planned(&module_id_blk, &opened, &plan, &bytes)?;
-            let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
-            let mut any_permutation = false;
-            let versions: Vec<Value> = landed
-                .into_iter()
-                .enumerate()
-                .map(|(n, (version, count))| {
-                    let (reused, lang, order) = import_placement(
-                        &store,
-                        &pre_version_ids,
-                        &version,
-                        block_fingerprints.get(n).map(Vec::as_slice).unwrap_or(&[]),
-                    );
-                    any_permutation |= !order.is_empty();
-                    json!({
-                        "version": version, "page_count": count,
-                        "reused": reused, "language": lang, "page_order": order,
-                    })
-                })
-                .collect();
-            let mut warning = String::new();
-            if any_permutation {
-                if let Err(e) = withdraw_auto_permutation_index(&mut store, &pre_index_ids) {
-                    warning = format!("自动排列索引未能撤下：{e}");
-                }
-            }
-            Ok(json!({
-                "versions": versions, "page_count": page_count,
-                "index_warning": warning,
-            }))
+            store.commit_interactive_import(&module_id_blk, &opened, Some(&plan), &bytes)
         })
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -1762,40 +1628,12 @@ pub(crate) async fn import_module_pptx_v2(
         .map(str::to_string);
     let value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let mut store = st_blk.store.lock().unwrap();
-        let pre_version_ids: Vec<String> = store
-            .list_module_versions(&module_id_blk)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|v| v.id)
-            .collect();
-        let pre_index_ids: Vec<String> = store
-            .list_module_indexes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|ix| ix.id)
-            .collect();
         if store.get_module_record(&module_id_blk)?.is_none() {
             return Err("模块不存在".into());
         }
         // Real filename (line A): core derives the stem.
         let opened = store.open_module_import(&bytes, language.as_deref(), &filename)?;
-        let imported: Vec<String> =
-            opened.pages.iter().map(|p| p.fingerprint.clone()).collect();
-        let (version, page_count) =
-            store.commit_module_import(&module_id_blk, &opened, &bytes)?;
-        let (reused, lang, order) =
-            import_placement(&store, &pre_version_ids, &version, &imported);
-        let mut warning = String::new();
-        if !order.is_empty() {
-            if let Err(e) = withdraw_auto_permutation_index(&mut store, &pre_index_ids) {
-                warning = format!("自动排列索引未能撤下：{e}");
-            }
-        }
-        Ok(json!({
-            "version": version, "page_count": page_count,
-            "reused": reused, "language": lang, "page_order": order,
-            "index_warning": warning,
-        }))
+        store.commit_interactive_import(&module_id_blk, &opened, None, &bytes)
     })
     .await
     .map_err(|e| bad(e.to_string()))?

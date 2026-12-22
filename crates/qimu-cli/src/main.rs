@@ -1579,7 +1579,7 @@ fn run() -> Result<i32, String> {
                         .get("data_base64")
                         .and_then(|v| v.as_str())
                         .ok_or("响应缺少文件数据")?;
-                    std::fs::write(&out, b64d(data)?).map_err(|e| e.to_string())?;
+                    craft_atomic::atomic_write(std::path::Path::new(&out), &b64d(data)?).map_err(|e| e.to_string())?;
                     print(&json!({
                         "ok": true,
                         "out": out,
@@ -1697,7 +1697,7 @@ fn run() -> Result<i32, String> {
                         .get("data_base64")
                         .and_then(|v| v.as_str())
                         .ok_or("响应缺少文件数据")?;
-                    std::fs::write(&out, b64d(data)?).map_err(|e| e.to_string())?;
+                    craft_atomic::atomic_write(std::path::Path::new(&out), &b64d(data)?).map_err(|e| e.to_string())?;
                     print(&json!({ "ok": true, "out": out }));
                 }
             }
@@ -1720,7 +1720,7 @@ fn run() -> Result<i32, String> {
                         .get("data_base64")
                         .and_then(|v| v.as_str())
                         .ok_or("响应缺少文件数据")?;
-                    std::fs::write(&out, b64d(data)?).map_err(|e| e.to_string())?;
+                    craft_atomic::atomic_write(std::path::Path::new(&out), &b64d(data)?).map_err(|e| e.to_string())?;
                     print(&json!({ "ok": true, "out": out, "page_count": r.get("page_count") }));
                 }
             }
@@ -1878,7 +1878,7 @@ fn run() -> Result<i32, String> {
                     }
                     let dest =
                         out.ok_or("领取需指定 --out 写出文件，或 --import 直接导入本地库")?;
-                    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+                    craft_atomic::atomic_write(std::path::Path::new(&dest), &bytes).map_err(|e| e.to_string())?;
                     print(&json!({
                         "ok": true,
                         "file": dest,
@@ -2532,7 +2532,7 @@ fn lan_run(library: &Option<String>, json: bool, cmd: LanCommand) -> Result<i32,
                 return local::import_package(library, json, &name, &bytes, folder);
             }
             let dest = out.ok_or("拉取需指定 --out 写出文件，或 --import 直接导入本地库")?;
-            std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+            craft_atomic::atomic_write(std::path::Path::new(&dest), &bytes).map_err(|e| e.to_string())?;
             print(&json!({
                 "ok": true, "file": dest, "bytes": bytes.len(),
                 "title": offer.get("title").cloned().unwrap_or(json!("")),
