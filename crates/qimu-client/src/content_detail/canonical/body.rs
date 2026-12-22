@@ -920,6 +920,8 @@ impl App {
             // while a page drag is armed (the drag owns
             // the seam then).
             if !matches!(&cu.page_drag, Some(d) if d.seat.armed())
+                && page_open.is_none()
+                && ref_toggles.is_empty()
                 && grid_seam_seat(
                     ui,
                     &page_rects,
@@ -930,7 +932,6 @@ impl App {
                 )
             {
                 cu.selected_refs.clear();
-                ref_toggles.clear();
                 ui.ctx().request_repaint();
             } else if !matches!(&cu.page_drag, Some(d) if d.seat.armed())
                 && grid_blank_click(ui, &page_rects)
@@ -2090,8 +2091,17 @@ impl App {
                 &SeamSeatConfig::new(Some(version_list.clone()), empty_area),
                 &mut self.page_ref.target,
             ) {
-                cu.selected_refs.clear();
-                version_click = None;
+                // A click that landed on a version card
+                // belongs to the card (user report
+                // 2026-12-22: the seam seat's press/release
+                // pair rule could also claim an edge click
+                // while the wall scrolled, clearing the
+                // pick so a change-version confirm landed
+                // the seed version). The card activation
+                // below overrides the seam target.
+                if version_click.is_none() {
+                    cu.selected_refs.clear();
+                }
                 ui.ctx().request_repaint();
             } else if grid_blank_click(ui, &slots) {
                 self.page_ref.target.clear();

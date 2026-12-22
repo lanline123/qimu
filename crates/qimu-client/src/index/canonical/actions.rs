@@ -923,9 +923,15 @@ impl App {
     }
 
     fn canonical_action_change_version(&mut self, entry_id: String, version_id: String) {
-        let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            self.msg = "更换版本失败：当前没有打开的索引".to_string();
+            return;
+        };
         let (stored, _) = self.canonical_head_entries(&index_id);
-        let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else { return };
+        let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else {
+            self.msg = "更换版本失败：条目已不在当前索引中".to_string();
+            return;
+        };
         let module_id = canonical_entry_module_id(&stored[pos]);
         let detail = self
             .call_work("GET", &format!("/v1/modules/{module_id}"), None)
@@ -934,11 +940,50 @@ impl App {
             .as_ref()
             .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        let Some(latest) = canonical_latest_formal(&versions) else { return };
+        let Some(latest) = canonical_latest_formal(&versions) else {
+            self.msg = "更换版本失败：该模块没有正式版".to_string();
+            return;
+        };
         // The landing rule: the latest formal follows
         // latest; anything older pins (fixed-purity:
-        // the picker only offers formals).
-        let policy = if version_id == latest {
+        // the picker only offers formals). But an
+        // explicit pick must PRESENT the picked version
+        // (user report 2026-12-22: picking the newest
+        // formal on #31 confirmed and returned, yet the
+        // entry still showed the old version): follow-
+        // latest resolution stands behind the module's
+        // in-use pin and the presentation language, so
+        // converting the pick to latest let a pin on an
+        // older version — or a newest formal carrying no
+        // group in the presentation language — resolve
+        // straight back to the old version. When latest
+        // would not present the pick, the pick locks.
+        let pinned = detail
+            .as_ref()
+            .and_then(|d| d.get("module"))
+            .and_then(|m| m.get("pinned_in_use_version_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let pin_blocks = pinned.as_deref().is_some_and(|p| p != version_id);
+        let lang = self.pref_lang();
+        let lang_blocks = version_id == latest && !lang.is_empty() && {
+            let pages = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{version_id}/pages?language={lang}"),
+                    None,
+                )
+                .ok();
+            pages
+                .as_ref()
+                .map(|p| s(p, "language"))
+                .is_some_and(|landed| {
+                    !landed.is_empty()
+                        && landed.to_ascii_lowercase() != lang.to_ascii_lowercase()
+                })
+        };
+        let policy = if version_id == latest && !pin_blocks && !lang_blocks {
             "{\"mode\":\"latest\"}"
         } else {
             "{\"mode\":\"locked\"}"
@@ -946,7 +991,19 @@ impl App {
         let mut row = canonical_commit_row(&stored[pos]);
         row["version_id"] = json!(version_id);
         row["policy_json"] = json!(policy);
-        row["entry_json"] = json!(canonical_patch_payload_version(&s(&stored[pos], "entry_json"), &version_id));
+        // The custom page order names the OLD version's
+        // language group; carrying it onto the new
+        // version can fail core validation (length
+        // mismatch) and refuse the whole change.
+        let mut payload: Value = serde_json::from_str(&canonical_patch_payload_version(
+            &s(&stored[pos], "entry_json"),
+            &version_id,
+        ))
+        .unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("page_order");
+        }
+        row["entry_json"] = json!(payload.to_string());
         let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
         rows[pos] = row;
         if self.canonical_commit_entries(&index_id, rows, "更换条目版本") {
