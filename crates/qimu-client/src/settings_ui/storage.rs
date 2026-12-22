@@ -1,7 +1,6 @@
 //! 离线缓存与数据目录、缓存策略、高级功能与备份分区。
 
 use super::*;
-use crate::*;
 
 pub(crate) fn cache_policy_mode(policy: &Value) -> &'static str {
     match policy.get("mode").and_then(|v| v.as_str()) {
@@ -64,7 +63,7 @@ impl App {
             );
             ui.horizontal(|ui| {
                 if let Some(job) = &self.settings.backup_job {
-                    ui.label(job.progress.lock().unwrap().as_str());
+                    ui.label(job.progress.lock().unwrap_or_else(|e| e.into_inner()).as_str());
                     if ui.button(tr("取消")).clicked() {
                         job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -88,7 +87,7 @@ impl App {
                                 cancel: cancel.clone(),
                                 progress: progress.clone(),
                             });
-                            std::thread::spawn(move || {
+                            let worker = std::thread::Builder::new().name("library-backup".into()).spawn(move || {
                                 let run = || -> Result<String, String> {
                                     std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
                                     let result = local
@@ -100,7 +99,7 @@ impl App {
                                                 {
                                                     return Err("已取消备份".into());
                                                 }
-                                                *progress.lock().unwrap() = match step {
+                                                *progress.lock().unwrap_or_else(|e| e.into_inner()) = match step {
                                                     Copying(n) => format!("已复制 {n} 个文件"),
                                                     Verifying(n) => format!("已校验 {n} 个文件"),
                                                 };
@@ -108,6 +107,9 @@ impl App {
                                             })
                                         })
                                         .and_then(|n| {
+                                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                                return Err("已取消备份".into());
+                                            }
                                             std::fs::rename(&staging, &dest)
                                                 .map(|_| {
                                                     format!(
@@ -124,6 +126,10 @@ impl App {
                                 };
                                 let _ = tx.send(run());
                             });
+                            if let Err(e) = worker {
+                                self.settings.backup_job = None;
+                                self.settings.local_backup_note = format!("无法启动备份：{e}");
+                            }
                         } else {
                             self.say("本地库尚未打开，无法备份");
                         }
@@ -286,7 +292,10 @@ impl App {
                     self.settings.cache_usage = Some(result);
                     self.settings.cache_scan = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.settings.cache_scan = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.settings.cache_scan = None;
+                    self.settings.cache_usage = Some((effective.clone(), Err("统计任务异常退出".into())));
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                 }
@@ -308,11 +317,15 @@ impl App {
                 self.settings.cache_scan = Some(rx);
                 let path = effective.clone();
                 let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
+                let worker = std::thread::Builder::new().name("cache-size".into()).spawn(move || {
                     let usage = cache_bytes(&path).map_err(|e| e.to_string());
                     let _ = tx.send((path, usage));
                     ctx.request_repaint();
                 });
+                if let Err(e) = worker {
+                    self.settings.cache_scan = None;
+                    self.settings.cache_usage = Some((effective.clone(), Err(format!("无法启动统计：{e}"))));
+                }
             }
         });
         let user_set = client_settings()
@@ -346,15 +359,20 @@ impl App {
                 } else {
                     match std::fs::create_dir_all(&p) {
                         Ok(()) => {
-                            save_client_settings(json!({ "cache_dir": p.to_string_lossy() }));
-                            self.msg = "缓存路径已保存，新缓存将写入新目录".into();
+                            self.msg = match try_save_client_settings(json!({ "cache_dir": p.to_string_lossy() })) {
+                                Ok(()) => "缓存路径已保存，新缓存将写入新目录".into(),
+                                Err(e) => format!("缓存路径未保存：{e}"),
+                            };
                         }
                         Err(e) => self.msg = format!("缓存路径不可用：{e}"),
                     }
                 }
             }
             if ui.button("恢复默认").clicked() {
-                save_client_settings(json!({ "cache_dir": Value::Null }));
+                if let Err(e) = try_save_client_settings(json!({ "cache_dir": Value::Null })) {
+                    self.msg = format!("缓存路径未恢复：{e}");
+                    return;
+                }
                 self.cache_dir_input = default_cache_dir().to_string_lossy().into_owned();
                 self.msg = "缓存路径已恢复默认".into();
             }
@@ -576,7 +594,10 @@ impl App {
             from: current.to_string_lossy().into_owned(),
             to: target.to_string_lossy().into_owned(),
         });
-        local_store::write_bootstrap(&b);
+        if let Err(e) = local_store::write_bootstrap(&b) {
+            self.say(format!("未登记搬迁：{e}"));
+            return;
+        }
         self.say(format!(
             "已登记：下次启动时把数据目录从 {} 搬迁到 {}；搬迁在启动时执行并核对内容，失败则继续使用当前目录。本次运行不受影响",
             current.display(),
@@ -914,13 +935,16 @@ impl App {
         };
         let (note, verified) = match job.rx.try_recv() {
             Ok(Ok(note)) => {
-                save_client_settings(json!({
+                let saved = try_save_client_settings(json!({
                     "last_local_backup": note,
                     "last_verified_backup": {
                         "library": job.library, "time": qimu_core::auth::now_ms(), "note": note,
                     }
                 }));
-                (note, true)
+                match saved {
+                    Ok(()) => (note, true),
+                    Err(e) => (format!("{note}；校验记录未保存：{e}"), false),
+                }
             }
             Ok(Err(e)) => (format!("{} {e}", tr("备份未完成")), false),
             Err(std::sync::mpsc::TryRecvError::Empty) => {

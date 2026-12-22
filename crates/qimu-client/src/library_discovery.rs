@@ -59,16 +59,28 @@ pub fn read_bootstrap() -> Bootstrap {
     }
 }
 
+static RELOCATION_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn relocation_error(message: String) {
+    crate::startup_log(&message);
+    *RELOCATION_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+}
+
 /// Take (and clear) the one-shot relocation notice, if one is
 /// pending. Called once by the app at startup.
 pub fn take_relocate_notice() -> Option<String> {
+    if let Some(error) = RELOCATION_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Some(error);
+    }
     let mut b = read_bootstrap();
     let notice = b.relocate_notice.take()?;
-    write_bootstrap(&b);
+    if let Err(e) = write_bootstrap(&b) {
+        crate::startup_log(&e);
+    }
     Some(notice)
 }
 
-pub fn write_bootstrap(b: &Bootstrap) {
+pub fn write_bootstrap(b: &Bootstrap) -> Result<(), String> {
     let mut obj = serde_json::Map::new();
     if let Some(d) = &b.data_dir {
         obj.insert("data_dir".to_string(), json!(d));
@@ -83,13 +95,10 @@ pub fn write_bootstrap(b: &Bootstrap) {
         obj.insert("relocate_notice".to_string(), json!(n));
     }
     let dir = crate::qimu_home();
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = craft_atomic::atomic_write(
-        &dir.join("bootstrap.json"),
-        serde_json::to_string_pretty(&Value::Object(obj))
-            .unwrap_or_default()
-            .as_bytes(),
-    );
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    let bytes = serde_json::to_vec_pretty(&obj).map_err(|e| e.to_string())?;
+    craft_atomic::atomic_write(&dir.join("bootstrap.json"), &bytes)
+        .map_err(|e| format!("本地库路径配置未保存：{e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +187,7 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
 /// a locked source), the copied sidecars are what let SQLite
 /// recover the last committed state at the target instead of
 /// silently presenting an older database.
-const COPY_SKIP: [&str; 5] = [".qimu-library.lock", ".qimu-gc.lock", "qimu-local.lock", "qimu-instances", "qimu.db-shm"];
+pub(crate) const COPY_SKIP: [&str; 5] = [".qimu-library.lock", ".qimu-gc.lock", "qimu-local.lock", "qimu-instances", "qimu.db-shm"];
 
 /// Best-effort fold of a library's write-ahead log (and rollback
 /// of any hot journal) into its `qimu.db`. A plain open performs
@@ -187,7 +196,7 @@ const COPY_SKIP: [&str; 5] = [".qimu-library.lock", ".qimu-gc.lock", "qimu-local
 /// last committed state. Failures are ignored by design: a source
 /// that cannot be opened read-write is still copied verbatim
 /// (sidecars included) and the counts check arbitrates.
-fn checkpoint_db(dir: &std::path::Path) {
+pub(crate) fn checkpoint_db(dir: &std::path::Path) {
     let db = dir.join("qimu.db");
     if !db.is_file() {
         return;
@@ -197,12 +206,7 @@ fn checkpoint_db(dir: &std::path::Path) {
     }
 }
 
-/// Copy the library at `src` into `dst` and verify the copy by
-/// core counts. The source is never modified. On any failure the
-/// partial copy is removed again (exactly the top-level entries
-/// this call copied, plus `dst` itself when this call created it),
-/// so a half-copied directory is never left behind to be mistaken
-/// for a library.
+/// Verify the staged files and database counts before publishing the directory.
 pub fn relocate_library(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -221,38 +225,15 @@ pub fn relocate_library(
     if src.starts_with(dst) || dst.starts_with(src) {
         return Err("源目录和目标目录不能互相嵌套".into());
     }
-    let dst_existed = dst.exists();
-    if dst_existed && std::fs::read_dir(dst).map_err(|e| e.to_string())?.next().is_some() {
-        return Err("目标目录必须为空".into());
-    }
-    std::fs::create_dir_all(dst).map_err(|e| format!("无法创建目标目录：{e}"))?;
-    let mut copied: Vec<PathBuf> = Vec::new();
-    let attempt = (|| -> Result<(), String> {
-        let rd = std::fs::read_dir(src).map_err(|e| e.to_string())?;
-        for entry in rd {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name();
-            if COPY_SKIP.iter().any(|s| *s == name.to_string_lossy().as_ref()) {
-                continue;
-            }
-            let to = dst.join(&name);
-            let ft = entry.file_type().map_err(|e| e.to_string())?;
-            if ft.is_dir() {
-                crate::copy_dir_recursive(&entry.path(), &to).map_err(|e| e.to_string())?;
-            } else {
-                std::fs::copy(entry.path(), &to).map_err(|e| e.to_string())?;
-            }
-            copied.push(to);
+    let stage = crate::local_env::MigrationStage::create(src, dst)?;
+    crate::local_env::copy_migration_tree(src, stage.path(), Some(src))
+        .map_err(|e| format!("复制核对失败：{e}"))?;
+    checkpoint_db(stage.path());
+    match probe_library(stage.path()) {
+        Some(c) if c == src_counts => {
+            stage.publish(dst)?;
+            Ok(c)
         }
-        Ok(())
-    })();
-    // Settle the copy the same way before verifying it, so the
-    // probe reads the recovered, checkpointed state.
-    if attempt.is_ok() {
-        checkpoint_db(dst);
-    }
-    let verified = attempt.and_then(|()| match probe_library(dst) {
-        Some(c) if c == src_counts => Ok(c),
         Some(c) => Err(format!(
             "搬迁后计数不一致（源：{} 模块 / {} 版本 / {} 索引 / {} 页面 / {} 投稿；目标：{} / {} / {} / {} / {}）",
             src_counts.modules,
@@ -267,22 +248,8 @@ pub fn relocate_library(
             c.submissions
         )),
         None => Err("搬迁后目标目录无法识别为启幕库".to_string()),
-    });
-    if verified.is_err() {
-        for p in &copied {
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(p);
-            } else {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-        if !dst_existed {
-            let _ = std::fs::remove_dir(dst);
-        }
     }
-    verified
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LibraryOrigin {
@@ -312,6 +279,32 @@ fn resolve_library() -> LibraryResolution {
     //    cancelled, never forced over it; a failed move keeps the
     //    old directory and leaves a notice for the user.
     let mut boot = read_bootstrap();
+    // Concurrent launches must agree on the published path. A second
+    // launcher waits for the first to finish, then reads its decision.
+    let _migration_lock = if boot.pending_relocate.is_some() {
+        let lock = std::fs::OpenOptions::new()
+            .create(true).truncate(false).write(true)
+            .open(crate::qimu_home().join(".bootstrap-move.lock"))
+            .and_then(|file| {
+                file.lock()?;
+                Ok(file)
+            });
+        match lock {
+            Ok(file) => {
+                boot = read_bootstrap();
+                Some(file)
+            }
+            Err(e) => {
+                if let Some(request) = boot.pending_relocate.take() {
+                    relocation_error(format!("无法锁定搬迁配置：{e}；仍使用原目录 {}", request.from));
+                    boot.data_dir = Some(request.from);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     if let Some(pend) = boot.pending_relocate.clone() {
         let from = PathBuf::from(&pend.from);
         let to = PathBuf::from(&pend.to);
@@ -324,7 +317,9 @@ fn resolve_library() -> LibraryResolution {
                 "数据目录搬迁已取消：目标目录 {} 里已有另一个启幕库，未做任何改动",
                 to.display()
             ));
-            write_bootstrap(&boot);
+            if let Err(e) = write_bootstrap(&boot) {
+                relocation_error(format!("{}；{e}", boot.relocate_notice.as_deref().unwrap_or_default()));
+            }
         } else {
             match relocate_library(&from, &to) {
                 Ok(_) => {
@@ -334,7 +329,13 @@ fn resolve_library() -> LibraryResolution {
                         "数据目录已搬迁到 {}（内容核对通过）",
                         to.display()
                     ));
-                    write_bootstrap(&boot);
+                    if let Err(e) = write_bootstrap(&boot) {
+                        relocation_error(format!(
+                            "{e}；仍使用原目录 {}。目标 {} 仅为副本，未切换。",
+                            from.display(), to.display()
+                        ));
+                        return LibraryResolution { dir: from, origin: LibraryOrigin::Bootstrap };
+                    }
                     return LibraryResolution { dir: to, origin: LibraryOrigin::Bootstrap };
                 }
                 Err(e) => {
@@ -346,7 +347,9 @@ fn resolve_library() -> LibraryResolution {
                         "数据目录搬迁失败：{e}；仍在使用原目录 {}",
                         from.display()
                     ));
-                    write_bootstrap(&boot);
+                    if let Err(e) = write_bootstrap(&boot) {
+                        relocation_error(format!("{}；{e}", boot.relocate_notice.as_deref().unwrap_or_default()));
+                    }
                 }
             }
         }

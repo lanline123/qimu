@@ -74,52 +74,125 @@ fn today_stamp() -> String {
     format!("{y:04}{m:02}{d:02}")
 }
 
-/// Copy the data root for the one-time migration: everything
-/// travels except the standard library's transient holdings —
-/// the advisory lock, the instance registry and the SQLite
-/// shared-memory sidecar (the same COPY_SKIP set
-/// `relocate_library` uses: copied, they would name stale pids
-/// and stale shared state for the library's new home).
-fn copy_data_root(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
-    const SKIP: [&str; 5] = [".qimu-library.lock", ".qimu-gc.lock", "qimu-local.lock", "qimu-instances", "qimu.db-shm"];
-    std::fs::create_dir_all(new)?;
-    for entry in std::fs::read_dir(old)? {
-        let entry = entry?;
-        let to = new.join(entry.file_name());
-        if entry.file_type()?.is_dir() && entry.file_name() == "library" {
-            std::fs::create_dir_all(&to)?;
-            for sub in std::fs::read_dir(entry.path())? {
-                let sub = sub?;
-                if SKIP
-                    .iter()
-                    .any(|s| *s == sub.file_name().to_string_lossy().as_ref())
-                {
-                    continue;
-                }
-                let sub_to = to.join(sub.file_name());
-                if sub.file_type()?.is_dir() {
-                    copy_dir_recursive(&sub.path(), &sub_to)?;
-                } else {
-                    std::fs::copy(sub.path(), &sub_to)?;
+/// Publish only a complete, verified tree. Never clean a user-selected path recursively.
+pub(crate) struct MigrationStage(std::path::PathBuf);
+
+impl MigrationStage {
+    pub(crate) fn create(src: &std::path::Path, dst: &std::path::Path) -> Result<Self, String> {
+        use std::fs;
+        let parent = dst.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let source = src.canonicalize().map_err(|e| e.to_string())?;
+        if dst.file_name().is_none() || dst.starts_with(src) || src.starts_with(dst) {
+            return Err("源目录和目标目录不能互相嵌套".into());
+        }
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建目标父目录：{e}"))?;
+        let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        if parent.starts_with(&source) {
+            return Err("目标目录不能位于源目录内".into());
+        }
+        if dst.try_exists().map_err(|e| e.to_string())? {
+            let real = dst.canonicalize().map_err(|e| e.to_string())?;
+            if real.starts_with(&source) || source.starts_with(&real)
+                || fs::symlink_metadata(dst).map_err(|e| e.to_string())?.file_type().is_symlink()
+                || fs::read_dir(dst).map_err(|e| e.to_string())?.next().is_some()
+            {
+                return Err("目标必须是独立的空目录".into());
+            }
+        }
+        let stage = parent.join(format!(".qimu-moving-{}-{}", std::process::id(), qimu_core::auth::now_ms()));
+        fs::create_dir(&stage).map_err(|e| format!("无法创建迁移暂存目录：{e}"))?;
+        Ok(Self(stage))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path { &self.0 }
+
+    pub(crate) fn publish(mut self, dst: &std::path::Path) -> Result<(), String> {
+        // Windows cannot rename onto an empty directory. remove_dir refuses
+        // any new files that arrived while the copy was in progress.
+        if dst.try_exists().map_err(|e| e.to_string())? {
+            std::fs::remove_dir(dst).map_err(|e| format!("目标目录已变化或无法切换：{e}"))?;
+        }
+        std::fs::rename(&self.0, dst).map_err(|e| format!("无法切换目标目录：{e}"))?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for MigrationStage {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Copy and verify regular files with bounded memory. Never follow a link
+/// out of the source tree or silently skip a directory enumeration error.
+pub(crate) fn copy_migration_tree(
+    src: &std::path::Path, dst: &std::path::Path, library: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    use std::{fs, io::{Error, Read}};
+    let mut dirs = vec![(src.to_owned(), dst.to_owned())];
+    let mut a = vec![0; 128 * 1024];
+    let mut b = vec![0; a.len()];
+    while let Some((from, to)) = dirs.pop() {
+        for entry in fs::read_dir(&from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if from == src && (name == ".client-settings.lock" || name == ".bootstrap-move.lock") {
+                continue;
+            }
+            if library == Some(from.as_path()) && crate::library_discovery::COPY_SKIP
+                .iter().any(|skip| name == *skip) {
+                continue;
+            }
+            let dest = to.join(name);
+            let ty = entry.file_type()?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if entry.metadata()?.file_attributes() & 0x400 != 0 {
+                    return Err(Error::other(format!("不支持迁移重解析点 {}", entry.path().display())));
                 }
             }
-        } else if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &to)?;
-        } else {
-            std::fs::copy(entry.path(), &to)?;
+            if ty.is_dir() {
+                fs::create_dir(&dest)?;
+                dirs.push((entry.path(), dest));
+            } else if ty.is_file() {
+                let mut input = fs::File::open(entry.path())?;
+                let mut options = fs::OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut output = options.open(&dest)?;
+                std::io::copy(&mut input, &mut output)?;
+                #[cfg(unix)]
+                output.set_permissions(input.metadata()?.permissions())?;
+                output.sync_all()?;
+                drop(output);
+                let mut input = fs::File::open(entry.path())?;
+                let mut copy = fs::File::open(&dest)?;
+                loop {
+                    let n = input.read(&mut a)?;
+                    copy.read_exact(&mut b[..n])?;
+                    if a[..n] != b[..n] || (n == 0 && copy.read(&mut b)? != 0) {
+                        return Err(Error::other(format!("副本内容不一致：{}", entry.path().display())));
+                    }
+                    if n == 0 { break; }
+                }
+            } else {
+                return Err(Error::other(format!("不支持迁移链接或特殊文件 {}", entry.path().display())));
+            }
         }
     }
     Ok(())
 }
 
-/// The one-time move of the whole data root (Windows, user
-/// ruling 2026-12-02): copy the user home into the new root,
-/// verify the copy (full path+size manifest, plus — when the
-/// standard library travels with the root — a probe of the
-/// copied library against the source's counts), then rename
-/// the user home aside as a dated backup. Any failure reports
-/// Err: the caller drops the partial copy and keeps using the
-/// user home, so a half-moved root can never strand the data.
+/// Publish a verified copy before renaming the original as a backup.
 /// The old home is renamed aside only when nothing else lives
 /// in it: a `server-data` directory there belongs to the
 /// standalone server's own fallback root (its resolution is
@@ -130,48 +203,21 @@ fn move_to_custom_root(old: &std::path::Path, new: &std::path::Path) -> Result<S
     let library = old.join("library");
     let _guard = library.join("qimu.db").exists()
         .then(|| qimu_core::store::Store::begin_library_maintenance(&library)).transpose()?;
-    copy_data_root(old, new).map_err(|e| format!("复制失败：{e}"))?;
-    let skip = |rel: &str| {
-        let rel = rel.replace('\\', "/");
-        rel == "library/qimu-local.lock"
-            || rel == "library/.qimu-library.lock"
-            || rel == "library/.qimu-gc.lock"
-            || rel == "library/qimu.db-shm"
-            || rel.starts_with("library/qimu-instances/")
-    };
-    let want: Vec<(String, u64)> = dir_manifest(old)
-        .into_iter()
-        .filter(|(rel, _)| !skip(rel))
-        .collect();
-    let got = dir_manifest(new);
-    if want != got {
-        return Err(format!(
-            "核对不一致（源 {} 个文件，副本 {} 个文件）",
-            want.len(),
-            got.len()
-        ));
+    if library.join("qimu.db").is_file() {
+        crate::library_discovery::checkpoint_db(&library);
     }
-    // Library openability, apples-to-apples: when the standard
-    // library travels with the root, the copy must probe to the
-    // same counts as the source. A source that will not probe
-    // (a crashed writer's hot journal) proves nothing either
-    // way — the manifest above already vouches for its copy.
-    // The copy is settled first (the same wal checkpoint a
-    // library relocation performs), so the probe reads the
-    // recovered state rather than refusing a hot copy.
-    let old_lib = old.join("library");
-    let new_lib = new.join("library");
-    if old_lib.join("qimu.db").is_file() {
-        if let Ok(conn) = rusqlite::Connection::open(new_lib.join("qimu.db")) {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-        if let Some(src_counts) = crate::library_discovery::probe_library(&old_lib) {
-            match crate::library_discovery::probe_library(&new_lib) {
-                Some(c) if c == src_counts => {}
-                _ => return Err("副本中的本地库无法打开或计数不一致".to_string()),
-            }
+    let stage = MigrationStage::create(old, new)?;
+    copy_migration_tree(old, stage.path(), Some(&library)).map_err(|e| format!("复制核对失败：{e}"))?;
+    if library.join("qimu.db").is_file() {
+        let copy = stage.path().join("library");
+        crate::library_discovery::checkpoint_db(&copy);
+        let source = crate::library_discovery::probe_library(&library)
+            .ok_or_else(|| "源库无法核对，已停止迁移".to_string())?;
+        if crate::library_discovery::probe_library(&copy) != Some(source) {
+            return Err("副本中的本地库无法打开或计数不一致".into());
         }
     }
+    stage.publish(new)?;
     // Verified: rename the user home aside as a dated backup.
     let mut note = format!(
         "数据目录已从 {} 迁移到 {}（内容核对通过）",
@@ -351,9 +397,6 @@ fn adopt_custom_root(
                         // A concurrent launch completed the move.
                         return Some(custom.to_path_buf());
                     }
-                    // drop the partial copy, keep the data's
-                    // current root, retry at the next launch.
-                    let _ = std::fs::remove_dir_all(custom);
                     let note = format!(
                         "数据目录迁移到自定义目录 {} 失败（{e}），本次继续使用当前目录 {}，数据未做任何改动",
                         custom.display(),
@@ -438,10 +481,6 @@ fn resolve_data_root() -> std::path::PathBuf {
             if !legacy.exists() && dir_has_content(&default) {
                 return default;
             }
-            // Never strand the data: drop the partial copy and
-            // keep using the legacy home; the next launch
-            // retries the move.
-            let _ = std::fs::remove_dir_all(&default);
             let note = format!(
                 "数据目录迁移到 {} 失败（{e}），本次继续使用原目录 {}，数据未做任何改动",
                 default.display(),
@@ -485,8 +524,8 @@ pub(super) fn exe_dir() -> std::path::PathBuf {
 /// uncached form paid a file read plus a full JSON parse
 /// on every call. The stamp is one stat; the file is
 /// re-read and re-parsed only when it actually moved —
-/// our own saves (save_client_settings refreshes the
-/// cache in place) and an external edit alike. A missing
+/// our own saves (save_client_settings invalidates the
+/// cache) and an external edit alike. A missing
 /// file stamps as (None, 0) and reads as {} exactly as
 /// before; its later appearance moves the stamp.
 fn client_settings_cache(
@@ -505,9 +544,7 @@ fn client_settings_stamp(path: &std::path::Path) -> (Option<std::time::SystemTim
 }
 
 pub(super) fn client_settings() -> Value {
-    // Audit2 X10 (light): a corrupt settings file used to degrade
-    // to {} silently — every preference "forgotten" with no trace.
-    // Behavior is unchanged ({} fallback), but the loss is logged.
+    // A corrupt file is logged and left untouched, including on later saves.
     let path = qimu_home().join("client-settings.json");
     let stamp = client_settings_stamp(&path);
     if let Ok(cache) = client_settings_cache().read() {
@@ -517,48 +554,63 @@ pub(super) fn client_settings() -> Value {
             }
         }
     }
-    let value = match std::fs::read_to_string(&path) {
-        Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
-            startup_log(&format!(
-                "client-settings.json unreadable ({e}); defaults in use"
-            ));
-            json!({})
-        }),
-        Err(_) => json!({}),
-    };
-    if let Ok(mut cache) = client_settings_cache().write() {
-        *cache = Some((stamp, value.clone()));
-    }
+    let mut cache = client_settings_cache().write().unwrap_or_else(|e| e.into_inner());
+    let stamp = client_settings_stamp(&path);
+    let value = read_settings_object(&path).unwrap_or_else(|e| {
+        startup_log(&format!("client-settings.json: {e}"));
+        json!({})
+    });
+    *cache = Some((stamp, value.clone()));
     value
 }
 
-/// Merge `patch` keys into client-settings.json and write it back.
-pub(super) fn save_client_settings(patch: Value) {
-    let mut cur = client_settings();
-    if let (Some(obj), Some(p)) = (cur.as_object_mut(), patch.as_object()) {
-        for (k, v) in p {
-            if v.is_null() {
-                obj.remove(k);
-            } else {
-                obj.insert(k.clone(), v.clone());
-            }
+fn read_settings_object(path: &std::path::Path) -> Result<Value, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("读取设置失败：{e}")),
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("设置文件损坏，已保留原文件：{e}"))?;
+    if !value.is_object() {
+        return Err("设置文件格式错误，已保留原文件".into());
+    }
+    Ok(value)
+}
+
+fn update_settings_file(dir: &std::path::Path, patch: Value) -> Result<Value, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join(".client-settings.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("设置文件正在使用，未能保存：{e}"))?;
+    let path = dir.join("client-settings.json");
+    let mut current = read_settings_object(&path)?;
+    let obj = current.as_object_mut().ok_or("设置格式错误")?;
+    for (key, value) in patch.as_object().ok_or("未提供设置项")? {
+        if value.is_null() {
+            obj.remove(key);
+        } else {
+            obj.insert(key.clone(), value.clone());
         }
     }
+    let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
+    craft_atomic::atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(current)
+}
+
+pub(super) fn try_save_client_settings(patch: Value) -> Result<(), String> {
     let dir = qimu_home();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("client-settings.json");
-    let _ = craft_atomic::atomic_write(
-        &path,
-        serde_json::to_string_pretty(&cur)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
-    // Keep the read cache on the value just written (perf
-    // batch 2026-12-12), stamped by the file as it now
-    // stands, so the next frame's reads hit the cache
-    // instead of re-parsing our own save.
-    if let Ok(mut cache) = client_settings_cache().write() {
-        *cache = Some((client_settings_stamp(&path), cur));
+    let mut cache = client_settings_cache().write().unwrap_or_else(|e| e.into_inner());
+    update_settings_file(&dir, patch)?;
+    // Invalidate only after publication. A different process may already
+    // have updated the file again before we can read its timestamp.
+    *cache = None;
+    Ok(())
+}
+
+pub(super) fn save_client_settings(patch: Value) {
+    if let Err(e) = try_save_client_settings(patch) {
+        startup_log(&format!("保存客户端设置失败：{e}"));
     }
 }
 
@@ -669,45 +721,6 @@ pub(super) fn cache_dir() -> std::path::PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(default_cache_dir)
-}
-
-pub(super) fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &to)?;
-        } else {
-            std::fs::copy(entry.path(), &to)?;
-        }
-    }
-    Ok(())
-}
-
-/// Relative (path, size) listing used to verify a directory copy.
-pub(super) fn dir_manifest(root: &std::path::Path) -> Vec<(String, u64)> {
-    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, u64)>) {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(base, &p, out);
-                } else if let Ok(m) = e.metadata() {
-                    let rel = p
-                        .strip_prefix(base)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .into_owned();
-                    out.push((rel, m.len()));
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
 }
 
 /// Plaza folder assignments (user ruling 2026-11-25, option (a)):
@@ -1020,4 +1033,74 @@ pub(super) fn load_uni_wall_seats() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::fs;
+
+    fn sandbox(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "qimu-{tag}-{}-{}", std::process::id(), qimu_core::auth::now_ms()
+        ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn failed_publication_keeps_both_source_and_new_destination_files() {
+        let root = sandbox("arrival");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("data"), b"source").unwrap();
+        let stage = MigrationStage::create(&src, &dst).unwrap();
+        let temp = stage.path().to_owned();
+        copy_migration_tree(&src, &temp, None).unwrap();
+        fs::write(dst.join("data"), b"new arrival").unwrap();
+        assert!(stage.publish(&dst).is_err());
+        assert!(!temp.exists());
+        assert_eq!(fs::read(src.join("data")).unwrap(), b"source");
+        assert_eq!(fs::read(dst.join("data")).unwrap(), b"new arrival");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_copy_skips_library_locks_but_preserves_wal_and_nested_files() {
+        let root = sandbox("migrate");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let lib = src.join("library");
+        fs::create_dir_all(lib.join("objects")).unwrap();
+        fs::write(lib.join("qimu.db-wal"), b"journal").unwrap();
+        fs::write(lib.join(".qimu-library.lock"), b"lock").unwrap();
+        let payload = vec![3u8; 300_001];
+        fs::write(lib.join("objects/file"), &payload).unwrap();
+        assert!(MigrationStage::create(&src, &src.join("child")).is_err());
+        let stage = MigrationStage::create(&src, &dst).unwrap();
+        copy_migration_tree(&src, stage.path(), Some(&lib)).unwrap();
+        assert!(!dst.exists());
+        stage.publish(&dst).unwrap();
+        assert!(!dst.join("library/.qimu-library.lock").exists());
+        assert_eq!(fs::read(dst.join("library/qimu.db-wal")).unwrap(), b"journal");
+        assert_eq!(fs::read(dst.join("library/objects/file")).unwrap(), payload);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settings_updates_merge_on_disk_and_never_replace_invalid_json() {
+        let dir = sandbox("prefs");
+        let file = dir.join("client-settings.json");
+        update_settings_file(&dir, json!({"keep": 1, "remove": true})).unwrap();
+        update_settings_file(&dir, json!({"new": 2, "remove": null})).unwrap();
+        assert_eq!(read_settings_object(&file).unwrap(), json!({"keep": 1, "new": 2}));
+        for raw in ["{", "null", "[]"] {
+            fs::write(&file, raw).unwrap();
+            assert!(update_settings_file(&dir, json!({"overwrite": true})).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

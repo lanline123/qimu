@@ -233,10 +233,29 @@ pub(crate) fn qimu_home() -> PathBuf {
         .unwrap_or_else(|_| ".".into());
     let user = Path::new(&home).join(".qimu");
     let custom = custom_data_root(&user);
-    let default = preferred_data_root().unwrap_or(user);
+    let default = preferred_data_root().unwrap_or_else(|| user.clone());
+    existing_data_root(&default, &user, custom.as_deref())
+}
+
+// If the desktop client would migrate the old home, keep using that home
+// until the verified copy is published. Creating a fresh DB at the empty
+// destination here would prevent the desktop client from migrating it.
+fn existing_data_root(default: &Path, legacy: &Path, custom: Option<&Path>) -> PathBuf {
+    if let Some(dir) = custom {
+        if dir == legacy || dir_has_content(dir) {
+            return dir.to_owned();
+        }
+    }
+    let source = if !dir_has_content(default) && dir_has_content(legacy) {
+        legacy
+    } else {
+        default
+    };
     custom
-        .and_then(|custom| follow_custom_root(&default, &custom))
-        .unwrap_or(default)
+        .filter(|dir| !dir.starts_with(legacy) && !legacy.starts_with(dir))
+        .filter(|dir| !dir.starts_with(default) && !default.starts_with(dir))
+        .and_then(|dir| follow_custom_root(source, dir))
+        .unwrap_or_else(|| source.to_owned())
 }
 
 fn read_json_file(path: &Path) -> Value {
@@ -3143,6 +3162,29 @@ pub fn mig_local_status(library: &Option<String>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_destinations_do_not_hide_a_legacy_library_before_gui_migration() {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-cli-home-{}-{}", std::process::id(), qimu_core::auth::now_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let legacy = root.join("legacy");
+        let default = root.join("default");
+        let custom = root.join("custom");
+        for dir in [&legacy, &default, &custom] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(legacy.join("bootstrap.json"), "{}").unwrap();
+        assert_eq!(existing_data_root(&default, &legacy, None), legacy);
+        assert_eq!(existing_data_root(&default, &legacy, Some(&custom)), legacy);
+        assert!(!dir_has_content(&default));
+        std::fs::write(default.join("bootstrap.json"), "{}").unwrap();
+        assert_eq!(existing_data_root(&default, &legacy, Some(&custom)), default);
+        std::fs::write(custom.join("bootstrap.json"), "{}").unwrap();
+        assert_eq!(existing_data_root(&default, &legacy, Some(&custom)), custom);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// 条目简式：fixed 带显式语言不读库即可构造；坏简式先报错。
     #[test]
