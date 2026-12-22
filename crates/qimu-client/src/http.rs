@@ -508,3 +508,6 @@ mod q2_tests {
         assert!(!session_may_knock(ConnStatus::Failed));
     }
 }
+
+#[cfg(test)]
+mod fault_tests;

@@ -1179,13 +1179,25 @@ impl App {
             .tool(ui, ChromeIcon::Split, "拆出为独立模块", true, false, true)
             .clicked()
         {
+            // Two tr() lines joined by the newline: a source
+            // string with an embedded newline can never be a
+            // TSV catalog key, so the one-literal form rendered
+            // Chinese in the English UI (i18n test batch
+            // 2026-12-23). The Chinese rendering is unchanged.
             let body = if title.is_empty() {
-                tr("将当前页拆出为独立模块？\n新模块将进入 #30 未分类，原模块保留不变。")
-                    .to_string()
+                format!(
+                    "{}\n{}",
+                    tr("将当前页拆出为独立模块？"),
+                    tr("新模块将进入 #30 未分类，原模块保留不变。")
+                )
             } else {
-                craft_i18n::fmt(
-                    tr("将当前页《{title}》拆出为独立模块？\n新模块将进入 #30 未分类，原模块保留不变。"),
-                    &[("title", &title)],
+                format!(
+                    "{}\n{}",
+                    craft_i18n::fmt(
+                        tr("将当前页《{title}》拆出为独立模块？"),
+                        &[("title", &title)],
+                    ),
+                    tr("新模块将进入 #30 未分类，原模块保留不变。")
                 )
             };
             self.overlays.push(Overlay::Confirm(ConfirmState {

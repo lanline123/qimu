@@ -707,3 +707,268 @@ pub(crate) fn install_bb_trace() {
     // the hooks were never installed at all.
     crate::perf_log("editor.trace hook live");
 }
+
+// ---------------------------------------------------------------------------
+// Hosted-show start tests (real-PPT roundtrip line): the
+// in-process DeckCraft show's start contract — editor modes
+// refused before any load, unreadable bytes refused, a
+// clean deck starting in Play and in Presenter with the
+// presenter flag flipping in place on the one live show.
+// What CI cannot see, stated plainly: the rendered show
+// itself (dual-screen placement, page visuals, flipping
+// inside the guest) is real-device territory; the guest's
+// current slide is not exposed through this shell, so
+// 选中页起播 is pinned at the clamp (present::clamp_start_page
+// tests) and at start success from a non-zero page here.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const REL_NS: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(items: &[(&str, &str, &str)]) -> String {
+        let mut out = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{REL_NS}\">"
+        );
+        for (id, ty, target) in items {
+            out += &format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_NS}/{ty}\" Target=\"{target}\"/>"
+            );
+        }
+        out += "</Relationships>";
+        out
+    }
+
+    /// A small well-formed deck (3 slides, speaker notes on
+    /// the first), generated programmatically — the same
+    /// part layout the core roundtrip suite builds, trimmed
+    /// to what a show start needs. No external sample file.
+    fn clean_deck() -> Vec<u8> {
+        let titles = ["放映第一页", "放映第二页", "放映第三页"];
+        let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut put = |parts: &mut BTreeMap<String, Vec<u8>>, name: &str, text: String| {
+            parts.insert(name.to_string(), text.into_bytes());
+        };
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#,
+        );
+        for part in [
+            "ppt/presentation.xml",
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide3.xml",
+            "ppt/notesSlides/notesSlide1.xml",
+            "ppt/notesMasters/notesMaster1.xml",
+            "ppt/slideMasters/slideMaster1.xml",
+            "ppt/slideLayouts/slideLayout1.xml",
+            "ppt/theme/theme1.xml",
+        ] {
+            let ty = if part.ends_with("theme1.xml") {
+                "theme+xml"
+            } else if part.ends_with("presentation.xml") {
+                "presentationml.presentation.main+xml"
+            } else if part.contains("notesSlides") {
+                "presentationml.notesSlide+xml"
+            } else if part.contains("notesMasters") {
+                "presentationml.notesMaster+xml"
+            } else if part.contains("slideMasters") {
+                "presentationml.slideMaster+xml"
+            } else if part.contains("slideLayouts") {
+                "presentationml.slideLayout+xml"
+            } else {
+                "presentationml.slide+xml"
+            };
+            ct += &format!(
+                "<Override PartName=\"/{part}\" ContentType=\"application/vnd.openxmlformats-officedocument.{ty}\"/>"
+            );
+        }
+        ct += "</Types>";
+        put(&mut parts, "[Content_Types].xml", ct);
+        put(
+            &mut parts,
+            "_rels/.rels",
+            rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]),
+        );
+        put(
+            &mut parts,
+            "ppt/presentation.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="{P_NS}" xmlns:r="{R_NS}"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:notesMasterIdLst><p:notesMasterId r:id="rId2"/></p:notesMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId10"/><p:sldId id="257" r:id="rId11"/><p:sldId id="258" r:id="rId12"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>"#
+            ),
+        );
+        put(
+            &mut parts,
+            "ppt/_rels/presentation.xml.rels",
+            rels_xml(&[
+                ("rId1", "slideMaster", "slideMasters/slideMaster1.xml"),
+                ("rId2", "notesMaster", "notesMasters/notesMaster1.xml"),
+                ("rId10", "slide", "slides/slide1.xml"),
+                ("rId11", "slide", "slides/slide2.xml"),
+                ("rId12", "slide", "slides/slide3.xml"),
+            ]),
+        );
+        for (i, title) in titles.iter().enumerate() {
+            let idx = i + 1;
+            put(
+                &mut parts,
+                &format!("ppt/slides/slide{idx}.xml"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="500000" y="500000"/><a:ext cx="10000000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="3200"/><a:t>{title}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+                ),
+            );
+            let mut items = vec![("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")];
+            if idx == 1 {
+                items.push(("rId3", "notesSlide", "../notesSlides/notesSlide1.xml"));
+            }
+            put(
+                &mut parts,
+                &format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                rels_xml(&items),
+            );
+        }
+        put(
+            &mut parts,
+            "ppt/notesSlides/notesSlide1.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>第一页讲稿</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
+            ),
+        );
+        put(
+            &mut parts,
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+            rels_xml(&[
+                ("rId1", "notesMaster", "../notesMasters/notesMaster1.xml"),
+                ("rId2", "slide", "../slides/slide1.xml"),
+            ]),
+        );
+        put(
+            &mut parts,
+            "ppt/notesMasters/notesMaster1.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notesMaster xmlns:p="{P_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree/></p:cSld></p:notesMaster>"#
+            ),
+        );
+        put(
+            &mut parts,
+            "ppt/notesMasters/_rels/notesMaster1.xml.rels",
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]),
+        );
+        put(
+            &mut parts,
+            "ppt/slideLayouts/slideLayout1.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="{P_NS}" xmlns:r="{R_NS}" type="blank"><p:cSld name="Blank"><p:spTree/></p:cSld></p:sldLayout>"#
+            ),
+        );
+        put(
+            &mut parts,
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]),
+        );
+        put(
+            &mut parts,
+            "ppt/slideMasters/slideMaster1.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree/></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>"#
+            ),
+        );
+        put(
+            &mut parts,
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+            rels_xml(&[
+                ("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"),
+                ("rId2", "theme", "../theme/theme1.xml"),
+            ]),
+        );
+        put(
+            &mut parts,
+            "ppt/theme/theme1.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="{A_NS}" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office Fonts"><a:majorFont><a:latin typeface="Calibri Light"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/></a:minorFont></a:fontScheme><a:fmtScheme name="Office Fmt"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle/></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#
+            ),
+        );
+        qimu_core::pptx::Package { parts }.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn editor_modes_are_refused_before_any_load() {
+        // Garbage bytes on purpose: the refusal must come
+        // from the mode fence, not from a parse failure —
+        // 普通/缩略/备注 never enter the show shell.
+        for mode in [crate::DcMode::Normal, crate::DcMode::Thumbnails, crate::DcMode::Notes] {
+            let err = HostedShow::start("演示", b"not a pptx", mode, 0, None, None)
+                .err()
+                .expect("editor modes must not start a hosted show");
+            assert!(err.contains("普通视图"), "mode fence wording: {err}");
+        }
+    }
+
+    #[test]
+    fn garbage_bytes_do_not_start_a_show() {
+        std::env::set_var("QIMU_NO_AUDIO", "1");
+        for mode in [crate::DcMode::Play, crate::DcMode::Presenter] {
+            assert!(
+                HostedShow::start("演示", b"not a pptx at all", mode, 0, None, None).is_err(),
+                "unreadable bytes must refuse, never present an empty show"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_deck_starts_and_presenter_flips_in_place() {
+        std::env::set_var("QIMU_NO_AUDIO", "1");
+        let bytes = clean_deck();
+        // Play from the second page （选中页起播的托管面）.
+        let mut show =
+            HostedShow::start("演示", &bytes, crate::DcMode::Play, 1, None, None)
+                .expect("clean deck starts a Play show");
+        assert_eq!(show.damage.lost_slides, 0);
+        assert_eq!(show.damage.damaged_media, 0);
+        assert!(!show.presenter(), "Play is not presenter mode");
+        // 演示者双屏同步的开关面： flipping presenter on the
+        // live show reports the new state and keeps the
+        // same show running (nothing restarts).
+        assert!(show.set_presenter(true));
+        assert!(show.presenter());
+        assert!(!show.set_presenter(false));
+        assert!(!show.presenter());
+        drop(show);
+
+        // Presenter start from the last page.
+        let show =
+            HostedShow::start("演示", &bytes, crate::DcMode::Presenter, 2, None, None)
+                .expect("clean deck starts a Presenter show");
+        assert!(show.presenter(), "Presenter start reads as presenter");
+        assert_eq!(show.damage.lost_slides, 0);
+    }
+
+    #[test]
+    fn damage_note_reads_arrays_numbers_and_absences() {
+        let note = DamageNote::from_open_result(&json!({
+            "lostSlides": [1, 2],
+            "damagedMedia": 3,
+            "missingFonts": ["A"],
+        }));
+        assert_eq!(note.lost_slides, 2);
+        assert_eq!(note.damaged_media, 3);
+        assert_eq!(note.missing_fonts, 1);
+        assert_eq!(note.import_warnings, 0, "absent fields count as zero");
+        let empty = DamageNote::from_open_result(&json!({}));
+        assert_eq!(empty.lost_slides, 0);
+        assert_eq!(empty.damaged_media, 0);
+    }
+}

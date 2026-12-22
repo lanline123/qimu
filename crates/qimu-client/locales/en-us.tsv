@@ -2023,6 +2023,32 @@
 	版本	Version
 	读取失败	Unable to load
 	加载中…	Loading…
+# Added 2026-12-23 (i18n test batch): tr() literals that had no
+# English entry (rendered as Chinese in the English UI), the
+# split-out confirm lines, and the module-merge review dialog.
+	Word / Excel 材料只登记引用，本软件不会自动改写 Office 文件；参数变更后请按绑定清单手动修改原件。	Word / Excel materials are registered by reference only; this app never rewrites Office files automatically. After changing a parameter, edit the original file manually following the binding list.
+	与本版本其他语言组的页面建立关联	Link to a page in another language group of this version
+	从 PPT 恢复原图…	Restore original image from PPT…
+	修改后重新投稿，请在投稿窗口选择本次驳回记录	After editing, resubmit and select this rejection record in the submission window
+	只登记引用与定位，不会打开或改写 Office 文件；参数变更后请手动修改原件。	Only the reference and location are registered; Office files are never opened or rewritten. After changing a parameter, edit the original file manually.
+	只读检查，不改任何数据：版本最新 / 引用有效 / 视频·图片·PDF·Word·Excel 材料本地可开 / 语言完整 / 机翻待复核 / 过期撤回。	Read-only check; nothing is changed: versions up to date / references valid / video, image, PDF, Word and Excel materials openable locally / languages complete / machine translations pending review / expired withdrawals.
+	同一版本，全部语言组已在上条列出	Same version; all language groups are listed in the entry above
+	后端尚未确认所选保存范围，这次修改可能已按「更新所有引用」生效，请核对其他引用位置。	The backend has not confirmed the chosen save scope yet; this change may already have taken effect as “update all references”. Please check the other reference locations.
+	尚未建立关联：此页目前是语言独有页，不与任何其他语言页对应。	Not linked yet: this page is currently language-specific and does not correspond to any page in another language.
+	按当前值+单位在页面与 Word/Excel 材料中匹配；候选只是建议，人工确认后才登记绑定。Office 文件只检测、不会被自动改写。	Matches the current value + unit against pages and Word/Excel materials; candidates are suggestions only and a binding is registered only after manual confirmation. Office files are inspected only, never rewritten automatically.
+	未知品质	Unknown quality
+	本版本没有其他语言组的页面可关联。	This version has no pages in other language groups to link to.
+	统一维护产品参数（名称 / 值 / 单位 / 所属产品或全局），并登记每个参数出现的位置：页面文本片段，或 Word / Excel 等材料的引用与定位。Office 文件不会被自动改写。	Maintain product parameters in one place (name / value / unit / owning product or global) and register where each parameter appears: a page text fragment, or a reference and location in materials such as Word / Excel. Office files are never rewritten automatically.
+	重新投稿时请选择本次过期记录	When resubmitting, select this expiry record
+	将当前页拆出为独立模块？	Split the current page out as a standalone module?
+	将当前页《{title}》拆出为独立模块？	Split the current page “{title}” out as a standalone module?
+	新模块将进入 #30 未分类，原模块保留不变。	The new module goes to #30 Uncategorized; the original module stays unchanged.
+	选择模块处理方式	Choose how to handle the modules
+	组合成新模块 · 保留两个来源	Combine into a new module · keep both sources
+	每个模块取一个代表版本，共享原页面；两个来源模块都保留。	One representative version is taken from each module, sharing the original pages; both source modules are kept.
+	以下操作会移除来源模块；迁入的正式版保留正式版身份（同号时顺延改号），引用保留锁定。	The actions below remove the source module; moved-in release versions keep their release identity (renumbered in sequence on a number clash) and references stay locked.
+	合并语言到目标在用版本并迁入来源	Merge the language into the target's in-use version and move the source in
+	迁入全部版本（保留正式版）	Move in all versions (keeping release versions)
 	上次校验通过	Last verified
 	从最近使用的内容继续，也可以导入新的演示稿。	Open a recent item or import a presentation.
 	从模块中选页，组装一份演示	Choose slides from modules to build a presentation

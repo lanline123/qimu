@@ -581,23 +581,23 @@ impl App {
         let response =
             egui::Modal::new(egui::Id::new("module-merge-review")).show(ui.ctx(), |ui| {
                 ui.set_max_width(420.0);
-                ui.heading("选择模块处理方式");
+                ui.heading(tr("选择模块处理方式"));
                 ui.label(format!("{from} → {to}"));
-                if ui.button("组合成新模块 · 保留两个来源").clicked() {
+                if ui.button(tr("组合成新模块 · 保留两个来源")).clicked() {
                     action = 1;
                 }
-                ui.label("每个模块取一个代表版本，共享原页面；两个来源模块都保留。");
+                ui.label(tr("每个模块取一个代表版本，共享原页面；两个来源模块都保留。"));
                 ui.separator();
-                ui.label("以下操作会移除来源模块；迁入的正式版保留正式版身份（同号时顺延改号），引用保留锁定。");
+                ui.label(tr("以下操作会移除来源模块；迁入的正式版保留正式版身份（同号时顺延改号），引用保留锁定。"));
                 if let Some(block) = &reason {
                     ui.label(format!("不能合并语言：{block}"));
-                } else if ui.button("合并语言到目标在用版本并迁入来源").clicked() {
+                } else if ui.button(tr("合并语言到目标在用版本并迁入来源")).clicked() {
                     action = 2;
                 }
-                if ui.button("迁入全部版本（保留正式版）").clicked() {
+                if ui.button(tr("迁入全部版本（保留正式版）")).clicked() {
                     action = 3;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button(tr("取消")).clicked() {
                     action = 4;
                 }
             });

@@ -739,16 +739,31 @@ pub(super) fn paint_seam_line_before(
     located: bool,
 ) {
     let accent = seam_stroke();
-    // Inset from the clip edge (user ruling 2026-12-15):
-    // the first card's seam line never hugs the wall's
-    // left edge, where it was hard to aim at.
-    let x = (rect.left() - 6.0).max(clip.left() + 4.0);
-    let top = egui::pos2(x, rect.top() + 2.0);
-    let bottom = egui::pos2(x, rect.bottom() - 2.0);
+    let [top, bottom] = seam_line_before_segment(rect, clip);
     painter.line_segment([top, bottom], accent);
     if located {
         paint_seam_endpoints(painter, top, bottom);
     }
+}
+
+/// The geometry of paint_seam_line_before, split out so
+/// the resolution tests can assert it without a painter
+/// (user item 5, 2026-12-23): the line stands 6pt left of
+/// the card — the centre of the 12pt grid gap — except
+/// at the wall's left edge, where the clip inset below
+/// takes over.
+pub(super) fn seam_line_before_segment(
+    rect: egui::Rect,
+    clip: egui::Rect,
+) -> [egui::Pos2; 2] {
+    // Inset from the clip edge (user ruling 2026-12-15):
+    // the first card's seam line never hugs the wall's
+    // left edge, where it was hard to aim at.
+    let x = (rect.left() - 6.0).max(clip.left() + 4.0);
+    [
+        egui::pos2(x, rect.top() + 2.0),
+        egui::pos2(x, rect.bottom() - 2.0),
+    ]
 }
 
 /// The located seam's endpoint dots: the mark that tells
@@ -775,22 +790,34 @@ pub(super) fn paint_seam_line_after(
     located: bool,
 ) {
     let accent = seam_stroke();
-    let (a, b) = if rect.right() + 12.0 < clip.right() {
-        let x = rect.right() + 6.0;
-        (
-            egui::pos2(x, rect.top() + 2.0),
-            egui::pos2(x, rect.bottom() - 2.0),
-        )
-    } else {
-        let y = rect.bottom() + 6.0;
-        (
-            egui::pos2(clip.left() + 4.0, y),
-            egui::pos2(clip.right() - 4.0, y),
-        )
-    };
+    let [a, b] = seam_line_after_segment(rect, clip);
     painter.line_segment([a, b], accent);
     if located {
         paint_seam_endpoints(painter, a, b);
+    }
+}
+
+/// The geometry of paint_seam_line_after, split out for
+/// the resolution tests beside seam_line_before_segment:
+/// beside the card at the gap centre (6pt right of it)
+/// while the row still has room, under the row when the
+/// card ends the row.
+pub(super) fn seam_line_after_segment(
+    rect: egui::Rect,
+    clip: egui::Rect,
+) -> [egui::Pos2; 2] {
+    if rect.right() + 12.0 < clip.right() {
+        let x = rect.right() + 6.0;
+        [
+            egui::pos2(x, rect.top() + 2.0),
+            egui::pos2(x, rect.bottom() - 2.0),
+        ]
+    } else {
+        let y = rect.bottom() + 6.0;
+        [
+            egui::pos2(clip.left() + 4.0, y),
+            egui::pos2(clip.right() - 4.0, y),
+        ]
     }
 }
 
@@ -2005,6 +2032,77 @@ mod seat_tests {
         // painter reads it through seam_stroke.
         assert_eq!(SEAM_LINE_W, 2.0);
         assert_eq!(seam_stroke().width, SEAM_LINE_W);
+    }
+
+    /// Seam centering across the resolution matrix (user
+    /// item 5, 2026-12-23): build one wall row the way
+    /// the walls do — showroom_columns_for_width over the
+    /// logical width (physical / scaling, less the #30
+    /// wall's 40pt frame inset), cards on a constant
+    /// width + 12pt gap pitch — and assert every interior
+    /// insertion seam stands at its gap's exact centre,
+    /// the first card's seam keeps the clip inset, and
+    /// the after-last seam stands beside the last card
+    /// when the row has room and under the row when the
+    /// last card ends it. Geometry only; the painted
+    /// result at each resolution is a real-device check.
+    #[test]
+    fn seam_lines_centre_in_the_gap_across_resolutions() {
+        for physical in [1280.0, 1600.0, 1920.0, 2560.0] {
+            for scaling in [1.0, 1.25, 1.5] {
+                let available = physical / scaling - 40.0;
+                let (columns, card_w) = showroom_columns_for_width(available, 280.0);
+                let clip = egui::Rect::from_min_size(
+                    egui::pos2(20.0, 0.0),
+                    egui::vec2(available, 400.0),
+                );
+                let card = |index: usize| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(
+                            clip.left() + index as f32 * (card_w + 12.0),
+                            10.0,
+                        ),
+                        egui::vec2(card_w, 200.0),
+                    )
+                };
+                // First card: the clip inset, not the gap
+                // centre (there is no gap to its left).
+                let [top, bottom] = seam_line_before_segment(card(0), clip);
+                assert_eq!(top.x, clip.left() + 4.0, "{physical} @ {scaling}");
+                assert_eq!((top.y, bottom.y), (12.0, 208.0));
+                // Interior seams: exact gap centres, on the
+                // constant pitch.
+                for index in 1..columns {
+                    let [top, _] = seam_line_before_segment(card(index), clip);
+                    let centre = (card(index - 1).right() + card(index).left()) / 2.0;
+                    assert_eq!(
+                        top.x, centre,
+                        "{physical} @ {scaling}: seam before card {index} off-centre"
+                    );
+                }
+                // After the last card of a full row: the
+                // row ends within a gap of the clip edge,
+                // so the seam goes under the row.
+                let last = card(columns - 1);
+                let [a, b] = seam_line_after_segment(last, clip);
+                if last.right() + 12.0 < clip.right() {
+                    assert_eq!(a.x, last.right() + 6.0, "{physical} @ {scaling}");
+                    assert_eq!(a.x, b.x);
+                } else {
+                    assert_eq!((a.y, b.y), (216.0, 216.0), "{physical} @ {scaling}");
+                    assert_eq!((a.x, b.x), (clip.left() + 4.0, clip.right() - 4.0));
+                }
+                // After a mid-row card (a group ending
+                // early): beside it, at the gap centre —
+                // the same x the next card's before-seam
+                // would take.
+                if columns >= 2 {
+                    let [a, _] = seam_line_after_segment(card(0), clip);
+                    let [before, _] = seam_line_before_segment(card(1), clip);
+                    assert_eq!(a.x, before.x, "{physical} @ {scaling}");
+                }
+            }
+        }
     }
 
     #[test]

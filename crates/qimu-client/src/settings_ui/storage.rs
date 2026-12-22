@@ -26,8 +26,14 @@ pub(crate) fn cache_policy_label(mode: &str) -> &'static str {
 /// symlink — is refused when the move is registered, not
 /// discovered at the next launch.
 fn relocate_target_blocked(target: &std::path::Path) -> bool {
-    if target.symlink_metadata().is_err() {
-        return false; // does not exist: execution creates it
+    match target.symlink_metadata() {
+        Err(_) => return false, // does not exist: execution creates it
+        // Execution refuses a symlinked target outright
+        // (MigrationStage::create); refuse it here too, or a
+        // link to an empty directory registers cleanly and
+        // only fails at the next launch.
+        Ok(md) if md.file_type().is_symlink() => return true,
+        Ok(_) => {}
     }
     match std::fs::read_dir(target) {
         Ok(mut entries) => entries.next().is_some(),
@@ -589,12 +595,13 @@ impl App {
             );
             return;
         }
-        let mut b = local_store::read_bootstrap();
-        b.pending_relocate = Some(local_store::PendingRelocate {
-            from: current.to_string_lossy().into_owned(),
-            to: target.to_string_lossy().into_owned(),
+        let registered = local_store::update_bootstrap(|b| {
+            b.pending_relocate = Some(local_store::PendingRelocate {
+                from: current.to_string_lossy().into_owned(),
+                to: target.to_string_lossy().into_owned(),
+            });
         });
-        if let Err(e) = local_store::write_bootstrap(&b) {
+        if let Err(e) = registered {
             self.say(format!("未登记搬迁：{e}"));
             return;
         }

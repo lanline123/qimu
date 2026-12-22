@@ -100,7 +100,13 @@ impl MigrationStage {
                 return Err("目标必须是独立的空目录".into());
             }
         }
-        let stage = parent.join(format!(".qimu-moving-{}-{}", std::process::id(), qimu_core::auth::now_ms()));
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = parent.join(format!(
+            ".qimu-moving-{}-{}-{seq}",
+            std::process::id(),
+            qimu_core::auth::now_ms()
+        ));
         fs::create_dir(&stage).map_err(|e| format!("无法创建迁移暂存目录：{e}"))?;
         Ok(Self(stage))
     }
@@ -436,6 +442,29 @@ static DATA_ROOT_NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock
 
 fn resolve_data_root() -> std::path::PathBuf {
     let legacy = user_data_home();
+    // Concurrent launches must agree on the root (the same
+    // discipline the bootstrap relocation lock applies one
+    // level down): without this, a second launch racing a
+    // migration sees the move fail (maintenance guard /
+    // publish) and falls back to the legacy home, which the
+    // first launch then renames aside as the backup — the
+    // second launch recreates a fresh legacy library and the
+    // two roots fork. The lock file sits beside the legacy
+    // home (next to the custom-root pointer), outside every
+    // root it arbitrates, so the migration never copies it.
+    // Best effort: if it cannot be opened or locked, resolve
+    // unlocked rather than strand the data behind an error.
+    let _root_lock = legacy
+        .parent()
+        .and_then(|home| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(home.join(".qimu-data-root.lock"))
+                .ok()
+        })
+        .filter(|file| file.lock().is_ok());
     let default = preferred_data_root().unwrap_or_else(|| legacy.clone());
     // A user-custom root outranks every default (user ruling
     // 2026-12-02): it is consulted first, and the chain below
@@ -582,7 +611,22 @@ fn update_settings_file(dir: &std::path::Path, patch: Value) -> Result<Value, St
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(dir.join(".client-settings.lock")).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("设置文件正在使用，未能保存：{e}"))?;
+    // Another client holding the lock is mid-save (an atomic
+    // write, milliseconds): wait briefly instead of failing
+    // the save outright — most callers only log the failure,
+    // so a contention failure would silently drop the change.
+    // Bounded, so a hung holder cannot hang this save.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(e) if std::time::Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("设置文件正在使用，未能保存：{e}")),
+        }
+    }
     let path = dir.join("client-settings.json");
     let mut current = read_settings_object(&path)?;
     let obj = current.as_object_mut().ok_or("设置格式错误")?;

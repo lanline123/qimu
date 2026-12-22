@@ -848,6 +848,10 @@ pub(super) struct CanonicalWallFact {
     /// 缺译 mark, ruling 2026-12-06 00:19: one shared mark
     /// for both fallback kinds).
     pub(super) cover_fell_back: bool,
+    /// Set when the head read failed: the empty fact stands
+    /// until this instant instead of being re-derived (two
+    /// synchronous reads per listed index) on every frame.
+    pub(super) retry_after: Option<std::time::Instant>,
 }
 
 /// The #20 wall drag's display state (drag-float batch,

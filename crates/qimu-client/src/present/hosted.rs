@@ -229,11 +229,7 @@ impl App {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
         let notice = crate::release_ui::check_show(spec.pages.iter().map(|page| page.package.as_slice()))?;
-        let from = if spec.page_count() > 0 {
-            from.min(spec.page_count() - 1)
-        } else {
-            0
-        };
+        let from = clamp_start_page(from, spec.page_count());
         let t0 = std::time::Instant::now();
         let (doc, build_damage) = self.show_models.build(spec)?;
         // The show slot (view slots phase 3): a new show
@@ -458,7 +454,7 @@ impl App {
             .as_ref()
             .and_then(|l| l.showroom_deck_spec(item_id, &self.presentation_language(item_id), true));
         if let Some(Ok(spec)) = spec {
-            let from = from.min(spec.pages.len().saturating_sub(1));
+            let from = clamp_start_page(from, spec.pages.len());
             if self.try_direct_show(title, &spec, mode, from) {
                 return true;
             }
@@ -477,7 +473,7 @@ impl App {
                 return true;
             }
         };
-        self.open_deck_views_path(title, &path, page_count, mode, from.min((page_count.max(1) - 1) as usize))
+        self.open_deck_views_path(title, &path, page_count, mode, clamp_start_page(from, page_count.max(0) as usize))
     }
 
     /// THE unified view opener (views unification, user ruling
@@ -516,11 +512,7 @@ impl App {
         mode: DcMode,
         from: usize,
     ) -> bool {
-        let from = if page_count > 0 {
-            from.min(page_count as usize - 1)
-        } else {
-            0
-        };
+        let from = clamp_start_page(from, page_count.max(0) as usize);
         if mode.is_show() {
             return self.open_show_views(title, bytes, mode, from);
         }
@@ -587,11 +579,7 @@ impl App {
         mode: DcMode,
         from: usize,
     ) -> bool {
-        let from = if page_count > 0 {
-            from.min(page_count as usize - 1)
-        } else {
-            0
-        };
+        let from = clamp_start_page(from, page_count.max(0) as usize);
         if mode.is_show() {
             return self.open_show_views_path(title, path, mode, from);
         }

@@ -442,7 +442,13 @@ impl App {
             .and_then(|b| b.get(1).and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
         if let Some(fact) = self.index.canonical_wall_facts.get(index_id) {
-            if fact.head_commit_id == head_now {
+            if fact
+                .retry_after
+                .is_some_and(|after| std::time::Instant::now() < after)
+            {
+                return fact.clone();
+            }
+            if fact.head_commit_id == head_now && fact.retry_after.is_none() {
                 return fact.clone();
             }
         }
@@ -497,6 +503,14 @@ impl App {
                 Some(e) if !lang.is_empty() => canonical_missing_translation(e, &lang),
                 _ => false,
             },
+            // A failed head read caches as a short-lived
+            // negative fact: not caching it at all made the
+            // wall re-derive (branches probe + head read,
+            // synchronous) for every listed index on every
+            // frame while the read kept failing.
+            retry_after: head.is_none().then(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            }),
         };
         if head.is_some() {
             self.index.canonical_wall_facts.insert(index_id.to_string(), fact.clone());

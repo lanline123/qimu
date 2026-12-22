@@ -70,17 +70,62 @@ fn relocation_error(message: String) {
 /// pending. Called once by the app at startup.
 pub fn take_relocate_notice() -> Option<String> {
     if let Some(error) = RELOCATION_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // The in-memory error already carries the notice; clear
+        // the on-disk copy too, or it repeats next launch.
+        if read_bootstrap().relocate_notice.is_some() {
+            if let Err(e) = update_bootstrap(|b| b.relocate_notice = None) {
+                crate::startup_log(&e);
+            }
+        }
         return Some(error);
     }
-    let mut b = read_bootstrap();
-    let notice = b.relocate_notice.take()?;
-    if let Err(e) = write_bootstrap(&b) {
+    let notice = read_bootstrap().relocate_notice?;
+    if let Err(e) = update_bootstrap(|b| b.relocate_notice = None) {
         crate::startup_log(&e);
     }
     Some(notice)
 }
 
+/// Write the bootstrap config under the same lock the
+/// startup relocation holds while executing, so a settings
+/// registration racing another client's registration (or a
+/// startup move) cannot silently overwrite it: the loser of
+/// the old unlocked read-modify-write was told "registered"
+/// and its move simply never happened.
+fn bootstrap_lock() -> Result<std::fs::File, String> {
+    let dir = crate::qimu_home();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".bootstrap-move.lock"))
+        .map_err(|e| format!("本地库路径配置未保存：{e}"))?;
+    lock.lock()
+        .map_err(|e| format!("本地库路径配置未保存：{e}"))?;
+    Ok(lock)
+}
+
 pub fn write_bootstrap(b: &Bootstrap) -> Result<(), String> {
+    let _lock = bootstrap_lock()?;
+    write_bootstrap_locked(b)
+}
+
+/// Locked read-modify-write: the re-read happens inside the
+/// lock, so two registrations (or a registration racing a
+/// notice clear) compose instead of the later write
+/// clobbering the earlier one's fields.
+pub fn update_bootstrap(mutate: impl FnOnce(&mut Bootstrap)) -> Result<(), String> {
+    let _lock = bootstrap_lock()?;
+    let mut b = read_bootstrap();
+    mutate(&mut b);
+    write_bootstrap_locked(&b)
+}
+
+/// The write itself, for callers already holding
+/// `.bootstrap-move.lock` (the startup relocation in
+/// `resolve_library`).
+fn write_bootstrap_locked(b: &Bootstrap) -> Result<(), String> {
     let mut obj = serde_json::Map::new();
     if let Some(d) = &b.data_dir {
         obj.insert("data_dir".to_string(), json!(d));
@@ -317,7 +362,7 @@ fn resolve_library() -> LibraryResolution {
                 "数据目录搬迁已取消：目标目录 {} 里已有另一个启幕库，未做任何改动",
                 to.display()
             ));
-            if let Err(e) = write_bootstrap(&boot) {
+            if let Err(e) = write_bootstrap_locked(&boot) {
                 relocation_error(format!("{}；{e}", boot.relocate_notice.as_deref().unwrap_or_default()));
             }
         } else {
@@ -329,7 +374,7 @@ fn resolve_library() -> LibraryResolution {
                         "数据目录已搬迁到 {}（内容核对通过）",
                         to.display()
                     ));
-                    if let Err(e) = write_bootstrap(&boot) {
+                    if let Err(e) = write_bootstrap_locked(&boot) {
                         relocation_error(format!(
                             "{e}；仍使用原目录 {}。目标 {} 仅为副本，未切换。",
                             from.display(), to.display()
@@ -347,7 +392,7 @@ fn resolve_library() -> LibraryResolution {
                         "数据目录搬迁失败：{e}；仍在使用原目录 {}",
                         from.display()
                     ));
-                    if let Err(e) = write_bootstrap(&boot) {
+                    if let Err(e) = write_bootstrap_locked(&boot) {
                         relocation_error(format!("{}；{e}", boot.relocate_notice.as_deref().unwrap_or_default()));
                     }
                 }

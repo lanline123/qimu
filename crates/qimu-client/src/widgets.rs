@@ -1406,4 +1406,80 @@ mod showroom_columns_tests {
             );
         }
     }
+
+    /// Resolution matrix (user item 5, 2026-12-23): the
+    /// card walls at the common window widths under the
+    /// common Windows display scalings. egui works in
+    /// logical points, so a physical width W at scaling S
+    /// reaches the wall as W / S; the walls then count
+    /// columns from that width minus their frame inset
+    /// (0 for the showroom walls, 10 for the index body,
+    /// 40 for the #30 module wall). For every cell: the
+    /// row fits without overflow, no further minimum-width
+    /// column would fit (the count is maximal), and the
+    /// card width never drops under the 280 minimum the
+    /// walls ask for — one width for the whole row, so
+    /// every card in a wall is the same width and the
+    /// insertion seams sit on a constant pitch (the seam
+    /// centering itself is asserted in drag::seat_tests).
+    /// This is geometry only; how the walls actually look
+    /// at each resolution stays a real-device check.
+    #[test]
+    fn columns_hold_across_resolutions_and_scalings() {
+        // Exact pins for the #30 wall (inset 40) so a
+        // formula change shows up as a named cell, not a
+        // property wobble: (physical, scaling) -> (cols, w).
+        for (physical, scaling, expected) in [
+            (1280.0, 1.0, (4, 301.0)),
+            (1280.0, 1.25, (3, 320.0)),
+            (1280.0, 1.5, (2, 400.0)),
+            (1600.0, 1.0, (5, 302.0)),
+            (1600.0, 1.25, (4, 301.0)),
+            (1600.0, 1.5, (3, 334.0)),
+            (1920.0, 1.0, (6, 303.0)),
+            (1920.0, 1.25, (5, 289.0)),
+            (1920.0, 1.5, (4, 301.0)),
+            (2560.0, 1.0, (8, 304.0)),
+            (2560.0, 1.25, (6, 324.0)),
+            (2560.0, 1.5, (5, 323.0)),
+        ] {
+            let available = physical / scaling - 40.0;
+            assert_eq!(
+                showroom_columns_for_width(available, 280.0),
+                expected,
+                "{physical} @ {scaling} (available {available})"
+            );
+        }
+        for physical in [1280.0, 1600.0, 1920.0, 2560.0] {
+            for scaling in [1.0, 1.25, 1.5] {
+                for inset in [0.0, 10.0, 40.0] {
+                    let available = physical / scaling - inset;
+                    let (columns, width) = showroom_columns_for_width(available, 280.0);
+                    let row = columns as f32 * width + (columns - 1) as f32 * 12.0;
+                    assert!(
+                        row <= available + 0.5,
+                        "{physical} @ {scaling} inset {inset}: \
+                         {columns} x {width} = {row} overflows {available}"
+                    );
+                    assert!(
+                        width >= 280.0,
+                        "{physical} @ {scaling} inset {inset}: card width {width} under minimum"
+                    );
+                    // Maximality: one more minimum column
+                    // (plus its gap) would not fit.
+                    assert!(
+                        (columns + 1) as f32 * 280.0 + columns as f32 * 12.0 > available,
+                        "{physical} @ {scaling} inset {inset}: {columns} columns is not maximal"
+                    );
+                }
+            }
+        }
+        // Widening the window never loses a column.
+        let mut previous = 0;
+        for available in [800.0, 1024.0, 1280.0, 1536.0, 1920.0, 2048.0, 2560.0] {
+            let (columns, _) = showroom_columns_for_width(available, 280.0);
+            assert!(columns >= previous, "columns dropped at {available}");
+            previous = columns;
+        }
+    }
 }

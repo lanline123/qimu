@@ -916,16 +916,13 @@ impl App {
             .unzip();
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        self.overlays.push(Overlay::Present(PresentState {
-            title: s(detail, "title"),
+        self.overlays.push(Overlay::Present(PresentState::new(
+            s(detail, "title"),
             pages,
             scripts,
-            cur: from.min(deck.len() - 1),
             speaker,
-            blackout: false,
-            menu_open: false,
-            started: std::time::Instant::now(),
-        }));
+            from,
+        )));
     }
 
     pub(crate) fn end_present(&mut self, ui: &egui::Ui) {
@@ -957,13 +954,13 @@ impl App {
         });
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
         if fwd || wheel < -10.0 {
-            p.cur = (p.cur + 1).min(p.pages.len() - 1);
+            p.advance();
         }
         if back || wheel > 10.0 {
-            p.cur = p.cur.saturating_sub(1);
+            p.retreat();
         }
         if black {
-            p.blackout = !p.blackout;
+            p.toggle_blackout();
         }
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(500));
@@ -1008,7 +1005,7 @@ impl App {
                     }
                 }
                 // Progress: a thin accent line along the bottom.
-                let frac = (p.cur + 1) as f32 / p.pages.len() as f32;
+                let frac = p.progress();
                 painter.rect_filled(
                     egui::Rect::from_min_max(
                         egui::pos2(rect.min.x, rect.max.y - 3.0),
@@ -1048,8 +1045,7 @@ impl App {
                     let g = painter.layout_no_wrap(tr("下一页").to_string(), small.clone(), gray);
                     painter.galley(egui::pos2(rail.min.x + 14.0, y), g, gray);
                     y += 22.0;
-                    if p.cur + 1 < p.pages.len() {
-                        let (nvid, npage) = &p.pages[p.cur + 1];
+                    if let Some((nvid, npage)) = p.next_page() {
                         if let Some(tex) = self.thumb(nvid, *npage) {
                             let w = rail.width() - 28.0;
                             let h = w * tex.size_vec2().y / tex.size_vec2().x.max(1.0);
@@ -1080,7 +1076,7 @@ impl App {
                     let g = painter.layout_no_wrap(tr("讲稿").to_string(), small.clone(), gray);
                     painter.galley(egui::pos2(rail.min.x + 14.0, y), g, gray);
                     y += 22.0;
-                    let script = p.scripts.get(p.cur).cloned().unwrap_or_default();
+                    let script = p.current_script().to_string();
                     let body_font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
                     let g = painter.layout(
                         if script.is_empty() {
@@ -1099,7 +1095,7 @@ impl App {
                     );
                 }
                 if resp.clicked() && !p.speaker {
-                    p.cur = (p.cur + 1).min(p.pages.len() - 1);
+                    p.advance();
                 }
                 let menu_resp = resp.context_menu(|ui| {
                     prepare_context_menu(ui, 176.0);
@@ -1123,10 +1119,10 @@ impl App {
             });
         p.menu_open = menu_open_now;
         if toggle_black {
-            p.blackout = !p.blackout;
+            p.toggle_blackout();
         }
         if toggle_speaker {
-            p.speaker = !p.speaker;
+            p.toggle_speaker();
         }
         if exit {
             self.end_present(ui);

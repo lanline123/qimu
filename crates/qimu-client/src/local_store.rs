@@ -30,7 +30,7 @@ use std::sync::Mutex;
 pub use crate::library_discovery::{
     LibraryOrigin, PendingRelocate, bootstrap_path,
     library_dir, library_resolution, probe_library, read_bootstrap,
-    standard_library_dir, take_relocate_notice, write_bootstrap,
+    standard_library_dir, take_relocate_notice, update_bootstrap, write_bootstrap,
 };
 use crate::local_dispatch::{missing_placeholders, payload_with_name_map, personal_values};
 use crate::tr;

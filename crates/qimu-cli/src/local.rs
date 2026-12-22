@@ -275,6 +275,21 @@ pub fn resolve_library(explicit: &Option<String>) -> (PathBuf, &'static str) {
     }
     let home = qimu_home();
     let boot = read_json_file(&home.join("bootstrap.json"));
+    // A registered-but-unexecuted relocation: the library
+    // still lives at `from` until the client's next launch
+    // performs the move. Prefer it over data_dir / the env
+    // override (either may have changed since registration),
+    // or the CLI would open — and create — a different
+    // library than the one the client is about to move.
+    if let Some(d) = boot
+        .get("pending_relocate")
+        .and_then(|p| p.get("from"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (PathBuf::from(d), "bootstrap.json 待搬迁源目录");
+    }
     if let Some(d) = boot
         .get("data_dir")
         .and_then(|v| v.as_str())
