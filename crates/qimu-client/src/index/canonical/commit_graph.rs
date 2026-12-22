@@ -151,9 +151,17 @@ impl App {
             }
         });
         if rows.is_empty() {
+            // The 打 Tag entry only exists when the server
+            // supports commit actions; pointing an old-server
+            // user at it sends them to a seat that is not
+            // there (audit fix).
             empty_note(
                 ui,
-                "暂无已打 Tag 的版本。请返回提交列表，选择「打 Tag 发布」。",
+                if graph["commit_actions"] == true {
+                    "暂无已打 Tag 的版本。请返回提交列表，选择「打 Tag 发布」。"
+                } else {
+                    "暂无已打 Tag 的版本。当前服务端版本不支持打 Tag 发布，请升级服务端后再试。"
+                },
             );
             return;
         }
@@ -514,7 +522,18 @@ impl App {
         }
         let rows = tagged_rows(all_rows);
         if rows.is_empty() {
-            return empty_note(ui, "暂无已打 Tag 的版本。");
+            // Same split as the topology empty state: with
+            // commit actions the picker above is the way in;
+            // without them there is no entry to point at, so
+            // name the server upgrade instead (audit fix).
+            return empty_note(
+                ui,
+                if graph["commit_actions"] == true {
+                    "暂无已打 Tag 的版本。可在上方选择「打 Tag 发布」。"
+                } else {
+                    "暂无已打 Tag 的版本。当前服务端版本不支持打 Tag 发布，请升级服务端后再试。"
+                },
+            );
         }
         let mut heads: HashMap<String, Vec<String>> = HashMap::new();
         let mut branches = Vec::new();

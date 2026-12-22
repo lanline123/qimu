@@ -325,7 +325,7 @@ fn timeline(
                 let origin = lane
                     .parent
                     .or_else(|| lane.fork.map(|n| labels[n].0.as_str()))
-                    .unwrap_or("未知起点");
+                    .unwrap_or("主线未打 Tag 提交");
                 if r.on_hover_text(format!(
                     "{} · 基于 {} · {} 条提交",
                     lane.name, origin, lane.count
@@ -781,7 +781,7 @@ fn tree(ui: &mut egui::Ui, graph: &Value, current: &str, actions: &mut Vec<Canon
             let rest = &groups[net.main.len()];
             if !rest.is_empty() {
                 ui.weak("分叉点未打 Tag 或不在可见范围");
-                branches(ui, rest, current, "未知起点", scroll, actions);
+                branches(ui, rest, current, "主线未打 Tag 提交", scroll, actions);
             }
         })
         .response

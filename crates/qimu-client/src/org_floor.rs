@@ -35,6 +35,51 @@ pub(super) fn org_floor_forget() {
     let _ = std::fs::remove_file(org_floor_path());
 }
 
+/// Which of the floor's source reads have landed complete
+/// at least once in this identity session (audit fix,
+/// pagination round): the share inbox and my teams are
+/// single GETs, so landing is completeness; the group
+/// bucket is cursor-paginated, so only its final page
+/// counts. `persist_org_floor` overwrites a face only
+/// when its inputs are complete — an incomplete face
+/// (never landed, or a pagination sequence that failed
+/// mid-way) keeps the value already on disk instead of
+/// letting a partial or not-yet-derived list become the
+/// floor. Reset with the rest of the account state in
+/// `clear_account_state`, beside the floor's own forget.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OrgFloorCompleteness {
+    pub(super) inbox: bool,
+    pub(super) group_bucket: bool,
+    pub(super) my_teams: bool,
+}
+
+/// The three lists one persist writes: the current
+/// in-memory list for each face whose inputs landed
+/// complete, the previously persisted list for each face
+/// that has not. The group-spaces face derives from the
+/// group bucket grouped under my teams, so it is complete
+/// only when both inputs are. A face with no previous
+/// value writes empty — nothing complete was ever known.
+fn org_floor_merge(
+    old: Option<(Vec<Value>, Vec<Value>, Vec<Value>)>,
+    complete: OrgFloorCompleteness,
+    inbox: &[Value],
+    group_spaces: &[Value],
+    my_teams: &[Value],
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let (old_inbox, old_spaces, old_teams) = old.unwrap_or_default();
+    (
+        if complete.inbox { inbox.to_vec() } else { old_inbox },
+        if complete.group_bucket && complete.my_teams {
+            group_spaces.to_vec()
+        } else {
+            old_spaces
+        },
+        if complete.my_teams { my_teams.to_vec() } else { old_teams },
+    )
+}
+
 fn org_floor_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -99,23 +144,39 @@ impl App {
         Some((c.url.clone(), c.username.clone()))
     }
 
-    /// Persist the three faces' current in-memory lists as
-    /// this owner's floor. Called from each of the three sweep
-    /// landing arms right after a successful assignment: the
-    /// in-memory lists are the session's best knowledge (fresh
-    /// values where landed, floor values where filled), so
-    /// writing all three mirrors them faithfully.
+    /// Persist the three faces' lists as this owner's
+    /// floor. Called from each of the three sweep landing
+    /// arms right after a successful assignment. A face
+    /// writes its in-memory list only once its inputs have
+    /// landed complete this session
+    /// (`OrgFloorCompleteness`); a face that has not — the
+    /// group bucket still paginating or failed mid-way,
+    /// teams not yet landed under it, the inbox not yet
+    /// read — keeps the value already on disk, so one
+    /// face's landing can never persist another face's
+    /// partial result over its last complete floor.
     pub(super) fn persist_org_floor(&self) {
         let Some((server, account)) = self.org_floor_owner() else {
             return;
         };
+        let old = std::fs::read_to_string(org_floor_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|body| org_floor_pick(&body, &server, &account));
+        let (inbox, group_spaces, my_teams) = org_floor_merge(
+            old,
+            self.org_floor_complete,
+            &self.inbox,
+            &self.group_spaces,
+            &self.my_teams,
+        );
         let body = org_floor_body(
             &server,
             &account,
             org_floor_now_ms(),
-            &self.inbox,
-            &self.group_spaces,
-            &self.my_teams,
+            &inbox,
+            &group_spaces,
+            &my_teams,
         );
         let dir = qimu_home();
         let _ = std::fs::create_dir_all(&dir);
@@ -196,6 +257,67 @@ mod org_floor_tests {
         assert!(org_floor_pick(&body, "http://192.168.1.10:8730", "bob").is_none());
         assert!(org_floor_pick(&body, "http://other:8730", "alice").is_none());
         assert!(org_floor_pick(&json!({}), "http://192.168.1.10:8730", "alice").is_none());
+    }
+
+    #[test]
+    fn merge_keeps_old_faces_until_their_inputs_complete() {
+        let old = (
+            vec![json!({ "id": "old-inbox" })],
+            vec![json!({ "id": "old-spaces" })],
+            vec![json!({ "id": "old-teams" })],
+        );
+        let current = [json!({ "id": "new" })];
+        // Nothing complete: a landing on any one face must
+        // not persist the others' partial lists.
+        let merged = org_floor_merge(
+            Some(old.clone()),
+            OrgFloorCompleteness::default(),
+            &current,
+            &current,
+            &current,
+        );
+        assert_eq!(merged, old);
+        // Group bucket complete but teams not: the derived
+        // spaces still keep the old floor.
+        let merged = org_floor_merge(
+            Some(old.clone()),
+            OrgFloorCompleteness {
+                inbox: true,
+                group_bucket: true,
+                my_teams: false,
+            },
+            &current,
+            &current,
+            &current,
+        );
+        assert_eq!(merged.0, current);
+        assert_eq!(merged.1, old.1);
+        assert_eq!(merged.2, old.2);
+        // All complete: current lists win, empty included.
+        let merged = org_floor_merge(
+            Some(old),
+            OrgFloorCompleteness {
+                inbox: true,
+                group_bucket: true,
+                my_teams: true,
+            },
+            &[],
+            &current,
+            &current,
+        );
+        assert!(merged.0.is_empty());
+        assert_eq!(merged.1, current);
+        assert_eq!(merged.2, current);
+        // No old floor and nothing complete: empty, never
+        // the partial current lists.
+        let merged = org_floor_merge(
+            None,
+            OrgFloorCompleteness::default(),
+            &current,
+            &current,
+            &current,
+        );
+        assert!(merged.0.is_empty() && merged.1.is_empty() && merged.2.is_empty());
     }
 
     #[test]

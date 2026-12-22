@@ -117,7 +117,15 @@ impl App {
             |_| (String::new(), None, 0),
             |_| {},
         );
-        let local_nonempty = !local_sections.is_empty();
+        // Emptiness follows the items, not the sections
+        // (audit fix): empty folders head their sections by
+        // design, so a sections-based test is never empty
+        // and suppressed the wall's empty state whenever a
+        // folder existed. The folder headers below still
+        // render; only the empty state (and the fav/local
+        // separator, which keys on both groups rendering
+        // cards) reads this.
+        let local_nonempty = !local_items.is_empty();
         if !fav_nonempty && !local_nonempty {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {

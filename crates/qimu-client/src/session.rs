@@ -1081,6 +1081,11 @@ impl App {
         self.inbox.clear();
         self.group_spaces.clear();
         self.my_teams.clear();
+        // Completeness belongs to the identity being left
+        // too: the next identity's faces start incomplete,
+        // so its first landings cannot persist another
+        // face's not-yet-read list over the floor.
+        self.org_floor_complete = crate::org_floor::OrgFloorCompleteness::default();
         // The three faces' persisted floor belongs to the
         // identity being left, exactly like the in-memory lists
         // above: forget it in the same funnel so no later

@@ -44,12 +44,26 @@ impl App {
             });
             ui.separator();
         }
+        // An already-open snapshot stands on its own commit
+        // read below; the graph only lends it a Tag title.
+        // A graph failure therefore degrades the snapshot to
+        // the untagged title instead of erroring the whole
+        // face over content that already opened (audit fix).
+        // The list face has nothing without the graph, so it
+        // keeps the error note.
         let graph = match response.as_ref() {
-            Ok(graph) => graph,
-            Err(error) => return empty_note(ui, &format!("历史版本读取失败：{error}")),
+            Ok(graph) => Some(graph),
+            Err(error) if open.is_empty() => {
+                return empty_note(ui, &format!("历史版本读取失败：{error}"))
+            }
+            Err(_) => None,
         };
-        let graph_rows = graph["commits"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let graph_rows = graph
+            .and_then(|graph| graph["commits"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if open.is_empty() {
+            let graph = graph.expect("list face returned above on graph failure");
             let commits: Vec<_> = graph_rows.iter()
                 .filter(|row| row["branch"] == branch)
                 .filter_map(|row| Some((row, super::commit_graph::release_tag(row)?)))

@@ -1262,25 +1262,27 @@ impl App {
         true
     }
 
-    fn land_presentation_rows(&mut self, key: &str, rows: Vec<Value>, complete: bool) {
+    /// Land one bucket's rows. Only a completed pagination
+    /// sequence reaches here (audit fix): a partial page
+    /// set never replaces the standing rows, so a failure
+    /// mid-sequence leaves the previous complete wall —
+    /// or the floor under it — exactly as it was, instead
+    /// of presenting the pages that happened to arrive as
+    /// the whole bucket. The cost is cold-start latency:
+    /// a multi-page bucket appears when its last page
+    /// lands, not its first.
+    fn land_presentation_rows(&mut self, key: &str, rows: Vec<Value>) {
         if key == "sweep:group-spaces" {
-            if complete || self.canon_group_rows.is_empty() {
-                self.canon_group_rows = rows;
-                self.rebuild_group_spaces();
-                if complete {
-                    self.persist_org_floor();
-                }
-            }
+            self.canon_group_rows = rows;
+            self.org_floor_complete.group_bucket = true;
+            self.rebuild_group_spaces();
+            self.persist_org_floor();
+        } else if key.ends_with(":dept") {
+            self.canon_dept_rows = rows;
+            self.apply_canon_live();
         } else {
-            let target = if key.ends_with(":dept") {
-                &mut self.canon_dept_rows
-            } else {
-                &mut self.canon_org_rows
-            };
-            if complete || target.is_empty() {
-                *target = rows;
-                self.apply_canon_live();
-            }
+            self.canon_org_rows = rows;
+            self.apply_canon_live();
         }
     }
 
@@ -1309,14 +1311,16 @@ impl App {
             let next = outcome.ok().and_then(|v| pages.append(v));
             match next {
                 Some(true) => {
-                    if first {
-                        self.land_presentation_rows(&res_key, pages.rows.clone(), false);
-                    }
+                    // More pages follow: accumulate only.
+                    // Nothing lands until the sequence
+                    // completes (see land_presentation_rows),
+                    // so a failure or a gated next page
+                    // discards the partial set whole.
                     if self.start_sweep_page(&res_key, flight.req, Some(pages)) {
                         return;
                     }
                 }
-                Some(false) => self.land_presentation_rows(&res_key, pages.rows, true),
+                Some(false) => self.land_presentation_rows(&res_key, pages.rows),
                 None if kind == RemoteKind::SweepGroupSpaces && first => self.backfill_org_lists_floor(),
                 None => {}
             }
@@ -1404,6 +1408,7 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.org_floor_complete.inbox = true;
                     self.persist_org_floor();
                 }
                 Err(_) => {
@@ -1417,6 +1422,7 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.org_floor_complete.my_teams = true;
                     // The group spaces derive from the
                     // teams list (line VX): a teams landing
                     // re-derives them over the standing

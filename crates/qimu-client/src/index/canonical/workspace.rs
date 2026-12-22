@@ -2168,6 +2168,31 @@ impl App {
                                     });
                                 }
                             }
+                            // Read-only current-branch label
+                            // (audit fix): the top branch menu
+                            // is gone, but a non-main branch
+                            // must never pass unnoticed on the
+                            // detail / history faces — the tab
+                            // row keeps the branch name in
+                            // accent, left of the tabs (this
+                            // cluster lays out right-to-left).
+                            // On main nothing renders: main is
+                            // the unmarked default everywhere
+                            // else (commit rows chip only side
+                            // branches), and switching stays
+                            // with the commit graph / lineage
+                            // faces, not this label.
+                            if app.index.canonical_branch != "main" {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "分支：{}",
+                                        app.index.canonical_branch
+                                    ))
+                                    .size(12.5)
+                                    .color(ACCENT),
+                                )
+                                .on_hover_text("当前分支，在提交图或派生关系中切换");
+                            }
                             // The local-fix seat does NOT
                             // stand in this cluster any more
                             // (line YN, user ruling 2026-12-07

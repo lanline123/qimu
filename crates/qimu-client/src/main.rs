@@ -846,6 +846,12 @@ struct App {
     canon_org_rows: Vec<Value>,
     canon_dept_rows: Vec<Value>,
     canon_group_rows: Vec<Value>,
+    /// Which org-floor source reads have landed complete
+    /// this identity session (see `OrgFloorCompleteness`
+    /// in org_floor.rs): `persist_org_floor` overwrites a
+    /// face only when its inputs are complete, so a
+    /// mid-pagination failure never reaches the disk floor.
+    org_floor_complete: org_floor::OrgFloorCompleteness,
     /// Cache for the 全部 zone merge (see
     /// `all_zone_entries_cached`): the fingerprint of the
     /// four source lists the cached merge was computed
@@ -1570,6 +1576,7 @@ impl App {
             canon_org_rows: vec![],
             canon_dept_rows: vec![],
             canon_group_rows: vec![],
+            org_floor_complete: org_floor::OrgFloorCompleteness::default(),
             all_zone_cache: std::cell::RefCell::new(None),
             uni_cache: std::cell::RefCell::new(None),
             my_teams: vec![],
