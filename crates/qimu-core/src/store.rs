@@ -1420,7 +1420,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS p7_fragment_media_media ON fragment_media(media_hash);
              CREATE INDEX IF NOT EXISTS p7_shares_code ON shares(code);
              CREATE INDEX IF NOT EXISTS p7_shares_item ON shares(item_kind, item_id);
-             CREATE INDEX IF NOT EXISTS p7_showroom_canon_index ON showroom(canon_index_id);",
+             CREATE INDEX IF NOT EXISTS p7_showroom_canon_index ON showroom(canon_index_id);
+             CREATE INDEX IF NOT EXISTS showroom_live_order ON showroom(created_ms DESC,id ASC)
+               WHERE state='live' AND canon_index_id IS NOT NULL;",
         )
         .map_err(db_err)?;
         // Read-path cache posture (perf line P7): the default

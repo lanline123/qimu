@@ -1873,7 +1873,7 @@ impl App {
             | RemoteKind::SweepLanguages
             | RemoteKind::SweepAiStatus
             => {
-                self.on_sweep_event(ev.kind, ev.res_key, ev.outcome)
+                self.on_sweep_event(ev.token, ev.kind, ev.res_key, ev.outcome)
             }
             // Org/showroom writes (async P2-C): one fill-in in
             // org_write.rs carries every landing shape; the

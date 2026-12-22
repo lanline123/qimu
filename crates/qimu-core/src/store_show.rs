@@ -350,6 +350,135 @@ impl Store {
         self.set_object_name("showroom", id, title, lang)
     }
 
+    fn showroom_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShowroomRec> {
+        Ok(ShowroomRec {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            intro: r.get(2)?,
+            submitted_by: r.get(3)?,
+            state: r.get(4)?,
+            created_ms: r.get(5)?,
+            scope: r.get(6)?,
+            review_note: r.get(7)?,
+            reviewed_by: r.get(8)?,
+            reviewed_ms: r.get(9)?,
+            folder_id: r.get(10)?,
+            canon_index_id: r.get(11)?,
+            canon_commit_id: r.get(12)?,
+        })
+    }
+
+    /// The cursor path stops at the first extra visible item. The offset
+    /// path still computes the exact visible total for older clients.
+    pub fn live_presentation_page(
+        &self,
+        user: &UserRec,
+        bucket: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        cursor: bool,
+        after: Option<(i64, &str)>,
+    ) -> SResult<(Vec<ShowroomRec>, usize, bool, std::collections::HashMap<String, String>)> {
+        use std::collections::HashMap;
+        let scope = match bucket {
+            None => "1",
+            Some("org") => "s.scope IN ('org_public','parent_org')",
+            Some("dept") => "s.scope IN ('dept','dept_sub')",
+            Some("group") => "s.scope GLOB 'group:*'",
+            Some("public") => "s.scope='org_public'",
+            Some("private") => "s.scope='private'",
+            Some(other) => return Err(format!("未知的范围筛选：{other}")),
+        };
+        let boundary = if after.is_some() {
+            "AND s.created_ms<=?1 AND (s.created_ms<?1 OR s.id>?2)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT s.id,s.title,s.intro,s.submitted_by,s.state,s.created_ms,s.scope,
+                    s.review_note,s.reviewed_by,s.reviewed_ms,s.folder_id,s.canon_index_id,
+                    s.canon_commit_id,i.group_id,u.display_name,r.display_name
+             FROM showroom s
+             LEFT JOIN module_indexes i ON i.id=s.canon_index_id
+                AND NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=i.id)
+             LEFT JOIN users u ON u.id=s.submitted_by
+             LEFT JOIN users r ON r.id=s.reviewed_by
+             WHERE s.state='live' AND s.canon_index_id IS NOT NULL AND {scope} {boundary}
+               AND NOT EXISTS (SELECT 1 FROM trash_items t
+                               WHERE t.kind='showroom' AND t.object_id=s.id)
+             ORDER BY s.created_ms DESC,s.id ASC"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(db_err)?;
+        let mut rows = match after {
+            Some((ms, id)) => stmt.query(params![ms, id]),
+            None => stmt.query([]),
+        }.map_err(db_err)?;
+        let groups = self.visible_groups(user)?;
+        let mut scopes = HashMap::new();
+        let mut memberships = None;
+        let mut shares = None;
+        let mut names = HashMap::new();
+        let mut items = Vec::new();
+        let mut total = 0usize;
+        let limit = limit.unwrap_or(usize::MAX);
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let id: &str = row.get_ref(0).map_err(db_err)?.as_str().map_err(|e| e.to_string())?;
+            let owner: String = row.get(3).map_err(db_err)?;
+            if let Some(visible) = &groups {
+                let group: Option<String> = row.get(13).map_err(db_err)?;
+                if !group.is_some_and(|g| visible.contains(&g)) {
+                    // Like showroom_item_access, submitters who have lost
+                    // the source group cannot regain it through a scope.
+                    if owner == user.id {
+                        continue;
+                    }
+                    let scope: String = row.get(6).map_err(db_err)?;
+                    let reached = if let Some(gid) = scope.strip_prefix(SCOPE_GROUP_PREFIX) {
+                        let ids = memberships.get_or_insert_with(|| {
+                            self.list_custom_groups_for(&user.id).unwrap_or_default().into_iter()
+                                .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                                .collect::<std::collections::HashSet<_>>()
+                        });
+                        ids.contains(gid)
+                    } else if scope == SCOPE_ORG_PUBLIC {
+                        true
+                    } else {
+                        *scopes.entry((scope.clone(), owner.clone())).or_insert_with(|| {
+                            self.scope_reaches_user(user, &scope, &owner).unwrap_or(false)
+                        })
+                    };
+                    if !reached {
+                        let shared = shares.get_or_insert_with(||
+                            self.reachable_share_items(user, "showroom", None).unwrap_or_default());
+                        if !shared.contains(id) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            total += 1;
+            if total <= offset {
+                continue;
+            }
+            if items.len() == limit {
+                if cursor {
+                    break;
+                }
+                continue;
+            }
+            let item = Self::showroom_row(row).map_err(db_err)?;
+            if let Some(name) = row.get::<_, Option<String>>(14).map_err(db_err)? {
+                names.insert(owner, name);
+            }
+            if let Some(name) = row.get::<_, Option<String>>(15).map_err(db_err)? {
+                names.insert(item.reviewed_by.clone(), name);
+            }
+            items.push(item);
+        }
+        let more = total.saturating_sub(offset) > items.len();
+        Ok((items, total, more, names))
+    }
+
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
@@ -357,21 +486,7 @@ impl Store {
             .map_err(db_err)?;
         let rows = stmt
             .query_map([state], |r| {
-                Ok(ShowroomRec {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    intro: r.get(2)?,
-                    submitted_by: r.get(3)?,
-                    state: r.get(4)?,
-                    created_ms: r.get(5)?,
-                    scope: r.get(6)?,
-                    review_note: r.get(7)?,
-                    reviewed_by: r.get(8)?,
-                    reviewed_ms: r.get(9)?,
-                    folder_id: r.get(10)?,
-                    canon_index_id: r.get(11)?,
-                    canon_commit_id: r.get(12)?,
-                })
+                Self::showroom_row(r)
             })
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()

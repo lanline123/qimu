@@ -328,14 +328,14 @@ fn rels_of_type<'a>(rels: &'a [Rel], suffix: &str) -> Vec<&'a Rel> {
 /// The assembly family a part belongs to: `assemble` renames
 /// every imported fragment's parts with a per-fragment prefix
 /// on the filename segment (`q1_…`, `q2x_…` on collision), so
-/// parts sharing a prefix are one source deck's family and the
+/// parts sharing a prefix use the same theme family and the
 /// unprefixed parts are the base deck's. A chain edge whose
 /// ends carry different families means a fragment's slide,
 /// layout or master was wired to another fragment's master or
 /// theme — the cross-wiring （串线） that renders one deck's
 /// pages in another deck's skin. Decks no qimu assembly touched
 /// carry no prefixes and pass trivially.
-fn family_of(part: &str) -> &str {
+pub(crate) fn family_of(part: &str) -> &str {
     let file = part.rsplit('/').next().unwrap_or(part);
     let bytes = file.as_bytes();
     if bytes.first() != Some(&b'q') {
@@ -351,6 +351,9 @@ fn family_of(part: &str) -> &str {
     let mut j = i;
     if j < bytes.len() && bytes[j] == b'x' {
         j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
     }
     if j < bytes.len() && bytes[j] == b'_' {
         &file[..=j]

@@ -8,8 +8,8 @@
 //! filename segment, and each slide keeps its own layout/master/theme
 //! chain (faithful rendering per source deck). Notes slides are imported;
 //! their notes-master reference is repointed at the base deck's notes
-//! master. Correctness over size: shared parts are duplicated per
-//! fragment, content-hash dedup is a later optimization.
+//! master. Identical leaf assets and closed, byte-identical master/layout
+//! families reuse previously imported parts. Other designs remain isolated.
 //!
 //! SECTION WIRING POINT (PLAN §3.3 item 2, §8 decision 5): when
 //! `crate::section_link::section_mode()` is `Native`, this is where
@@ -19,6 +19,8 @@
 //! `ManifestOnly` (the P0 default), assembly stays byte-for-byte
 //! the pre-integration behaviour: no sections written, block
 //! boundaries live in the manifest alone.
+
+mod reuse;
 
 use crate::pptx::{
     described_part, drop_empty_id_lists, parse_rels, parse_xml, prune_unresolved_refs, rels_xml,
@@ -171,8 +173,16 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
         })
         .collect();
 
+    let mut reuse = reuse::Parts::default();
+    let base_names = base.parts.keys().map(|name| (name.clone(), name.clone())).collect();
+    reuse.register(base, &pres_root, &parse_rels(&base_pres_rels), base_names);
+
     for (i, frag) in fragments.iter().enumerate().skip(1) {
-        let mut prefix = format!("q{i}_");
+        let family = reuse.theme_family(frag);
+        let mut prefix = match &family {
+            Some(family) => format!("{family}shared{i}_"),
+            None => format!("q{i}_"),
+        };
         // Collision guard (audit L10): if the base is itself an
         // assembled deck it may already carry parts under this
         // fragment's renamed names; inserting over them would
@@ -186,7 +196,9 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
             .filter(|name| !is_shared(name))
             .any(|name| out.parts.contains_key(&renamed(name, &prefix)))
         {
-            prefix = if salt == 1 {
+            prefix = if let Some(family) = &family {
+                format!("{family}shared{i}x{salt}_")
+            } else if salt == 1 {
                 format!("q{i}x_")
             } else {
                 format!("q{i}x{salt}_")
@@ -200,8 +212,14 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
                 map.insert(name.clone(), renamed(name, &prefix));
             }
         }
+        let frag_pres_root = parse_xml(&frag.get_text(PRESENTATION)?, PRESENTATION)?;
+        let frag_pres_rels = parse_rels(&frag.get_text(PRESENTATION_RELS)?);
+        let (map, reused) = reuse.register(frag, &frag_pres_root, &frag_pres_rels, map);
         // import parts (rewriting .rels on the way)
         for (old, new) in &map {
+            if reused.contains(old) {
+                continue;
+            }
             let bytes = frag.get(old)?;
             if old.ends_with(".rels") {
                 let owner = described_part(old);
@@ -255,6 +273,9 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
                         continue;
                     };
                     let part_name = pn.strip_prefix('/').unwrap_or(pn);
+                    if reused.contains(part_name) {
+                        continue;
+                    }
                     if let Some(new_name) = map.get(part_name) {
                         let new_pn = format!("/{new_name}");
                         if ct_known.insert(new_pn.clone()) {
@@ -268,8 +289,6 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
             }
         }
         // masters of this fragment → presentation entries + rels
-        let frag_pres_root = parse_xml(&frag.get_text(PRESENTATION)?, PRESENTATION)?;
-        let frag_pres_rels = parse_rels(&frag.get_text(PRESENTATION_RELS)?);
         let rel_by_id: BTreeMap<&str, &crate::pptx::Rel> =
             frag_pres_rels.iter().map(|r| (r.id.as_str(), r)).collect();
         let master_items: Vec<El> = frag_pres_root
@@ -280,6 +299,9 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
             if let Some(rid) = el.attr_local("r:id") {
                 if let Some(rel) = rel_by_id.get(rid) {
                     let abs = resolve_target(PRESENTATION, &rel.target);
+                    if reused.contains(&abs) {
+                        continue;
+                    }
                     if let Some(new_master) = map.get(&abs) {
                         let new_rid = fresh_rid()?;
                         let mut item = El::new("p:sldMasterId");

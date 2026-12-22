@@ -135,10 +135,66 @@ pub(super) struct SweepReq {
     path: String,
 }
 
+/// Accumulate one bucket in stable server order. A cursor is preferred;
+/// older servers understand the accompanying offset and return a total.
+#[derive(Default)]
+struct PresentationPages {
+    rows: Vec<Value>,
+    seen: std::collections::HashSet<String>,
+    offset: usize,
+    after: Option<(i64, String)>,
+}
+
+impl PresentationPages {
+    fn url(&self, base: &str) -> String {
+        let mut url = format!("{base}&paging=cursor&limit=64&offset={}", self.offset);
+        if let Some((time, id)) = &self.after {
+            url.push_str(&format!("&after_ms={time}&after_id={}", query_component(id)));
+        }
+        url
+    }
+
+    /// None means a malformed or non-advancing page. Never replace a
+    /// previously complete wall with a truncated reply.
+    fn append(&mut self, mut response: Value) -> Option<bool> {
+        let Value::Array(items) = response.get_mut("items")?.take() else { return None };
+        let count = items.len();
+        let previous = self.rows.len();
+        self.offset = self.offset.checked_add(count)?;
+        let more = response.get("has_more").and_then(Value::as_bool).unwrap_or_else(||
+            response.get("total").and_then(Value::as_u64).is_some_and(|n| n > self.offset as u64));
+        if more && response.get("has_more").is_some() {
+            let last = items.last()?;
+            let cursor = (last.get("created_ms")?.as_i64()?, last.get("id")?.as_str()?.to_owned());
+            if self.after.as_ref() == Some(&cursor) {
+                return None;
+            }
+            self.after = Some(cursor);
+        }
+        for item in items {
+            let id = item.get("id")?.as_str()?;
+            if !id.is_empty() && self.seen.insert(id.to_owned()) {
+                self.rows.push(item);
+            }
+        }
+        if more && self.rows.len() == previous {
+            return None;
+        }
+        Some(more)
+    }
+}
+
+struct SweepFlight {
+    req: SweepReq,
+    token: u64,
+    started: std::time::Instant,
+    pages: Option<PresentationPages>,
+}
+
 #[derive(Default)]
 pub(super) struct SweepFlights {
     inflight:
-        std::collections::HashMap<String, (SweepReq, std::time::Instant)>,
+        std::collections::HashMap<String, SweepFlight>,
     again: std::collections::HashMap<String, SweepReq>,
 }
 
@@ -1170,38 +1226,63 @@ impl App {
             .sweep_flights
             .inflight
             .get(res_key)
-            .map(|(_, started)| {
-                started.elapsed() < std::time::Duration::from_secs(150)
+            .map(|flight| {
+                flight.req.path == req.path
+                    && flight.started.elapsed() < std::time::Duration::from_secs(150)
             })
             .unwrap_or(false);
         if in_flight_fresh {
             // Already out: file the re-request; the landing
-            // re-submits it (see SweepFlights). A re-request
+            // re-submits it after the final page (see SweepFlights).
             self.sweep_flights
                 .again
                 .insert(res_key.to_string(), req);
             return;
         }
-        // Not in flight — or in flight past every bound the
-        // engine carries (150 s, the messages slot's overdue
-        // bound): its event was lost with the context that
-        // submitted it, so fall through and submit fresh; a
-        // late event for the abandoned flight still lands
-        // through the fill-in and applies idempotently.
-        // A fresh submission satisfies any filed re-request.
+        // Changing language or abandoning a timed-out page starts a new
+        // sequence. The event token rejects replies from the previous one.
         self.sweep_flights.again.remove(res_key);
-        match self.remote_submit_get(kind, res_key, req.path.clone()) {
-            SubmitResult::Flight(_) => {
-                self.sweep_flights.inflight.insert(
-                    res_key.to_string(),
-                    (req, std::time::Instant::now()),
-                );
-            }
-            SubmitResult::Gated(_) | SubmitResult::Refused(_) => {}
-        }
+        let pages = matches!(kind, RemoteKind::SweepShowroomLive | RemoteKind::SweepGroupSpaces)
+            .then(PresentationPages::default);
+        self.sweep_flights.inflight.remove(res_key);
+        self.start_sweep_page(res_key, req, pages);
     }
 
+    fn start_sweep_page(&mut self, key: &str, req: SweepReq, pages: Option<PresentationPages>) -> bool {
+        let path = match &pages {
+            Some(p) => p.url(&req.path),
+            None => req.path.clone(),
+        };
+        let SubmitResult::Flight(token) = self.remote_submit_get(req.kind, key, path) else {
+            return false;
+        };
+        self.sweep_flights.inflight.insert(key.to_owned(), SweepFlight {
+            req, token, pages, started: std::time::Instant::now(),
+        });
+        true
+    }
 
+    fn land_presentation_rows(&mut self, key: &str, rows: Vec<Value>, complete: bool) {
+        if key == "sweep:group-spaces" {
+            if complete || self.canon_group_rows.is_empty() {
+                self.canon_group_rows = rows;
+                self.rebuild_group_spaces();
+                if complete {
+                    self.persist_org_floor();
+                }
+            }
+        } else {
+            let target = if key.ends_with(":dept") {
+                &mut self.canon_dept_rows
+            } else {
+                &mut self.canon_org_rows
+            };
+            if complete || target.is_empty() {
+                *target = rows;
+                self.apply_canon_live();
+            }
+        }
+    }
 
     /// The sweep fill-in dispatcher: `remote.rs` routes every
     /// landed sweep event here (generation already validated,
@@ -1212,45 +1293,45 @@ impl App {
     /// value, as the synchronous `if let Ok` shape did.
     pub(super) fn on_sweep_event(
         &mut self,
+        token: u64,
         kind: RemoteKind,
         res_key: String,
         outcome: Result<Value, CallFail>,
     ) {
-        // Close the flight's bookkeeping first: a re-request
-        // filed while it was out re-submits last, so the
-        // freshest read is the one still flying when this
-        // handler returns.
-        let mut again: Option<SweepReq> = None;
-        if self.sweep_flights.inflight.remove(&res_key).is_some() {
-            again = self.sweep_flights.again.remove(&res_key);
+        // A late reply from a timed-out flight must not advance a newer cursor.
+        let Some(active) = self.sweep_flights.inflight.get(&res_key) else { return };
+        if active.token != token {
+            return;
         }
+        let Some(flight) = self.sweep_flights.inflight.remove(&res_key) else { return };
+        if let Some(mut pages) = flight.pages {
+            let first = pages.offset == 0;
+            let next = outcome.ok().and_then(|v| pages.append(v));
+            match next {
+                Some(true) => {
+                    if first {
+                        self.land_presentation_rows(&res_key, pages.rows.clone(), false);
+                    }
+                    if self.start_sweep_page(&res_key, flight.req, Some(pages)) {
+                        return;
+                    }
+                }
+                Some(false) => self.land_presentation_rows(&res_key, pages.rows, true),
+                None if kind == RemoteKind::SweepGroupSpaces && first => self.backfill_org_lists_floor(),
+                None => {}
+            }
+            if let Some(req) = self.sweep_flights.again.remove(&res_key) {
+                self.submit_sweep_get(req.kind, &res_key, req.path);
+            }
+            return;
+        }
+        let again = self.sweep_flights.again.remove(&res_key);
         match kind {
             RemoteKind::SweepOrgTree => {
                 if let Ok(v) = outcome {
                     self.org = v;
                 }
             }
-            RemoteKind::SweepShowroomLive => match outcome {
-                Ok(v) => {
-                    // One P0 bucket landed (line VX): keep
-                    // its rows in its own part and recompute
-                    // the wall's list from both standing
-                    // parts — the other bucket's previous
-                    // rows stand in until its own landing.
-                    let items = v
-                        .get("items")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if res_key.ends_with(":dept") {
-                        self.canon_dept_rows = items;
-                    } else {
-                        self.canon_org_rows = items;
-                    }
-                    self.apply_canon_live();
-                }
-                Err(_) => {}
-            },
             RemoteKind::SweepReviewQueue => {
                 if let Ok(v) = outcome {
                     self.submissions_pending = v
@@ -1323,23 +1404,6 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
-                    self.persist_org_floor();
-                }
-                Err(_) => {
-                    self.backfill_org_lists_floor();
-                }
-            },
-            RemoteKind::SweepGroupSpaces => match outcome {
-                Ok(v) => {
-                    // The P0 group bucket's raw rows (line
-                    // VX): the spaces the walls read are
-                    // derived from them under my teams.
-                    self.canon_group_rows = v
-                        .get("items")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.rebuild_group_spaces();
                     self.persist_org_floor();
                 }
                 Err(_) => {
@@ -1791,5 +1855,32 @@ pub(super) fn sample_lib_stamp(root: &std::path::Path) -> LibStamp {
         db_len,
         wal_modified,
         wal_len,
+    }
+}
+
+#[cfg(test)]
+mod presentation_page_tests {
+    use super::PresentationPages;
+    use serde_json::json;
+
+    #[test]
+    fn cursors_are_encoded_and_repeated_pages_stop() {
+        let mut pages = PresentationPages::default();
+        let first = json!({"items":[{"id":"a&b","created_ms":42}],"has_more":true});
+        assert_eq!(pages.append(first.clone()), Some(true));
+        let url = pages.url("/v1/presentations?scope=org");
+        assert!(url.contains("after_ms=42"));
+        assert!(url.contains("after_id=a%26b"));
+        assert_eq!(pages.append(first), None);
+    }
+
+    #[test]
+    fn legacy_offsets_count_raw_rows_but_merge_distinct_ids() {
+        let mut pages = PresentationPages::default();
+        assert_eq!(pages.append(json!({"items":[{"id":"a"},{"id":"b"}],"total":4})), Some(true));
+        assert!(pages.url("/v1/presentations?scope=dept").contains("offset=2"));
+        assert_eq!(pages.append(json!({"items":[{"id":"b"},{"id":"c"}],"total":4})), Some(false));
+        assert_eq!(pages.rows.len(), 3);
+        assert_eq!(pages.rows[2]["id"], "c");
     }
 }

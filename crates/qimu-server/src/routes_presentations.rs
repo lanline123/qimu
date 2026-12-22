@@ -22,22 +22,6 @@
 
 use super::*;
 
-/// The `scope` query bucket → the publication tiers it
-/// names. The tiers are the §7.8 set the submission
-/// froze at landing time; the bucket is only a read filter
-/// over them (the walls' zones: org / dept / group / plaza).
-fn scope_bucket_matches(scope: &str, bucket: Option<&str>) -> Result<bool, (StatusCode, Json<Value>)> {
-    match bucket {
-        None => Ok(true),
-        Some("org") => Ok(matches!(scope, "org_public" | "parent_org")),
-        Some("dept") => Ok(matches!(scope, "dept" | "dept_sub")),
-        Some("group") => Ok(scope.starts_with("group:")),
-        Some("public") => Ok(scope == "org_public"),
-        Some("private") => Ok(scope == "private"),
-        Some(other) => Err(bad(format!("未知的范围筛选：{other}"))),
-    }
-}
-
 /// The one read gate of this channel: the item must exist,
 /// be canon-anchored and be reachable by the caller under
 /// the standing access rule. Conceal inaccessible records with a 404.
@@ -136,10 +120,15 @@ pub(crate) async fn list_presentations(
     Query(q): Query<HashMap<String, String>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    // Summary resolution and SQLite reads may take a while on large
+    // libraries. Do not hold an async runtime worker while they run.
+    tokio::task::spawn_blocking(move || presentation_page(&st, &user, &q))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+}
+
+fn presentation_page(st: &St, user: &UserRec, q: &HashMap<String, String>) -> Api<Value> {
     let bucket = q.get("scope").map(|s| s.as_str()).filter(|s| !s.is_empty());
-    // Validate the bucket before any row is read: an unknown
-    // bucket is a caller error, not an empty list.
-    scope_bucket_matches("", bucket)?;
     let lang = q
         .get("lang")
         .map(|s| s.as_str())
@@ -147,24 +136,25 @@ pub(crate) async fn list_presentations(
     // Validate pagination before any row is read, like the
     // scope bucket above: a malformed page request is a
     // caller error, not a silently different page.
-    let (offset, limit) = presentation_pagination(&q)?;
-    // Resolve each distinct anchor once, then serialize outside the lock.
-    let (kept, summaries, submitter_names, total, names) = {
+    let (offset, limit) = presentation_pagination(q)?;
+    // Cursor mode is opt-in. Older callers retain offset and exact totals.
+    let cursor = q.get("paging").is_some_and(|v| v == "cursor");
+    let after = match (q.get("after_ms"), q.get("after_id")) {
+        (None, None) => None,
+        (Some(ms), Some(id)) if cursor && !id.is_empty() => Some((
+            ms.parse::<i64>().map_err(|_| bad("分页时间无效".to_owned()))?,
+            id.as_str(),
+        )),
+        _ => return Err(bad("分页游标不完整".to_owned())),
+    };
+    if cursor && limit.is_none() {
+        return Err(bad("游标分页须指定 limit".to_owned()));
+    }
+    let (kept, summaries, submitter_names, total, more, names) = {
         let store = st.store.lock().unwrap();
-        // SQL has already ordered these by creation time and id. Check the
-        // inexpensive scope predicate before resolving membership for each row.
-        let mut kept = Vec::new();
-        for item in store.list_showroom(Some("live")).map_err(bad)? {
-            if item.canon_index_id.is_some()
-                && scope_bucket_matches(&item.scope, bucket)?
-                && store.showroom_item_access(&user, &item).unwrap_or(false)
-            {
-                kept.push(item);
-            }
-        }
-        let total = kept.len();
-        let limit = limit.unwrap_or(kept.len());
-        let kept: Vec<_> = kept.into_iter().skip(offset).take(limit).collect();
+        let (kept, total, more, submitter_names) = store.live_presentation_page(
+            user, bucket, if cursor { 0 } else { offset }, limit, cursor, after,
+        ).map_err(bad)?;
         let mut cache = std::collections::HashMap::new();
         let mut summaries = Vec::with_capacity(kept.len());
         for item in &kept {
@@ -218,13 +208,9 @@ pub(crate) async fn list_presentations(
             }).clone();
             summaries.push(summary);
         }
-        let submitter_names: std::collections::HashMap<String, String> = store
-            .list_users()
-            .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
-            .unwrap_or_default();
         let ids = kept.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
         let names = store.object_names_maps("showroom", &ids).unwrap_or_default();
-        (kept, summaries, submitter_names, total, names)
+        (kept, summaries, submitter_names, total, more, names)
     };
     let mut rows = Vec::with_capacity(kept.len());
     for (item, (entry_count, page_count, languages, cover_page_id, canon_entries, missing_modules)) in
@@ -239,7 +225,11 @@ pub(crate) async fn list_presentations(
         value["missing_modules"] = json!(missing_modules);
         rows.push(value);
     }
-    Ok(Json(json!({ "items": rows, "total": total })))
+    if cursor {
+        Ok(Json(json!({ "items": rows, "has_more": more })))
+    } else {
+        Ok(Json(json!({ "items": rows, "total": total })))
+    }
 }
 
 /// GET /v1/presentations/:id — one presentation's full
@@ -723,6 +713,42 @@ mod presentation_channel_tests {
                 "{pairs:?} must be refused, not corrected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cursor_pages_match_the_visible_department_list() {
+        let cast = fixture("cursor");
+        {
+            let store = cast.st.store.lock().unwrap();
+            let source = store.get_showroom_any(&cast.item_id).unwrap().unwrap();
+            store.set_showroom_state(&source.id, "live").unwrap();
+            for label in ["Second", "Third"] {
+                store.insert_showroom_canonical(
+                    label, "", source.canon_index_id.as_deref().unwrap(),
+                    source.canon_commit_id.as_deref().unwrap(), &source.submitted_by,
+                    "live", None, &source.scope,
+                ).unwrap();
+            }
+        }
+        let Json(full) = list_presentations(
+            State(cast.st.clone()), headers(&cast.peer_tok), query(&[("scope", "dept")]),
+        ).await.unwrap();
+        assert_eq!(full["total"], 3);
+        let mut params = query(&[("scope", "dept"), ("paging", "cursor"), ("limit", "1")]).0;
+        for (n, expected) in full["items"].as_array().unwrap().iter().enumerate() {
+            let Json(page) = list_presentations(
+                State(cast.st.clone()), headers(&cast.peer_tok), Query(params.clone()),
+            ).await.unwrap();
+            assert_eq!(page["items"][0]["id"], expected["id"]);
+            assert_eq!(page["has_more"], n < 2);
+            params.insert("after_ms".into(), expected["created_ms"].to_string());
+            params.insert("after_id".into(), expected["id"].as_str().unwrap().to_owned());
+        }
+        let Json(outside) = list_presentations(
+            State(cast.st.clone()), headers(&cast.outsider_tok),
+            query(&[("scope", "dept"), ("paging", "cursor"), ("limit", "1")]),
+        ).await.unwrap();
+        assert_eq!(outside["items"], json!([]));
     }
 
     #[tokio::test]

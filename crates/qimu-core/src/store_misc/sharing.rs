@@ -1480,6 +1480,17 @@ impl Store {
         item_kind: &str,
         item_id: &str,
     ) -> SResult<bool> {
+        Ok(self.reachable_share_items(user, item_kind, Some(item_id))?.contains(item_id))
+    }
+
+    // The list and single-object paths use identical expiry, dismissal,
+    // claim, password and recipient checks. Cache only within one request.
+    pub(crate) fn reachable_share_items(
+        &self,
+        user: &UserRec,
+        item_kind: &str,
+        only: Option<&str>,
+    ) -> SResult<HashSet<String>> {
         let my_depts = self.user_dept_ids(&user.id)?;
         let my_groups: Vec<String> = self
             .list_custom_groups_for(&user.id)?
@@ -1501,8 +1512,10 @@ impl Store {
         // A dismissed share record grants nothing and
         // delivers no updates (user ruling 2026-12-15).
         let dismissed = self.dismissed_share_ids(&user.id)?;
+        let mut reachable = HashSet::new();
         for s in self.list_shares()? {
-            if s["item_kind"] != item_kind || s["item_id"] != item_id {
+            let Some(id) = s["item_id"].as_str() else { continue };
+            if s["item_kind"] != item_kind || only.is_some_and(|wanted| wanted != id) {
                 continue;
             }
             if dismissed.contains(s["id"].as_str().unwrap_or("")) {
@@ -1514,42 +1527,43 @@ impl Store {
             if share_expired(&s) {
                 continue;
             }
-            if claimed.contains(s["id"].as_str().unwrap_or("")) {
-                return Ok(true);
-            }
+            let by_claim = claimed.contains(s["id"].as_str().unwrap_or(""));
             // Inbox password gate (tail D): a password
             // share grants no content access to an
             // identity recipient who has not unlocked
             // it — the card stands in the inbox, the
             // content behind it stays shut.
-            if s["has_password"] == true
+            if !by_claim && s["has_password"] == true
                 && s["from_user"] != user.id.as_str()
                 && !self.share_unlocked_by(s["id"].as_str().unwrap_or(""), &user.id)?
             {
                 continue;
             }
-            match s["target_kind"].as_str() {
-                Some("user") if s["target_id"] == user.id => return Ok(true),
-                Some("group")
-                    if my_groups
-                        .iter()
-                        .any(|g| Some(g.as_str()) == s["target_id"].as_str()) =>
-                {
-                    return Ok(true)
-                }
+            let granted = by_claim || match s["target_kind"].as_str() {
+                Some("user") => s["target_id"] == user.id,
+                Some("group") => my_groups.iter().any(|g| Some(g.as_str()) == s["target_id"].as_str()),
                 Some("dept") => {
+                    let mut found = false;
                     if let Some(t) = s["target_id"].as_str() {
                         for d in &my_depts {
                             if self.dept_within(d, t)? {
-                                return Ok(true);
+                                found = true;
+                                break;
                             }
                         }
                     }
+                    found
                 }
-                _ => {}
+                _ => false,
+            };
+            if granted {
+                reachable.insert(id.to_owned());
+                if only.is_some() {
+                    break;
+                }
             }
         }
-        Ok(false)
+        Ok(reachable)
     }
 
     /// A canonical module index is reachable when its group

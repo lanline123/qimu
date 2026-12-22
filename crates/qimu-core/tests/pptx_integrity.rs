@@ -495,7 +495,11 @@ fn merge_media_and_notes_stay_wired() {
     let merged = assemble(&[deck_a(), c]).unwrap();
     assert_eq!(slides(&merged).unwrap().len(), 3);
     assert!(merged.parts.contains_key("ppt/media/image1.png"));
-    assert!(merged.parts.contains_key("ppt/media/q1_image1.png"));
+    assert!(!merged.parts.contains_key("ppt/media/q1_image1.png"));
+    let images = merged.parts.keys().filter(|n| n.starts_with("ppt/media/")).count();
+    assert_eq!(images, 1);
+    assert!(merged.get_text("ppt/slides/_rels/q1_slide1.xml.rels").unwrap()
+        .contains("../media/image1.png"));
     let notes: Vec<&String> = merged
         .parts
         .keys()
@@ -1236,4 +1240,30 @@ fn structural_scope_stays_tolerant_of_metadata_drift() {
         !export_issues(&a).is_empty(),
         "export scope missed the Slides drift"
     );
+}
+
+#[test]
+fn identical_designs_share_resources_but_not_slides() {
+    let a = deck_a();
+    let merged = assemble(&[a.clone(), a.clone(), a]).unwrap();
+    assert_eq!(slides(&merged).unwrap().len(), 6);
+    for dir in ["ppt/theme/", "ppt/slideMasters/"] {
+        assert_eq!(merged.parts.keys().filter(|p| p.starts_with(dir) && p.ends_with(".xml")).count(), 1);
+    }
+    assert_export_clean(&merged, "reused design");
+}
+
+#[test]
+fn same_theme_different_layouts_keep_distinct_masters() {
+    let a = deck_a();
+    let mut b = a.clone();
+    let layout = "ppt/slideLayouts/slideLayout1.xml";
+    let changed = b.get_text(layout).unwrap().replace("</p:sldLayout>", " </p:sldLayout>");
+    assert_ne!(changed, a.get_text(layout).unwrap());
+    b.parts.insert(layout.to_owned(), changed.into_bytes());
+    let merged = assemble(&[a, b]).unwrap();
+    let masters = merged.parts.keys().filter(|p| p.starts_with("ppt/slideMasters/") && p.ends_with(".xml")).count();
+    assert_eq!(masters, 2);
+    assert_eq!(merged.parts.keys().filter(|p| p.starts_with("ppt/theme/")).count(), 1);
+    assert_export_clean(&merged, "different layout with identical theme");
 }

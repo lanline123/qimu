@@ -517,62 +517,37 @@ pub fn index_lineage(
     conn: &Connection,
     index_id: &str,
 ) -> rusqlite::Result<ModuleIndexLineage> {
-    let source = conn
-        .query_row(
-            "SELECT source_index_id,source_index_name,kind,created_ms
-             FROM module_index_lineage WHERE index_id=?1",
-            params![index_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        )
-        .optional()?
-        .map(|(source_id, recorded_name, kind, created_ms)| {
-            let live = get_index(conn, &source_id)?;
-            Ok::<_, rusqlite::Error>(ModuleIndexLineageEntry {
-                name: live
-                    .as_ref()
-                    .map(|i| i.name.clone())
-                    .unwrap_or(recorded_name),
-                exists: live.is_some(),
-                index_id: source_id,
-                kind,
-                created_ms,
-            })
-        })
-        .transpose()?;
+    // A trashed index is missing, just as in get_index. Preserve the recorded
+    // source name but never substitute that name for a missing child.
     let mut stmt = conn.prepare(
-        "SELECT index_id,source_index_name,kind,created_ms
-         FROM module_index_lineage WHERE source_index_id=?1
-         ORDER BY created_ms ASC,index_id ASC",
+        "WITH edges(is_source, id, fallback, kind, created_ms) AS (
+            SELECT 1,source_index_id,source_index_name,kind,created_ms
+              FROM module_index_lineage WHERE index_id=?1
+            UNION ALL
+            SELECT 0,index_id,'',kind,created_ms
+              FROM module_index_lineage WHERE source_index_id=?1
+         )
+         SELECT e.is_source,e.id,COALESCE(i.name,e.fallback),i.id IS NOT NULL,e.kind,e.created_ms
+         FROM edges e LEFT JOIN module_indexes i ON i.id=e.id
+           AND NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=i.id)
+         ORDER BY e.created_ms,e.id",
     )?;
-    let rows = stmt.query_map(params![index_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
-    })?;
+    let mut source = None;
     let mut derived = Vec::new();
-    for row in rows {
-        let (child_id, _recorded_name, kind, created_ms) = row?;
-        let live = get_index(conn, &child_id)?;
-        derived.push(ModuleIndexLineageEntry {
-            name: live
-                .as_ref()
-                .map(|i| i.name.clone())
-                .unwrap_or_default(),
-            exists: live.is_some(),
-            index_id: child_id,
-            kind,
-            created_ms,
-        });
+    let mut rows = stmt.query(params![index_id])?;
+    while let Some(row) = rows.next()? {
+        let entry = ModuleIndexLineageEntry {
+            index_id: row.get(1)?,
+            name: row.get(2)?,
+            exists: row.get(3)?,
+            kind: row.get(4)?,
+            created_ms: row.get(5)?,
+        };
+        if row.get::<_, bool>(0)? {
+            source = Some(entry);
+        } else {
+            derived.push(entry);
+        }
     }
     Ok(ModuleIndexLineage { source, derived })
 }

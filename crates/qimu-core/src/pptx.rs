@@ -20,6 +20,7 @@
 
 mod editor_extended;
 mod integrity;
+pub(crate) use integrity::family_of;
 use editor_extended::{
     add_element, add_picture_relationship, change_preset, group_inner_span, line_color,
     replace_element_fill, reset_run_style, set_line_color, span_at, valid_rgb,

@@ -33,10 +33,10 @@ impl Store {
                 .map(|m| m.len() as i64)
                 .ok()
                 .or_else(|| {
-                    self.file_get(&hash).map(|b| b.len() as i64).ok()
+                    self.file_reader(&hash).ok()?.stored_size().and_then(|size| i64::try_from(size).ok())
                 });
             if let Some(size) = size {
-                saved += extra_copies * size;
+                saved = saved.saturating_add(extra_copies.saturating_mul(size));
             }
         }
         stats.dedup_saved_bytes = saved;
