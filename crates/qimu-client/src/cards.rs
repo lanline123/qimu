@@ -884,17 +884,33 @@ impl App {
     ) -> egui::InnerResponse<egui::Rect> {
         let cut = card.cut;
         let selected = card.selected;
+        // StdCard::width is the card's OUTER width (user
+        // reports 2026-12-22: #30's seam drifted left
+        // 3px per column and every card narrowed while a
+        // drag stood armed). egui Frame geometry counts
+        // the stroke on both sides, so content sized at
+        // card.width made the painted card card.width+3
+        // wide: walls synthesizing slot rects at
+        // card.width pitch (#30) anchored their seam on
+        // rects drifting from the painted cards, and the
+        // armed-drag slot child Ui (max_rect = the slot)
+        // squeezed the stroke back out, narrowing every
+        // card by 3px for the drag's whole life. Content
+        // takes width minus the stroke footprint, so the
+        // painted card, its slot and its seam geometry
+        // all read the one declared width.
+        let content_w = (card.width - 2.0 * CARD_STROKE_W).max(1.0);
         let resp = standard_card_v(ui, card.selected, card.scope, true, card.variant, |ui| {
-            ui.set_width(card.width);
+            ui.set_width(content_w);
             ui.set_min_height(card.min_height);
             ui.spacing_mut().item_spacing.y = 0.0;
             let cover_rect = ui
-                .allocate_ui(egui::vec2(card.width, card.width * 9.0 / 16.0), |ui| {
+                .allocate_ui(egui::vec2(content_w, content_w * 9.0 / 16.0), |ui| {
                     self.std_card_cover_lang(
                         ui,
                         card.cover,
                         card.cover_page,
-                        card.width,
+                        content_w,
                         card.cover_lang,
                         card.cover_presentation,
                     );
