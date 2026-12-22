@@ -1,0 +1,549 @@
+//! Bottom-bar playback. Only data crosses the worker boundary. The
+//! native window, guest, audio and screen selection stay on the UI thread.
+use super::*;
+use crate::direct_show::{BuildDamage, ShowDeckSpec, ShowModelStore};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::time::Instant;
+
+pub(super) struct PreparedShow {
+    pub(super) doc: Arc<deckcraft_model::Presentation>,
+    pub(super) build_damage: BuildDamage,
+    pub(super) notice: String,
+    pub(super) started: Instant,
+    pub(super) preview: Option<egui::ColorImage>,
+}
+
+impl PreparedShow {
+    pub(super) fn build(
+        models: &mut ShowModelStore,
+        spec: &ShowDeckSpec,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        let started = Instant::now();
+        let notice = crate::release_ui::check_show(
+            spec.pages.iter().map(|p| p.package.as_slice()),
+            spec.personalize.as_ref(),
+            cancelled,
+        )?;
+        let (doc, build_damage) = models.build(spec, cancelled)?;
+        Ok(Self {
+            doc,
+            build_damage,
+            notice,
+            started,
+            preview: None,
+        })
+    }
+}
+
+struct BarShow {
+    title: String,
+    mode: DcMode,
+    from: usize,
+    source: Source,
+}
+
+enum Source {
+    Pages {
+        pages: Vec<ShowroomPage>,
+        stored: Option<(Value, String)>,
+    },
+    Versions(Vec<(String, String)>),
+    Index {
+        id: String,
+        selection: Value,
+    },
+}
+
+struct Ready {
+    prepared: PreparedShow,
+    index_snapshot: Option<Value>,
+}
+type PreparedResult = Result<Option<Ready>, String>;
+
+impl BarShow {
+    fn prepare(
+        &self,
+        local: &local_store::LocalStore,
+        models: &mut ShowModelStore,
+        speculative: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PreparedResult {
+        let started = Instant::now();
+        let spec = match &self.source {
+            Source::Pages {
+                stored: Some((item, language)),
+                ..
+            } => local
+                .showroom_deck_spec(&s(item, "id"), language, true, cancelled)
+                .transpose()?,
+            Source::Pages { pages, .. } => local.selected_show_spec(pages, cancelled),
+            Source::Versions(versions) => {
+                Some(local.module_show_spec(versions, None, speculative, cancelled)?)
+            }
+            Source::Index { id, selection } => {
+                // Pinned, frozen and historical index snapshots must go through
+                // the exact same resolver as export. Skip the base64 round-trip.
+                let (bytes, _, snapshot) = App::local_index_deck(local, id, selection)?;
+                let notice = crate::release_ui::check_show(
+                    std::iter::once(bytes.as_slice()),
+                    None,
+                    cancelled,
+                )?;
+                if cancelled() {
+                    return Ok(None);
+                }
+                let loaded = deckcraft_engine::cmd::file::loaded_file("index.pptx", &bytes)
+                    .map_err(|e| e.to_string())?;
+                let build_damage = BuildDamage {
+                    lost_slides: loaded.damaged.slides.len(),
+                    import_warnings: loaded.damaged.warnings.len(),
+                    damaged_media: loaded.damaged.media.len(),
+                    ..Default::default()
+                };
+                let prepared = PreparedShow {
+                    doc: Arc::new(loaded.doc),
+                    build_damage,
+                    notice,
+                    started,
+                    preview: None,
+                };
+                return Ok(Some(Ready {
+                    prepared,
+                    index_snapshot: Some(snapshot),
+                }));
+            }
+        };
+        let Some(spec) = spec else { return Ok(None) };
+        let read_ms = started.elapsed().as_millis();
+        let mut prepared = PreparedShow::build(models, &spec, cancelled)?;
+        let from = clamp_start_page(self.from, spec.page_count());
+        // Never reveal a later animation step, a media poster or
+        // unsubstituted customer fields while the renderer starts.
+        if spec.personalize.is_none()
+            && prepared.build_damage.lost_slides == 0
+            && prepared
+                .doc
+                .slides
+                .get(from)
+                .is_some_and(|s| s.animations.is_empty() && s.transition.is_none())
+            && deckcraft_ui_egui::media::slide_media(&prepared.doc, from).is_empty()
+            && !prepared
+                .doc
+                .media
+                .iter()
+                .any(|m| m.content_type.eq_ignore_ascii_case("image/gif"))
+        {
+            prepared.preview = spec
+                .pages
+                .get(from)
+                .and_then(|page| crate::local_render::cached_show_preview(page, local));
+        }
+        crate::perf_log(&format!(
+            "show.prepare pages={} read_ms={} total_ms={}",
+            spec.page_count(),
+            read_ms,
+            started.elapsed().as_millis()
+        ));
+        Ok(Some(Ready {
+            prepared,
+            index_snapshot: None,
+        }))
+    }
+
+    fn fallback(&self, app: &mut App, ui: Option<&egui::Ui>) {
+        let result = match &self.source {
+            Source::Pages {
+                pages,
+                stored: Some((item, _)),
+            } => {
+                if !app.present_exported_deck(&s(item, "id"), &self.title, self.mode, self.from) {
+                    if let Some(ui) = ui {
+                        app.start_presentation(
+                            ui,
+                            item,
+                            pages,
+                            self.mode == DcMode::Presenter,
+                            self.from,
+                        );
+                    }
+                }
+                return;
+            }
+            Source::Pages {
+                pages,
+                stored: None,
+            } => app
+                .share_pages_bytes(pages)
+                .map(|b| (b, pages.len() as i64)),
+            Source::Versions(versions) => {
+                let fetch = |id: &str, lang: &str| {
+                    app.local
+                        .as_ref()
+                        .and_then(|l| {
+                            l.assemble_product_material_deck_lang(
+                                "module_version",
+                                id,
+                                (!lang.is_empty()).then_some(lang),
+                            )
+                        })
+                        .ok_or_else(|| tr("本地库未打开，无法演示").to_string())?
+                };
+                if let [(id, lang)] = versions.as_slice() {
+                    fetch(id, lang)
+                } else {
+                    let ids = versions
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    let mut count = 0;
+                    let mut iter = versions.iter();
+                    crate::share_bytes::versions_deck_bytes(
+                        &ids,
+                        tr("没有可演示的页面").to_string(),
+                        |id| {
+                            let (_, lang) = iter.next().ok_or(crate::tr("缺少模块语言"))?;
+                            let (bytes, n) = fetch(id, lang)?;
+                            count += n;
+                            Ok(bytes)
+                        },
+                    )
+                    .map(|bytes| (bytes, count))
+                }
+            }
+            Source::Index { .. } => return,
+        };
+        match result {
+            Ok((bytes, count)) => {
+                app.open_deck_views(&self.title, &bytes, count, self.mode, self.from);
+            }
+            Err(e) => app.say(craft_i18n::fmt(
+                tr("演示失败：{e}"),
+                &[("e", &e.to_string())],
+            )),
+        }
+    }
+}
+
+/// A single debounced local selection. Reuse requires the same library,
+/// database revision, ordered versions, languages and starting slide.
+pub(crate) struct ShowPreload {
+    local: std::sync::Weak<local_store::LocalStore>,
+    stamp: (u64, i64),
+    versions: Vec<(String, String)>,
+    from: usize,
+    due: Instant,
+    job: Option<PendingShow>,
+}
+
+impl ShowPreload {
+    fn matches(
+        &self,
+        local: &Arc<local_store::LocalStore>,
+        versions: &[(String, String)],
+        from: usize,
+    ) -> bool {
+        self.local.as_ptr() == Arc::as_ptr(local) && self.from == from && self.versions == versions
+    }
+}
+
+pub(crate) struct PendingShow {
+    speculative: bool,
+    request: Arc<BarShow>,
+    cancelled: Arc<AtomicBool>,
+    rx: mpsc::Receiver<(ShowModelStore, PreparedResult)>,
+}
+
+impl Drop for PendingShow {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl App {
+    pub(crate) fn preload_module_show(
+        &mut self,
+        ctx: &egui::Context,
+        target: Option<(String, Vec<(String, String)>, usize)>,
+    ) {
+        let Some((title, versions, from)) = target.filter(|(_, v, _)| {
+            crate::direct_show::direct_show_enabled()
+                && self.pending_show.is_none()
+                && !v.is_empty()
+                && v.len() <= 8
+        }) else {
+            self.show_preload = None;
+            return;
+        };
+        let Some(local) = self.local.as_ref() else {
+            self.show_preload = None;
+            return;
+        };
+        let now = Instant::now();
+        if let Some(slot) = self
+            .show_preload
+            .as_mut()
+            .filter(|s| s.matches(local, &versions, from))
+        {
+            if slot.job.is_some() {
+                return;
+            }
+            if now < slot.due {
+                ctx.request_repaint_after(slot.due - now);
+                return;
+            }
+            let Some(stamp) = local.change_stamp() else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            };
+            slot.stamp = stamp;
+            let request = BarShow {
+                title,
+                source: Source::Versions(versions),
+                mode: DcMode::Play,
+                from,
+            };
+            slot.job = PendingShow::spawn(
+                local.clone(),
+                request,
+                self.show_models.clone(),
+                ctx.clone(),
+                true,
+            )
+            .ok();
+            return;
+        }
+        let delay = std::time::Duration::from_millis(450);
+        self.show_preload = Some(ShowPreload {
+            versions,
+            from,
+            local: Arc::downgrade(local),
+            due: now + delay,
+            stamp: (0, 0),
+            job: None,
+        });
+        ctx.request_repaint_after(delay);
+    }
+
+    pub(crate) fn prepare_bar_show(
+        &mut self,
+        ui: &egui::Ui,
+        title: String,
+        pages: Vec<ShowroomPage>,
+        mode: DcMode,
+        from: usize,
+        stored: Option<(Value, String)>,
+    ) {
+        self.start_bar_job(
+            BarShow {
+                title,
+                mode,
+                from,
+                source: Source::Pages { pages, stored },
+            },
+            Some(ui),
+        );
+    }
+
+    pub(crate) fn queue_module_show(
+        &mut self,
+        title: String,
+        versions: Vec<(String, String)>,
+        mode: DcMode,
+        from: usize,
+    ) {
+        self.start_bar_job(
+            BarShow {
+                title,
+                mode,
+                from,
+                source: Source::Versions(versions),
+            },
+            None,
+        );
+    }
+
+    pub(crate) fn queue_index_show(
+        &mut self,
+        title: String,
+        id: String,
+        selection: Value,
+        mode: DcMode,
+    ) {
+        self.start_bar_job(
+            BarShow {
+                title,
+                mode,
+                from: 0,
+                source: Source::Index { id, selection },
+            },
+            None,
+        );
+    }
+
+    fn start_bar_job(&mut self, request: BarShow, ui: Option<&egui::Ui>) {
+        if self.pending_show.is_some() || !request.mode.is_show() || self.view_slots.show.is_some()
+        {
+            return;
+        }
+        if !matches!(request.source, Source::Index { .. })
+            && (!crate::direct_show::direct_show_enabled() || self.local.is_none())
+        {
+            request.fallback(self, ui);
+            return;
+        }
+        let Some(local) = self.local.clone() else {
+            self.say(tr("本地库未打开，无法演示"));
+            return;
+        };
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return;
+        };
+        if let (Some(mut slot), Source::Versions(versions)) =
+            (self.show_preload.take(), &request.source)
+        {
+            if slot.matches(&local, versions, request.from)
+                && local.change_stamp() == Some(slot.stamp)
+            {
+                if let Some(mut pending) = slot.job.take() {
+                    // The worker builds the same read-only model in both modes.
+                    pending.request = Arc::new(request);
+                    self.pending_show = Some(pending);
+                    crate::perf_log("show.preload matched");
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+        match PendingShow::spawn(local, request, self.show_models.clone(), ctx.clone(), false) {
+            Ok(pending) => self.pending_show = Some(pending),
+            Err(e) => self.say(craft_i18n::fmt(
+                tr("演示失败：{e}"),
+                &[("e", &e.to_string())],
+            )),
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn poll_bar_show(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = self.pending_show.take() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let request = &pending.request;
+        // The receiver belongs only to this opening. A cancelled worker
+        // cannot start playback, even after an immediate retry.
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, palette_color(PANEL_BG));
+        egui::Area::new(egui::Id::unique("show-loading"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 36.0).clamp(140.0, 360.0));
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Spinner::new().size(27.0).color(ACCENT));
+                    ui.add_space(10.0);
+                    ui.label(dialog_title_text(tr("正在准备放映…")));
+                    ui.add(egui::Label::new(title_note_text(&request.title)).truncate());
+                    ui.add_space(12.0);
+                    cancel |= btn_default(ui, tr("取消")).clicked();
+                });
+            });
+        if cancel {
+            ctx.request_repaint();
+            return;
+        }
+        let result = match pending.rx.try_recv() {
+            Ok((models, result)) => {
+                self.show_models = models;
+                result
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_show = Some(pending);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(crate::tr("放映准备线程已退出").into()),
+        };
+        ctx.request_repaint();
+        // A prefetch budget or transient lookup failure must never
+        // constrain an explicit launch. Retry without speculative limits.
+        if pending.speculative && result.is_err() {
+            if let Source::Versions(versions) = &request.source {
+                self.queue_module_show(
+                    request.title.clone(),
+                    versions.clone(),
+                    request.mode,
+                    request.from,
+                );
+                return;
+            }
+        }
+        let result = result.and_then(|ready| {
+            let Some(ready) = ready else { return Ok(false) };
+            let from = if let Some(snapshot) = ready.index_snapshot {
+                let Some(from) = self.index_show_start(&snapshot, ready.prepared.doc.slides.len())
+                else {
+                    return Ok(true);
+                };
+                from
+            } else {
+                request.from
+            };
+            self.adopt_prepared_show(&request.title, ready.prepared, request.mode, from)?;
+            Ok(true)
+        });
+        match result {
+            Ok(true) => return,
+            Err(e) if matches!(request.source, Source::Index { .. }) => {
+                self.say(craft_i18n::fmt(
+                    tr("演示失败：{e}"),
+                    &[("e", &e.to_string())],
+                ));
+                return;
+            }
+            Err(e) => {
+                self.show_models.stats.fallbacks += 1;
+                startup_log(&format!("{} {e}", tr("放映准备失败，正在尝试兼容模式")));
+            }
+            Ok(false) => {}
+        }
+        request.fallback(self, Some(ui));
+    }
+}
+
+impl PendingShow {
+    fn spawn(
+        local: Arc<local_store::LocalStore>,
+        request: BarShow,
+        mut models: ShowModelStore,
+        ctx: egui::Context,
+        speculative: bool,
+    ) -> std::io::Result<Self> {
+        let request = Arc::new(request);
+        let work = request.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        std::thread::Builder::new()
+            .name("prepare-show".into())
+            .spawn(move || {
+                let cancelled = || stop.load(Ordering::Relaxed);
+                // Overlap the first installed-font catalog scan with I/O.
+                deckcraft_fonts::FontDb::global().scan_in_background();
+                let result = work.prepare(&local, &mut models, speculative, &cancelled);
+                if !cancelled() {
+                    let _ = tx.send((models, result));
+                    ctx.request_repaint();
+                }
+            })?;
+        Ok(Self {
+            request,
+            cancelled,
+            rx,
+            speculative,
+        })
+    }
+}

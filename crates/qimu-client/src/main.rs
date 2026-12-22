@@ -1259,6 +1259,8 @@ struct App {
     /// stays fresh per show (hosted_show rule 1); only the
     /// model is resident.
     show_models: direct_show::ShowModelStore,
+    pending_show: Option<present::PendingShow>,
+    show_preload: Option<present::ShowPreload>,
     /// The native window handle captured at startup (eframe's
     /// CreationContext), kept for the presenter dual-screen
     /// arrangement: enumerating the connected monitors to
@@ -1714,6 +1716,8 @@ impl App {
             plaza_item_folders: load_plaza_item_folders(),
             library_item_folders: load_library_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
+            pending_show: None,
+            show_preload: None,
             inbox_item_folders: load_inbox_item_folders(),
             all_wall_seats: load_all_wall_seats(),
             uni_seats: load_uni_wall_seats(),
@@ -2406,6 +2410,12 @@ impl eframe::App for App {
             ("", "")
         };
         let _perf_frame = PerfFrame::new(pv, pz);
+        // Freeze the selection and consume cancellation before any
+        // workspace hotkeys, navigation or new play clicks are handled.
+        if self.pending_show.is_some() {
+            self.poll_bar_show(ui);
+            return;
+        }
         // T2 hosted show: while the guest show is live it owns the
         // whole window (SlideApp::ui short-circuits to the show, so
         // no guest editor chrome is drawn either) and qimu's own

@@ -3,6 +3,10 @@
 use crate::*;
 use super::*;
 
+mod prepare;
+pub(crate) use prepare::{PendingShow, ShowPreload};
+use prepare::PreparedShow;
+
 impl App {
     /// Materialize a showroom deck for a DeckCraft jump (or for the
     /// system-app path): the export always carries the speaker
@@ -162,7 +166,7 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
-        let notice = crate::release_ui::check_show(std::iter::once(bytes))?;
+        let notice = crate::release_ui::check_show(std::iter::once(bytes), None, &|| false)?;
         // The show slot (view slots phase 3): a new show
         // closes the old one — tear an occupied slot down
         // with the natural-end teardown before this start
@@ -202,6 +206,9 @@ impl App {
             bytes.len(),
             t0.elapsed().as_millis()
         ));
+        if let Some(ctx) = &self.egui_ctx {
+            show.request_fullscreen(ctx);
+        }
         let d = show.damage;
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
@@ -228,10 +235,20 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
-        let notice = crate::release_ui::check_show(spec.pages.iter().map(|page| page.package.as_slice()))?;
-        let from = clamp_start_page(from, spec.page_count());
-        let t0 = std::time::Instant::now();
-        let (doc, build_damage) = self.show_models.build(spec)?;
+        let prepared = PreparedShow::build(&mut self.show_models, spec, &|| false)?;
+        self.adopt_prepared_show(title, prepared, mode, from)
+    }
+
+    fn adopt_prepared_show(
+        &mut self,
+        title: &str,
+        prepared: PreparedShow,
+        mode: DcMode,
+        from: usize,
+    ) -> Result<(), String> {
+        let PreparedShow { doc, build_damage, notice, started, preview } = prepared;
+        let count = doc.slides.len();
+        let from = clamp_start_page(from, count);
         // The show slot (view slots phase 3): a new show
         // closes the old one first, exactly as on the byte
         // road's start (see start_hosted_show) — after the
@@ -246,7 +263,7 @@ impl App {
         } else {
             (false, None)
         };
-        let show = match hosted_show::HostedShow::start_direct(
+        let mut show = match hosted_show::HostedShow::start_direct(
             title,
             doc,
             build_damage,
@@ -260,6 +277,10 @@ impl App {
                 return Err(e);
             }
         };
+        show.set_start_preview(from, preview);
+        if let Some(ctx) = &self.egui_ctx {
+            show.request_fullscreen(ctx);
+        }
         let d = show.damage;
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
@@ -267,8 +288,8 @@ impl App {
         crate::perf_log(&format!(
             "show.direct title={} pages={} total_ms={}",
             title,
-            spec.page_count(),
-            t0.elapsed().as_millis()
+            count,
+            started.elapsed().as_millis()
         ));
         Ok(())
     }
@@ -325,18 +346,7 @@ impl App {
         &self,
         pages: &[ShowroomPage],
     ) -> Option<crate::direct_show::ShowDeckSpec> {
-        let local = self.local.as_ref()?;
-        let mut spec_pages = Vec::with_capacity(pages.len());
-        let mut scripts = Vec::with_capacity(pages.len());
-        for page in pages {
-            spec_pages.push(local.page_spec_at(&page.version_id, page.slot)?);
-            scripts.push(page.note.clone());
-        }
-        Some(crate::direct_show::ShowDeckSpec {
-            pages: spec_pages,
-            scripts,
-            personalize: None,
-        })
+        self.local.as_ref()?.selected_show_spec(pages, &|| false)
     }
 
     /// Presenter dual-screen arrangement (user ruling
@@ -449,16 +459,20 @@ impl App {
         // here: export_for_present below reproduces it on
         // the byte road, server fallback included, exactly
         // as before this road existed.
-        let spec = self
-            .local
-            .as_ref()
-            .and_then(|l| l.showroom_deck_spec(item_id, &self.presentation_language(item_id), true));
-        if let Some(Ok(spec)) = spec {
-            let from = clamp_start_page(from, spec.pages.len());
-            if self.try_direct_show(title, &spec, mode, from) {
-                return true;
+        if mode.is_show() && crate::direct_show::direct_show_enabled() {
+            let spec = self.local.as_ref().and_then(|l| {
+                l.showroom_deck_spec(item_id, &self.presentation_language(item_id), true, &|| false)
+            });
+            if let Some(Ok(spec)) = spec {
+                if self.try_direct_show(title, &spec, mode, from) {
+                    return true;
+                }
             }
         }
+        self.present_exported_deck(item_id, title, mode, from)
+    }
+
+    fn present_exported_deck(&mut self, item_id: &str, title: &str, mode: DcMode, from: usize) -> bool {
         let (path, page_count) = match self.export_for_present(item_id) {
             Ok(v) => v,
             Err(e) => {

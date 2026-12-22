@@ -80,7 +80,7 @@ use deckcraft_model::{
 /// key: bump it whenever the merge / notes / personalize
 /// code below changes semantics, so a model cached under
 /// old rules can never be adopted under new ones.
-pub const MERGER_VERSION: u32 = 1;
+pub const MERGER_VERSION: u32 = 2;
 
 /// L1 page-model budget (design §2.2 default): summed media
 /// bytes of the cached page fragments; LRU past this.
@@ -104,7 +104,7 @@ pub fn direct_show_enabled() -> bool {
 }
 
 /// One page of a show, resolved to its local page entity:
-/// the entity id and its content fingerprint (the L1 key),
+/// the entity id and its package content hash (the L1 key),
 /// plus the entity's single-page package bytes — the import
 /// input. This is the only place package bytes still cross
 /// on this road: one small package per page, instead of one
@@ -217,6 +217,7 @@ fn fnv128(tag: u8, parts: &[&[u8]]) -> (u64, u64) {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BuildDamage {
     pub lost_slides: usize,
+    pub damaged_media: usize,
     pub import_warnings: usize,
     /// Non-empty DB scripts for pages whose package carries
     /// no notes slide: the byte road drops those too
@@ -252,6 +253,7 @@ struct PageFragment {
 /// The resident model store (App-held, process lifetime):
 /// L1 page models by fingerprint, L2 whole decks by
 /// content key. See the module doc for the discipline.
+#[derive(Clone)]
 pub struct ShowModelStore {
     l1: HashMap<String, Arc<PageFragment>>,
     l1_order: VecDeque<String>,
@@ -286,6 +288,7 @@ impl ShowModelStore {
     pub fn build(
         &mut self,
         spec: &ShowDeckSpec,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Arc<Presentation>, BuildDamage), String> {
         let t0 = Instant::now();
         let key = spec.deck_key();
@@ -304,6 +307,7 @@ impl ShowModelStore {
         let mut kept: Vec<usize> = Vec::new();
         let mut damage = BuildDamage::default();
         for (pos, page) in spec.pages.iter().enumerate() {
+            if cancelled() { return Err(crate::tr("放映已取消").into()); }
             let frag = match self.l1_get(&page.fp) {
                 Some(f) => {
                     self.stats.l1_hits += 1;
@@ -328,10 +332,10 @@ impl ShowModelStore {
             frags.push(frag);
         }
         if frags.is_empty() {
-            return Err("没有可放映的页面".into());
+            return Err(crate::tr("没有可放映的页面").into());
         }
         let pres_refs: Vec<&Presentation> = frags.iter().map(|f| &f.pres).collect();
-        let mut doc = merge_pages(&pres_refs)?;
+        let mut doc = merge_pages(&pres_refs, cancelled)?;
         let kept_scripts: Vec<&str> = kept
             .iter()
             .map(|&p| spec.scripts.get(p).map(String::as_str).unwrap_or(""))
@@ -443,16 +447,21 @@ fn alloc(doc: &mut Presentation) -> Result<u32, String> {
         .ok_or_else(|| "编号空间耗尽，无法直构".to_string())
 }
 
-fn merge_pages(frags: &[&Presentation]) -> Result<Presentation, String> {
-    let mut doc = frags[0].clone();
-    doc.fix_next_id();
-    for src in &frags[1..] {
+fn merge_pages(frags: &[&Presentation], cancelled: &dyn Fn() -> bool) -> Result<Presentation, String> {
+    // The first fragment seeds the deck. Validate it too, or a multi-slide
+    // package in position zero silently adds slides and shifts all notes.
+    for src in frags {
         if src.slides.len() != 1 {
             return Err(format!(
                 "单页包解析出 {} 页，无法直构",
                 src.slides.len()
             ));
         }
+    }
+    let mut doc = (*frags.first().ok_or(crate::tr("没有可放映的页面"))?).clone();
+    doc.fix_next_id();
+    for src in &frags[1..] {
+        if cancelled() { return Err(crate::tr("放映已取消").into()); }
         merge_one(&mut doc, src)?;
     }
     Ok(doc)
@@ -461,25 +470,26 @@ fn merge_pages(frags: &[&Presentation]) -> Result<Presentation, String> {
 fn merge_one(doc: &mut Presentation, src: &Presentation) -> Result<(), String> {
     let slide = src.slides[0].as_ref().clone();
     // Media first: the masters and the slide both point
-    // into it. Identical bytes already in the deck are
-    // shared (`add_media` dedups) — the byte road keeps a
-    // copy per fragment instead; the rendered result is
-    // the same, and sharing is what lets the decode cache
-    // treat the picture as one image across pages.
+    // into it. Match add_media's exact-byte dedup, but keep the
+    // original Arc for a new media item instead of copying the payload.
     let mut media_map: HashMap<MediaId, MediaId> = HashMap::new();
     for item in &src.media {
         if media_map.contains_key(&item.id) {
             continue;
         }
-        let new = if item.link.is_some() {
+        let existing = if item.link.is_none() {
+            doc.media.iter().find(|m| m.data == item.data).map(|m| m.id)
+        } else {
+            None
+        };
+        let new = if let Some(id) = existing {
+            id
+        } else {
             let mut copy = item.clone();
             copy.id = MediaId(alloc(doc)?);
             let id = copy.id;
             doc.media.push(copy);
             id
-        } else {
-            doc.add_media(&item.name, &item.content_type, item.data.as_ref().clone())
-                .ok_or_else(|| "媒体编号空间耗尽，无法直构".to_string())?
         };
         media_map.insert(item.id, new);
     }
@@ -838,5 +848,29 @@ fn probe_clips(p: &mut Presentation) {
     let mut probed = HashMap::new();
     for slide in &mut p.slides {
         rec(&mut Arc::make_mut(slide).shapes, &p.media, &mut probed, 0);
+    }
+}
+
+#[cfg(test)]
+mod show_merge_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_extra_pages_even_in_the_first_fragment() {
+        let mut doc = Presentation::default();
+        doc.slides = vec![Arc::new(deckcraft_model::Slide::default()); 2];
+        assert!(merge_pages(&[&doc], &|| false).is_err());
+        assert!(merge_pages(&[], &|| false).is_err());
+    }
+
+    #[test]
+    fn merge_shares_media_but_keeps_each_slide() {
+        let base = Presentation::default();
+        let mut page = base.clone();
+        page.add_media("picture", "image/png", vec![1, 2, 3]).unwrap();
+        let doc = merge_pages(&[&base, &page, &page], &|| false).unwrap();
+        assert_eq!(doc.slides.len(), 3);
+        assert_eq!(doc.media.len(), 1);
+        assert!(Arc::ptr_eq(&doc.media[0].data, &page.media[0].data));
     }
 }

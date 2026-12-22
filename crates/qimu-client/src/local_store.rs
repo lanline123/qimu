@@ -32,7 +32,7 @@ pub use crate::library_discovery::{
     library_dir, library_resolution, probe_library, read_bootstrap,
     standard_library_dir, take_relocate_notice, update_bootstrap, write_bootstrap,
 };
-use crate::local_dispatch::{missing_placeholders, payload_with_name_map, personal_values};
+use crate::local_dispatch::{payload_with_name_map, personal_values};
 use crate::tr;
 use qimu_core::module_model::entry_policy_is_latest;
 
@@ -2097,8 +2097,8 @@ impl LocalStore {
     /// `assemble_showroom_deck` assembles from), stopped at
     /// page entities instead of assembled bytes. Per-page
     /// scripts ride only when `include_notes`. The personal
-    /// binding's refusal verdict runs over the page
-    /// packages exactly as the byte road's export does.
+    /// binding's refusal runs in check_show, sharing its single
+    /// decompression pass and cached field names.
     /// `None` when the item is not local or carries no
     /// canonical anchor (a legacy-anchored row presents
     /// nothing — the byte road refuses it in its own words),
@@ -2110,6 +2110,7 @@ impl LocalStore {
         item_id: &str,
         language: &str,
         include_notes: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
         let store = self.lock_timed("showroom_deck_spec");
         let item = match store.get_showroom(item_id) {
@@ -2151,9 +2152,8 @@ impl LocalStore {
         let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
             let mut pages: Vec<crate::direct_show::SpecPage> = Vec::new();
             let mut scripts: Vec<String> = Vec::new();
-            let mut pkgs: Vec<Package> = Vec::new();
             for ((_pos, page), reader) in presentation.page_sequence().into_iter().zip(readers) {
-                if page.page_id.is_empty() || page.content_hash.is_empty() {
+                if cancelled() || page.page_id.is_empty() || page.content_hash.is_empty() {
                     return Ok(None);
                 }
                 let Some(reader) = reader else {
@@ -2162,12 +2162,9 @@ impl LocalStore {
                 let Ok(bytes) = reader.read() else {
                     return Ok(None);
                 };
-                let Ok(pkg) = Package::load(&bytes) else {
-                    return Ok(None);
-                };
                 pages.push(crate::direct_show::SpecPage {
                     page_id: page.page_id.clone(),
-                    fp: page.fingerprint.clone(),
+                    fp: page.content_hash.clone(),
                     package: bytes,
                 });
                 scripts.push(if include_notes {
@@ -2175,19 +2172,11 @@ impl LocalStore {
                 } else {
                     String::new()
                 });
-                pkgs.push(pkg);
             }
             if pages.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
             let values = values?;
-            let missing = missing_placeholders(&pkgs, &values);
-            if !missing.is_empty() {
-                return Err(format!(
-                    "导出已拦截：以下占位字段没有值（请先在设置里补全资料）：{}",
-                    missing.join("、")
-                ));
-            }
             Ok(Some(crate::direct_show::ShowDeckSpec {
                 pages,
                 scripts,
@@ -2200,54 +2189,68 @@ impl LocalStore {
         }
     }
 
-    /// One page of one canonical module version as a direct
-    /// spec page (the multi-select temporary-index door
-    /// composes these): the page entity at `slot` of the
-    /// version's presented language group — the same
-    /// sequence `share_pages_bytes` splits its byte road
-    /// from (`product_material_pages` over a module_version
-    /// material at the standing language resolution), so the
-    /// two roads name the same page at the same slot. The
-    /// script is NOT taken from the version — the caller
-    /// supplies the note it resolved for that page, exactly
-    /// as `share_pages_bytes` writes the caller's note.
-    /// `None` when the version is not local, the slot is out
-    /// of the presented sequence, or the page's package
-    /// bytes cannot be read.
-    pub fn page_spec_at(
+    /// Resolve each distinct version/language once. Snapshot readers
+    /// together so edits cannot change the deck halfway through a show.
+    pub(crate) fn module_show_spec(
         &self,
-        version_id: &str,
-        slot: usize,
-    ) -> Option<crate::direct_show::SpecPage> {
-        let store = self.store.lock().unwrap();
-        let material = qimu_core::store::ProductMaterialRec {
-            id: String::new(),
-            product_id: String::new(),
-            kind: "ppt".to_string(),
-            title: String::new(),
-            ref_kind: "module_version".to_string(),
-            ref_id: version_id.to_string(),
-            path: String::new(),
-            url: String::new(),
-            body: String::new(),
-            folder_id: String::new(),
-            sort: 0,
-            created_ms: 0,
-        };
-        let pages = store.product_material_pages(&material, None).ok()??;
-        let page = pages.get(slot)?;
-        let snap = store
-            .snapshot_module_page_reference(&page.reference_id)
-            .ok()??;
-        if snap.page_id.is_empty() || snap.content_hash.is_empty() {
-            return None;
+        versions: &[(String, String)],
+        selected: Option<&[crate::ShowroomPage]>,
+        speculative: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::direct_show::ShowDeckSpec, String> {
+        use std::collections::hash_map::Entry;
+        let store = self.lock_timed("module_show_spec");
+        let mut tables = std::collections::HashMap::new();
+        let mut readers = Vec::new();
+        let mut scripts = Vec::new();
+        for (i, (id, language)) in versions.iter().enumerate() {
+            if cancelled() { return Err(crate::tr("放映已取消").into()); }
+            let table = match tables.entry((id, language)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let version = store.get_resolved_module_version(id)?.ok_or(crate::tr("找不到模块版本"))?;
+                    let group = store.resolve_module_language_with_fallback(&version.id, language, None)?
+                        .ok_or(crate::tr("找不到模块语言组"))?;
+                    entry.insert(store.list_module_pages(&version.id, &group.language)?)
+                }
+            };
+            let (pages, note) = if let Some(selection) = selected {
+                let pick = selection.get(i).ok_or(crate::tr("缺少放映选择"))?;
+                (std::slice::from_ref(table.get(pick.slot).ok_or(crate::tr("缺少所选页面"))?), Some(&pick.note))
+            } else {
+                (table.as_slice(), None)
+            };
+            if pages.is_empty() { return Err(tr("没有可演示的页面").into()); }
+            if speculative && readers.len() + pages.len() > 32 {
+                return Err("show preload page budget".into());
+            }
+            for page in pages {
+                if cancelled() { return Err(crate::tr("放映已取消").into()); }
+                let reader = store.file_reader(&page.content_hash)?;
+                readers.push((page.id.clone(), page.content_hash.clone(), reader));
+                scripts.push(note.unwrap_or(&page.notes_text).clone());
+            }
         }
-        let bytes = store.file_get(&snap.content_hash).ok()?;
-        Some(crate::direct_show::SpecPage {
-            page_id: snap.page_id,
-            fp: snap.fingerprint,
-            package: bytes,
-        })
+        drop(store);
+        let mut pages = Vec::with_capacity(readers.len());
+        let mut bytes = 0usize;
+        for (page_id, fp, reader) in readers {
+            if cancelled() { return Err(crate::tr("放映已取消").into()); }
+            let package = reader.read()?;
+            bytes = bytes.saturating_add(package.len());
+            if speculative && bytes > 64 << 20 {
+                return Err("show preload byte budget".into());
+            }
+            pages.push(crate::direct_show::SpecPage { page_id, fp, package });
+        }
+        Ok(crate::direct_show::ShowDeckSpec { pages, scripts, personalize: None })
+    }
+
+    pub(crate) fn selected_show_spec(
+        &self, pages: &[crate::ShowroomPage], cancelled: &dyn Fn() -> bool,
+    ) -> Option<crate::direct_show::ShowDeckSpec> {
+        let versions = pages.iter().map(|p| (p.version_id.clone(), p.lang.clone())).collect::<Vec<_>>();
+        self.module_show_spec(&versions, Some(pages), false, cancelled).ok()
     }
 
     /// Thumbnail cache directory for one cache key, in the

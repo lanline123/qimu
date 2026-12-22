@@ -887,6 +887,30 @@ fn deck_bytes_with_notes(slides: &[(&str, Option<Vec<&str>>)]) -> Vec<u8> {
     build_zip(&parts)
 }
 #[test]
+fn module_show_preserves_language_order_repeats_and_notes() {
+    let dir = TestDir::new();
+    let local = LocalStore::open(&dir.0).unwrap();
+    let id = {
+        let mut store = local.store.lock().unwrap();
+        let m = store.create_module_record("Show", "").unwrap();
+        let draft = store.create_module_version(&m.id, qimu_core::module_model::VersionKind::Draft, None).unwrap();
+        for (lang, key) in [("zh", "one"), ("zh", "two"), ("en", "three")] {
+            store.append_module_page_content_with_notes(
+                &draft.id, lang, &page_package(key), key, key, "", key,
+            ).unwrap();
+        }
+        draft.id
+    };
+    let versions = ["en", "zh", "en"].map(|lang| (id.clone(), lang.to_owned()));
+    let spec = local.module_show_spec(&versions, None, false, &|| false).unwrap();
+    assert_eq!(spec.page_count(), 4);
+    assert_eq!(spec.scripts, ["three", "one", "two", "three"]);
+    assert_eq!(spec.pages[0].page_id, spec.pages[3].page_id);
+    assert_ne!(spec.pages[0].fp, spec.pages[1].fp);
+    assert!(local.module_show_spec(&versions, None, false, &|| true).is_err());
+}
+
+#[test]
 fn assemble_product_material_deck_builds_a_canonical_materials_deck() {
     use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
     use qimu_core::semver::Increment;

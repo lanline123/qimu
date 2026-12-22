@@ -81,23 +81,24 @@ impl App {
             return self.canonical_index_deck_from_server(index_id);
         }
         let local = self.local.as_ref().ok_or("本地库未打开")?;
-        let lang = self.pref_lang();
-        let requested = (!lang.is_empty()).then_some(lang.as_str());
-        let detail = self.index.canonical_selected_id.as_deref() == Some(index_id);
-        let pins = detail && self.index.viewing_pins();
+        Self::local_index_deck(local, index_id, &self.canonical_index_export_selection(index_id)?)
+    }
+
+    pub(crate) fn local_index_deck(
+        local: &crate::local_store::LocalStore, index_id: &str, selection: &Value,
+    ) -> Result<(Vec<u8>, i64, Value), String> {
+        let requested = selection["language"].as_str();
+        let pins = selection["pins"].as_bool().unwrap_or(false);
+        let history = selection["commit_id"].as_str();
         // Read the commit and its material together. A later branch change while
         // the user picks a file must not change the export ledger's attribution.
         let (packages, scripts, snapshot) = {
             let store = local.lock_timed("canonical_index_deck");
-            let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
+            let branch = selection["branch"].as_str().unwrap_or("main");
             let commit_id = if pins {
                 store.list_module_index_pins(index_id)?.ok_or("尚未发布到钉板")?.commit_id
-            } else if detail && self.index.history().is_some() {
-                let id = self.index.history().cloned().unwrap_or_default();
-                if id.is_empty() || self.index.canonical_compare.is_some() {
-                    return Err("请先打开一个历史版本".to_string());
-                }
-                id
+            } else if let Some(id) = history {
+                id.to_owned()
             } else {
                 store.get_module_index_branch_head(index_id, branch)?.ok_or("当前分支还没有提交")?
             };
@@ -130,7 +131,7 @@ impl App {
                 "page_count": binding.page_fps.len(),
             })).collect();
             let snapshot = json!({
-                "branch": if pins || (detail && self.index.history().is_some()) {
+                "branch": if pins || history.is_some() {
                     commit.branch.as_str()
                 } else { branch },
                 "commit_id": commit_id,
@@ -337,36 +338,42 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|ix| s(ix, "name"))
             .unwrap_or_default();
-        match self.canonical_index_deck_with_snapshot(index_id) {
-            Ok((bytes, count, snapshot)) => {
-                let missing: Vec<String> = snapshot["missing_modules"].as_array().into_iter()
-                    .flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-                if !self.confirm_skip(&missing, count.max(0) as usize) { return; }
-                // Start at the selected current page (user
-                // report 2026-12-22): a standing view slot's
-                // page first, else the active entry card's
-                // first page — the playable entries before it
-                // summed off the snapshot rows (missing
-                // entries contribute nothing, they were
-                // skipped from the deck). No selection: head.
-                let from = self.slot_selected_page().unwrap_or_else(|| {
-                    let Some(active) = self.canonical_active_entry_id() else {
-                        return 0;
-                    };
-                    let rows = snapshot["entries"].as_array().cloned().unwrap_or_default();
-                    let mut offset = 0usize;
-                    for row in &rows {
-                        if s(row, "entry_id") == active {
-                            return offset;
-                        }
-                        offset += row["page_count"].as_i64().unwrap_or(0).max(0) as usize;
-                    }
-                    0
-                });
-                self.open_deck_views(&name, &bytes, count, mode, from);
+        if self.local.as_ref().is_some_and(|local| {
+            local.lock_timed("index_show").get_module_index(index_id).ok().flatten().is_some()
+        }) {
+            match self.canonical_index_export_selection(index_id) {
+                Ok(selection) => self.queue_index_show(name, index_id.to_owned(), selection, mode),
+                Err(e) => self.say(craft_i18n::fmt(tr("演示失败：{e}"), &[("e", &e)])),
             }
-            Err(e) => self.say(format!("{}：{e}", tr("演示失败"))),
+            return;
         }
+        match self.canonical_index_deck_from_server(index_id) {
+            Ok((bytes, count, snapshot)) => {
+                if let Some(from) = self.index_show_start(&snapshot, count.max(0) as usize) {
+                    self.open_deck_views(&name, &bytes, count, mode, from);
+                }
+            }
+            Err(e) => self.say(craft_i18n::fmt(tr("演示失败：{e}"), &[("e", &e)])),
+        }
+    }
+
+    pub(crate) fn index_show_start(&mut self, snapshot: &Value, count: usize) -> Option<usize> {
+        let missing: Vec<String> = snapshot["missing_modules"].as_array().into_iter()
+            .flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        if !self.confirm_skip(&missing, count) { return None; }
+        // A live view's current page wins, then the first page of the
+        // active entry. Missing entries contribute no pages.
+        Some(self.slot_selected_page().unwrap_or_else(|| {
+            let Some(active) = self.canonical_active_entry_id() else { return 0 };
+            let mut offset = 0usize;
+            for row in snapshot["entries"].as_array().into_iter().flatten() {
+                if s(row, "entry_id") == active {
+                    return offset;
+                }
+                offset += row["page_count"].as_i64().unwrap_or(0).max(0) as usize;
+            }
+            0
+        }))
     }
 
     /// Open the publish-to-organization dialog for one

@@ -240,47 +240,78 @@ impl App {
 
 /// Cache only findings, never the deck bytes. Repeated play of the same
 /// slides does not decompress them again for the preflight.
-pub(crate) fn check_show<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Result<String, String> {
+pub(crate) fn check_show<'a>(
+    parts: impl Iterator<Item = &'a [u8]>,
+    personalize: Option<&std::collections::BTreeMap<String, String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{Mutex, OnceLock};
     use qimu_core::pptx::{Package, IntegrityScope, slides, integrity_issues};
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    // Cache the field names, never their values. Each opening must recheck
+    // the current profile, even when the underlying slide hasn't changed.
+    #[derive(Clone)]
+    struct Findings {
+        fonts: Vec<String>,
+        fields: Vec<String>,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), Findings>>> = OnceLock::new();
+    let mut missing_fields = BTreeSet::new();
     let cache = CACHE.get_or_init(Default::default);
     let mut names = BTreeSet::new();
     let mut nonempty = false;
     for (pos, bytes) in parts.enumerate() {
         nonempty = true;
-        let key = qimu_core::store::sha256_hex(bytes);
+        if cancelled() { return Err(crate::tr("放映已取消").into()); }
+        let key = (qimu_core::store::sha256_hex(bytes), personalize.is_some());
         let hit = cache.lock().ok().and_then(|map| map.get(&key).cloned());
-        if let Some(found) = hit {
-            names.extend(found);
-            continue;
-        }
-        let pkg = Package::load(bytes).map_err(|e| format!("第 {} 项读取失败：{e}", pos + 1))?;
-        if slides(&pkg)?.is_empty() { return Err(format!("第 {} 项缺少幻灯片", pos + 1)); }
-        if let Some(issue) = integrity_issues(&pkg, IntegrityScope::Structural).into_iter()
-            .find(|issue| issue.check == "relationships") {
-            return Err(format!("第 {} 项缺少页面或媒体资源，请修复后重试：{}", pos + 1, issue.detail));
-        }
-        let mut found = BTreeSet::new();
-        for (path, data) in &pkg.parts {
-            if !path.starts_with("ppt/slides/") || !path.ends_with(".xml") { continue; }
-            let xml = String::from_utf8_lossy(data);
-            for tail in xml.split("typeface=\"").skip(1) {
-                if let Some((name, _)) = tail.split_once('"') {
-                    if !name.is_empty() && !name.starts_with('+') && name.len() < 128 {
-                        found.insert(name.to_owned());
+        let findings = if let Some(hit) = hit {
+            hit
+        } else {
+            let pkg = Package::load(bytes).map_err(|e| format!("第 {} 项读取失败：{e}", pos + 1))?;
+            if slides(&pkg)?.is_empty() { return Err(format!("第 {} 项缺少幻灯片", pos + 1)); }
+            if let Some(issue) = integrity_issues(&pkg, IntegrityScope::Structural).into_iter()
+                .find(|issue| issue.check == "relationships") {
+                return Err(format!("第 {} 项缺少页面或媒体资源，请修复后重试：{}", pos + 1, issue.detail));
+            }
+            let mut found = BTreeSet::new();
+            for (path, data) in &pkg.parts {
+                if !path.starts_with("ppt/slides/") || !path.ends_with(".xml") { continue; }
+                let xml = String::from_utf8_lossy(data);
+                for tail in xml.split("typeface=\"").skip(1) {
+                    if let Some((name, _)) = tail.split_once('"') {
+                        if !name.is_empty() && !name.starts_with('+') && name.len() < 128 {
+                            found.insert(name.to_owned());
+                        }
                     }
                 }
             }
+            let findings = Findings {
+                fonts: found.into_iter().collect(),
+                fields: if personalize.is_some() {
+                    qimu_core::personalize::find_tokens(&pkg).into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+            };
+            if let Ok(mut map) = cache.lock() {
+                if map.len() >= 2048 { map.clear(); }
+                map.insert(key, findings.clone());
+            }
+            findings
+        };
+        names.extend(findings.fonts);
+        if let Some(values) = personalize {
+            missing_fields.extend(findings.fields.into_iter().filter(|key| !values.contains_key(key)));
         }
-        if let Ok(mut map) = cache.lock() {
-            if map.len() >= 2048 { map.clear(); }
-            map.insert(key, found.iter().cloned().collect());
-        }
-        names.extend(found);
     }
-    if !nonempty { return Err("没有可放映的页面".into()); }
+    if !missing_fields.is_empty() {
+        return Err(format!(
+            "导出已拦截：以下占位字段没有值（请先在设置里补全资料）：{}",
+            missing_fields.into_iter().collect::<Vec<_>>().join("、")
+        ));
+    }
+    if !nonempty { return Err(crate::tr("没有可放映的页面").into()); }
     if names.is_empty() { return Ok(String::new()); }
     let mut fonts = fontique::Collection::new(fontique::CollectionOptions {
         shared: true, system_fonts: true,

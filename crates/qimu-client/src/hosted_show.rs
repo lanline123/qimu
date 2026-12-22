@@ -28,7 +28,7 @@
 //!    saves DeckCraft prefs (`ui.json` / `prefs.json` are host-side
 //!    concerns in DeckCraft's own app; this shell is not that host).
 //! 3. The hosted document is a memory-only copy: it is loaded with
-//!    `file.openBytes`, which binds **no path**
+//!    memory-only file adoption or direct model adoption
 //!    (`add_opened(name, None, doc)`), so no save command could ever
 //!    write back over a real file. The shell sends no command other
 //!    than that one load (guard K5: show-in, nothing out).
@@ -36,6 +36,9 @@
 //!    runs (`ui_setup` installs DeckCraft's interface fonts and
 //!    theme). On show end the caller restores qimu's own setup via
 //!    `restore_host_ui` (qimu's existing startup functions).
+
+mod stage;
+pub(crate) use stage::NEUTRAL as SHOW_MATTE;
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
@@ -125,10 +128,13 @@ fn load_slide_app(
     presenter_pos: Option<egui::Pos2>,
 ) -> Result<(SlideApp, DamageNote), String> {
     let mut app = slide_app_shell(displays, presenter_pos);
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    // Same checked importer and damage reporting as file.openBytes,
+    // without constructing and decoding a second copy as base64 JSON.
+    let file = deckcraft_engine::cmd::file::loaded_file(name, bytes).map_err(|e| e.to_string())?;
+    let token = app.session.stage_loaded(file);
     let opened = app
         .session
-        .execute("file.openBytes", &json!({ "name": name, "data": data }))
+        .execute("file.adopt", &json!({ "path": name, "token": token, "memoryOnly": true }))
         .map_err(|e| e.to_string())?;
     Ok((app, DamageNote::from_open_result(&opened)))
 }
@@ -137,6 +143,7 @@ fn load_slide_app(
 /// when its deck copy was loaded.
 pub struct HostedShow {
     app: SlideApp,
+    stage: stage::AudienceStage,
     pub damage: DamageNote,
     /// The mode the show was started in, reduced to the one
     /// bit the shell's page identity reads (renumber
@@ -226,6 +233,7 @@ impl HostedShow {
         }
         Ok(HostedShow {
             app,
+            stage: stage::AudienceStage::default(),
             damage,
             presenter: matches!(mode, crate::DcMode::Presenter),
         })
@@ -277,7 +285,7 @@ impl HostedShow {
             .map_or(0, |d| d.missing_fonts.len());
         let damage = DamageNote {
             lost_slides: build_damage.lost_slides,
-            damaged_media: 0,
+            damaged_media: build_damage.damaged_media,
             missing_fonts,
             import_warnings: build_damage.import_warnings,
         };
@@ -288,9 +296,28 @@ impl HostedShow {
         }
         Ok(HostedShow {
             app,
+            stage: stage::AudienceStage::default(),
             damage,
             presenter: matches!(mode, crate::DcMode::Presenter),
         })
+    }
+
+    pub fn set_start_preview(&mut self, from: usize, preview: Option<egui::ColorImage>) {
+        if self.app.show_slide() == Some(from) {
+            self.stage.preview = preview;
+        }
+    }
+
+    /// Start the native resize when the session is committed. Waiting
+    /// for the guest's first paint would render and upload a window-sized
+    /// slide just before replacing it with the full-screen texture.
+    pub fn request_fullscreen(&self, ctx: &egui::Context) {
+        if self.app.session.active().is_some_and(|d| d.doc.show.show_type != "browsed")
+            && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+        ctx.request_repaint();
     }
 
     /// Per-frame background half, forwarded exactly as DeckCraft's
@@ -312,7 +339,7 @@ impl HostedShow {
     /// the fullscreen viewport commands for the root window itself
     /// (enter on show start, exit in its finish path).
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        self.app.ui(ui);
+        self.stage.draw(&mut self.app, ui);
         self.app.show.is_some()
     }
 

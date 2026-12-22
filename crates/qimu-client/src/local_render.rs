@@ -143,9 +143,7 @@ pub fn module_page_thumb(
         local.module_version_page(version_id, page, language)?;
     // The key becomes one directory name under the cache root:
     // keep every component free of path separators.
-    let key = format!("mvthumb-{page_id}-{content_hash}")
-        .replace('/', "_")
-        .replace('\\', "_");
+    let key = module_thumb_key(&page_id, &content_hash);
     let cache_dir = local.thumb_cache_dir(&key);
     let cache_file = epoch_dir(&cache_dir).join("0.png");
     if let Some(bytes) = read_cached_png(&cache_file) {
@@ -158,4 +156,21 @@ pub fn module_page_thumb(
     // cache its (throttled) chance to stay in budget.
     local.sweep_thumb_disk_cache(&key);
     out
+}
+
+fn module_thumb_key(page_id: &str, content_hash: &str) -> String {
+    format!("mvthumb-{page_id}-{content_hash}")
+        .replace('/', "_")
+        .replace('\\', "_")
+}
+
+/// Read only a thumbnail for these exact bytes. A miss must never
+/// trigger another render in front of the real first frame.
+pub(crate) fn cached_show_preview(page: &crate::direct_show::SpecPage, local: &crate::local_store::LocalStore) -> Option<egui::ColorImage> {
+    let dir = local.thumb_cache_dir(&module_thumb_key(&page.page_id, &page.fp));
+    let png = read_cached_png(&epoch_dir(&dir).join("0.png"))?;
+    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()?.into_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize], img.as_raw(),
+    ))
 }

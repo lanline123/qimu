@@ -975,9 +975,9 @@ impl App {
             .show(ui.ctx(), |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 let painter = ui.painter();
-                // A28 stage black (prototype value, an intentional
-                // exception to the app token set).
-                let stage_bg = egui::Color32::from_rgb(0x0B, 0x0D, 0x0C);
+                // Thumbnail fallback has no slide theme. Keep the same
+                // neutral surround as a picture background in the guest.
+                let stage_bg = if p.blackout { egui::Color32::BLACK } else { crate::hosted_show::SHOW_MATTE };
                 painter.rect_filled(rect, 0.0, stage_bg);
                 let top_h = if p.speaker { 40.0 } else { 0.0 };
                 let rail_w = if p.speaker { 300.0 } else { 0.0 };

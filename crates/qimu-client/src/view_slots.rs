@@ -200,9 +200,8 @@ impl App {
         }
         match target {
             BarViewTarget::Showroom { item, pages, from } => {
-                let (item, pages, from) = (item.clone(), pages.clone(), *from);
-                let id = s(&item, "id");
-                let title = s(&item, "title");
+                let id = s(item, "id");
+                let title = s(item, "title");
                 // A language-switched deck (langviews line,
                 // user ruling 2026-12-03): the by-id door
                 // below would rebuild the show from the
@@ -227,72 +226,15 @@ impl App {
                         return;
                     };
                     if !self.confirm_skip(&missing, pages.len()) { return; }
-                    self.present_switched_pages(&title, &pages, mode, from);
+                } else if !self.showroom_skip_allowed(&id) {
                     return;
                 }
-                if !self.present_via_deckcraft(&id, &title, mode, from) {
-                    // The built-in fallback honours the mode
-                    // (2026-11-30): Presenter starts with
-                    // the speaker view on.
-                    self.start_presentation(ui, &item, &pages, matches!(mode, DcMode::Presenter), from);
-                }
+                let stored = (!switched).then(|| (item.clone(), self.presentation_language(&id)));
+                self.prepare_bar_show(ui, title, pages.clone(), mode, *from, stored);
             }
             BarViewTarget::Pages { title, pages, .. } => {
-                let (title, pages) = (title.clone(), pages.clone());
-                // The direct road composes the temporary
-                // index from the pages' entities: each
-                // selected page with the note the selection
-                // resolved for it, no assembly.
-                let from = self
-                    .slot_selected_page()
-                    .filter(|p| *p < pages.len())
-                    .unwrap_or(0);
-                if let Some(spec) = self.pages_deck_spec(&pages) {
-                    if self.try_direct_show(&title, &spec, mode, from) {
-                        return;
-                    }
-                }
-                match self.share_pages_bytes(&pages) {
-                    Ok(bytes) => {
-                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, from);
-                    }
-                    Err(e) => {
-                        self.msg = format!("演示失败：{e}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Present a language-switched host's page sequence
-    /// (langviews line, user ruling 2026-12-03): a switched
-    /// deck or index has no stored show in the switched
-    /// language to resolve, so its show runs along the
-    /// page-sequence road — the Pages target's own road:
-    /// direct construction from the pages' entities
-    /// first, the composed-bytes hosted start behind it.
-    /// The failure surface is that road's own （演示失败
-    /// message）; the deck door's built-in fallback does
-    /// not apply — it presents a stored deck, and there is
-    /// none in the switched language.
-    fn present_switched_pages(
-        &mut self,
-        title: &str,
-        pages: &[ShowroomPage],
-        mode: DcMode,
-        from: usize,
-    ) {
-        if let Some(spec) = self.pages_deck_spec(pages) {
-            if self.try_direct_show(title, &spec, mode, from) {
-                return;
-            }
-        }
-        match self.share_pages_bytes(pages) {
-            Ok(bytes) => {
-                self.open_deck_views(title, &bytes, pages.len() as i64, mode, from);
-            }
-            Err(e) => {
-                self.msg = format!("演示失败：{e}");
+                let from = self.slot_selected_page().filter(|p| *p < pages.len()).unwrap_or(0);
+                self.prepare_bar_show(ui, title.clone(), pages.clone(), mode, from, None);
             }
         }
     }

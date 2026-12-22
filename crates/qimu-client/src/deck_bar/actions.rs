@@ -1046,93 +1046,42 @@ impl App {
         // every page, and Presenter's was a constant false,
         // so a presenter show lit Play instead of it
         // (ruling 2026-12-01 14:12).
-        if tools
-            .tool(
-                ui,
-                ChromeIcon::Play,
-                "开始演示",
-                play_seat,
-                presenting_play,
-                true,
-            )
-            .is_some_and(|response| response.clicked())
-        {
-            if canon_unit_top {
-                // Canonical module (line VB): the show
-                // assembles from the local material channel
-                // over the ACTIVE version — the Pages
-                // target's own opener resolves legacy page
-                // payloads, which canonical pages are not.
-                self.open_canonical_show_for_top_frame(DcMode::Play);
-            } else if let Some((module_id, version_id)) = &wall_seat_single {
-                // #30 wall, one module (line WC): the show
-                // over the seat version's snapshot — the
-                // version the wall card presents.
-                if let Some(cu) =
-                    self.canonical_snapshot_for_seat(module_id, version_id)
-                {
-                    self.open_canonical_show_for_snapshot(&cu, DcMode::Play, self.slot_selected_page().unwrap_or(0));
-                }
-            } else if wall_seats.len() > 1 {
-                // #30 wall, several modules (line XT-3,
-                // gap G9): the seated versions concatenated
-                // into one deck, played as one sequence —
-                // the index show's landing shape over the
-                // wall's own seat list.
-                self.open_canonical_wall_show(&wall_seats, DcMode::Play, self.slot_selected_page().unwrap_or(0));
+        let module_target = if canon_unit_top {
+            self.active_module_show().map(|(title, id, lang, from)| {
+                (title, vec![(id, lang)], from)
+            })
+        } else if !wall_seats.is_empty() {
+            let title = if wall_seats.len() == 1 {
+                wall_seats[0].2.clone()
+            } else {
+                craft_i18n::fmt(tr("所选 {n} 个模块"), &[("n", &wall_seats.len().to_string())])
+            };
+            let versions = wall_seats.iter().map(|(_, id, _, lang)| (id.clone(), lang.clone())).collect();
+            Some((title, versions, self.slot_selected_page().unwrap_or(0)))
+        } else {
+            None
+        };
+        let play = tools.tool(ui, ChromeIcon::Play, "开始演示", play_seat, presenting_play, true);
+        let presenter = tools.tool(ui, ChromeIcon::Presenter, "演示者视图", play_seat, presenting_presenter, true);
+        let mode = if play.is_some_and(|r| r.clicked()) {
+            Some(DcMode::Play)
+        } else if presenter.is_some_and(|r| r.clicked()) {
+            Some(DcMode::Presenter)
+        } else {
+            None
+        };
+        if let Some(mode) = mode {
+            if let Some((title, versions, from)) = module_target {
+                self.queue_module_show(title, versions, mode, from);
             } else if let Some(index_id) = &index_seat {
-                // The index face (line WC): the index plays
-                // as the deck its entries resolve to.
-                self.open_canonical_index_show(index_id, DcMode::Play);
+                self.open_canonical_index_show(index_id, mode);
             } else if let Some((version_id, title)) = &trash_seat {
-                // The bin's preview (line XT-7, gap G12):
-                // the show over the trashed version's own
-                // material channel — the version-show
-                // construction the #31 doors use.
-                self.open_canonical_version_show(title, version_id, DcMode::Play, self.slot_selected_page().unwrap_or(0));
+                self.open_canonical_version_show(title, version_id, mode, self.slot_selected_page().unwrap_or(0));
             } else if let Some(target) = &page_view_target {
-                self.open_show_view(ui, target, DcMode::Play);
+                self.open_show_view(ui, target, mode);
             }
-        }
-        if tools
-            .tool(
-                ui,
-                ChromeIcon::Presenter,
-                "演示者视图",
-                play_seat,
-                presenting_presenter,
-                true,
-            )
-            .is_some_and(|response| response.clicked())
-        {
-            if canon_unit_top {
-                // Canonical module (line VB): same channel
-                // as Play above, presenter mode.
-                self.open_canonical_show_for_top_frame(DcMode::Presenter);
-            } else if let Some((module_id, version_id)) = &wall_seat_single {
-                // #30 wall, one module (line WC): same
-                // channel as Play above, presenter mode.
-                if let Some(cu) =
-                    self.canonical_snapshot_for_seat(module_id, version_id)
-                {
-                    self.open_canonical_show_for_snapshot(&cu, DcMode::Presenter, self.slot_selected_page().unwrap_or(0));
-                }
-            } else if wall_seats.len() > 1 {
-                // #30 wall, several modules (line XT-3,
-                // gap G9): same channel as Play above,
-                // presenter mode.
-                self.open_canonical_wall_show(&wall_seats, DcMode::Presenter, self.slot_selected_page().unwrap_or(0));
-            } else if let Some(index_id) = &index_seat {
-                // The index face (line WC): same channel as
-                // Play above, presenter mode.
-                self.open_canonical_index_show(index_id, DcMode::Presenter);
-            } else if let Some((version_id, title)) = &trash_seat {
-                // The bin's preview (line XT-7, gap G12):
-                // same channel as Play above, presenter mode.
-                self.open_canonical_version_show(title, version_id, DcMode::Presenter, self.slot_selected_page().unwrap_or(0));
-            } else if let Some(target) = &page_view_target {
-                self.open_show_view(ui, target, DcMode::Presenter);
-            }
+        } else {
+            self.preload_module_show(ui.ctx(), module_target);
         }
         if tools
             .tool(
@@ -2189,7 +2138,7 @@ impl App {
         let title = if seats.len() == 1 {
             single_title
         } else {
-            format!("所选 {} 个模块", seats.len())
+            craft_i18n::fmt(tr("所选 {n} 个模块"), &[("n", &seats.len().to_string())])
         };
         Some(BarViewTarget::Pages {
             title,
@@ -2201,43 +2150,6 @@ impl App {
                     .collect(),
             )),
         })
-    }
-
-    /// The #30 wall's multi-module show (line XT-3, gap
-    /// G9): the seated versions' material decks
-    /// concatenated into one deck (the wall export's
-    /// one-file assembly, canon_versions_deck_bytes) and
-    /// fed to the hosted show — the index show's landing
-    /// shape (open_deck_views over assembled bytes) over
-    /// the wall's seat list. The page count is read back
-    /// off the assembled deck, the same slide read the
-    /// assembly itself performs per version.
-    fn open_canonical_wall_show(
-        &mut self,
-        seats: &[(String, String, String, String)],
-        mode: DcMode,
-        from: usize,
-    ) {
-        let ids: Vec<String> =
-            seats.iter().map(|(_, vid, _, _)| vid.clone()).collect();
-        match self.canon_versions_deck_bytes(&ids) {
-            Ok(bytes) => {
-                let count = qimu_core::pptx::Package::load(&bytes)
-                    .ok()
-                    .and_then(|p| qimu_core::pptx::slides(&p).ok())
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                if count == 0 {
-                    self.say(format!("{}：{}", tr("演示失败"), tr("没有可演示的页面")));
-                    return;
-                }
-                let title = format!("所选 {} 个模块", seats.len());
-                self.open_deck_views(&title, &bytes, count as i64, mode, from);
-            }
-            Err(e) => {
-                self.say(format!("{}：{e}", tr("演示失败")));
-            }
-        }
     }
 
     /// The #30 wall's multi-module notes (line XT-3, gap

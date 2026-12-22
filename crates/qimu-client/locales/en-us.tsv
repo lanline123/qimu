@@ -2116,3 +2116,14 @@
 	文件大小	File size
 	停止预估	Stop
 	原始品质约 {size}	Original quality ≈ {size}
+	正在准备放映…	Preparing slide show…
+	放映已取消	Slide show cancelled
+	没有可放映的页面	No slides to present
+	找不到模块版本	Module version not found
+	找不到模块语言组	Module language not found
+	缺少放映选择	No slide selection
+	缺少所选页面	Selected slide unavailable
+	缺少模块语言	Missing module language
+	放映准备线程已退出	Slide show preparation stopped unexpectedly
+	放映准备失败，正在尝试兼容模式	Could not prepare the slide show. Trying compatibility mode.
+	演示失败：{e}	Slide show failed: {e}

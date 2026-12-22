@@ -414,23 +414,16 @@ impl App {
         self.install_notes_slot(st);
     }
 
-    /// Open the bottom bar's 播放 / 演示者 views on the top
-    /// frame's canonical module (line VB): the ACTIVE
-    /// version's pages assembled into deck bytes through
-    /// the local material channel (the seat the retired
-    /// in-page view row held, line UD) and fed to the
-    /// hosted show — the bar's own Play/Presenter targets
-    /// resolve legacy payloads, so the canonical module
-    /// takes this channel instead.
-    pub(crate) fn open_canonical_show_for_top_frame(&mut self, mode: DcMode) {
+    /// Play the active version in the language actually displayed.
+    pub(crate) fn active_module_show(&self) -> Option<(String, String, String, usize)> {
         let ContentFrame::Unit(st) = self.content.stack.top() else {
-            return;
+            return None;
         };
         let Some(cu) = st.canonical.as_ref() else {
-            return;
+            return None;
         };
         let Some(version) = cu.selected() else {
-            return;
+            return None;
         };
         let view_title = format!(
             "{} · {}",
@@ -452,36 +445,10 @@ impl App {
                 })
                 .unwrap_or(0)
         });
-        self.open_canonical_version_show(&view_title, &version_id, mode, from);
+        Some((view_title, version_id, cu.pages_language.clone(), from))
     }
 
-    /// The show seat over a snapshot resolved off-frame
-    /// (line WC): the bottom bar's 播放 / 演示者 on the
-    /// #30 wall loads the selected module's snapshot
-    /// without a detail frame standing; its selected
-    /// version is the seat version the wall card presents.
-    pub(crate) fn open_canonical_show_for_snapshot(
-        &mut self,
-        cu: &CanonicalUnit,
-        mode: DcMode,
-        from: usize,
-    ) {
-        let Some(version) = cu.selected() else {
-            return;
-        };
-        let view_title = format!(
-            "{} · {}",
-            s(&cu.module, "name"),
-            version.label()
-        );
-        let version_id = version.id.clone();
-        self.open_canonical_version_show(&view_title, &version_id, mode, from);
-    }
-
-    /// The one show construction both canonical seats
-    /// spend: the version's pages assembled into deck
-    /// bytes through the local material channel and fed
-    /// to the hosted show.
+    /// A whole version shares the wall's background loader.
     pub(crate) fn open_canonical_version_show(
         &mut self,
         view_title: &str,
@@ -489,18 +456,8 @@ impl App {
         mode: DcMode,
         from: usize,
     ) {
-        match self.local.as_ref().and_then(|l| {
-            l.assemble_product_material_deck("module_version", version_id)
-        }) {
-            Some(Ok((bytes, count))) => {
-                self.open_deck_views(view_title, &bytes, count, mode, from);
-            }
-            Some(Err(e)) => {
-                self.say(format!("{}：{e}", tr("演示失败")));
-            }
-            None => {
-                self.say(tr("本地库未打开，无法演示"));
-            }
-        }
+        self.queue_module_show(
+            view_title.to_owned(), vec![(version_id.to_owned(), self.pref_lang())], mode, from,
+        );
     }
 }
