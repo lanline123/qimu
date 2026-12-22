@@ -425,7 +425,7 @@ impl App {
                 format!("{name} · {}", self.role())
             }
         } else {
-            tr("未登录").to_string()
+            tr("本地工作区").to_string()
         };
         let font = egui::FontId::proportional(12.0);
         let full_label = ui.painter().layout_no_wrap(
@@ -507,7 +507,7 @@ impl App {
 
     pub(super) fn workspace_server_button(&mut self, ui: &mut egui::Ui) {
         use craft_ui::buttons::{ButtonVisuals, IconButton, IconButtonStyle};
-        let placeholder = tr("暂无服务器");
+        let placeholder = if self.conns.is_empty() { tr("连接组织") } else { tr("选择服务器") };
         let active_name = self
             .active
             .and_then(|index| self.conns.get(index))
@@ -533,11 +533,7 @@ impl App {
                 widest = Some((&conn.name, width));
             }
         }
-        let label = ui.painter().layout_no_wrap(
-            name.clone(),
-            egui::FontId::proportional(12.0),
-            palette_color(TEXT_WEAK),
-        );
+        let label = short_label(ui, &name, palette_color(TEXT_WEAK), 180.0);
         let rest = ButtonVisuals {
             fill: egui::Color32::TRANSPARENT,
             stroke: egui::Stroke::NONE,
@@ -557,8 +553,9 @@ impl App {
             focus_stroke: egui::Stroke::new(1.0, ACCENT),
         };
         let text_width = widest.map_or(label.size().x, |(_, width)| width);
-        let width = (text_width + 20.0).max(72.0);
-        if IconButton::new(tr("切换服务器"), egui::vec2(width, 24.0), &style)
+        let width = (text_width.max(label.size().x) + 20.0).clamp(72.0, 200.0);
+        let action = if self.conns.is_empty() { tr("连接组织") } else { tr("切换服务器") };
+        if IconButton::new(action, egui::vec2(width, 24.0), &style)
             .selected(self.workspace_controls.server_menu.is_open())
             .show(ui, |ui, rect, tint| {
                 ui.painter()
@@ -569,10 +566,16 @@ impl App {
                         tint,
                     );
             })
-            .on_hover_text(format!("{} · {name}", tr("切换服务器")))
+            .on_hover_text(if self.conns.is_empty() { action.to_string() } else { format!("{action} · {name}") })
             .clicked()
         {
             self.workspace_controls.account_menu.close();
+            if self.conns.is_empty() {
+                self.workspace_controls.server_menu.close();
+                self.navigate_to(Page::Settings);
+                self.select_settings_section("服务器");
+                return;
+            }
             self.workspace_controls
                 .server_menu
                 .set_open(!self.workspace_controls.server_menu.is_open());

@@ -28,7 +28,8 @@ pub(crate) use storage::*;
 pub(crate) use org::*;
 pub(crate) use company::*;
 pub(crate) use enterprise::*;
-pub(crate) use lang::*;
+#[cfg(test)]
+use lang::parse_languages_list;
 pub(crate) use objstore::*;
 pub(crate) use governance::*;
 
@@ -144,11 +145,12 @@ pub(super) fn sections_for_context(
         // section shows its LOCAL card — this machine's own
         // key and glossary — while the organization card
         // inside stays signed-in-only.
-        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"];
+        return vec!["个人偏好", "演示偏好", "数据与备份", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"];
     }
     let mut sections: Vec<&'static str> = vec![
         "个人偏好",
         "演示偏好",
+        "数据与备份",
         "离线缓存",
         "服务器",
         "个人资料",
@@ -206,6 +208,7 @@ pub(super) fn sections_for_context(
 pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
     "个人偏好",
     "演示偏好",
+    "数据与备份",
     "离线缓存",
     "服务器",
     "个人资料",
@@ -253,6 +256,7 @@ pub(super) fn settings_section_no(name: &str) -> Option<String> {
         "本地迁移" => "92.16",
         "对象存储" => "92.17",
         "企业内容中心" => "92.18",
+        "数据与备份" => "92.19",
         _ => return None,
     };
     Some(no.to_string())
@@ -684,6 +688,8 @@ impl App {
                 &[
                     ("个人偏好", ChromeIcon::Theme),
                     ("演示偏好", ChromeIcon::Presenter),
+                    ("内容语言", ChromeIcon::All),
+                    ("数据与备份", ChromeIcon::Directory),
                     ("离线缓存", ChromeIcon::Download),
                 ],
             ),
@@ -709,7 +715,6 @@ impl App {
                 &[
                     ("高级功能与备份", ChromeIcon::Clipboard),
                     ("公司公共资料", ChromeIcon::Home),
-                    ("内容语言", ChromeIcon::All),
                     ("AI 翻译", ChromeIcon::Split),
                     ("离线缓存策略", ChromeIcon::Download),
                     ("对象存储", ChromeIcon::Globe),
@@ -879,6 +884,7 @@ impl App {
                     match current {
                         "个人偏好" => self.settings_personal_prefs(ui),
                         "演示偏好" => self.settings_present_prefs(ui),
+                        "数据与备份" => self.settings_data_backup(ui),
                         "离线缓存" => self.settings_offline_cache(ui),
                         "服务器" => self.settings_servers(ui),
                         "个人资料" => self.settings_profile(ui),
@@ -930,7 +936,7 @@ mod tests {
         let anon = sections_for_context(false, "member", false);
         assert_eq!(
             anon,
-            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"]
+            vec!["个人偏好", "演示偏好", "数据与备份", "离线缓存", "服务器", "本地迁移", "企业内容中心", "内容语言", "AI 翻译"]
         );
         // 未登录即便残留管理员身份存档也不显管理分区。
         assert_eq!(sections_for_context(false, "super", true), anon);
@@ -1013,6 +1019,8 @@ mod tests {
         );
         assert_eq!(settings_section_no("企业订阅"), Some("92.15".to_string()));
         assert_eq!(settings_section_no("本地迁移"), Some("92.16".to_string()));
+        assert_eq!(settings_section_no("数据与备份"), Some("92.19".to_string()));
+        assert_eq!(settings_section_no("离线缓存"), Some("92.3".to_string()));
         assert_eq!(settings_section_no("不存在的分区"), None);
     }
 
@@ -1133,8 +1141,6 @@ pub(super) struct SettingsState {
     pub(super) company: BTreeMap<String, String>,
     pub(super) company_mat_name: String,
     pub(super) company_mat_note: String,
-    pub(super) languages_text: String,
-    pub(super) lang_input: String,
     // 内容语言管理（语言优先级，用户 2026-12-02 裁定）：
     // 外观与语言里的有序清单编辑面——工作副本、已有内容
     // 的语言代码集、新增输入与拖动排序的进行态。
@@ -1212,6 +1218,8 @@ pub(super) struct SettingsState {
     pub(super) org_contacts_loaded: bool,
     pub(super) backup_job: Option<storage::BackupJob>,
     pub(super) local_backup_note: String,
+    pub(super) cache_usage: Option<(std::path::PathBuf, Result<u64, String>)>,
+    pub(super) cache_scan: Option<std::sync::mpsc::Receiver<(std::path::PathBuf, Result<u64, String>)>>,
     pub(super) server_backup_info: Option<Value>,
     pub(super) server_backup_loaded: bool,
     // 对象存储分区（objstore.rs）：服务端存储设置的工作

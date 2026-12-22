@@ -295,7 +295,14 @@ pub(crate) async fn get_module_index_branch_v2(
     // face reads policy labels and its commit base from the stored
     // entries and pairs them with the resolved rows by entry_id.
     let stored_entries = store.read_module_index_entries(&commit_id).map_err(bad)?;
-    Ok(Json(json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries })))
+    let mut result = json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries });
+    if query.get("wall").map(String::as_str) == Some("1") {
+        if let Ok((pages, first)) = store.index_wall_counts(&entries) {
+            result["page_count"] = json!(pages);
+            result["first_page_count"] = json!(first);
+        }
+    }
+    Ok(Json(result))
 }
 
 pub(crate) async fn list_module_index_commits_v2(

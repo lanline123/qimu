@@ -841,6 +841,8 @@ pub(super) struct CanonicalWallFact {
     /// do, so a flip shows at once).
     pub(super) entry_version_ids: Vec<String>,
     pub(super) entry_count: usize,
+    pub(super) page_count: Option<i64>,
+    pub(super) cover_language: String,
     /// The cover entry's presentation fell back to another
     /// language than the preference asked for (the wall's
     /// 缺译 mark, ruling 2026-12-06 00:19: one shared mark

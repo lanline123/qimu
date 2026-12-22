@@ -78,6 +78,9 @@ impl App {
     // --- Face navigation and the branch-merge face ---
 
     fn canonical_action_select_index(&mut self, id: String) {
+        if let Some(name) = self.index.canonical_index_names.get(&id).cloned() {
+            self.note_recent("index", &id, &name, "");
+        }
         if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
             self.index.canonical_wall_selected_id = Some(id.clone());
             self.index.canonical_selected_id = Some(id);

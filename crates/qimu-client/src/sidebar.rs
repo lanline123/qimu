@@ -59,7 +59,7 @@ impl App {
                 // taller boxes left dead space above the community
                 // foot (user ruling 2026-11-24).
                 let action_height = match page {
-                    Page::Home => 166.0,
+                    Page::Home => 52.0,
                     Page::Index => 52.0,
                     Page::Content => 52.0,
                     // Showroom: the 分享 (inbox) zone's bottom
@@ -205,12 +205,7 @@ impl App {
 
     fn sidebar_actions(&mut self, ui: &mut egui::Ui, page: Page) {
         let actions: &[(&str, &str)] = match page {
-            Page::Home => &[
-                ("new", "新建索引"),
-                ("sample", "打开示例项目"),
-                ("import", "导入素材…"),
-                ("template", "从模板新建"),
-            ],
+            Page::Home => &[("template", "从模板新建")],
             Page::Index => &[("new", "新建索引")],
             _ => &[],
         };

@@ -83,10 +83,15 @@ impl App {
         });
 
         ui.add_space(12.0);
-        self.settings_lang_priority(ui);
-
-        ui.add_space(12.0);
-        self.settings_base_languages(ui);
+        settings_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("内容语言偏好"));
+                ui.strong(lang_display_name(&self.pref_lang()));
+                if ui.button(tr("管理内容语言")).clicked() {
+                    self.select_settings_section("内容语言");
+                }
+            });
+        });
 
         ui.add_space(12.0);
         settings_card(ui, |ui| {

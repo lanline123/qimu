@@ -1145,7 +1145,6 @@ impl App {
                 .iter()
                 .filter_map(|x| x.as_str().map(|s| s.to_string()))
                 .collect();
-            self.settings.languages_text = names.join(", ");
             if !names.is_empty() {
                 let mut seen: std::collections::HashSet<String> =
                     std::collections::HashSet::new();

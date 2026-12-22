@@ -47,6 +47,14 @@ impl App {
             self.cache_path_ui(ui);
         });
 
+        ui.add_space(10.0);
+        if ui.button(tr("查看数据与备份")).clicked() {
+            self.select_settings_section("数据与备份");
+        }
+    }
+
+    pub(crate) fn settings_data_backup(&mut self, ui: &mut egui::Ui) {
+        settings_card(ui, |ui| self.local_library_summary(ui));
         ui.add_space(12.0);
         settings_card(ui, |ui| {
             section_title(
@@ -73,7 +81,9 @@ impl App {
                             let progress = std::sync::Arc::new(std::sync::Mutex::new(
                                 "正在创建数据库快照…".to_owned(),
                             ));
+                            self.settings.local_backup_note.clear();
                             self.settings.backup_job = Some(BackupJob {
+                                library: local.root.clone(),
                                 rx,
                                 cancel: cancel.clone(),
                                 progress: progress.clone(),
@@ -120,12 +130,17 @@ impl App {
                     }
                 }
             });
-            if self.settings.local_backup_note.is_empty() {
-                if let Some(saved) = client_settings()
-                    .get("last_local_backup")
-                    .and_then(|v| v.as_str())
-                {
-                    self.settings.local_backup_note = saved.to_string();
+            if let Some(local) = &self.local {
+                let settings = client_settings();
+                let last = &settings["last_verified_backup"];
+                if last["library"].as_str() == local.root.to_str() && last["time"].is_i64() {
+                    ui.add_space(8.0);
+                    ui.label(format!("{} · {}", tr("上次校验通过"), fmt_time(i(last, "time"))));
+                    ui.weak(s(last, "note"));
+                } else if let Some(old) = settings["last_local_backup"].as_str().filter(|_| last.is_null()) {
+                    ui.weak(format!("{} · {old}", tr("历史备份记录")));
+                } else {
+                    ui.weak(tr("当前库暂无已校验的备份"));
                 }
             }
             if !self.settings.local_backup_note.is_empty() {
@@ -137,6 +152,10 @@ impl App {
                         .color(palette_color(TEXT_WEAK)),
                 );
             }
+        });
+        ui.add_space(12.0);
+        ui.add_enabled_ui(self.settings.backup_job.is_none(), |ui| {
+            settings_card(ui, |ui| self.data_directory_ui(ui));
         });
         // Import index-failure records (recorded by line
         // P5-5, surfaced by line P5-8): an import whose
@@ -260,17 +279,42 @@ impl App {
         );
         ui.add_space(8.0);
         let effective = cache_dir();
-        let total_bytes: u64 = dir_manifest(&effective).iter().map(|(_, n)| n).sum();
-        ui.label(
-            egui::RichText::new(format!(
-                "当前生效：{} · {:.1} MB",
-                effective.display(),
-                total_bytes as f64 / 1_048_576.0
-            ))
-            .size(11.5)
-            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
-            .color(palette_color(TEXT_WEAK)),
-        );
+        ui.weak(effective.display().to_string());
+        if let Some(rx) = &self.settings.cache_scan {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.settings.cache_usage = Some(result);
+                    self.settings.cache_scan = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.settings.cache_scan = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some((path, usage)) = &self.settings.cache_usage {
+                if path == &effective {
+                    match usage {
+                        Ok(n) => ui.label(format!("{:.1} MB", *n as f64 / 1_048_576.0)),
+                        Err(e) => ui.label(e),
+                    };
+                }
+            }
+            if self.settings.cache_scan.is_some() {
+                ui.weak(tr("正在计算…"));
+            } else if ui.button(tr("计算缓存大小")).clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.settings.cache_scan = Some(rx);
+                let path = effective.clone();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let usage = cache_bytes(&path).map_err(|e| e.to_string());
+                    let _ = tx.send((path, usage));
+                    ctx.request_repaint();
+                });
+            }
+        });
         let user_set = client_settings()
             .get("cache_dir")
             .and_then(|v| v.as_str())
@@ -315,21 +359,13 @@ impl App {
                 self.msg = "缓存路径已恢复默认".into();
             }
         });
-        ui.add_space(12.0);
-        ui.label(mini_title_text("本地库"));
+    }
+
+    fn local_library_summary(&self, ui: &mut egui::Ui) {
+        ui.label(mini_title_text(tr("本地库")));
         ui.add_space(4.0);
         let local_diag = match &self.local {
-            Some(local) => {
-                let (units, folders, indexes) = local.counts();
-                format!(
-                    "已打开：{} · 所有者 {} · 模块 {} · 目录 {} · 索引 {}",
-                    local.root.display(),
-                    local.owner.display_name,
-                    units,
-                    folders,
-                    indexes
-                )
-            }
+            Some(local) => format!("{} · {}", local.owner.display_name, local.root.display()),
             None => match &self.local_open_error {
                 Some(e) => format!(
                     "本地库打开失败：{e}（库根 {}）",
@@ -356,8 +392,10 @@ impl App {
                 ))
                 .color(palette_color(if local_failed { ROSE } else { TEXT_WEAK })),
         );
-        ui.add_space(12.0);
-        ui.label(mini_title_text("数据目录"));
+    }
+
+    fn data_directory_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(mini_title_text(tr("数据目录")));
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
@@ -819,6 +857,22 @@ mod relocate_target_tests {
     use super::relocate_target_blocked;
 
     #[test]
+    fn cache_usage_includes_nested_files_and_reports_missing_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-cache-size-{}-{}", std::process::id(), qimu_core::auth::now_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let nested = root.join("nested");
+        assert!(super::cache_bytes(&nested).is_err());
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(super::cache_bytes(&root).unwrap(), 0);
+        std::fs::write(root.join("a"), b"12").unwrap();
+        std::fs::write(nested.join("b"), b"345").unwrap();
+        assert_eq!(super::cache_bytes(&root).unwrap(), 5);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn registration_guard_mirrors_execution_guard() {
         let base =
             std::env::temp_dir().join(format!("qimu-relocate-target-test-{}", std::process::id()));
@@ -847,6 +901,7 @@ mod relocate_target_tests {
 }
 
 pub(crate) struct BackupJob {
+    library: std::path::PathBuf,
     rx: std::sync::mpsc::Receiver<Result<String, String>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     progress: std::sync::Arc<std::sync::Mutex<String>>,
@@ -857,21 +912,45 @@ impl App {
         let Some(job) = &self.settings.backup_job else {
             return;
         };
-        let note = match job.rx.try_recv() {
+        let (note, verified) = match job.rx.try_recv() {
             Ok(Ok(note)) => {
-                save_client_settings(json!({ "last_local_backup": note }));
-                note
+                save_client_settings(json!({
+                    "last_local_backup": note,
+                    "last_verified_backup": {
+                        "library": job.library, "time": qimu_core::auth::now_ms(), "note": note,
+                    }
+                }));
+                (note, true)
             }
-            Ok(Err(e)) => format!("备份未完成：{e}"),
+            Ok(Err(e)) => (format!("{} {e}", tr("备份未完成")), false),
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(200));
                 return;
             }
-            Err(_) => "备份线程异常退出".to_owned(),
+            Err(_) => (tr("备份线程异常退出").to_owned(), false),
         };
         self.settings.backup_job = None;
-        self.settings.local_backup_note = note.clone();
+        if !verified {
+            self.settings.local_backup_note = note.clone();
+        }
         self.say(note);
     }
+}
+
+fn cache_bytes(root: &std::path::Path) -> std::io::Result<u64> {
+    let mut dirs = vec![root.to_owned()];
+    let mut total = 0u64;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                dirs.push(entry.path());
+            } else if ty.is_file() {
+                total = total.saturating_add(entry.metadata()?.len());
+            }
+        }
+    }
+    Ok(total)
 }

@@ -286,7 +286,7 @@ impl Default for CardTags {
 /// （草稿 → 语言 → 页数 → 缺译）, in the tag row's chip
 /// vocabulary: the state tag 草稿 wears the orange status
 /// pair, the fact tags 语言 / 页数 the neutral gray pair,
-/// and 缺译 keeps its established white-on-red. A card
+/// and language fallback uses a neutral chip. A card
 /// whose facts are many-language (line VF: the #31
 /// version cards) fills `lang_pages` instead of the
 /// single pair: the pairs then ride the same two seats,
@@ -343,7 +343,7 @@ pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
         }
     }
     if tags.missing {
-        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+        chip(ui, tr("备用语言"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
     }
 }
 

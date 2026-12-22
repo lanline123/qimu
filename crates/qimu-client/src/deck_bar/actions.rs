@@ -960,7 +960,16 @@ impl App {
         {
             self.deckbar_back();
         }
-        tool_vsep(ui);
+        let key = ui.make_persistent_id(("deckbar_more", self.page.label()));
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+        if ui.small_button(if expanded { tr("收起") } else { tr("更多") })
+            .on_hover_text(tr("显示不可用的操作及原因")).clicked()
+        {
+            expanded = !expanded;
+            ui.data_mut(|d| d.insert_temp(key, expanded));
+        }
+        let tools = DeckTools { expanded };
+        if expanded { tool_vsep(ui); }
         // The five views' canonical seats (line WC): the
         // #30 wall and the index face light the group on
         // their own targets beside the page-scoped target.
@@ -1037,7 +1046,7 @@ impl App {
         // every page, and Presenter's was a constant false,
         // so a presenter show lit Play instead of it
         // (ruling 2026-12-01 14:12).
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Play,
@@ -1046,7 +1055,7 @@ impl App {
                 presenting_play,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if canon_unit_top {
                 // Canonical module (line VB): the show
@@ -1085,7 +1094,7 @@ impl App {
                 self.open_show_view(ui, target, DcMode::Play);
             }
         }
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Presenter,
@@ -1094,7 +1103,7 @@ impl App {
                 presenting_presenter,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if canon_unit_top {
                 // Canonical module (line VB): same channel
@@ -1125,7 +1134,7 @@ impl App {
                 self.open_show_view(ui, target, DcMode::Presenter);
             }
         }
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Notes,
@@ -1134,7 +1143,7 @@ impl App {
                 lit == Some(ViewKind::Notes),
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if canon_unit_top {
                 // Canonical module (line VB): the notes
@@ -1225,7 +1234,7 @@ impl App {
         // the deck beneath still shows thumbnails, and
         // clicking the button closes the light back to it
         // (deck_chain_switch's close-first).
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Thumbs,
@@ -1234,7 +1243,7 @@ impl App {
                 lit == Some(ViewKind::Thumbnails),
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if canon_unit_top {
                 // Canonical module (line VB): the unified
@@ -1293,7 +1302,7 @@ impl App {
                 self.open_view(ui, ViewKind::Thumbnails, target);
             }
         }
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Reading,
@@ -1306,7 +1315,7 @@ impl App {
                 lit == Some(ViewKind::Normal),
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let Some((version_id, title)) = &trash_seat {
                 // The bin's preview (line XT-7, gap G12):
@@ -1360,7 +1369,7 @@ impl App {
                 self.open_view(ui, ViewKind::Normal, target);
             }
         }
-        tool_vsep(ui);
+        if expanded { tool_vsep(ui); }
         // 导出 PDF / 导出 PPTX (user ruling 2026-12-02):
         // three contexts, in priority order — the page's own
         // context outranks the standing deck snapshot, so a
@@ -1437,9 +1446,9 @@ impl App {
         } else {
             "导出 PPTX"
         };
-        if ChromeIcons
+        if tools
             .tool(ui, ChromeIcon::Pdf, pdf_label, export_enabled, false, true)
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if self.export_canon_seat(
                 "pdf",
@@ -1466,11 +1475,11 @@ impl App {
                 self.export_showroom_pdf(&item, "slides", None);
             }
         }
-        if ChromeIcons
+        if tools
             // 弹窗占用时仍可点：begin_pptx_export 替换目标并明示，
             // 不静默吞点击（产品选中时按钮不启用，见上）。
             .tool(ui, ChromeIcon::Export, pptx_label, export_enabled && !product_selected, false, true)
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if self.export_canon_seat(
                 "pptx",
@@ -1493,13 +1502,13 @@ impl App {
                 self.export_showroom_pptx(&item);
             }
         }
-        tool_vsep(ui);
+        if expanded { tool_vsep(ui); }
         if editing {
             // sdBlockSave — 覆盖保存 (106 full editor): the
             // overwrite landing (App::land_overwrite) driven
             // from the bar; the guest editor's own Save arrives
             // through the host-save queue into the same landing.
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::BlockSave,
@@ -1508,14 +1517,14 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_save_block();
             }
             // 另存为新版本… — opens the editor's save-as strip
             // (the §8 bump segment + note, drawn by page_edit_ui);
             // the strip's 发布新版本 runs App::land_save_as.
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::Publish,
@@ -1524,7 +1533,7 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
                     if pe.readonly {
@@ -1577,7 +1586,7 @@ impl App {
         // R4-FIX.
         if let Some((refs, group_id, folder_id)) = &unit_group_blocks {
             let count = refs.len();
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::PasteSplit,
@@ -1589,7 +1598,7 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_blocks_from_refs(
                     "per_page",
@@ -1598,7 +1607,7 @@ impl App {
                     folder_id.clone(),
                 );
             }
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::PasteGroup,
@@ -1610,7 +1619,7 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_blocks_from_refs(
                     "group",
@@ -1620,7 +1629,7 @@ impl App {
                 );
             }
         } else if let Some(reason) = unit_blocks_dark {
-            let _ = ChromeIcons.tool(
+            let _ = tools.tool(
                 ui,
                 ChromeIcon::PasteSplit,
                 &craft_i18n::fmt(tr("逐页成块：{reason}"), &[("reason", reason)]),
@@ -1628,7 +1637,7 @@ impl App {
                 false,
                 true,
             );
-            let _ = ChromeIcons.tool(
+            let _ = tools.tool(
                 ui,
                 ChromeIcon::PasteGroup,
                 &craft_i18n::fmt(tr("整组成块：{reason}"), &[("reason", reason)]),
@@ -1637,12 +1646,12 @@ impl App {
                 true,
             );
         } else {
-            self.deckbar_placeholder(
+            tools.placeholder(
                 ui,
                 ChromeIcon::PasteSplit,
                 "逐页成块：将当前版本的每页各成一个模块",
             );
-            self.deckbar_placeholder(
+            tools.placeholder(
                 ui,
                 ChromeIcon::PasteGroup,
                 "整组成块：将当前版本的各页合为一个模块",
@@ -1665,21 +1674,21 @@ impl App {
         // module). Everywhere else the slots stand
         // placeholder, as they have since R4-FIX.
         if let Some(seat) = &clip_seat {
-            if ChromeIcons
+            if tools
                 .tool(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板", true, false, true)
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_clip_seat(false, seat);
             }
-            if ChromeIcons
+            if tools
                 .tool(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板", true, false, true)
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_clip_seat(true, seat);
             }
         } else {
-            self.deckbar_placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
-            self.deckbar_placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
+            tools.placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
+            tools.placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
         }
         // 解除组合 (line XT-5, gap G4): on the #30 wall
         // with exactly one module selected whose seat
@@ -1692,7 +1701,7 @@ impl App {
         // selection the slot greys with the reason on
         // hover; off the wall it stands placeholder.
         if let Some((module_id, _version_id, name, pages)) = &ungroup_seat {
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::Split,
@@ -1704,7 +1713,7 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_ungroup_module(module_id.clone());
             }
@@ -1718,9 +1727,9 @@ impl App {
             } else {
                 "解除组合：将多页模块拆为单页块"
             };
-            let _ = ChromeIcons.tool(ui, ChromeIcon::Split, tip, false, false, true);
+            let _ = tools.tool(ui, ChromeIcon::Split, tip, false, false, true);
         } else {
-            self.deckbar_placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
+            tools.placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
         }
         // Combine-into-index (line UF, gap G-U8; rerouted by
         // line XN-1): lit on the content wall with modules
@@ -1734,7 +1743,7 @@ impl App {
         // stands) is unchanged; only the landing moved off
         // the retired-at-XN-4 create dialog.
         if !wall_sel.is_empty() {
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::NewIndex,
@@ -1743,7 +1752,7 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 let seat = self
                     .index
@@ -1760,7 +1769,7 @@ impl App {
                 self.build_index_open(seat, preset, false);
             }
         } else {
-            self.deckbar_placeholder(
+            tools.placeholder(
                 ui,
                 ChromeIcon::NewIndex,
                 "组合为索引：将选中的多个模块组合为一个新索引",
@@ -1776,7 +1785,7 @@ impl App {
         // it stands placeholder.
         if wall_here && !session_open && wall_sel.len() >= 2 {
             let count = wall_sel.len();
-            if ChromeIcons
+            if tools
                 .tool(
                     ui,
                     ChromeIcon::Combine,
@@ -1788,7 +1797,7 @@ impl App {
                     false,
                     true,
                 )
-                .clicked()
+                .is_some_and(|response| response.clicked())
             {
                 self.deckbar_combine_modules(&wall_sel);
             }
@@ -1798,9 +1807,9 @@ impl App {
             } else {
                 "组合为模块：请选择至少两个模块"
             };
-            let _ = ChromeIcons.tool(ui, ChromeIcon::Combine, tip, false, false, true);
+            let _ = tools.tool(ui, ChromeIcon::Combine, tip, false, false, true);
         } else {
-            self.deckbar_placeholder(
+            tools.placeholder(
                 ui,
                 ChromeIcon::Combine,
                 "组合为模块：将选中的多个模块组合为一个新模块",
@@ -1859,9 +1868,9 @@ impl App {
                 !del_targets.is_empty(),
             )
         };
-        if ChromeIcons
+        if tools
             .tool(ui, ChromeIcon::Trash, &del_tip, del_enabled, false, true)
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             // The canonical page-ref selection claims the
             // click first (line WC) — the same helper the
@@ -1879,7 +1888,7 @@ impl App {
         // on those walls the anchor alone drives delete /
         // views, so leaving it would keep a selection the
         // user just cleared.)
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Refresh,
@@ -1911,7 +1920,7 @@ impl App {
                 false,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
                 w.multi.clear();
@@ -1960,7 +1969,7 @@ impl App {
         // immediately right of the page-number chip (user
         // ruling 2026-11-30; see page_footer, which reads
         // the same wall_multi / entry_targets sets).
-        tool_vsep(ui);
+        if expanded { tool_vsep(ui); }
         // sdInfo — the deck's metadata panel (T5 ruling
         // 2026-11-24: defined, not deleted). Its slot sits in
         // the first group beside sdCache: the prototype's
@@ -1974,7 +1983,7 @@ impl App {
         } else {
             "演示稿信息"
         };
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Info,
@@ -1983,7 +1992,7 @@ impl App {
                 false,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             // A finished deck outranks the module seat (the
             // deck is the whole object of its page); the
@@ -2000,7 +2009,7 @@ impl App {
         // into the local library, a held one reports
         // 已在本地库. Accent-filled while the open deck is
         // held locally.
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Cache,
@@ -2009,7 +2018,7 @@ impl App {
                 held,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let Some(it) = land_item.clone() {
                 self.land_presentation(&it);
@@ -2033,7 +2042,7 @@ impl App {
         // assembled file. (sdExport / sdExportPdf keep
         // their own deck-open availability above — they do
         // not follow this resolution.)
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::Share,
@@ -2042,7 +2051,7 @@ impl App {
                 false,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let Some(subject) = share_target {
                 use crate::share_dialogs::ShareSubject;
@@ -2101,7 +2110,7 @@ impl App {
             }
         }
 
-        tool_vsep(ui);
+        if expanded { tool_vsep(ui); }
         // External-open group (user ruling 2026-11-30) —
         // added last in this right-to-left layout, so it
         // reads as the bar's leftmost group, in reading
@@ -2110,23 +2119,23 @@ impl App {
         // actions: no selected state; availability and the
         // hover reasons were resolved with the share target
         // above (ppt_label / wps_label / dc_label).
-        if ChromeIcons
+        if tools
             .tool(ui, ChromeIcon::ExtDeckCraft, &dc_label, dc_enabled, false, true)
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let Some(subject) = &ext_target {
                 self.ext_open_in_deckcraft(subject);
             }
         }
-        if ChromeIcons
+        if tools
             .tool(ui, ChromeIcon::ExtWps, &wps_label, wps_enabled, false, true)
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let Some(subject) = &ext_target {
                 self.ext_open_in_wps(subject);
             }
         }
-        if ChromeIcons
+        if tools
             .tool(
                 ui,
                 ChromeIcon::ExtPowerPoint,
@@ -2135,7 +2144,7 @@ impl App {
                 false,
                 true,
             )
-            .clicked()
+            .is_some_and(|response| response.clicked())
         {
             if let Some(subject) = &ext_target {
                 self.ext_open_in_powerpoint(subject);
@@ -2867,30 +2876,6 @@ impl App {
         }
     }
 
-    /// Placeholder slot — a bottom-bar slot whose feature is
-    /// not built yet. The full-set ruling (2026-11-24) keeps
-    /// every slot of the user's picked set: a placeholder renders
-    /// in the group's disabled form (muted glyph, no fill) with a
-    /// tooltip that states the slot's purpose, and lights up by
-    /// replacing its deckbar_placeholder call with the real
-    /// handler when the feature lands. It is painted by hand
-    /// rather than through the disabled tool button because a
-    /// disabled scope swallows hover — the tooltip must still
-    /// work. Registry: the seven selection / PPT-clipboard
-    /// seats (the two pastes, copy, cut, the two combines
-    /// and ungroup) — lit up with the clipboard package,
-    /// their handlers retired with the legacy clipboard
-    /// domain (phase 6 line R4), and the slots restored as
-    /// placeholders by line R4-FIX (user ruling 2026-12-06)
-    /// until canonical equivalents land. All seven have
-    /// since landed theirs (lines UF / XN-1 / XT-3 / XT-5)
-    /// and now stand placeholder only off their own faces.
-    fn deckbar_placeholder(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-        let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
-        ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
-        resp.on_hover_text(tr(label));
-    }
 
     /// sdBlockSave: run the 106 editor's overwrite landing
     /// (App::land_overwrite) from the bottom bar — the same
@@ -2936,5 +2921,34 @@ impl App {
             }
         }
         self.overlays.insert(pos, overlay);
+    }
+}
+
+
+/// Compact mode keeps enabled actions and the active view in their original order.
+struct DeckTools {
+    expanded: bool,
+}
+
+impl DeckTools {
+    fn tool(
+        &self,
+        ui: &mut egui::Ui,
+        icon: ChromeIcon,
+        label: &str,
+        enabled: bool,
+        selected: bool,
+        editor: bool,
+    ) -> Option<egui::Response> {
+        (self.expanded || enabled || selected)
+            .then(|| ChromeIcons.tool(ui, icon, label, enabled, selected, editor))
+    }
+
+    fn placeholder(&self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
+        if !self.expanded { return; }
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+        let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
+        ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
+        resp.on_hover_text(tr(label));
     }
 }

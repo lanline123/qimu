@@ -5,6 +5,26 @@
 use super::*;
 
 impl crate::store::Store {
+    /// Total and cover-entry page counts for already resolved versions and languages.
+    /// Keep duplicate references. A custom page order only permutes the source pages.
+    pub fn index_wall_counts(&self, entries: &[ModuleIndexEntry]) -> Result<(i64, i64), String> {
+        let keys: Vec<_> = entries.iter()
+            .map(|e| (&e.version_id, e.language.trim().to_ascii_lowercase()))
+            .collect();
+        let keys = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
+        self.conn.query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN e.key=0 THEN 1 END)
+             FROM json_each(?1) e
+             JOIN module_language_contents l
+               ON l.version_id=json_extract(e.value,'$[0]') AND l.language=json_extract(e.value,'$[1]')
+             JOIN module_page_groups g ON g.language_content_id=l.id
+             JOIN module_page_references r ON r.group_id=g.id
+             JOIN module_pages p ON p.id=r.page_id",
+            [keys],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|e| e.to_string())
+    }
+
     pub fn create_ordered_copy_index(
         &mut self, title: &str, author: &str, group_id: &str, blocks: &[ImportAutoIndexBlock],
     ) -> Result<String, String> {

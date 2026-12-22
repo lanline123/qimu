@@ -43,7 +43,7 @@ fn home_grid<T>(
         return;
     }
     let gap = 12.0;
-    let capacity = (((width + gap) / (min_width + gap)).floor() as usize).max(1);
+    let capacity = (((width + gap) / (min_width + gap)).floor() as usize).clamp(1, items.len());
     let card_width = ((width + gap) / capacity as f32 - gap).max(1.0);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
@@ -82,11 +82,14 @@ impl App {
 
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.home_sample_ui(ui);
+        let recent = recent_items();
+        let returning = !recent.is_empty();
+        let inset = if ui.available_width() < 620.0 { 16 } else { 32 };
         egui::Frame::NONE
             .inner_margin(egui::Margin {
-                left: 40,
-                right: 40,
-                top: 52,
+                left: inset,
+                right: inset,
+                top: 26,
                 bottom: 18,
             })
             .show(ui, |ui| {
@@ -98,35 +101,39 @@ impl App {
                 let wall_w = ui.available_width().max(1.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_max_width(wall_w);
-                    ui.label(egui::RichText::new(tr("欢迎使用启幕")).size(30.0).strong());
-                    ui.add_space(5.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} · {} {}",
-                            tr("PPT 内容管理与索引系统"),
-                            tr("版本"),
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .size(13.0)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
-                    ui.add_space(20.0);
-                    let mut action = None;
-                    let actions = [
-                        ("import", tr("导入素材…").to_string(), ChromeIcon::Import),
-                        ("assemble", tr("组装演示").to_string(), ChromeIcon::NewIndex),
-                        ("sample", tr("打开示例项目").to_string(), ChromeIcon::Showroom),
-                    ];
-                    home_grid(ui, wall_w, &actions, 202.0, |ui, width, (key, label, icon)| {
-                        if self.home_action_card(ui, width, *icon, label) {
-                            action = Some(*key);
+                    ui.horizontal_wrapped(|ui| {
+                        let heading = if returning { tr("继续工作") } else { tr("欢迎使用启幕") };
+                        ui.label(egui::RichText::new(heading).size(26.0).strong());
+                        let unread = self.workspace_controls.unread;
+                        if unread > 0 {
+                            ui.add_space(8.0);
+                            if ui.button(format!("{} · {unread}", tr("未读消息"))).clicked() {
+                                self.run_home_action(Some("updates"));
+                            }
                         }
                     });
-                    self.run_home_action(action);
-                    ui.add_space(28.0);
-                    self.home_recent_ui(ui, false);
+                    ui.add_space(4.0);
+                    let intro = if returning {
+                        tr("从最近使用的内容继续，也可以导入新的演示稿。")
+                    } else {
+                        tr("导入 PPT，选页组装为索引，再放映或导出。")
+                    };
+                    ui.label(egui::RichText::new(intro).size(13.0).color(palette_color(TEXT_WEAK)));
+                    ui.add_space(18.0);
+                    if returning {
+                        self.home_actions_ui(ui, wall_w, true);
+                        ui.add_space(18.0);
+                        ui.scope(|ui| self.home_recent_ui(ui, recent));
+                    } else {
+                        self.home_actions_ui(ui, wall_w, false);
+                    }
                     ui.add_space(20.0);
-                    ui.collapsing(tr("更新效果"), |ui| self.home_update_stats_ui(ui, wall_w));
+                    ui.collapsing(tr("更新效果"), |ui| self.home_update_stats_ui(ui, ui.available_width()));
+                    ui.add_space(16.0);
+                    ui.weak(craft_i18n::fmt(
+                        tr("PPT 内容管理与索引系统 · 版本 {version}"),
+                        &[("version", env!("CARGO_PKG_VERSION"))],
+                    ));
                 });
             });
     }
@@ -137,6 +144,7 @@ impl App {
             // 仍走同一 key，入口与动作都不新造。
             Some("new") | Some("assemble") => self.act_new_index(),
             Some("sample") => self.open_sample_project(),
+            Some("template") => self.act_new_index_from_template(),
             Some("import") => {
                 self.page = Page::Content;
                 self.act_import_ppt();
@@ -264,8 +272,8 @@ impl App {
         });
     }
 
-    fn home_recent_ui(&mut self, ui: &mut egui::Ui, reveal: bool) {
-        let header = ui.horizontal(|ui| {
+    fn home_recent_ui(&mut self, ui: &mut egui::Ui, recent: Vec<Value>) {
+        ui.horizontal_wrapped(|ui| {
             ui.label(mini_title_text(tr("最近使用")));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
@@ -276,9 +284,6 @@ impl App {
                 );
             });
         });
-        if reveal {
-            header.response.scroll_to_me(Some(egui::Align::Min));
-        }
         ui.spacing_mut().item_spacing.y = 0.0;
         home_recent_row(
             ui,
@@ -289,7 +294,7 @@ impl App {
         let query = self.home_recent_query.trim().to_lowercase();
         let mut open = None;
         let mut found = false;
-        for r in recent_items() {
+        for r in recent {
             let kind = match s(&r, "kind").as_str() {
                 "index" => tr("索引"),
                 "unit" => tr("模块"),
@@ -390,18 +395,11 @@ impl App {
             }
         }
         if !found {
-            ui.add_space(56.0);
+            ui.add_space(16.0);
             ui.vertical_centered(|ui| {
-                if query.is_empty() {
-                    ui.label(tr("你最近使用的文件会显示在这里"));
-                    ui.add_space(7.0);
-                    ui.label(
-                        egui::RichText::new(tr("新建一个索引，或打开示例项目先熟悉一下界面。"))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                } else {
-                    ui.label(tr("没有匹配的最近文件"));
+                ui.label(tr("没有匹配的最近文件"));
+                if ui.button(tr("清除筛选")).clicked() {
+                    self.home_recent_query.clear();
                 }
             });
         }
@@ -409,8 +407,12 @@ impl App {
             self.deep_source = Some(Page::Home);
             match s(&r, "kind").as_str() {
                 "index" => {
-                    self.page = Page::Index;
-                    self.open_index_face();
+                    let id = s(&r, "id");
+                    if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
+                        self.index.canonical_enter_branch("main".to_owned());
+                    }
+                    self.pd_open_canonical_index(&id);
+                    self.note_recent("index", &id, &s(&r, "title"), "");
                 }
                 "unit" => {
                     self.page = Page::Content;
@@ -425,45 +427,44 @@ impl App {
         }
     }
 
-    /// One launcher action card (A27): 22px icon + label on a
-    /// 66px-tall card; the whole card is the button.
-    pub(super) fn home_action_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        icon: ChromeIcon,
-        label: &str,
-    ) -> bool {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 66.0), egui::Sense::click());
-        let painter = ui.painter();
-        let fill = if resp.hovered() {
-            palette_color(HOVER_BG)
-        } else {
-            palette_color(CARD_BG)
-        };
-        painter.rect_filled(rect, 6.0, fill);
-        painter.rect_stroke(
-            rect,
-            6.0,
-            egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
-            egui::StrokeKind::Inside,
-        );
-        let ir = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + 16.0, rect.center().y - 11.0),
-            egui::vec2(22.0, 22.0),
-        );
-        icon.image(22.0, palette_color(TEXT_MAIN)).paint_at(ui, ir);
-        let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
-        let g = painter.layout_no_wrap(label.to_string(), font, palette_color(TEXT_MAIN));
-        painter.with_clip_rect(painter.clip_rect().intersect(rect.shrink(6.0))).galley(
-            egui::pos2(rect.min.x + 50.0, rect.center().y - g.size().y / 2.0),
-            g,
-            palette_color(TEXT_MAIN),
-        );
-        // Q7: the action cards are exempt from the six
-        // abilities, not from visible keyboard focus.
-        paint_focus_ring(ui, &resp, 6.0);
-        resp.on_hover_text(label).clicked()
+    fn home_actions_ui(&mut self, ui: &mut egui::Ui, width: f32, compact: bool) {
+        let actions = [
+            ("import", ChromeIcon::Import, tr("导入 PPT"), tr("将演示稿拆成可复用的内容模块")),
+            ("assemble", ChromeIcon::NewIndex, tr("新建索引"), tr("从模块中选页，组装一份演示")),
+            ("sample", ChromeIcon::Showroom, tr("试用示例"), tr("体验更新一页，同步两份演示")),
+        ];
+        let mut action = None;
+        home_grid(ui, width, &actions, 190.0, |ui, width, (key, icon, label, detail)| {
+            let primary = *key == "import" && !compact;
+            let text_width = (width - 56.0).max(24.0);
+            let title = ui.painter().layout((*label).into(), egui::FontId::proportional(15.0),
+                palette_color(TEXT_MAIN), text_width);
+            let hint = ui.painter().layout((*detail).into(), egui::FontId::proportional(12.0),
+                palette_color(TEXT_WEAK), text_width);
+            let height = if compact { 48.0_f32.max(title.size().y + 18.0) }
+                else { 98.0_f32.max(title.size().y + hint.size().y + 34.0) };
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+            let painter = ui.painter_at(rect);
+            let fill = palette_color(if resp.hovered() { HOVER_BG } else { CARD_BG });
+            painter.rect_filled(rect, 8.0, fill);
+            let border = if primary || resp.hovered() { ACCENT } else { palette_color(CARD_BORDER) };
+            painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            let top = if compact { rect.center().y - title.size().y / 2.0 } else { rect.top() + 14.0 };
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 23.0, top + title.size().y / 2.0), egui::vec2(20.0, 20.0));
+            icon.image(20.0, if primary { ACCENT } else { palette_color(ICON_TINT) }).paint_at(ui, icon_rect);
+            let pos = egui::pos2(rect.left() + 43.0, top);
+            if !compact {
+                painter.galley(pos + egui::vec2(0.0, title.size().y + 6.0), hint, palette_color(TEXT_WEAK));
+            }
+            painter.galley(pos, title, palette_color(TEXT_MAIN));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *label));
+            paint_focus_ring(ui, &resp, 8.0);
+            if resp.on_hover_text(*detail).clicked() {
+                action = Some(*key);
+            }
+        });
+        self.run_home_action(action);
     }
 
     /// A disposable offline walkthrough, isolated from the user's library.

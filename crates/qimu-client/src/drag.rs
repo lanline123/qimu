@@ -2383,7 +2383,7 @@ impl App {
                 }
             }
             if t.missing {
-                pills.push((tr("缺译").to_string(), egui::Color32::WHITE, CHIP_RED_BG));
+                pills.push((tr("备用语言").to_string(), gray.0, gray.1));
             }
             for tag in &face.extra_tags {
                 pills.push((tag.clone(), gray.0, gray.1));

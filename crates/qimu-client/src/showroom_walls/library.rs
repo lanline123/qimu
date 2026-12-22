@@ -137,11 +137,14 @@ impl App {
                     }
                 } else {
                     ui.heading(tr("还没有演示"));
-                    ui.label(tr("导入素材并组装索引，再将索引固定到本机演示。"));
+                    ui.label(tr("这里会显示你保存到本机的演示。打开索引后，可将它固定到演示厅。"));
+                    if q_primary_button(ui, tr("前往索引")).clicked() {
+                        self.navigate_to(Page::Index);
+                    }
                     if ui.button(tr("导入素材…")).clicked() {
                         self.run_home_action(Some("import"));
                     }
-                    if ui.button(tr("组装演示")).clicked() {
+                    if ui.button(tr("新建索引")).clicked() {
                         self.run_home_action(Some("assemble"));
                     }
                 }

@@ -273,6 +273,7 @@ impl App {
             match self.call_work("GET", &url, None) {
                 Ok(v) if v["head"].is_null() => {
                     self.index.canonical_wall_selected_id = Some(id.clone());
+                    self.note_recent("index", &id, name, "");
                     self.index.canonical_selected_id = Some(id.clone());
                     self.index.route_to(IndexPage::Details);
                     self.index.canonical_branch = "main".into();
@@ -301,6 +302,7 @@ impl App {
                         });
                     if landed {
                         self.index.canonical_wall_selected_id = Some(id.clone());
+                        self.note_recent("index", &id, name, "");
                         self.index.canonical_selected_id = Some(id.clone());
                         self.index.route_to(IndexPage::Details);
                         self.index.canonical_branch = "main".into();
@@ -327,6 +329,7 @@ impl App {
                     return true;
                 }
                 self.index.canonical_wall_selected_id = Some(id.clone());
+                self.note_recent("index", &id, name, "");
                 self.index.canonical_selected_id = Some(id.clone());
                 self.index.route_to(IndexPage::Details);
                 // A fresh index has main alone (line YT): it
@@ -444,9 +447,9 @@ impl App {
             }
         }
         let lang = self.pref_lang();
-        let mut head_path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        let mut head_path = format!("/v1/module-indexes/{index_id}/branches/{branch}?wall=1");
         if !lang.is_empty() {
-            head_path.push_str(&format!("?language={lang}"));
+            head_path.push_str(&format!("&language={lang}"));
         }
         let head = self.call_work("GET", &head_path, None).ok();
         let entries = head
@@ -461,18 +464,20 @@ impl App {
         let cover_page = first
             .filter(|e| s(e, "entry_json").contains("page_order"))
             .map(|e| {
-                let count = self.call_work(
-                    "GET",
-                    &format!(
-                        "/v1/module-versions/{}/pages?language={}",
-                        s(e, "version_id"),
-                        s(e, "language")
-                    ),
-                    None,
-                )
-                .ok()
-                .and_then(|v| v.get("pages").and_then(Value::as_array).map(|a| a.len()))
-                .unwrap_or(0);
+                let count = head.as_ref().and_then(|v| v["first_page_count"].as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| self.call_work(
+                        "GET",
+                        &format!(
+                            "/v1/module-versions/{}/pages?language={}",
+                            s(e, "version_id"),
+                            s(e, "language")
+                        ),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|v| v.get("pages").and_then(Value::as_array).map(|a| a.len()))
+                    .unwrap_or(0));
                 qimu_core::module_model::entry_cover_slot(&s(e, "entry_json"), count)
             })
             .unwrap_or(0);
@@ -486,14 +491,16 @@ impl App {
                 .filter(|v| !v.is_empty())
                 .collect(),
             entry_count: entries.len(),
+            page_count: head.as_ref().and_then(|v| v["page_count"].as_i64()),
+            cover_language: first.map(|e| s(e, "language")).unwrap_or_default(),
             cover_fell_back: match first {
                 Some(e) if !lang.is_empty() => canonical_missing_translation(e, &lang),
                 _ => false,
             },
         };
-        self.index
-            .canonical_wall_facts
-            .insert(index_id.to_string(), fact.clone());
+        if head.is_some() {
+            self.index.canonical_wall_facts.insert(index_id.to_string(), fact.clone());
+        }
         fact
     }
 }

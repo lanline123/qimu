@@ -2023,3 +2023,47 @@
 	版本	Version
 	读取失败	Unable to load
 	加载中…	Loading…
+	上次校验通过	Last verified
+	从最近使用的内容继续，也可以导入新的演示稿。	Open a recent item or import a presentation.
+	从模块中选页，组装一份演示	Choose slides from modules to build a presentation
+	企业内容中心	Organization library
+	体验更新一页，同步两份演示	See one slide update in two presentations
+	历史备份记录	Previous backup
+	备份未完成	Backup incomplete
+	备份线程异常退出	Backup stopped unexpectedly
+	备用语言	Fallback
+	导入 PPT，选页组装为索引，再放映或导出。	Import a PowerPoint file, assemble slides into an index, then present or export.
+	将演示稿拆成可复用的内容模块	Turn a presentation into reusable modules
+	当前库暂无已校验的备份	No verified backup for this library yet
+	拖放到此处	Drop here
+	数据与备份	Data & backups
+	数据目录	Data folder
+	显示不可用的操作及原因	Show unavailable actions and their explanations
+	更多	More
+	未读消息	Unread messages
+	本地工作区	Local workspace
+	本地库	Local library
+	本地迁移	Local migration
+	查看数据与备份	View data & backups
+	模块 · 根目录	Modules · Root
+	正在计算…	Calculating…
+	管理内容语言	Manage content languages
+	索引 · 根目录	Indexes · Root
+	继续工作	Resume work
+	计算缓存大小	Calculate cache size
+	试用示例	Try the demo
+	连接组织	Connect to organization
+	选择服务器	Select server
+	前往索引	Open indexes
+	这里会显示你保存到本机的演示。打开索引后，可将它固定到演示厅。	Presentations saved on this device appear here. Open an index to pin it to the showroom.
+	PPT 内容管理与索引系统 · 版本 {version}	PowerPoint content and index manager · Version {version}
+	剪切到 PPT 剪贴板	Cut to PowerPoint clipboard
+	复制到 PPT 剪贴板	Copy to PowerPoint clipboard
+	俄语	Russian
+	德语	German
+	法语	French
+	简体中文	Simplified Chinese
+	葡萄牙语	Portuguese
+	西班牙语	Spanish
+	阿拉伯语	Arabic
+	韩语	Korean

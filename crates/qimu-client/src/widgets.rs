@@ -325,6 +325,28 @@ pub(super) fn body_frame() -> egui::Frame {
 /// entry wall, #31's empty language groups and version
 /// list, and the search page's no-result line all read
 /// through here instead of hand-rolling the same label.
+pub(super) fn empty_group_row(
+    ui: &mut egui::Ui,
+    wall_w: f32,
+    new_label: &str,
+    import_label: Option<&str>,
+) -> (egui::Rect, bool, bool) {
+    let row = egui::Frame::NONE
+        .fill(palette_color(CARD_BG))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width((wall_w - 20.0).max(1.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(tr("拖放到此处"));
+                let create = btn_default(ui, new_label).clicked();
+                let import = import_label.is_some_and(|label| btn_default(ui, label).clicked());
+                (create, import)
+            }).inner
+        });
+    (row.response.rect, row.inner.0, row.inner.1)
+}
+
 pub(super) fn empty_note(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(palette_color(TEXT_WEAK)));
 }
@@ -439,7 +461,10 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 3], interactive
         painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
     }
     let mut x = rect.min.x + 2.0;
-    for (index, (text, fraction)) in columns.into_iter().zip([0.55, 0.30, 0.15]).enumerate() {
+    let compact = rect.width() < 480.0;
+    let widths = if compact { [0.73, 0.0, 0.27] } else { [0.55, 0.30, 0.15] };
+    for (index, (text, fraction)) in columns.into_iter().zip(widths).enumerate() {
+        if fraction == 0.0 { continue; }
         let width = rect.width() * fraction;
         let color = if interactive && index == 0 {
             palette_color(TEXT_MAIN)
@@ -450,15 +475,9 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 3], interactive
             egui::pos2(x, rect.min.y),
             egui::vec2((width - 10.0).max(0.0), rect.height()),
         );
-        painter
-            .with_clip_rect(painter.clip_rect().intersect(column))
-            .text(
-                column.left_center(),
-                egui::Align2::LEFT_CENTER,
-                text,
-                egui::FontId::proportional(12.0),
-                color,
-            );
+        let label = short_label(ui, text, color, column.width());
+        let pos = egui::pos2(column.left(), column.center().y - label.size().y * 0.5);
+        painter.with_clip_rect(painter.clip_rect().intersect(column)).galley(pos, label, color);
         x += width;
     }
     if !interactive {
@@ -472,8 +491,21 @@ pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 3], interactive
     // focus is this list's selection for the chords.
     if interactive {
         paint_focus_ring(ui, &response, 6.0);
+        return response.on_hover_text(columns.join(" · "));
     }
     response
+}
+
+pub(super) fn short_label(
+    ui: &egui::Ui, text: &str, color: egui::Color32, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(), egui::FontId::proportional(12.0), color,
+    );
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job)
 }
 
 /// The same streaming count from a width measured OUTSIDE

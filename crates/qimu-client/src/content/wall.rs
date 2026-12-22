@@ -2364,7 +2364,7 @@ impl App {
                             // rule; no count rides along).
                             let sec_hdr = group_header(
                                 ui,
-                                &sec.label,
+                                if sec.key == "__root__" { tr("模块 · 根目录") } else { &sec.label },
                                 sec.note.as_deref(),
                                 sec.depth,
                                 |_| {},
@@ -2416,7 +2416,7 @@ impl App {
                                 // the measured create-entry pair are
                                 // the helper's; this face keeps only
                                 // its rect bookkeeping and its acts.
-                                let (rect, want_new, want_import) = empty_placeholder_card(
+                                let (rect, want_new, want_import) = empty_group_row(
                                     ui,
                                     wall_w,
                                     tr("新建模块"),

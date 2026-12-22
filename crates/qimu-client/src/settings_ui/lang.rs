@@ -3,6 +3,7 @@
 use crate::*;
 use super::*;
 
+#[cfg(test)]
 pub(crate) fn parse_languages_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in raw.split(',') {
@@ -357,7 +358,7 @@ impl App {
             section_title(
                 ui,
                 "基准语言",
-                "条目引用的版本集合按此序取基准版本：第 1 位最优先；呈现语言在集合里没有版本时，回落显示基准版本并标缺译。与内容语言优先级分开，互不影响。拖动行排序，松手即保存。",
+                "条目引用的版本集合按此序取基准版本：第 1 位最优先；呈现语言在集合里没有版本时，回落显示基准版本并标为备用语言。与内容语言优先级分开，互不影响。拖动行排序，松手即保存。",
             );
             if pairs.is_empty() {
                 ui.label(
@@ -493,10 +494,16 @@ impl App {
         if self.settings.lang_mgmt.is_none() {
             self.lang_mgmt_reload_async();
         }
-        let mut names = self.settings.lang_mgmt.clone().unwrap_or_default();
+        let can_edit = self.token.is_none() || self.role() == "super";
+        let Some(mut names) = self.settings.lang_mgmt.clone() else {
+            ui.label(if matches!(self.settings.lang_mgmt_state, CallState::Failed { .. }) {
+                tr("读取失败")
+            } else { tr("加载中…") });
+            return;
+        };
         let used = self.settings.lang_mgmt_used.clone();
         let pref_code = self.pref_lang();
-        let mut drag = self.settings.lang_mgmt_drag;
+        let mut drag = self.settings.lang_mgmt_drag.filter(|_| can_edit);
         let mut add_name: Option<String> = None;
         let mut remove_idx: Option<usize> = None;
         let mut refuse_idx: Option<usize> = None;
@@ -509,6 +516,7 @@ impl App {
                 "内容语言管理",
                 "清单是内容语言的成员与名称表。全局内容语言偏好是独立设置（行上标出，点「设为偏好」更改，工具栏切换语言写的也是它），与清单顺序无关；基准语言顺序在「基准语言」卡里单独管理。拖动排序，有内容的语言不能删除。",
             );
+            if !can_edit { readonly_admin_notice(ui); }
             let mut row_rects: Vec<egui::Rect> = Vec::new();
             for (idx, name) in names.iter().enumerate() {
                 let in_use = used.contains(&lang_code_of(name));
@@ -526,7 +534,7 @@ impl App {
                                 )
                                 .sense(egui::Sense::drag()),
                             );
-                            if handle.drag_started() {
+                            if can_edit && handle.drag_started() {
                                 drag = Some(idx);
                             }
                             ui.label(
@@ -544,7 +552,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button(tr("删除")).clicked() {
+                                    if can_edit && !matches!(name.as_str(), "中文" | "简体中文" | "zh") && ui.button(tr("删除")).clicked() {
                                         if in_use {
                                             refuse_idx = Some(idx);
                                         } else {
@@ -579,8 +587,9 @@ impl App {
                     drag_ended = true;
                 }
             }
+            if !can_edit { return; }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
                     [220.0, 28.0],
                     egui::TextEdit::singleline(&mut self.settings.lang_mgmt_input)
@@ -588,6 +597,15 @@ impl App {
                 );
                 if ui.button(tr("添加到清单")).clicked() {
                     add_name = Some(self.settings.lang_mgmt_input.trim().to_string());
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for preset in ["英语", "日语", "法语", "德语", "韩语", "西班牙语", "葡萄牙语", "俄语", "阿拉伯语"] {
+                    if !names.iter().any(|name| lang_code_of(name) == lang_code_of(preset))
+                        && ui.button(format!("＋ {}", tr(preset))).clicked()
+                    {
+                        add_name = Some(preset.to_owned());
+                    }
                 }
             });
         });
@@ -655,147 +673,10 @@ impl App {
     }
 
     pub(crate) fn settings_languages(&mut self, ui: &mut egui::Ui) {
-        let is_super = self.role() == "super";
-        // V3 (server-dependence audit 2026-12-04): with no
-        // session attached, the list on this card is the
-        // local library's own copy and the local user is
-        // its owner — the card is fully editable then, and
-        // its save is answered locally (see the save's tail
-        // below), not held behind the super-admin notice
-        // that speaks for the organization server's copy.
-        let can_edit = is_super || self.token.is_none();
-        let mut langs = parse_languages_list(&self.settings.languages_text);
-        let mut save_langs = false;
-
-        settings_card(ui, |ui| {
-            section_title(
-                ui,
-                "内容语言清单",
-                "模块逐页绑定与整页语言切换的可选目标语言均取自这里；移除语言的既有绑定记录保留，恢复后重新可见。",
-            );
-            if !can_edit {
-                readonly_admin_notice(ui);
-            }
-            let mut remove_idx: Option<usize> = None;
-            for (idx, lang) in langs.iter().enumerate() {
-                let is_zh = matches!(lang.as_str(), "中文" | "简体中文" | "zh");
-                egui::Frame::NONE
-                    .fill(palette_color(HOVER_BG))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(lang)
-                                    .strong()
-                                    .size(13.0)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
-                            ui.label(
-                                egui::RichText::new(if is_zh {
-                                    "原文语言 · 逐页绑定的出发点"
-                                } else {
-                                    "已启用 · 块内绑定与整页切换可选"
-                                })
-                                .size(11.5)
-                                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
-                                .color(palette_color(TEXT_WEAK)),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if is_zh {
-                                        badge(ui, "原文", BadgeTone::Ok);
-                                    } else {
-                                        if can_edit && ui.button(tr("移除")).clicked() {
-                                            remove_idx = Some(idx);
-                                        }
-                                        badge(ui, "已启用", BadgeTone::Info);
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.add_space(4.0);
-            }
-            if let Some(idx) = remove_idx {
-                let removed = langs.remove(idx);
-                self.settings.languages_text = langs.join(", ");
-                save_langs = true;
-                self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
-            }
-
-            if can_edit {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [220.0, 28.0],
-                        egui::TextEdit::singleline(&mut self.settings.lang_input)
-                            .hint_text(tr("输入语言名称，如：越南语")),
-                    );
-                    if q_primary_button(ui, tr("添加到清单")).clicked() {
-                        let nm = self.settings.lang_input.trim().to_string();
-                        if nm.is_empty() {
-                            self.say(tr("先输入要添加的语言名称"));
-                        } else if langs.iter().any(|x| x == &nm) {
-                            self.say(craft_i18n::fmt(tr("「{name}」已在清单中"), &[("name", &nm)]));
-                        } else {
-                            langs.push(nm.clone());
-                            self.settings.languages_text = langs.join(", ");
-                            self.settings.lang_input.clear();
-                            save_langs = true;
-                            self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &nm)]));
-                        }
-                    }
-                });
-                let presets: Vec<&str> = ["英语", "日语", "法语", "德语", "韩语", "西班牙语", "葡萄牙语", "俄语", "阿拉伯语"]
-                    .into_iter()
-                    .filter(|p| !langs.iter().any(|x| x == p))
-                    .collect();
-                if !presets.is_empty() {
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for p in presets {
-                            if ui.button(format!("＋ {p}")).clicked() {
-                                langs.push(p.to_string());
-                                self.settings.languages_text = langs.join(", ");
-                                save_langs = true;
-                                self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &p.to_string())]));
-                            }
-                        }
-                    });
-                }
-            }
-        });
-
-        if save_langs {
-            if self.token.is_none() {
-                // No session: the local dispatcher's own
-                // languages route answers the write (V3) —
-                // the same work-any channel the language
-                // manager's save takes on this side of the
-                // door, with no online gate to refuse it.
-                self.org_write_submit(
-                    OrgChannel::WorkAny,
-                    "PUT",
-                    "/v1/settings/languages".to_string(),
-                    Some(json!({ "languages": langs })),
-                    OrgWriteCtx::new("settings:languages")
-                        .refresh(OrgRefresh::All)
-                        .mergeable(),
-                );
-            } else if self.require_org_online("保存内容语言") {
-                self.org_write_submit(
-                    OrgChannel::Rest,
-                    "PUT",
-                    "/v1/settings/languages".to_string(),
-                    Some(json!({ "languages": langs })),
-                    OrgWriteCtx::new("settings:languages")
-                        .refresh(OrgRefresh::All)
-                        .mergeable(),
-                );
-            }
-        }
+        self.settings_lang_priority(ui);
+        ui.add_space(12.0);
+        let can_edit = self.token.is_none() || self.role() == "super";
+        ui.add_enabled_ui(can_edit, |ui| self.settings_base_languages(ui));
     }
 
     pub(crate) fn settings_ai(&mut self, ui: &mut egui::Ui) {

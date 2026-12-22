@@ -1606,9 +1606,14 @@ fn get_module_indexes_by_index_id_branches_by_branch(local: &LocalStore, query: 
             // 00:18: locking pins the version the
             // resolved read presents).
             let stored_entries = store.read_module_index_entries(&commit_id)?;
-            Ok(
-                json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries }),
-            )
+            let mut result = json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries });
+            if query_value(query, "wall").as_deref() == Some("1") {
+                if let Ok((pages, first)) = store.index_wall_counts(&entries) {
+                    result["page_count"] = json!(pages);
+                    result["first_page_count"] = json!(first);
+                }
+            }
+            Ok(result)
         }
     }
 }

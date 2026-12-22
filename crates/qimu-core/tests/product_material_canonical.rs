@@ -60,6 +60,25 @@ fn module_with_two_drafts(store: &mut Store) -> (String, String, String, String,
     )
 }
 
+#[test]
+fn index_wall_counts_resolved_entries_and_cover_independently() {
+    let root = temp_root("index-wall-counts");
+    let mut store = Store::open(&root).unwrap();
+    let (_, first, second, ..) = module_with_two_drafts(&mut store);
+    store.append_module_page(&first, "en", "hash-en", "English", "").unwrap();
+    let mut english = entry(&first, "{}");
+    english.language = " EN ".into();
+    let entries = [
+        entry(&first, "{}"),
+        entry(&second, "{}"),
+        english,
+        entry(&first, "{}"),
+    ];
+    assert_eq!(store.index_wall_counts(&entries).unwrap(), (6, 2));
+    assert_eq!(store.index_wall_counts(&entries[2..]).unwrap(), (3, 1));
+    assert_eq!(store.index_wall_counts(&[]).unwrap(), (0, 0));
+}
+
 fn entry(version_id: &str, policy: &str) -> ModuleIndexEntry {
     ModuleIndexEntry {
         version_id: version_id.to_string(),

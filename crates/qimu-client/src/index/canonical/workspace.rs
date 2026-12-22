@@ -561,7 +561,7 @@ impl App {
                                 && !sections.iter().any(|sec| sec.key == "__root__")
                             {
                                 let root_hdr =
-                                    group_header(ui, "根目录", None, 0, |_| {});
+                                    group_header(ui, tr("索引 · 根目录"), None, 0, |_| {});
                                 wall_content_rects.push(root_hdr);
                                 let mut root_bottom = root_hdr.bottom();
                                 // While the landing seat stands
@@ -622,7 +622,7 @@ impl App {
                                 // rule; no count rides along).
                                 let sec_hdr = group_header(
                                     ui,
-                                    &sec.label,
+                                    if sec.key == "__root__" { tr("索引 · 根目录") } else { &sec.label },
                                     sec.note.as_deref(),
                                     sec.depth,
                                     |_| {},
@@ -691,7 +691,7 @@ impl App {
                                     // helper's; this face keeps only
                                     // its rect bookkeeping and its
                                     // outcomes.
-                                    let (rect, want_new, want_import) = empty_placeholder_card(
+                                    let (rect, want_new, want_import) = empty_group_row(
                                         ui,
                                         wall_w,
                                         tr("新建索引"),
@@ -987,6 +987,8 @@ impl App {
                                             // card's only one of the four is
                                             // 缺译, on a fell-back cover.
                                             let tags = CardTags {
+                                                pages: fact.and_then(|f| f.page_count),
+                                                language: fact.filter(|f| f.cover_fell_back).map(|f| f.cover_language.clone()).unwrap_or_default(),
                                                 missing: fell_back && !cover.is_empty(),
                                                 ..Default::default()
                                             };
@@ -1886,6 +1888,8 @@ impl App {
                                 cover_lang: None,
                                 cover_presentation: None,
                                 tags: CardTags {
+                                    pages: fact.and_then(|f| f.page_count),
+                                    language: fact.filter(|f| f.cover_fell_back).map(|f| f.cover_language.clone()).unwrap_or_default(),
                                     missing: fact.is_some_and(|f| f.cover_fell_back)
                                         && !cover.is_empty(),
                                     ..CardTags::default()
