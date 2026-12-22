@@ -117,6 +117,10 @@ impl App {
                 store.canon_export_material(&entries)?
             };
             let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
+                "entry_id": entries.get(i)
+                    .and_then(|e| serde_json::from_str::<Value>(&e.entry_json).ok())
+                    .and_then(|v| v.get("entry_id").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default(),
                 "module_id": binding.unit_id,
                 "module_name": store.get_module_record(&binding.unit_id)
                     .ok().flatten().map(|m| m.name).unwrap_or_default(),
@@ -338,7 +342,28 @@ impl App {
                 let missing: Vec<String> = snapshot["missing_modules"].as_array().into_iter()
                     .flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
                 if !self.confirm_skip(&missing, count.max(0) as usize) { return; }
-                self.open_deck_views(&name, &bytes, count, mode, 0);
+                // Start at the selected current page (user
+                // report 2026-12-22): a standing view slot's
+                // page first, else the active entry card's
+                // first page — the playable entries before it
+                // summed off the snapshot rows (missing
+                // entries contribute nothing, they were
+                // skipped from the deck). No selection: head.
+                let from = self.slot_selected_page().unwrap_or_else(|| {
+                    let Some(active) = self.canonical_active_entry_id() else {
+                        return 0;
+                    };
+                    let rows = snapshot["entries"].as_array().cloned().unwrap_or_default();
+                    let mut offset = 0usize;
+                    for row in &rows {
+                        if s(row, "entry_id") == active {
+                            return offset;
+                        }
+                        offset += row["page_count"].as_i64().unwrap_or(0).max(0) as usize;
+                    }
+                    0
+                });
+                self.open_deck_views(&name, &bytes, count, mode, from);
             }
             Err(e) => self.say(format!("{}：{e}", tr("演示失败"))),
         }

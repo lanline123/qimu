@@ -739,6 +739,7 @@ impl App {
                                 &item,
                                 &pages,
                                 matches!(mode, DcMode::Presenter),
+                                from,
                             )
                         }
                     }
@@ -760,14 +761,18 @@ impl App {
                 // (when its switch is on): each selected
                 // page with the note the selection resolved
                 // for it, no assembly.
+                let from = self
+                    .slot_selected_page()
+                    .filter(|p| *p < pages.len())
+                    .unwrap_or(0);
                 if let Some(spec) = self.pages_deck_spec(&pages) {
-                    if self.try_direct_show(&title, &spec, mode, 0) {
+                    if self.try_direct_show(&title, &spec, mode, from) {
                         return;
                     }
                 }
                 match self.share_pages_bytes(&pages) {
                     Ok(bytes) => {
-                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, 0);
+                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, from);
                     }
                     Err(e) => {
                         self.msg = format!("演示失败：{e}");

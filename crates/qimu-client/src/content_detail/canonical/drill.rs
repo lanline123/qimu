@@ -438,7 +438,21 @@ impl App {
             version.label()
         );
         let version_id = version.id.clone();
-        self.open_canonical_version_show(&view_title, &version_id, mode);
+        // Start at the selected current page (user report
+        // 2026-12-22): a standing view slot's page first,
+        // else the first picked page reference in shown
+        // order; no pick starts at the head. The canonical
+        // seats used to hard-code 0 here (line WC), so the
+        // bottom bar always played from page one.
+        let from = self.slot_selected_page().unwrap_or_else(|| {
+            cu.pages
+                .iter()
+                .position(|p| {
+                    cu.selected_refs.iter().any(|r| r == &p.reference_id)
+                })
+                .unwrap_or(0)
+        });
+        self.open_canonical_version_show(&view_title, &version_id, mode, from);
     }
 
     /// The show seat over a snapshot resolved off-frame
@@ -450,6 +464,7 @@ impl App {
         &mut self,
         cu: &CanonicalUnit,
         mode: DcMode,
+        from: usize,
     ) {
         let Some(version) = cu.selected() else {
             return;
@@ -460,7 +475,7 @@ impl App {
             version.label()
         );
         let version_id = version.id.clone();
-        self.open_canonical_version_show(&view_title, &version_id, mode);
+        self.open_canonical_version_show(&view_title, &version_id, mode, from);
     }
 
     /// The one show construction both canonical seats
@@ -472,12 +487,13 @@ impl App {
         view_title: &str,
         version_id: &str,
         mode: DcMode,
+        from: usize,
     ) {
         match self.local.as_ref().and_then(|l| {
             l.assemble_product_material_deck("module_version", version_id)
         }) {
             Some(Ok((bytes, count))) => {
-                self.open_deck_views(view_title, &bytes, count, mode, 0);
+                self.open_deck_views(view_title, &bytes, count, mode, from);
             }
             Some(Err(e)) => {
                 self.say(format!("{}：{e}", tr("演示失败")));

@@ -894,7 +894,8 @@ impl App {
         };
         let item = deck.item.clone();
         let pages = deck.pages.clone();
-        self.start_presentation(ui, &item, &pages, false);
+        let from = deck.selected_page.unwrap_or(0);
+        self.start_presentation(ui, &item, &pages, false, from);
     }
 
     pub(crate) fn start_presentation(
@@ -903,6 +904,7 @@ impl App {
         detail: &Value,
         deck: &[ShowroomPage],
         speaker: bool,
+        from: usize,
     ) {
         if deck.is_empty() {
             self.msg = "没有可放映的页面".into();
@@ -918,7 +920,7 @@ impl App {
             title: s(detail, "title"),
             pages,
             scripts,
-            cur: 0,
+            cur: from.min(deck.len() - 1),
             speaker,
             blackout: false,
             menu_open: false,

@@ -713,6 +713,10 @@ async fn module_index_pptx_request(
                     store.canon_export_material(&entries).map_err(bad)?
                 };
                 let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
+                    "entry_id": entries.get(i)
+                        .and_then(|e| serde_json::from_str::<serde_json::Value>(&e.entry_json).ok())
+                        .and_then(|v| v.get("entry_id").and_then(serde_json::Value::as_str).map(str::to_owned))
+                        .unwrap_or_default(),
                     "module_id": binding.unit_id,
                     "module_name": store.get_module_record(&binding.unit_id)
                         .ok().flatten().map(|m| m.name).unwrap_or_default(),

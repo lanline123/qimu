@@ -183,6 +183,11 @@ impl App {
         // the not-yet-migrated view buttons, and the
         // page-scoped scope for the migrated slot buttons
         // (thumbnails in phase 1, notes in phase 2).
+        // A standing thumbnails slot's clicked tile is the
+        // selected current page (2026-12-22): it overrides
+        // the deck frame's stale position for the show
+        // buttons' start page.
+        let from = self.slot_selected_page().unwrap_or(from);
         let page_view_target = self.bar_view_target(&item, &pages, from, true);
         // The native unit deck views live in the #101
         // detail body: their bar route applies only while
@@ -1057,7 +1062,7 @@ impl App {
                 if let Some(cu) =
                     self.canonical_snapshot_for_seat(module_id, version_id)
                 {
-                    self.open_canonical_show_for_snapshot(&cu, DcMode::Play);
+                    self.open_canonical_show_for_snapshot(&cu, DcMode::Play, self.slot_selected_page().unwrap_or(0));
                 }
             } else if wall_seats.len() > 1 {
                 // #30 wall, several modules (line XT-3,
@@ -1065,7 +1070,7 @@ impl App {
                 // into one deck, played as one sequence —
                 // the index show's landing shape over the
                 // wall's own seat list.
-                self.open_canonical_wall_show(&wall_seats, DcMode::Play);
+                self.open_canonical_wall_show(&wall_seats, DcMode::Play, self.slot_selected_page().unwrap_or(0));
             } else if let Some(index_id) = &index_seat {
                 // The index face (line WC): the index plays
                 // as the deck its entries resolve to.
@@ -1075,7 +1080,7 @@ impl App {
                 // the show over the trashed version's own
                 // material channel — the version-show
                 // construction the #31 doors use.
-                self.open_canonical_version_show(title, version_id, DcMode::Play);
+                self.open_canonical_version_show(title, version_id, DcMode::Play, self.slot_selected_page().unwrap_or(0));
             } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Play);
             }
@@ -1101,13 +1106,13 @@ impl App {
                 if let Some(cu) =
                     self.canonical_snapshot_for_seat(module_id, version_id)
                 {
-                    self.open_canonical_show_for_snapshot(&cu, DcMode::Presenter);
+                    self.open_canonical_show_for_snapshot(&cu, DcMode::Presenter, self.slot_selected_page().unwrap_or(0));
                 }
             } else if wall_seats.len() > 1 {
                 // #30 wall, several modules (line XT-3,
                 // gap G9): same channel as Play above,
                 // presenter mode.
-                self.open_canonical_wall_show(&wall_seats, DcMode::Presenter);
+                self.open_canonical_wall_show(&wall_seats, DcMode::Presenter, self.slot_selected_page().unwrap_or(0));
             } else if let Some(index_id) = &index_seat {
                 // The index face (line WC): same channel as
                 // Play above, presenter mode.
@@ -1115,7 +1120,7 @@ impl App {
             } else if let Some((version_id, title)) = &trash_seat {
                 // The bin's preview (line XT-7, gap G12):
                 // same channel as Play above, presenter mode.
-                self.open_canonical_version_show(title, version_id, DcMode::Presenter);
+                self.open_canonical_version_show(title, version_id, DcMode::Presenter, self.slot_selected_page().unwrap_or(0));
             } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Presenter);
             }
@@ -2202,6 +2207,7 @@ impl App {
         &mut self,
         seats: &[(String, String, String, String)],
         mode: DcMode,
+        from: usize,
     ) {
         let ids: Vec<String> =
             seats.iter().map(|(_, vid, _, _)| vid.clone()).collect();
@@ -2217,7 +2223,7 @@ impl App {
                     return;
                 }
                 let title = format!("所选 {} 个模块", seats.len());
-                self.open_deck_views(&title, &bytes, count as i64, mode, 0);
+                self.open_deck_views(&title, &bytes, count as i64, mode, from);
             }
             Err(e) => {
                 self.say(format!("{}：{e}", tr("演示失败")));

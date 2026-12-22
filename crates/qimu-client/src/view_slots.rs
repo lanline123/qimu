@@ -234,7 +234,7 @@ impl App {
                     // The built-in fallback honours the mode
                     // (2026-11-30): Presenter starts with
                     // the speaker view on.
-                    self.start_presentation(ui, &item, &pages, matches!(mode, DcMode::Presenter));
+                    self.start_presentation(ui, &item, &pages, matches!(mode, DcMode::Presenter), from);
                 }
             }
             BarViewTarget::Pages { title, pages, .. } => {
@@ -243,14 +243,18 @@ impl App {
                 // index from the pages' entities: each
                 // selected page with the note the selection
                 // resolved for it, no assembly.
+                let from = self
+                    .slot_selected_page()
+                    .filter(|p| *p < pages.len())
+                    .unwrap_or(0);
                 if let Some(spec) = self.pages_deck_spec(&pages) {
-                    if self.try_direct_show(&title, &spec, mode, 0) {
+                    if self.try_direct_show(&title, &spec, mode, from) {
                         return;
                     }
                 }
                 match self.share_pages_bytes(&pages) {
                     Ok(bytes) => {
-                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, 0);
+                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, from);
                     }
                     Err(e) => {
                         self.msg = format!("演示失败：{e}");
@@ -487,6 +491,26 @@ impl App {
             .normal
             .as_ref()
             .is_some_and(|st| st.home == self.page)
+    }
+
+    /// The current page of a group-A view slot standing on
+    /// this page (user report 2026-12-22): while 普通 /
+    /// 缩略视图 is up, its selected page IS the selected
+    /// current page, so 开始演示 / 演示者视图 start there
+    /// instead of at the deck head. The host faces'
+    /// own selections are the fallback when no slot stands.
+    pub(crate) fn slot_selected_page(&self) -> Option<usize> {
+        if let Some(st) = &self.view_slots.normal {
+            if st.home == self.page {
+                return Some(st.selected_page);
+            }
+        }
+        if let Some(st) = &self.view_slots.thumbnails {
+            if st.home == self.page {
+                return st.selected;
+            }
+        }
+        None
     }
 
     /// Open the normal view (104) for a bar target — the

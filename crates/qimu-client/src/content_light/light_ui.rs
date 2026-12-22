@@ -2513,7 +2513,7 @@ impl App {
                         DcMode::Play,
                         light.index,
                     ) {
-                        self.start_presentation(ui, &item, &pages, false);
+                        self.start_presentation(ui, &item, &pages, false, light.index);
                     }
                 }
                 // A canonical page (line VM): the show
