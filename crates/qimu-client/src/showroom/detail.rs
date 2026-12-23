@@ -228,6 +228,14 @@ impl App {
             "",
         );
         let release_item = st.item.clone();
+        // A version-number click never opens the history
+        // from inside this render: the frame is out of the
+        // stack, and deck_reorder_changed(st) may be dirty
+        // — the click is recorded as the frame's
+        // history_request and the dispatcher, frame back
+        // on the stack, prompts to discard the reorder or
+        // opens the history directly.
+        let mut history_click: Option<String> = None;
         self.std_title_chan_chip(
             ui,
             &mut st.item,
@@ -235,7 +243,9 @@ impl App {
             st.view_lang.clone(),
             title_chip,
             |app, ui| {
-            app.release_button(ui, &release_item);
+            if let Some(show) = app.release_button(ui, &release_item) {
+                history_click = Some(show);
+            }
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_enabled_ui(!switched, |ui| {
                 if held_locally {
@@ -264,6 +274,9 @@ impl App {
             // deck bar, which resolves this frame as its target.
             },
         );
+        if history_click.is_some() {
+            st.history_request = history_click;
+        }
         // No meta line under the title (user ruling
         // 2026-11-28, superseding the 2026-11-25 in-page
         // display of the back-reference line): the prototype

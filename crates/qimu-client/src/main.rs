@@ -396,6 +396,12 @@ enum ConfirmAction {
     /// deck frame, discarding the working order (the pinned
     /// order and the item itself are never touched).
     DiscardDeckReorder,
+    /// The version-number road into the release history
+    /// with an unsaved reorder standing: the affirmative
+    /// answer opens the named show's history, popping the
+    /// deck frame and discarding the working order;
+    /// cancelling leaves the detail untouched.
+    DiscardDeckReorderToHistory(String),
     /// Transplant T1: the in-process PDF export hit TextLoss and
     /// the user accepted the raster-only retry (no text layer).
     /// Carries the deck bytes as assembled when the warning was
@@ -3418,6 +3424,12 @@ impl App {
                     // back_from_showroom_detail re-checks that
                     // before popping.
                     self.back_from_showroom_detail();
+                }
+                ConfirmAction::DiscardDeckReorderToHistory(show_id) => {
+                    // The deck frame is still on top, reorder
+                    // intact; opening the history pops it to
+                    // the wall, discarding the working order.
+                    self.open_release_history(&show_id);
                 }
                 ConfirmAction::PdfRasterFallback { deck, form, page, stem, ledger } => {
                     // Audit2 E-L5: raster-export the deck bytes

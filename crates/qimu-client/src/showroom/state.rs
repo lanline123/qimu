@@ -564,6 +564,15 @@ pub(crate) struct DeckState {
     /// is taken out of the stack while it renders, so opening
     /// the copy's deck must wait until it is put back).
     pub(crate) jump_to: Option<Value>,
+    /// A version-number click on the detail title row:
+    /// the show whose release history opens once this
+    /// frame is back on the stack (the page_request
+    /// pattern — during render the frame is taken out, so
+    /// opening the history, which pops to the wall, must
+    /// wait). The dispatcher checks the unsaved reorder
+    /// at that point: dirty asks the discard prompt
+    /// first, clean opens directly.
+    pub(crate) history_request: Option<String>,
     /// 整份语言切换 (lang-switch line C, user rulings
     /// 2026-12-03 14:19 / 14:32 / 14:41): this deck viewed in
     /// a counterpart language. A VIEW state only — the item

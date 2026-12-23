@@ -131,6 +131,7 @@ impl App {
             page_press: None,
             page_drag: None,
             jump_to: None,
+            history_request: None,
             view_lang: None,
             lang_spans: Vec::new(),
             lang_avail: None,

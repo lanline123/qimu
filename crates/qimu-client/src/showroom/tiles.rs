@@ -265,6 +265,21 @@ impl App {
     /// DiscardDeckReorder pops the frame). Never stacks a
     /// second prompt over one already open.
     pub(crate) fn confirm_discard_deck_reorder(&mut self) {
+        self.confirm_discard_deck_reorder_action(ConfirmAction::DiscardDeckReorder);
+    }
+
+    /// The same prompt on the version-number road: the
+    /// affirmative discards the working order by opening
+    /// the release history (which pops the deck frame);
+    /// cancelling leaves the detail and its reorder
+    /// exactly as they were.
+    pub(crate) fn confirm_discard_deck_reorder_to_history(&mut self, show_id: String) {
+        self.confirm_discard_deck_reorder_action(
+            ConfirmAction::DiscardDeckReorderToHistory(show_id),
+        );
+    }
+
+    fn confirm_discard_deck_reorder_action(&mut self, action: ConfirmAction) {
         if self
             .overlays
             .iter()
@@ -277,7 +292,7 @@ impl App {
             body: "页面顺序已调整，但尚未另存为我的演示，离开将丢弃这次调序（稿件本身不受影响）。".into(),
             confirm_label: "放弃调序".into(),
             danger: true,
-            action: ConfirmAction::DiscardDeckReorder,
+            action,
         }));
     }
 

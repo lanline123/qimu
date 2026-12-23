@@ -10,15 +10,24 @@ pub(crate) struct ReleaseBrowser {
 }
 
 impl App {
-    pub(crate) fn release_button(&mut self, ui: &mut egui::Ui, item: &Value) {
+    /// The version-number link. Returns the show id on
+    /// click and opens nothing itself: wall callers open
+    /// the history at once, but the deck detail must defer
+    /// (its frame is taken out of the stack while it
+    /// renders, and an unsaved reorder needs its discard
+    /// prompt first) — the detail records the request on
+    /// the frame and the dispatcher acts after putting
+    /// the frame back.
+    pub(crate) fn release_button(&mut self, ui: &mut egui::Ui, item: &Value) -> Option<String> {
         let number = s(item, "release_number");
         if number.is_empty() {
-            return;
+            return None;
         }
         if ui.link(&number).on_hover_text(tr("历史版本")).clicked() {
             let id = s(item, "id");
-            self.open_release_history(id.split('@').next().unwrap_or_default());
+            return Some(id.split('@').next().unwrap_or_default().to_owned());
         }
+        None
     }
 
     pub(crate) fn reload_release_browser(&mut self) {

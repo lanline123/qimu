@@ -74,13 +74,7 @@ impl App {
         // over whatever frame is current, and the deck frame
         // beneath stays exactly as it is while it is open.
         if let SrFrame::Deck(mut deck) = self.showroom.stack.replace_top(SrFrame::Wall) {
-            let depth = self.showroom.stack.depth();
             self.showroom_deck(ui, &mut deck);
-            // A version click popped the temporary frame. Putting the
-            // deck back now would replace the history browser's root.
-            if self.showroom.stack.depth() < depth {
-                return;
-            }
             if deck.paste_request {
                 // Card-menu / seam-menu paste (old-tail
                 // T1): the frame goes back first, then the
@@ -116,6 +110,22 @@ impl App {
                 // here again in one step.
                 self.showroom.stack.replace_top(SrFrame::Deck(deck));
                 self.push_showroom_deck(&copy);
+            } else if let Some(show) = deck.history_request.take() {
+                // A version-number click from the detail
+                // title row, deferred until the frame is
+                // back: an unsaved reorder asks first (the
+                // prompt's affirmative opens the history,
+                // cancelling leaves this frame and its
+                // working order untouched); a clean deck
+                // opens the history directly, which pops
+                // this frame to the wall.
+                let dirty = deck_reorder_changed(&deck);
+                self.showroom.stack.replace_top(SrFrame::Deck(deck));
+                if dirty {
+                    self.confirm_discard_deck_reorder_to_history(show);
+                } else {
+                    self.open_release_history(&show);
+                }
             } else if deck.closed && deck_reorder_changed(&deck) {
                 // S6: this pop asks first too — no page sets the
                 // closed flag today (drill-align D7), but the
