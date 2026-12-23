@@ -210,18 +210,18 @@ impl App {
                 consumed_id: String,
                 others: Vec<(String, String)>,
             },
-            None,
+            None(&'static str),
         }
         let merge_seat = if on_index {
             if self.index.canonical_selected_id.is_some() {
                 MergeSeat::Index
             } else {
-                MergeSeat::None
+                MergeSeat::None(tr("先打开一个索引"))
             }
         } else if self.page == Page::Content {
             match self.content.stack.top() {
                 ContentFrame::Wall(_) => {
-                    MergeSeat::None
+                    MergeSeat::None(tr("请剪切来源模块，再打开目标模块粘贴"))
                 }
                 ContentFrame::Unit(st) => match st
                     .canonical
@@ -248,12 +248,12 @@ impl App {
                                 .collect(),
                         }
                     }
-                    Some(_) => MergeSeat::None,
-                    None => MergeSeat::None,
+                    Some(_) => MergeSeat::None(tr("该模块只有一个版本")),
+                    None => MergeSeat::None(tr("先选中一个版本")),
                 },
             }
         } else {
-            MergeSeat::None
+            MergeSeat::None("")
         };
         let merge_active = matches!(&merge_seat, MergeSeat::Index)
             && self.index.canonical_merge.is_some();
@@ -675,7 +675,16 @@ impl App {
             }
             let mut merge_version_pick: Option<String> = None;
             let merge = match &merge_seat {
-                MergeSeat::None => {
+                MergeSeat::None(reason) if !reason.is_empty() => icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Merge,
+                    tr("发起合并"),
+                    reason,
+                    false,
+                    false,
+                    true,
+                ),
+                MergeSeat::None(_) => {
                     icons.tool(ui, ChromeIcon::Merge, tr("发起合并"), false, false, true)
                 }
                 MergeSeat::Version { others, .. } => {
@@ -749,12 +758,18 @@ impl App {
             // part of creating, not a precondition for the
             // entry. Off the submission faces it stands
             // down as before; no seat is added or removed.
-            let submit_tip = if on_index || on_showroom || !on_submit_face {
-                tr("发布到组织演示厅")
-            } else if submit_ready {
-                tr("提交当前选中对象的新版本，提交后进入审批")
+            let submit_tip = if submit_ready {
+                if on_index || on_showroom {
+                    tr("发布到组织演示厅：提交审核，审核通过后由管理员上架（以状态为准）")
+                } else {
+                    tr("提交当前选中对象的新版本，提交后进入审批")
+                }
+                .to_string()
+            } else if submit_reason.is_empty() {
+                tr("发布到组织：选择要发布的索引或演示").to_string()
             } else {
-                submit_reason
+                tr("发布到组织：选择要发布的索引或演示（{reason}）")
+                    .replace("{reason}", submit_reason)
             };
             let submit = if on_submit_face {
                 icons.tool_with_tip(
@@ -765,26 +780,52 @@ impl App {
                     } else {
                         tr("投稿")
                     },
-                    submit_tip,
+                    &submit_tip,
                     true,
                     false,
                     true,
                 )
             } else {
-                icons.tool_with_tip(ui, ChromeIcon::Publish, tr("投稿"), submit_tip, false, false, true)
+                icons.tool(ui, ChromeIcon::Publish, tr("投稿"), false, false, true)
             }
             .clicked();
-            let fix = icons
-                .tool_with_tip(
+            // The local-fix seat (line YN, user ruling
+            // 2026-12-07 13:40): the local presentation
+            // seat stands beside the organization seat as
+            // a peer icon — same bar, same form, a
+            // different road. Publishing pushes the index
+            // to the organization for review; this one
+            // freezes it into a local presentation in
+            // the local collection and never leaves the
+            // machine, so no org gate stands on it. The
+            // seat moved here from the index-detail header
+            // pill cluster, where line YH first landed it.
+            // Labels are the user's 2026-12-23 ruling:
+            // the adjacent pair reads as the organization
+            // road and the local road, with the long tip
+            // carrying the never-leaves-the-machine part.
+            let fix = if fix_ready || !on_index {
+                icons.tool_with_tip(
                     ui,
                     ChromeIcon::Fix,
                     tr("发布到演示"),
-                    tr("发布到本机演示"),
+                    tr("发布到演示：冻结为本机演示，存入「我的」，不出本机"),
                     fix_ready,
                     false,
                     true,
                 )
-                .clicked();
+            } else {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Fix,
+                    tr("发布到演示"),
+                    tr("发布到演示：先打开一个索引（冻结为本机演示，不出本机）"),
+                    false,
+                    false,
+                    true,
+                )
+            }
+            .clicked();
             // Language switch (langswitch line B): the
             // Swap button + language menu. The button face
             // never names the current language — the known
