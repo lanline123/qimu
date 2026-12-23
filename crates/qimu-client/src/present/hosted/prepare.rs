@@ -465,7 +465,7 @@ pub(crate) struct PendingShow {
     audience_monitor: Option<usize>,
     /// The early first frame, once drawn: the start
     /// thumbnail opens instantly on the top layer, opaque
-    /// and stretched to fill — no fade-in, no host-page
+    /// and contain-fitted — no fade-in, no host-page
     /// crossfade (user ruling 2026-12-23, simplified form;
     /// the bottom layer is untouched). The texture is the
     /// downsampled (blurred) picture the stage later
@@ -799,8 +799,9 @@ impl App {
                     ));
                 }
                 // The thumbnail opens instantly in the new
-                // audience window: opaque, stretched to
-                // fill, no fade-in. It holds until the
+                // audience window: opaque, contain-fitted
+                // with black bars (no forced stretch, user
+                // ruling 2026-12-23), no fade-in. It holds until the
                 // guest lands in the same window and
                 // crossfades blur to clear. Escape or the
                 // window's close request cancels the wait.
@@ -819,9 +820,12 @@ impl App {
                                 || i.key_pressed(egui::Key::Escape)
                         });
                         let full = ui.max_rect();
+                        ui.painter().rect_filled(full, 0.0, egui::Color32::BLACK);
+                        let size = texture.size_vec2();
+                        let rect = crate::hosted_show::contain_rect(full, size.x, size.y);
                         ui.painter().image(
                             texture.id(),
-                            full,
+                            rect,
                             egui::Rect::from_min_max(
                                 egui::Pos2::ZERO,
                                 egui::pos2(1.0, 1.0),

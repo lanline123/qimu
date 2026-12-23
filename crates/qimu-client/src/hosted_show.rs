@@ -42,7 +42,7 @@ pub(crate) use stage::FALLBACK as SHOW_MATTE;
 /// The thumbnail blur shared with the pending wait
 /// (prepare.rs): the pending wait presents it opaque on
 /// the top layer, the stage crossfades it out blur-to-clear.
-pub(crate) use stage::blurred_preview;
+pub(crate) use stage::{blurred_preview, contain_rect};
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
