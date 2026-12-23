@@ -880,18 +880,25 @@ impl LocalStore {
     ) -> Result<Value, String> {
         let item_id = {
             let mut store = self.store.lock().unwrap();
-            let (selected, source_branch) = if published {
+            // Attribution follows the branch the user is
+            // standing on, not the branch that created the
+            // commit: a forked branch whose head is still
+            // the shared commit publishes into ITS OWN
+            // local showroom (publish_local_release allows
+            // head == commit across branches), instead of
+            // silently landing in the source branch's.
+            let selected = if published {
                 let pins = store.list_module_index_pins(index_id)?.ok_or_else(|| tr("尚未发布").to_string())?;
-                let source = store.get_module_index_commit(&pins.commit_id)?.ok_or("发布提交不存在")?;
-                (pins.commit_id, source.branch)
+                store.get_module_index_commit(&pins.commit_id)?.ok_or("发布提交不存在")?;
+                pins.commit_id
             } else if let Some(commit_id) = history {
-                let source = store.get_module_index_commit(commit_id)?.ok_or("历史提交不存在")?;
-                (commit_id.to_string(), source.branch)
+                store.get_module_index_commit(commit_id)?.ok_or("历史提交不存在")?;
+                commit_id.to_string()
             } else {
-                (store.get_module_index_branch_head(index_id, branch)?
-                    .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?, branch.to_string())
+                store.get_module_index_branch_head(index_id, branch)?
+                    .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?
             };
-            store.publish_local_release(index_id, &source_branch, &selected, &self.owner.id)?
+            store.publish_local_release(index_id, branch, &selected, &self.owner.id)?
         };
         self.list_local_showroom(None).into_iter()
             .find(|v| v["id"].as_str() == Some(item_id.as_str()))

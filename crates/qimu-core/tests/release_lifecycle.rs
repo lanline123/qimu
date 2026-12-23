@@ -241,3 +241,33 @@ fn local_publish_refuses_missing_module_by_name() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn graph_carries_per_branch_tags_for_shared_commit() {
+    let (root, mut s, index, first) = seed("release-graph-tags");
+    s.fork_module_index_commit(&index, "dev", &first).unwrap();
+    // Tagged from dev only: the commit was created on main.
+    let dev_show = s
+        .publish_local_release(&index, "dev", &first, "tester")
+        .unwrap();
+    assert_eq!(s.showroom_release_history(&dev_show).unwrap()[0].tag, "v1.0.0");
+    let graph = s.module_index_commit_graph(&index).unwrap();
+    let row = &graph["commits"][0];
+    assert_eq!(row["id"], first);
+    assert_eq!(row["branch"], "main");
+    assert_eq!(row["tag"], "v1.0.0");
+    assert_eq!(row["tags"], serde_json::json!([{"branch": "dev", "tag": "v1.0.0"}]));
+    // Main tags the same commit independently; both stand.
+    s.publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let graph = s.module_index_commit_graph(&index).unwrap();
+    assert_eq!(
+        graph["commits"][0]["tags"],
+        serde_json::json!([
+            {"branch": "dev", "tag": "v1.0.0"},
+            {"branch": "main", "tag": "v1.0.0"}
+        ])
+    );
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

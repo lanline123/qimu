@@ -29,7 +29,8 @@ impl App {
             let published = graph.and_then(|g| g["published"].as_str());
             let tag = graph.and_then(|g| g["commits"].as_array())
                 .and_then(|rows| rows.iter().find(|r| r["id"].as_str() == published))
-                .and_then(super::commit_graph::release_tag);
+                .and_then(|row| super::commit_graph::release_tag_for(row, &branch)
+                    .or_else(|| super::commit_graph::release_tag(row)));
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tr("当前发布版"));
                 if let Some(tag) = tag {
@@ -64,9 +65,13 @@ impl App {
             .unwrap_or_default();
         if open.is_empty() {
             let graph = graph.expect("list face returned above on graph failure");
+            // History is this branch's tagged releases: the
+            // tag's branch decides, not the branch that
+            // created the commit (a fork head tagged from
+            // dev is dev history even though main wrote it).
             let commits: Vec<_> = graph_rows.iter()
-                .filter(|row| row["branch"] == branch)
-                .filter_map(|row| Some((row, super::commit_graph::release_tag(row)?)))
+                .filter_map(|row| Some((row,
+                    super::commit_graph::release_tag_for(row, &branch)?)))
                 .collect();
             if graph["truncated"] == true {
                 ui.weak("仅展示最近 5000 条提交中的标签版本。");
@@ -383,7 +388,9 @@ impl App {
                             "历史版本 {} · 只读",
                             graph_rows.iter()
                                 .find(|row| row["id"] == open)
-                                .and_then(super::commit_graph::release_tag)
+                                .and_then(|row| super::commit_graph::release_tag_for(
+                                    row, &branch)
+                                    .or_else(|| super::commit_graph::release_tag(row)))
                                 .unwrap_or("快照")
                         ))
                         .strong()
@@ -495,7 +502,10 @@ impl App {
                         "{} · {} · {} · {}",
                         s(commit, "branch"),
                         s(commit, "message"),
-                        super::commit_graph::release_tag(commit).unwrap_or("未打 Tag"),
+                        super::commit_graph::release_tag_for(
+                            commit, &self.index.canonical_branch)
+                            .or_else(|| super::commit_graph::release_tag(commit))
+                            .unwrap_or("未打 Tag"),
                         fmt_time(
                             commit
                                 .get("created_ms")

@@ -8,6 +8,29 @@ pub(super) fn release_tag(row: &Value) -> Option<&str> {
         .filter(|tag| !tag.is_empty())
 }
 
+/// The tag the named branch holds on this commit, if any.
+/// Tags are per (branch, commit): a commit created on main
+/// and tagged from dev has a dev tag the branch-blind `tag`
+/// field cannot attribute, so branch-scoped faces (history
+/// list, tag picker) must ask per branch or they read the
+/// commit as untagged on the very branch that tagged it.
+pub(super) fn release_tag_for<'a>(row: &'a Value, branch: &str) -> Option<&'a str> {
+    if let Some(tags) = row["tags"].as_array() {
+        return tags.iter()
+            .find(|t| t["branch"].as_str() == Some(branch))
+            .and_then(|t| t["tag"].as_str())
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty());
+    }
+    // Older server without the per-branch list: only the
+    // commit's own branch can claim the plain tag field.
+    if row["branch"].as_str() == Some(branch) {
+        release_tag(row)
+    } else {
+        None
+    }
+}
+
 // Keep the full graph for ancestry and publishing. Only the rows rendered
 // as versions are filtered, including in the topology view.
 fn tagged_rows(rows: &[Value]) -> Vec<&Value> {
@@ -732,7 +755,9 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(300.0)
                 .show(ui, |ui| {
-                    for row in rows.iter().filter(|row| release_tag(row).is_none()) {
+                    for row in rows.iter().filter(|row| {
+                        release_tag_for(row, &self.index.canonical_branch).is_none()
+                    }) {
                         let Some(id) = row["id"].as_str() else {
                             continue;
                         };
@@ -756,7 +781,8 @@ impl App {
         let Some((id, mut text)) = draft else { return };
         let Some(row) = rows
             .iter()
-            .find(|r| r["id"] == id && release_tag(r).is_none())
+            .find(|r| r["id"] == id
+                && release_tag_for(r, &self.index.canonical_branch).is_none())
         else {
             ui.data_mut(|d| d.remove::<(String, String)>(draft_key));
             return;
@@ -833,5 +859,22 @@ mod tag_tests {
         assert_eq!(tagged_ancestor(&by_id, "head"), Some("release"));
         assert_eq!(tagged_ancestor(&by_id, "missing"), None);
         assert_eq!(tagged_ancestor(&by_id, "cycle"), None);
+    }
+
+    #[test]
+    fn per_branch_tag_resolves_for_the_standing_branch() {
+        // Created on main, tagged from dev only.
+        let row = json!({"id":"c1", "branch":"main", "tag":"v1.0.0",
+            "tags":[{"branch":"dev","tag":"v1.0.0"}]});
+        assert_eq!(release_tag_for(&row, "dev"), Some("v1.0.0"));
+        assert_eq!(release_tag_for(&row, "main"), None);
+        let both = json!({"id":"c1", "branch":"main", "tag":"v1.0.0",
+            "tags":[{"branch":"dev","tag":"v2.0.0"},{"branch":"main","tag":"v1.0.0"}]});
+        assert_eq!(release_tag_for(&both, "dev"), Some("v2.0.0"));
+        assert_eq!(release_tag_for(&both, "main"), Some("v1.0.0"));
+        // Older server shape: plain tag belongs to its branch.
+        let legacy = json!({"id":"c1", "branch":"main", "tag":"v1.0.0"});
+        assert_eq!(release_tag_for(&legacy, "main"), Some("v1.0.0"));
+        assert_eq!(release_tag_for(&legacy, "dev"), None);
     }
 }

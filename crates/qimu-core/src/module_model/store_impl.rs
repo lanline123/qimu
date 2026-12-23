@@ -1902,23 +1902,57 @@ impl crate::store::Store {
     }
 
     pub fn module_index_commit_graph(&self, index_id: &str) -> Result<serde_json::Value, String> {
+        // Tags are per (branch, commit): a commit created on
+        // main and tagged from dev carries a dev tag only.
+        // Joining on the commit's own branch hid that tag
+        // everywhere (history face read it as untagged and
+        // the tag picker offered the commit again), so each
+        // row carries every branch's tag for the commit and
+        // the client picks the branch it is standing on.
+        // The plain `tag` field stays for branch-blind
+        // readers: the commit's own branch first, then any
+        // other branch in name order.
+        let mut tag_stmt = self.conn.prepare(
+            "SELECT commit_id,branch,tag FROM module_index_release_tags
+             WHERE index_id=?1 ORDER BY branch,tag",
+        ).map_err(|e| e.to_string())?;
+        let mut tags_by_commit: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for row in tag_stmt.query_map([index_id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+        ))).map_err(|e| e.to_string())? {
+            let (commit_id, branch, tag) = row.map_err(|e| e.to_string())?;
+            tags_by_commit.entry(commit_id).or_default().push((branch, tag));
+        }
+        drop(tag_stmt);
         let mut stmt = self.conn.prepare(
-            "SELECT c.id,c.branch,c.parent_commit_id,m.source_commit_id,c.author,c.message,c.created_ms,t.tag,
+            "SELECT c.id,c.branch,c.parent_commit_id,m.source_commit_id,c.author,c.message,c.created_ms,
                     (SELECT COUNT(*) FROM module_index_entries e WHERE e.commit_id=c.id),
                     (SELECT COUNT(*) FROM module_index_entries e WHERE e.commit_id=c.parent_commit_id)
              FROM module_index_commits c LEFT JOIN module_index_merge_parents m ON m.commit_id=c.id
-             LEFT JOIN module_index_release_tags t ON t.commit_id=c.id AND t.branch=c.branch AND t.index_id=c.index_id
              WHERE c.index_id=?1 AND EXISTS (SELECT 1 FROM module_indexes i WHERE i.id=c.index_id) ORDER BY c.created_ms DESC,c.rowid DESC LIMIT 5000"
         ).map_err(|e| e.to_string())?;
-        let commits = stmt.query_map([index_id], |r| Ok(serde_json::json!({
-            "id": r.get::<_, String>(0)?, "branch": r.get::<_, String>(1)?,
-            "parent_commit_id": r.get::<_, Option<String>>(2)?,
-            "merge_parent_id": r.get::<_, Option<String>>(3)?,
-            "author": r.get::<_, String>(4)?, "message": r.get::<_, String>(5)?,
-            "created_ms": r.get::<_, i64>(6)?, "tag": r.get::<_, Option<String>>(7)?,
-            "entry_count": r.get::<_, i64>(8)?, "previous_count": r.get::<_, i64>(9)?,
-        }))).map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let commits = stmt.query_map([index_id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+        ))).map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            .into_iter().map(|(id, branch, parent, merge_parent, author, message, created_ms, entry_count, previous_count)| {
+                let tags = tags_by_commit.get(&id).cloned().unwrap_or_default();
+                let tag = tags.iter().find(|(b, _)| *b == branch)
+                    .or_else(|| tags.first()).map(|(_, t)| t.clone());
+                serde_json::json!({
+                    "id": id, "branch": branch,
+                    "parent_commit_id": parent,
+                    "merge_parent_id": merge_parent,
+                    "author": author, "message": message,
+                    "created_ms": created_ms, "tag": tag,
+                    "tags": tags.iter().map(|(b, t)| serde_json::json!({"branch": b, "tag": t})).collect::<Vec<_>>(),
+                    "entry_count": entry_count, "previous_count": previous_count,
+                })
+            }).collect::<Vec<_>>();
         let total: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM module_index_commits WHERE index_id=?1 AND EXISTS (SELECT 1 FROM module_indexes WHERE id=?1)",
             [index_id], |r| r.get(0),
