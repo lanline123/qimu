@@ -129,8 +129,6 @@ impl App {
                             self.workspace_preferences(ui);
                             ui.add_space(6.0);
                             self.workspace_account_button(ui);
-                            ui.add_space(6.0);
-                            self.workspace_server_button(ui);
                         });
                     });
                 });

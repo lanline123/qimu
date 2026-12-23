@@ -1653,10 +1653,9 @@ impl App {
                         if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
                     Some(Ok(_)) => {
                         pe.lock_lost = true;
-                        self.msg = tr(
+                        self.say_important(tr(
                             "编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本",
-                        )
-                        .into();
+                        ));
                     }
                     Some(Err(e)) => {
                         crate::perf_log(&format!("editor lock heartbeat failed: {e}"));
@@ -1781,16 +1780,16 @@ impl App {
                 Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
                 Ok(_) => {
                     pe.lock_lost = true;
-                    self.msg =
-                        tr("这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本")
-                            .into();
+                    self.say_important(tr(
+                        "这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本",
+                    ));
                     return None;
                 }
                 Err(e) => {
-                    self.msg = craft_i18n::fmt(
+                    self.say_important(craft_i18n::fmt(
                         tr("覆盖保存失败：无法确认编辑占用（{e}）"),
                         &[("e", &e.to_string())],
-                    );
+                    ));
                     return None;
                 }
             }
@@ -1852,7 +1851,7 @@ impl App {
                     Some(pe.version_id.clone())
                 }
                 Err(e) => {
-                    self.msg = craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]);
+                    self.say_important(craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]));
                     None
                 }
             };

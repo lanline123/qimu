@@ -1,140 +1,103 @@
-use super::{
-    palette_color, tr, ACCENT_DEEP, CARD_BORDER, HOVER_BG, PANEL_BG, SEL_BG, TEXT_MAIN, TEXT_WEAK,
-};
+use super::{palette_color, tr, Conn, ConnStatus, CHIP_GREEN_FG, ROSE, TEXT_WEAK};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServerMenuAction {
     Select(usize),
     Disconnect(usize),
-    AddServer,
+    Manage,
 }
 
-pub(super) struct ServerMenuEntry<'a> {
-    pub name: &'a str,
-    pub detail: String,
-    pub status: &'a str,
-    pub status_color: egui::Color32,
-    pub active: bool,
-}
-
-#[derive(Default)]
-pub(super) struct ServerMenu {
-    open: bool,
-}
-
-impl ServerMenu {
-    pub fn is_open(&self) -> bool {
-        self.open
+pub(super) fn server_list(
+    ui: &mut egui::Ui,
+    connections: &[Conn],
+    active: Option<usize>,
+    offline: bool,
+) -> Option<ServerMenuAction> {
+    let mut action = None;
+    if !connections.is_empty() {
+        ui.strong(tr("我的组织"));
     }
-
-    pub fn set_open(&mut self, open: bool) {
-        self.open = open;
-    }
-
-    pub fn close(&mut self) {
-        self.open = false;
-    }
-
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        id: impl Into<egui::Id>,
-        entries: &[ServerMenuEntry<'_>],
-    ) -> Option<ServerMenuAction> {
-        if !self.open {
-            return None;
-        }
-
-        let mut action = None;
-        egui::Window::new(
-            egui::RichText::new(tr("切换服务器"))
-                .size(13.5)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-        )
-        .id(id.into())
-        .open(&mut self.open)
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 38.0))
-        .default_width(320.0)
-        .resizable(false)
-        .movable(false)
-        .collapsible(false)
-        .frame(
-            egui::Frame::NONE
-                .fill(palette_color(PANEL_BG))
-                .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER)))
-                .corner_radius(10)
-                .inner_margin(10),
-        )
-        .title_frame(
-            egui::Frame::NONE
-                .fill(palette_color(PANEL_BG))
-                .inner_margin(egui::Margin::symmetric(10, 6)),
-        )
-        .show(ctx, |ui| {
-            if entries.is_empty() {
-                ui.label(tr("暂无保存的服务器"));
-            }
-            for (index, entry) in entries.iter().enumerate() {
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 52.0),
-                    egui::Sense::click(),
-                );
-                if entry.active || response.hovered() {
-                    ui.painter().rect_filled(
-                        rect,
-                        6.0,
-                        palette_color(if entry.active { SEL_BG } else { HOVER_BG }),
-                    );
-                }
-                ui.painter().text(
-                    egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
-                    egui::Align2::LEFT_TOP,
-                    entry.name,
-                    egui::FontId::proportional(12.0),
-                    palette_color(if entry.active { ACCENT_DEEP } else { TEXT_MAIN }),
-                );
-                ui.painter().text(
-                    egui::pos2(rect.left() + 10.0, rect.top() + 31.0),
-                    egui::Align2::LEFT_TOP,
-                    &entry.detail,
-                    egui::FontId::proportional(10.5),
-                    palette_color(TEXT_WEAK),
-                );
-                ui.painter().text(
-                    egui::pos2(rect.right() - 10.0, rect.top() + 10.0),
-                    egui::Align2::RIGHT_TOP,
-                    entry.status,
-                    egui::FontId::proportional(10.5),
-                    entry.status_color,
-                );
-                if response.clicked() {
-                    action = Some(ServerMenuAction::Select(index));
-                }
-                ui.add_space(4.0);
-            }
-            ui.separator();
+    for (index, conn) in connections.iter().enumerate() {
+        let current = active == Some(index) && conn.status == ConnStatus::Connected;
+        let status = if current && offline {
+            ConnStatus::Failed
+        } else {
+            conn.status
+        };
+        ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                if ui.button(tr("添加服务器…")).clicked() {
-                    action = Some(ServerMenuAction::AddServer);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            entries.iter().any(|entry| entry.active),
-                            egui::Button::new(tr("断开当前服务器")),
+                let width = (ui.available_width() - 123.0).max(80.0);
+                ui.allocate_ui(egui::vec2(width, 42.0), |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        let name = if current {
+                            format!("✓ {}", conn.name)
+                        } else {
+                            conn.name.clone()
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate())
+                            .on_hover_text(&conn.name);
+                        let detail = if conn.username.is_empty() {
+                            conn.url.clone()
+                        } else {
+                            format!("{} · {}", conn.username, conn.url)
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&detail)
+                                    .small()
+                                    .color(palette_color(TEXT_WEAK)),
+                            )
+                            .truncate(),
                         )
-                        .clicked()
-                    {
-                        action = entries
-                            .iter()
-                            .position(|entry| entry.active)
-                            .map(ServerMenuAction::Disconnect);
+                        .on_hover_text(detail);
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if conn.status != ConnStatus::LoggedOut {
+                        ui.menu_button("…", |ui| {
+                            if ui.button(tr("断开连接")).clicked() {
+                                action = Some(ServerMenuAction::Disconnect(index));
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text(tr("更多操作"));
+                    }
+                    if current && status == ConnStatus::Connected {
+                        ui.colored_label(palette_color(CHIP_GREEN_FG), tr("已连接"));
+                    } else {
+                        let label = match status {
+                            ConnStatus::LoggedOut => tr("登录"),
+                            ConnStatus::Connected => tr("切换"),
+                            ConnStatus::Failed => tr("重试"),
+                        };
+                        if ui.button(label).clicked() {
+                            action = Some(ServerMenuAction::Select(index));
+                        }
+                        if status == ConnStatus::Failed {
+                            ui.colored_label(palette_color(ROSE), "⚠")
+                                .on_hover_text(tr("连接失败"));
+                        }
                     }
                 });
             });
         });
-        action
     }
+    let connect = if connections.is_empty() {
+        tr("连接组织")
+    } else {
+        tr("连接其他组织")
+    };
+    if ui
+        .add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new(format!("+ {connect}")),
+        )
+        .clicked()
+    {
+        action = Some(ServerMenuAction::Manage);
+    }
+    action
 }

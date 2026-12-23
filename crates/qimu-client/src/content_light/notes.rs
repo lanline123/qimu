@@ -47,7 +47,7 @@ impl App {
         let vid = s(&light.version, "id");
         let slot = light.slot;
         let Some(cref) = light.canon_notes.get(&(vid.clone(), slot)).cloned() else {
-            self.msg = "讲稿保存失败：页面信息未就绪".into();
+            self.say_important("讲稿保存失败：页面信息未就绪");
             return;
         };
         if light.cur_page().is_some_and(|p| p.note == new_text) {
@@ -120,7 +120,7 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+            Err(e) => self.say_important(format!("讲稿保存失败：{e}")),
         }
     }
 

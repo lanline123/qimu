@@ -2845,7 +2845,7 @@ impl App {
                     pe.save_failed = self.land_overwrite(pe, bytes).is_none();
                 }
                 Err(e) => {
-                    self.msg = format!("覆盖保存失败：{e}");
+                    self.say_important(format!("覆盖保存失败：{e}"));
                     pe.save_failed = true;
                 }
             }

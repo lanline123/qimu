@@ -1369,3 +1369,72 @@ fn showroom_estimate_includes_the_manifest_it_would_write() {
     let material = Package::load(&material).unwrap().to_delivery_bytes().unwrap();
     assert!(deck.len() > material.len());
 }
+
+#[test]
+fn index_direct_show_matches_export_and_preserves_frozen_notes() {
+    use crate::{App, direct_show::ShowModelStore};
+    use qimu_core::module_model::{ModuleIndexEntry, PublishStrategy, VersionKind};
+    let dir = TestDir::new();
+    let local = LocalStore::open(&dir.0).unwrap();
+    let (id, commit) = {
+        let mut store = local.store.lock().unwrap();
+        let module = store.create_module_record("test", "").unwrap();
+        let draft = store.create_module_version(&module.id, VersionKind::Draft, None).unwrap();
+        for n in 0..12 {
+            let key = format!("page-{n}");
+            store.append_module_page_content_with_notes(
+                &draft.id, "zh", &page_package(&key), &key, &key, "", &key,
+            ).unwrap();
+        }
+        let version = store.formalize_module_version(&draft.id, qimu_core::semver::Increment::Patch).unwrap();
+        let index = store.create_module_index_in_group("test", "g1", "").unwrap();
+        let entry = ModuleIndexEntry {
+            version_id: version.id.clone(),
+            language: "zh".into(),
+            policy_json: serde_json::json!({"mode":"latest"}).to_string(),
+            entry_json: serde_json::json!({
+                "entry_id":"first", "module_id":module.id, "version_id":version.id,
+                "page_order": (0..12).rev().collect::<Vec<_>>(),
+            }).to_string(),
+        };
+        let commit = store.commit_module_index_entries(&index.id, "main", "test", "v1", &[entry]).unwrap();
+        store.set_module_index_pins_with_strategy(&index.id, &commit, Some(PublishStrategy::Frozen)).unwrap();
+        (index.id, commit)
+    };
+    let selection = serde_json::json!({"branch":"main","language":"zh"});
+    assert!(App::local_index_show_spec(&local, &id, &selection, &|| true).is_err());
+    let mut models = ShowModelStore::new();
+    let mut expected = None;
+    for route in ["direct", "assembled", "repeat"] {
+        let (doc, snapshot) = if route == "assembled" {
+            let (bytes, count, snapshot) = App::local_index_deck(&local, &id, &selection, &|| false).unwrap();
+            assert_eq!(count, 12);
+            crate::release_ui::check_show(&bytes, None, &|| false).unwrap();
+            let file = deckcraft_engine::cmd::file::loaded_file("test.pptx", &bytes).unwrap();
+            (std::sync::Arc::new(file.doc), snapshot)
+        } else {
+            let (spec, snapshot) = App::local_index_show_spec(&local, &id, &selection, &|| false).unwrap();
+            crate::release_ui::check_show_spec(&spec.pages, None, &|| false).unwrap();
+            let (doc, _) = models.build(&spec, &|| false).unwrap();
+            (doc, snapshot)
+        };
+        assert_eq!(snapshot["entries"][0]["page_count"], 12);
+        assert!(snapshot["entries"][0]["entry_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(snapshot["commit_id"], commit);
+        assert_eq!(doc.slides.len(), 12);
+        let notes = doc.slides.iter().map(|s| s.notes.text()).collect::<Vec<_>>();
+        assert_eq!(notes[0], "page-11");
+        assert_eq!(notes[11], "page-0");
+        let result = (snapshot, notes);
+        assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
+    }
+    assert_eq!(models.stats.l2_hits, 1);
+    let history = serde_json::json!({"commit_id":commit,"language":"zh"});
+    let (spec, _) = App::local_index_show_spec(&local, &id, &history, &|| false).unwrap();
+    local.store.lock().unwrap().set_module_page_notes_text(&spec.pages[0].page_id, "edited").unwrap();
+    let pins = serde_json::json!({"pins":true,"language":"zh"});
+    let (frozen, _) = App::local_index_show_spec(&local, &id, &pins, &|| false).unwrap();
+    assert_eq!(frozen.scripts[0], "page-11");
+    let (live, _) = App::local_index_show_spec(&local, &id, &selection, &|| false).unwrap();
+    assert_eq!(live.scripts[0], "edited");
+}

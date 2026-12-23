@@ -95,6 +95,54 @@ impl App {
         selection: &Value,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<u8>, i64, Value), String> {
+        let (packages, scripts, snapshot) = Self::local_index_material(
+            local, index_id, selection, cancelled,
+            |store, _, hash| qimu_core::pptx::Package::load(&store.file_get(hash)?),
+        )?;
+        let bytes = Self::assemble_index_pages(&packages, &scripts, cancelled)?;
+        Ok((bytes, packages.len() as i64, snapshot))
+    }
+
+    pub(crate) fn assemble_index_pages(
+        packages: &[qimu_core::pptx::Package],
+        scripts: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, String> {
+        let mut deck = qimu_core::assemble::assemble(packages)?;
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
+        for (slot, script) in scripts.iter().enumerate() {
+            if !script.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut deck, slot, script);
+            }
+        }
+        deck.to_bytes()
+    }
+
+    pub(crate) fn local_index_show_spec(
+        local: &crate::local_store::LocalStore,
+        index_id: &str,
+        selection: &Value,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(crate::direct_show::ShowDeckSpec, Value), String> {
+        let (pages, scripts, snapshot) = Self::local_index_material(
+            local, index_id, selection, cancelled,
+            |store, id, hash| Ok(crate::direct_show::SpecPage::new(
+                id.to_owned(), hash.to_owned(), store.file_reader(hash)?,
+            )),
+        )?;
+        let spec = crate::direct_show::ShowDeckSpec { pages, scripts, personalize: None };
+        Ok((spec, snapshot))
+    }
+
+    fn local_index_material<T>(
+        local: &crate::local_store::LocalStore,
+        index_id: &str,
+        selection: &Value,
+        cancelled: &dyn Fn() -> bool,
+        capture: impl Fn(&qimu_core::store::Store, &str, &str) -> Result<T, String>,
+    ) -> Result<(Vec<T>, Vec<String>, Value), String> {
         // A cancelled show preparation must not run the whole
         // assembly anyway: Esc-then-retry would otherwise stack
         // full-deck workers behind the store lock.
@@ -126,10 +174,16 @@ impl App {
                 store.read_module_index_entries_resolved_for_language(&commit_id, requested)?
             };
             let (entries, missing_modules) = store.playable_index_entries(index_id, pins, entries)?;
-            let (packages, bindings, scripts) = if pins {
-                store.strategy_export_material(index_id, &entries)?
-            } else {
-                store.canon_export_material(&entries)?
+            let read = |id: &str, hash: &str| {
+                if cancelled() { return Err(crate::tr("放映已取消").into()); }
+                capture(&store, id, hash)
+            };
+            let frozen = pins && store.get_module_index_publish_strategy(index_id)?
+                == qimu_core::module_model::PublishStrategy::Frozen;
+            let material = if frozen { store.frozen_material_with(index_id, read)? } else { None };
+            let (packages, bindings, scripts) = match material {
+                Some(material) => material,
+                None => store.canon_material_with(&entries, read)?,
             };
             let rows: Vec<_> = bindings.iter().enumerate().map(|(i, binding)| json!({
                 "entry_id": entries.get(i)
@@ -161,16 +215,7 @@ impl App {
                 tr("没有可用页面，请恢复或替换缺失模块").to_string()
             } else { tr("没有可导出的页面").to_string() });
         }
-        let mut deck = qimu_core::assemble::assemble(&packages)?;
-        if cancelled() {
-            return Err(crate::tr("放映已取消").into());
-        }
-        for (slot, script) in scripts.iter().flatten().enumerate() {
-            if !script.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut deck, slot, script);
-            }
-        }
-        Ok((deck.to_bytes()?, packages.len() as i64, snapshot))
+        Ok((packages, scripts.into_iter().flatten().collect(), snapshot))
     }
 
     /// Server leg of the index deck (audit B1): the export
@@ -348,6 +393,16 @@ impl App {
     /// views-unification construction, an index plays as
     /// the deck its entries resolve to.
     pub(crate) fn open_canonical_index_show(&mut self, index_id: &str, mode: DcMode) {
+        let local_index = self.local.as_ref().and_then(|local| {
+            local.lock_timed("index_show").get_module_index(index_id).ok().flatten()
+        });
+        if let Some(index) = local_index {
+            match self.canonical_index_export_selection(index_id) {
+                Ok(selection) => self.queue_index_show(index.name, index_id.to_owned(), selection, mode),
+                Err(e) => self.say(craft_i18n::fmt(tr("演示失败：{e}"), &[("e", &e)])),
+            }
+            return;
+        }
         let indexes = self
             .call_work("GET", "/v1/module-indexes", None)
             .ok()
@@ -358,15 +413,6 @@ impl App {
             .find(|ix| s(ix, "id") == index_id)
             .map(|ix| s(ix, "name"))
             .unwrap_or_default();
-        if self.local.as_ref().is_some_and(|local| {
-            local.lock_timed("index_show").get_module_index(index_id).ok().flatten().is_some()
-        }) {
-            match self.canonical_index_export_selection(index_id) {
-                Ok(selection) => self.queue_index_show(name, index_id.to_owned(), selection, mode),
-                Err(e) => self.say(craft_i18n::fmt(tr("演示失败：{e}"), &[("e", &e)])),
-            }
-            return;
-        }
         match self.canonical_index_deck_from_server(index_id) {
             Ok((bytes, count, snapshot)) => {
                 if let Some(from) = self.index_show_start(&snapshot, count.max(0) as usize) {

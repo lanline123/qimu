@@ -701,7 +701,7 @@ impl App {
     /// overwritten — each side edits its own library.
     pub(super) fn finish_link_update(&mut self, report: &Value) {
         if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
-            self.msg = format!("分享新版自动同步失败：{e}");
+            self.say_important(format!("分享新版自动同步失败：{e}"));
             return;
         }
         if report["updated"] != true {

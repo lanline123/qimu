@@ -118,6 +118,33 @@ struct Ready {
 }
 type PreparedResult = Result<Option<Ready>, String>;
 
+fn assemble_index_fallback(
+    spec: &ShowDeckSpec,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Arc<deckcraft_model::Presentation>, BuildDamage), String> {
+    let mut packages = Vec::with_capacity(spec.pages.len());
+    for page in &spec.pages {
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
+        packages.push(qimu_core::pptx::Package::load(page.package()?)?);
+    }
+    let bytes = App::assemble_index_pages(&packages, &spec.scripts, cancelled)?;
+    drop(packages);
+    if cancelled() {
+        return Err(crate::tr("放映已取消").into());
+    }
+    let loaded = deckcraft_engine::cmd::file::loaded_file("index.pptx", &bytes)
+        .map_err(|e| e.to_string())?;
+    let damage = BuildDamage {
+        lost_slides: loaded.damaged.slides.len(),
+        import_warnings: loaded.damaged.warnings.len(),
+        damaged_media: loaded.damaged.media.len(),
+        ..Default::default()
+    };
+    Ok((Arc::new(loaded.doc), damage))
+}
+
 impl BarShow {
     fn prepare(
         &self,
@@ -128,6 +155,7 @@ impl BarShow {
         on_preview: &dyn Fn(EarlyPreview),
     ) -> PreparedResult {
         let started = Instant::now();
+        let mut index_snapshot = None;
         let spec = match &self.source {
             Source::Pages {
                 stored: Some((item, language)),
@@ -140,60 +168,9 @@ impl BarShow {
                 Some(local.module_show_spec(versions, None, speculative, cancelled)?)
             }
             Source::Index { id, selection } => {
-                // Pinned, frozen and historical index snapshots must go through
-                // the exact same resolver as export. Skip the base64 round-trip.
-                let (bytes, _, snapshot) =
-                    App::local_index_deck(local, id, selection, cancelled)?;
-                let read_ms = started.elapsed().as_millis();
-                // Preflight and whole-deck parse read the
-                // same assembled bytes independently; overlap
-                // them (2026-12-23 load speedup). The index
-                // road has no page fragments, so it also has
-                // no early first frame: the host page stays
-                // up until the parse lands.
-                let (notice, check_ms, loaded, build_ms) = std::thread::scope(|scope| {
-                    let check = scope.spawn(|| {
-                        let t = Instant::now();
-                        let notice = crate::release_ui::check_show(&bytes, None, cancelled);
-                        (notice, t.elapsed().as_millis())
-                    });
-                    let t = Instant::now();
-                    let loaded = deckcraft_engine::cmd::file::loaded_file("index.pptx", &bytes)
-                        .map_err(|e| e.to_string());
-                    let build_ms = t.elapsed().as_millis();
-                    let (notice, check_ms) =
-                        check.join().expect("show preflight worker panicked");
-                    (notice, check_ms, loaded, build_ms)
-                });
-                let notice = notice?;
-                if cancelled() {
-                    return Ok(None);
-                }
-                let loaded = loaded?;
-                let build_damage = BuildDamage {
-                    lost_slides: loaded.damaged.slides.len(),
-                    import_warnings: loaded.damaged.warnings.len(),
-                    damaged_media: loaded.damaged.media.len(),
-                    ..Default::default()
-                };
-                let prepared = PreparedShow {
-                    doc: Arc::new(loaded.doc),
-                    build_damage,
-                    notice,
-                    started,
-                    preview: None,
-                    timings: ShowTimings {
-                        read_ms,
-                        check_ms,
-                        build_ms,
-                        preview_ms: 0,
-                        preview_ready_ms: None,
-                    },
-                };
-                return Ok(Some(Ready {
-                    prepared,
-                    index_snapshot: Some(snapshot),
-                }));
+                let (spec, snapshot) = App::local_index_show_spec(local, id, selection, cancelled)?;
+                index_snapshot = Some(snapshot);
+                Some(spec)
             }
         };
         // A cancelled spec read reports as "no spec" on some
@@ -235,7 +212,8 @@ impl BarShow {
             let mut early_preview: Option<egui::ColorImage> = None;
             let mut preview_ms = 0;
             let mut preview_ready_ms = None;
-            if !cancelled() && !models.deck_cached(&spec) {
+            // Index playback resolves its starting offset on the UI thread.
+            if index_snapshot.is_none() && !cancelled() && !models.deck_cached(&spec) {
                 if let Some(slide_size) =
                     models.start_preview_slide_size(&spec, from, cancelled)
                 {
@@ -259,9 +237,22 @@ impl BarShow {
             }
             let build_started = Instant::now();
             let built = models.build(&spec, cancelled);
-            let build_ms = build_started.elapsed().as_millis();
+            let mut build_ms = build_started.elapsed().as_millis();
             let (notice, check_ms) = check.join().expect("show preflight worker panicked");
             let prepared = notice.and_then(|notice| {
+                // Only retry a failed model build after preflight accepted the
+                // pages. Reuse the captured readers and notes, even if edited.
+                let built = built.or_else(|error| {
+                    if index_snapshot.is_none() || cancelled() {
+                        return Err(error);
+                    }
+                    models.stats.fallbacks += 1;
+                    crate::perf_log(&format!("show.index fallback={error}"));
+                    let retry = Instant::now();
+                    let result = assemble_index_fallback(&spec, cancelled);
+                    build_ms += retry.elapsed().as_millis();
+                    result
+                });
                 built.map(|(doc, build_damage)| PreparedShow {
                     doc,
                     build_damage,
@@ -303,7 +294,7 @@ impl BarShow {
             prepared.preview = Some(image);
         // Never reveal a later animation step, a media poster or
         // unsubstituted customer fields while the renderer starts.
-        } else if spec.personalize.is_none()
+        } else if index_snapshot.is_none() && spec.personalize.is_none()
             && prepared.build_damage.lost_slides == 0
             && prepared
                 .doc
@@ -341,7 +332,7 @@ impl BarShow {
         ));
         Ok(Some(Ready {
             prepared,
-            index_snapshot: None,
+            index_snapshot,
         }))
     }
 

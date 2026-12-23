@@ -269,21 +269,18 @@ impl App {
         self.refresh_messages();
     }
 
-    /// Record one operation-feedback message in the local
-    /// mirror (kind `system`, titled by the feedback text
-    /// itself — the old fixed 「会话消息」 title is gone). Called
-    /// from the toast path, once per message change. Without a
-    /// local library this is a no-op (the in-memory toast
-    /// history remains the fallback face).
-    pub(super) fn persist_system_message(&mut self, text: &str) {
-        if self.local.is_none() || text.is_empty() {
+    /// Only events requiring follow-up belong in the inbox. Persist at
+    /// the event source so a later toast in the same frame cannot hide it.
+    pub(super) fn say_important(&mut self, text: impl Into<String>) {
+        self.say(text);
+        if self.local.is_none() || self.msg.is_empty() {
             return;
         }
         let _ = self.call_work(
             "POST",
             "/v1/local-messages/system",
             Some(json!({
-                "title": text,
+                "title": self.msg,
                 "body": "",
                 "user_id": self.user_id(),
             })),

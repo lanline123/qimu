@@ -387,8 +387,10 @@ pub enum ExportMaterial {
 /// (page packages, manifest bindings, per-entry
 /// speaker scripts) — the tuple both export
 /// funnels produce.
-pub type ExportMaterialTuple = (
-    Vec<crate::pptx::Package>,
+pub type ExportMaterialTuple = IndexMaterial<crate::pptx::Package>;
+
+pub type IndexMaterial<T> = (
+    Vec<T>,
     Vec<crate::manifest::Binding>,
     Vec<Vec<String>>,
 );
@@ -606,10 +608,21 @@ impl Store {
         )>,
         String,
     > {
+        self.frozen_material_with(index_id, |_, hash| {
+            crate::pptx::Package::load(&self.file_get(hash)?)
+        })
+    }
+
+    /// Always capture from the published hash, even if the live page changed.
+    pub fn frozen_material_with<T>(
+        &self,
+        index_id: &str,
+        mut capture: impl FnMut(&str, &str) -> Result<T, String>,
+    ) -> Result<Option<IndexMaterial<T>>, String> {
         let Some(manifest) = self.read_module_index_frozen_manifest(index_id)? else {
             return Ok(None);
         };
-        let mut pkgs: Vec<crate::pptx::Package> = Vec::new();
+        let mut pkgs = Vec::new();
         let mut bindings: Vec<crate::manifest::Binding> = Vec::new();
         let mut binding_scripts: Vec<Vec<String>> = Vec::new();
         for entry in &manifest.entries {
@@ -623,10 +636,9 @@ impl Store {
                 if page.content_hash.is_empty() {
                     return Err(format!("冻结清单页面内容哈希为空：{}", page.page_id));
                 }
-                let bytes = self.file_get(&page.content_hash).map_err(|e| {
-                    format!("冻结清单页面内容不存在（页 {}）：{e}", page.page_id)
-                })?;
-                pkgs.push(crate::pptx::Package::load(&bytes)?);
+                pkgs.push(capture(&page.page_id, &page.content_hash).map_err(|e| {
+                    format!("冻结清单页面内容无法读取（页 {}）：{e}", page.page_id)
+                })?);
                 let notes_bytes = self.file_get(&page.notes_hash).map_err(|e| {
                     format!("冻结清单讲稿不存在（页 {}）：{e}", page.page_id)
                 })?;

@@ -1,8 +1,7 @@
 use super::*;
 use crate::account_menu::{AccountMenu, AccountMenuAction, AccountMenuEntry};
-use crate::server_menu::{ServerMenu, ServerMenuAction, ServerMenuEntry};
+use crate::server_menu::ServerMenuAction;
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 thread_local! {
@@ -189,11 +188,6 @@ pub(super) struct SearchHit {
     pub(super) target: SearchTarget,
 }
 
-struct WorkspaceMessage {
-    body: String,
-    at: f64,
-}
-
 #[derive(Default)]
 pub(super) struct WorkspaceControls {
     pub(super) search_text: String,
@@ -235,32 +229,17 @@ pub(super) struct WorkspaceControls {
     /// was unreachable by mouse and keyboard alike.
     pub(super) msg_card_rects: std::collections::HashMap<String, egui::Rect>,
     search_error: Option<String>,
-    messages: VecDeque<WorkspaceMessage>,
     pub(super) unread: usize,
-    server_menu: ServerMenu,
     account_menu: AccountMenu,
 }
 
 impl WorkspaceControls {
-    pub(super) fn record_message(&mut self, message: &str, now: f64, mark_unread: bool) {
-        if !message.is_empty() {
-            self.messages.push_front(WorkspaceMessage {
-                body: message.into(),
-                at: now,
-            });
-            self.messages.truncate(30);
-            if mark_unread {
-                self.unread = (self.unread + 1).min(30);
-            }
-        }
-    }
-
     /// Either toolbar popup menu (account / server) is open.
     /// A popup menu owns the user's attention while it is up,
     /// so global shortcuts (the deckbar Delete key) stand down
     /// until it closes.
     pub(super) fn menu_open(&self) -> bool {
-        self.account_menu.is_open() || self.server_menu.is_open()
+        self.account_menu.is_open()
     }
 }
 
@@ -410,22 +389,42 @@ impl App {
         }
     }
 
+    fn workspace_account_name(&self) -> String {
+        match self.user.as_ref() {
+            Some(user) => {
+                let name = s(user, "display_name");
+                if name.is_empty() {
+                    s(user, "username")
+                } else {
+                    name
+                }
+            }
+            None => tr("本地工作区").to_string(),
+        }
+    }
+
+    fn workspace_offline(&self) -> bool {
+        self.active
+            .and_then(|i| self.conns.get(i))
+            .is_some_and(|c| {
+                c.status == ConnStatus::Failed
+                    || (c.status == ConnStatus::Connected && self.org_unreachable.get())
+            })
+    }
+
     pub(super) fn workspace_account_button(&mut self, ui: &mut egui::Ui) {
         use craft_ui::buttons::{ButtonVisuals, IconButton, IconButtonStyle};
-        let name = self
-            .user
-            .as_ref()
-            .map(|user| s(user, "display_name"))
-            .filter(|name| !name.is_empty())
-            .unwrap_or_default();
-        let text = if self.user.is_some() {
-            if name.is_empty() {
-                self.role()
+        let text = if self.workspace_offline() {
+            format!("⚠ {}", self.active_server_label())
+        } else if self.user.is_some() {
+            let name = if self.in_admin_identity() {
+                tr("管理员").to_string()
             } else {
-                format!("{name} · {}", self.role())
-            }
+                self.workspace_account_name()
+            };
+            format!("{} · {name}", self.active_server_label())
         } else {
-            tr("本地工作区").to_string()
+            self.workspace_account_name()
         };
         let font = egui::FontId::proportional(12.0);
         let full_label = ui.painter().layout_no_wrap(
@@ -433,14 +432,7 @@ impl App {
             font.clone(),
             palette_color(TEXT_WEAK),
         );
-        // The button hugs its label (10px of padding per side,
-        // the measure the server button below also uses) between
-        // the 92px floor and the 204px cap in the width formula.
-        // A label too wide for the cap is ellipsized to fit
-        // instead of running into the clip rect mid-glyph, and
-        // the hover then carries the full text so a long name
-        // stays readable.
-        let (label, truncated) = if full_label.size().x + 20.0 <= 204.0 {
+        let (label, truncated) = if full_label.size().x + 32.0 <= 204.0 {
             (full_label, false)
         } else {
             let mut shown = text.clone();
@@ -450,7 +442,7 @@ impl App {
                     font.clone(),
                     palette_color(TEXT_WEAK),
                 );
-                if candidate.size().x + 20.0 <= 204.0 || shown.is_empty() {
+                if candidate.size().x + 32.0 <= 204.0 || shown.is_empty() {
                     break candidate;
                 }
                 shown.pop();
@@ -460,7 +452,7 @@ impl App {
         let hover_text = if truncated {
             text.clone()
         } else {
-            tr("账户信息").to_string()
+            tr("工作区与账户").to_string()
         };
         let rest = ButtonVisuals {
             fill: egui::Color32::TRANSPARENT,
@@ -480,105 +472,32 @@ impl App {
             corner_radius: egui::CornerRadius::same(6),
             focus_stroke: egui::Stroke::new(1.0, ACCENT),
         };
-        let width = (label.size().x + 20.0).clamp(92.0, 204.0);
-        if IconButton::new(tr("账户信息"), egui::vec2(width, 24.0), &style)
+        let width = (label.size().x + 32.0).clamp(92.0, 204.0);
+        if IconButton::new(tr("工作区与账户"), egui::vec2(width, 24.0), &style)
             .selected(self.workspace_controls.account_menu.is_open())
             .show(ui, |ui, rect, tint| {
                 ui.painter()
                     .with_clip_rect(rect)
                     .galley_with_override_text_color(
                         egui::pos2(
-                            rect.center().x - label.size().x / 2.0,
+                            rect.center().x - 6.0 - label.size().x / 2.0,
                             rect.center().y - label.size().y / 2.0,
                         ),
                         label.clone(),
                         tint,
                     );
+                let center = egui::pos2(rect.right() - 11.0, rect.center().y);
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![center + egui::vec2(-3.5, -1.5), center + egui::vec2(3.5, -1.5),
+                         center + egui::vec2(0.0, 2.5)], tint, egui::Stroke::NONE,
+                ));
             })
             .on_hover_text(hover_text)
             .clicked()
         {
-            self.workspace_controls.server_menu.close();
             self.workspace_controls
                 .account_menu
                 .set_open(!self.workspace_controls.account_menu.is_open());
-        }
-    }
-
-    pub(super) fn workspace_server_button(&mut self, ui: &mut egui::Ui) {
-        use craft_ui::buttons::{ButtonVisuals, IconButton, IconButtonStyle};
-        let placeholder = if self.conns.is_empty() { tr("连接组织") } else { tr("选择服务器") };
-        let active_name = self
-            .active
-            .and_then(|index| self.conns.get(index))
-            .filter(|conn| {
-                conn.token.is_some() && conn.status == ConnStatus::Connected
-            })
-            .map(|conn| conn.name.clone());
-        let name = active_name.unwrap_or_else(|| placeholder.to_string());
-        let mut widest: Option<(&str, f32)> = None;
-        for conn in self.conns.iter().filter(|conn| {
-            conn.token.is_some() && conn.status == ConnStatus::Connected
-        }) {
-            let width = ui
-                .painter()
-                .layout_no_wrap(
-                    conn.name.clone(),
-                    egui::FontId::proportional(12.0),
-                    palette_color(TEXT_WEAK),
-                )
-                .size()
-                .x;
-            if widest.is_none_or(|(_, current)| width > current) {
-                widest = Some((&conn.name, width));
-            }
-        }
-        let label = short_label(ui, &name, palette_color(TEXT_WEAK), 180.0);
-        let rest = ButtonVisuals {
-            fill: egui::Color32::TRANSPARENT,
-            stroke: egui::Stroke::NONE,
-            icon: palette_color(TEXT_WEAK),
-        };
-        let hovered = ButtonVisuals {
-            fill: palette_color(PRESSED_BG),
-            icon: palette_color(TEXT_MAIN),
-            ..rest
-        };
-        let style = IconButtonStyle {
-            normal: rest,
-            hovered,
-            pressed: Some(hovered),
-            selected: hovered,
-            corner_radius: egui::CornerRadius::same(6),
-            focus_stroke: egui::Stroke::new(1.0, ACCENT),
-        };
-        let text_width = widest.map_or(label.size().x, |(_, width)| width);
-        let width = (text_width.max(label.size().x) + 20.0).clamp(72.0, 200.0);
-        let action = if self.conns.is_empty() { tr("连接组织") } else { tr("切换服务器") };
-        if IconButton::new(action, egui::vec2(width, 24.0), &style)
-            .selected(self.workspace_controls.server_menu.is_open())
-            .show(ui, |ui, rect, tint| {
-                ui.painter()
-                    .with_clip_rect(rect)
-                    .galley_with_override_text_color(
-                        egui::pos2(rect.left() + 10.0, rect.center().y - label.size().y / 2.0),
-                        label.clone(),
-                        tint,
-                    );
-            })
-            .on_hover_text(if self.conns.is_empty() { action.to_string() } else { format!("{action} · {name}") })
-            .clicked()
-        {
-            self.workspace_controls.account_menu.close();
-            if self.conns.is_empty() {
-                self.workspace_controls.server_menu.close();
-                self.navigate_to(Page::Settings);
-                self.select_settings_section("服务器");
-                return;
-            }
-            self.workspace_controls
-                .server_menu
-                .set_open(!self.workspace_controls.server_menu.is_open());
         }
     }
 
@@ -969,57 +888,20 @@ impl App {
     }
 
     pub(super) fn workspace_control_windows(&mut self, ctx: &egui::Context) {
-        // Customer display mode carries no chrome (shell.rs
-        // stands the menu bar/toolbar down): a menu left open
-        // on entry must not float over the customer face —
-        // the account menu now holds the identity switch and
-        // logout. Close both and skip rendering; exiting the
-        // mode does not resurrect them.
         if self.pd_customer_active() {
             self.workspace_controls.account_menu.close();
-            self.workspace_controls.server_menu.close();
             return;
         }
         if self.workspace_controls.account_menu.is_open() {
-            let display_name = self
-                .user
-                .as_ref()
-                .map(|user| s(user, "display_name"))
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| {
-                    if self.user.is_some() {
-                        s(self.user.as_ref().unwrap(), "username")
-                    } else {
-                        tr("未登录").to_string()
-                    }
-                });
-            let username = self
-                .user
-                .as_ref()
-                .map(|user| s(user, "username"))
-                .unwrap_or_default();
-            let role = if self.user.is_some() {
-                self.role()
-            } else {
-                String::new()
-            };
+            let display_name = self.workspace_account_name();
+            let role = self.role();
             let server = self.active_server_label();
-            let email = if self.user.is_some() {
-                self.settings.profile.get("email").cloned().unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let phone = if self.user.is_some() {
-                self.settings.profile.get("phone").cloned().unwrap_or_default()
-            } else {
-                String::new()
-            };
             let entry = AccountMenuEntry {
                 name: &display_name,
                 role: &role,
-                username: &username,
-                email: &email,
-                phone: &phone,
+                connections: &self.conns,
+                active: self.active,
+                offline: self.workspace_offline(),
                 server: &server,
                 signed_in: self.user.is_some(),
                 identity: self.identity(),
@@ -1047,49 +929,21 @@ impl App {
                         }
                     }
                     AccountMenuAction::Logout => self.logout(),
-                    AccountMenuAction::Login => self.login_open = true,
-                }
-            }
-        }
-        if self.workspace_controls.server_menu.is_open() {
-            let entries: Vec<_> = self
-                .conns
-                .iter()
-                .enumerate()
-                .map(|(index, conn)| {
-                    let detail = if conn.username.is_empty() {
-                        conn.url.clone()
-                    } else {
-                        format!("{} · {}", conn.url, conn.username)
-                    };
-                    let (status, color) = match conn.status {
-                        ConnStatus::Connected => ("已连接", palette_color(CHIP_GREEN_FG)),
-                        ConnStatus::Failed => ("连接失败", palette_color(ROSE)),
-                        ConnStatus::LoggedOut => ("未登录", palette_color(TEXT_WEAK)),
-                    };
-                    ServerMenuEntry {
-                        name: &conn.name,
-                        detail,
-                        status,
-                        status_color: color,
-                        active: self.active == Some(index),
-                    }
-                })
-                .collect();
-            let controls = &mut self.workspace_controls;
-            if let Some(action) =
-                controls
-                    .server_menu
-                    .show(ctx, egui::Id::unique("workspace-server-menu"), &entries)
-            {
-                controls.server_menu.close();
-                match action {
-                    ServerMenuAction::AddServer => {
+                    AccountMenuAction::Server(ServerMenuAction::Manage) => {
                         self.navigate_to(Page::Settings);
                         self.select_settings_section("服务器");
                     }
-                    ServerMenuAction::Select(index) => self.activate(index),
-                    ServerMenuAction::Disconnect(index) => self.disconnect_conn(index),
+                    AccountMenuAction::Server(ServerMenuAction::Select(index)) => {
+                        // Activate first so the login form targets the selected organization.
+                        self.password.clear();
+                        self.activate(index);
+                        if self.conns[index].status != ConnStatus::Connected {
+                            self.login_open = true;
+                        }
+                    }
+                    AccountMenuAction::Server(ServerMenuAction::Disconnect(index)) => {
+                        self.disconnect_conn(index);
+                    }
                 }
             }
         }

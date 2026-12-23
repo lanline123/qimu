@@ -957,7 +957,7 @@ impl App {
         self.user = None;
         self.clear_account_state();
         self.persist_conns();
-        self.msg = "登录已过期，已停止访问服务器，请重新登录".into();
+        self.say_important("登录已过期，已停止访问服务器，请重新登录");
     }
 
     /// Local work uses need_identity_local. Organization actions require login.

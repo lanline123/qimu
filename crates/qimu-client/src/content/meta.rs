@@ -134,7 +134,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.say(format!("{}：{e}", tr("保存失败")));
+                    self.say_important(format!("{}：{e}", tr("保存失败")));
                 }
             }
             return;

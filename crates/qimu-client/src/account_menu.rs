@@ -1,7 +1,6 @@
 use super::role_visibility::Identity;
-use super::{
-    palette_color, tr, ACCENT, CARD_BORDER, FIELD_BG, PANEL_BG, ROSE, TEXT_MAIN, TEXT_WEAK,
-};
+use super::server_menu::{server_list, ServerMenuAction};
+use super::{palette_color, tr, Conn, CARD_BORDER, FIELD_BG, PANEL_BG, ROSE, TEXT_MAIN, TEXT_WEAK};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,15 +8,15 @@ pub(super) enum AccountMenuAction {
     SetIdentity(Identity),
     OpenProfile,
     Logout,
-    Login,
+    Server(ServerMenuAction),
 }
 
 pub(super) struct AccountMenuEntry<'a> {
     pub name: &'a str,
     pub role: &'a str,
-    pub username: &'a str,
-    pub email: &'a str,
-    pub phone: &'a str,
+    pub connections: &'a [Conn],
+    pub active: Option<usize>,
+    pub offline: bool,
     pub server: &'a str,
     pub signed_in: bool,
     pub identity: Identity,
@@ -54,7 +53,7 @@ impl AccountMenu {
 
         let mut action = None;
         egui::Window::new(
-            egui::RichText::new(tr("账户信息"))
+            egui::RichText::new(tr("工作区与账户"))
                 .size(13.5)
                 .strong()
                 .color(palette_color(TEXT_MAIN)),
@@ -62,7 +61,9 @@ impl AccountMenu {
         .id(id.into())
         .open(&mut self.open)
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 38.0))
-        .default_width(326.0)
+        .default_width(340.0)
+        .vscroll(true)
+        .max_height((ctx.content_rect().height() - 120.0).max(120.0))
         .resizable(false)
         .movable(false)
         .collapsible(false)
@@ -94,75 +95,35 @@ impl AccountMenu {
                 );
                 ui.add_space(11.0);
                 ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(entry.name)
-                            .size(15.0)
-                            .strong()
-                            .color(palette_color(TEXT_MAIN)),
-                    );
-                    if !entry.role.is_empty() {
-                        ui.label(
-                            egui::RichText::new(entry.role)
-                                .size(11.0)
+                    let subtitle = if entry.signed_in {
+                        format!(
+                            "{} · {}",
+                            entry.server,
+                            tr(entry.identity.label(entry.role))
+                        )
+                    } else {
+                        tr("当前使用本机数据").to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(entry.name).size(15.0).strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(entry.name);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&subtitle)
+                                .size(12.0)
                                 .color(palette_color(TEXT_WEAK)),
-                        );
-                    }
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(subtitle);
                 });
             });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(7.0);
-            for (label, value) in [
-                (tr("当前身份"), tr(entry.identity.label(entry.role))),
-                (tr("用户名"), entry.username),
-                (tr("邮箱"), entry.email),
-                (tr("手机"), entry.phone),
-                (tr("服务器"), entry.server),
-            ] {
-                if value.is_empty() {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    // Caption + value are plain left-aligned text: the
-                    // caption sits in a fixed 58px column so every
-                    // value starts on the same left edge. add_sized
-                    // must not carry these Labels — its built-in
-                    // centered_and_justified layout centers any text
-                    // narrower than its box, which would ragged-edge
-                    // the captions and float short values mid-row;
-                    // left-to-right containers keep both left.
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(58.0, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(label)
-                                        .size(11.5)
-                                        .color(palette_color(TEXT_WEAK)),
-                                ),
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(value)
-                                        .size(12.0)
-                                        .color(palette_color(TEXT_MAIN)),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    )
-                    .response
-                    .on_hover_text(value);
-                });
+            ui.add_space(6.0);
+            if entry.signed_in && ui.button(tr("个人资料")).clicked() {
+                action = Some(AccountMenuAction::OpenProfile);
             }
-            ui.add_space(12.0);
             if entry.can_switch_identity {
                 let (target, label) = if entry.identity.is_admin() {
                     (Identity::Local, tr("切回本地身份"))
@@ -178,42 +139,109 @@ impl AccountMenu {
                 }
                 ui.add_space(6.0);
             }
-            if entry.signed_in {
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(tr("编辑个人资料")),
-                    )
-                    .clicked()
-                {
-                    action = Some(AccountMenuAction::OpenProfile);
-                }
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(tr("退出登录")).color(palette_color(ROSE)),
-                            )
-                            .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER))),
-                        )
-                        .clicked()
-                    {
-                        action = Some(AccountMenuAction::Logout);
+            ui.separator();
+            if let Some(server_action) =
+                server_list(ui, entry.connections, entry.active, entry.offline)
+            {
+                action = Some(AccountMenuAction::Server(server_action));
+            }
+            if entry.signed_in || !entry.connections.is_empty() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !entry.connections.is_empty() && ui.button(tr("管理服务器")).clicked() {
+                        action = Some(AccountMenuAction::Server(ServerMenuAction::Manage));
+                    }
+                    if entry.signed_in {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    egui::RichText::new(tr("退出登录")).color(palette_color(ROSE)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(AccountMenuAction::Logout);
+                            }
+                        });
                     }
                 });
-            } else if ui
-                .add_sized(
-                    [ui.available_width(), 30.0],
-                    egui::Button::new(egui::RichText::new(tr("登录")).color(egui::Color32::WHITE))
-                        .fill(ACCENT)
-                        .stroke(egui::Stroke::NONE),
-                )
-                .clicked()
-            {
-                action = Some(AccountMenuAction::Login);
             }
         });
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConnStatus;
+
+    #[test]
+    fn workspace_menu_shows_actions_for_each_session() {
+        let mut connections = Vec::new();
+        for status in [
+            ConnStatus::Connected,
+            ConnStatus::LoggedOut,
+            ConnStatus::Failed,
+            ConnStatus::Connected,
+        ] {
+            connections.push(Conn {
+                name: "Organization".repeat(12),
+                url: "https://example.test".into(),
+                username: "member".into(),
+                token: None,
+                status,
+                api_version: None,
+                caps: None,
+                min_client_api: None,
+            });
+        }
+        for (count, signed_in, admin) in [
+            (0, false, false),
+            (2, false, false),
+            (4, true, false),
+            (4, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut menu = AccountMenu { open: true };
+            let entry = AccountMenuEntry {
+                name: if signed_in {
+                    "Alex"
+                } else {
+                    tr("本地工作区")
+                },
+                role: if admin { "super" } else { "" },
+                connections: &connections[..count],
+                active: signed_in.then_some(0),
+                offline: false,
+                server: "Office",
+                signed_in,
+                identity: Identity::Local,
+                can_switch_identity: admin,
+            };
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    assert_eq!(
+                        menu.show(ui.ctx(), egui::Id::unique("test-menu"), &entry),
+                        None
+                    );
+                });
+                output.textures_delta.clear();
+                for shape in output.shapes {
+                    if let egui::Shape::Text(text) = shape.shape {
+                        labels.push(text.galley.text().to_owned());
+                    }
+                }
+            }
+            let visible = |label: &str| labels.iter().any(|s| s.contains(tr(label)));
+            assert_eq!(visible("个人资料"), signed_in, "{labels:?}");
+            assert_eq!(visible("退出登录"), signed_in);
+            assert_eq!(visible("切换到管理员身份"), admin);
+            assert_eq!(visible("管理服务器"), count > 0);
+            assert_eq!(visible("连接组织"), count == 0);
+            assert_eq!(visible("连接其他组织"), count > 0);
+            assert_eq!(visible("重试"), count == 4);
+            assert_eq!(visible("已连接"), signed_in);
+        }
     }
 }

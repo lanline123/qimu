@@ -1180,8 +1180,7 @@ struct App {
     pw_change_error: String,
     /// Toast re-stamp nonce (audit L4): bumped by `say`, so a
     /// repeated action whose outcome wording is identical to the
-    /// previous message still re-shows the toast and re-records
-    /// in the message center.
+    /// previous message still re-shows the toast.
     toast_nonce: u64,
     toast_seen_nonce: u64,
     /// Base-language notice (user ruling 2026-12-05
@@ -2138,7 +2137,7 @@ impl App {
     fn toast(&mut self, ui: &mut egui::Ui, screen: egui::Rect) {
         let now = ui.ctx().input(|i| i.time);
         // Q8：`msg` 直赋（未走 say）同样在此落座人话化，
-        // 显示 / 消息中心 / 日志三处看到的是同一句人话；
+        // 普通提示只显示并记日志，重要事件由调用方显式通知。
         // 原文脱敏后留日志。
         if self.msg != self.toast_msg || self.toast_nonce != self.toast_seen_nonce {
             let shown = error_text::humanize_error_text(&self.msg);
@@ -2172,16 +2171,6 @@ impl App {
                 "toast",
                 &format!("stamp nonce={} msg={:?}", self.toast_nonce, self.msg),
             );
-            self.workspace_controls
-                .record_message(&self.msg, now, self.page != Page::Messages);
-            // Message center (full version): the same feedback
-            // also lands in the local mirror as a `system`
-            // message, so it survives restarts and reinstalls
-            // and takes part in the directory / read / clear
-            // machinery. The in-memory deque above stays as the
-            // toast path's own history.
-            let text = self.msg.clone();
-            self.persist_system_message(&text);
         }
         // 大文件传输进度/取消（旧尾 T5）：接同一 toast 提示
         // 体系——传输进行中在 toast 位画进度条与取消钮，
@@ -2831,7 +2820,7 @@ impl eframe::App for App {
                         // misreport the library's actual state.
                         // Refresh so the wall shows what really
                         // landed, and say so.
-                        self.say(format!(
+                        self.say_important(format!(
                             "{m}（已落库的部分不会回滚，墙面已按实际状态刷新）"
                         ));
                         if !refresh_v2_enabled() {

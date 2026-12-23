@@ -2356,7 +2356,21 @@ impl crate::store::Store {
         ),
         String,
     > {
-        let mut pkgs: Vec<crate::pptx::Package> = Vec::new();
+        self.canon_material_with(entries, |page_id, _| {
+            let bytes = self.get_module_page_content(page_id)?
+                .ok_or("页面内容不存在")?;
+            crate::pptx::Package::load(&bytes)
+        })
+    }
+
+    /// Keep version resolution, page order and scripts identical for export
+    /// and playback. Playback captures readers without unpacking the pages.
+    pub fn canon_material_with<T>(
+        &self,
+        entries: &[ModuleIndexEntry],
+        mut capture: impl FnMut(&str, &str) -> Result<T, String>,
+    ) -> Result<crate::frozen_manifest::IndexMaterial<T>, String> {
+        let mut pkgs = Vec::new();
         let mut bindings: Vec<crate::manifest::Binding> = Vec::new();
         let mut binding_scripts: Vec<Vec<String>> = Vec::new();
         for entry in entries {
@@ -2376,12 +2390,8 @@ impl crate::store::Store {
                     position + 1,
                     page.id,
                 );
-                let bytes = self
-                    .get_module_page_content(&page.id)
-                    .map_err(|error| format!("{}的图片或页面资源无法读取：{error}", context()))?
-                    .ok_or_else(|| format!("{}的页面内容不存在", context()))?;
-                pkgs.push(crate::pptx::Package::load(&bytes)
-                    .map_err(|error| format!("{}的页面包无法打开：{error}", context()))?);
+                pkgs.push(capture(&page.id, &page.content_hash)
+                    .map_err(|error| format!("{}的图片或页面资源无法读取：{error}", context()))?);
                 fps.push(page.fingerprint.clone());
                 scripts.push(page.notes_text.clone());
             }
