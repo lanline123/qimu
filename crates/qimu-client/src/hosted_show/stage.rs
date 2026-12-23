@@ -20,49 +20,17 @@ use std::time::{Duration, Instant};
 /// geometry to stretch (presenter fallback). Black, as before.
 pub(crate) const FALLBACK: Color32 = Color32::BLACK;
 
-/// First-frame reveal (user rulings 2026-12-23: the first
-/// frame appearing only at the fullscreen switch flashed;
-/// make it a smooth blur-to-clear transition — then, the
-/// transition still flashing, a whole-chain frame audit).
-/// The audit found the flash was not one step but a stack
-/// of them, and this seat now removes each:
-///
-/// * The pending wait faded the blurred preview in over
-///   its own average colour starting at alpha 0, so the
-///   first presented frame was a flat average-colour slab
-///   replacing the host page in one step. The matte is
-///   now the host page's own panel colour and the picture
-///   starts part-way in (`REVEAL_START_ALPHA`), so no
-///   presented frame is a flat slab and the first step is
-///   toward the slide, never sideways to a third colour.
-/// * Both halves ran on wall clocks. The native fullscreen
-///   resize, the guest's synchronous first render and the
-///   adopt itself all stall presentation while the clock
-///   keeps running, so the next presented frame jumped
-///   most of the fade at once. `RevealClock` advances by
-///   presented-frame time with the per-frame step clamped,
-///   so a stall holds the picture instead of skipping it.
-/// * At the landing the sharp guest replaced the matte
-///   under a still-translucent blurred picture in one
-///   frame. The stage now paints the matte as its own
-///   layer over the guest with coefficients solved so the
-///   composite at handover is pixel-identical to the
-///   pending frame and only then crossfades to sharp.
-/// * With no preview picture the guest faded in from
-///   black — a black frame on the byte/index roads. It
-///   now fades in from the same host panel colour.
-/// * A ready preload adopted in the click frame had its
-///   reveal cancelled by that very click's press event,
-///   so the sharp guest painted windowed and then jumped
-///   fullscreen with no transition at all. Input cancels
-///   only after a reveal frame has actually presented.
+/// First-frame reveal (user ruling 2026-12-23, simplified
+/// form): the bottom layer is untouched — no host-page
+/// crossfade, no fade-in wait. The start thumbnail opens
+/// instantly on the top layer, opaque and stretched to
+/// fill (the pending wait presents it the moment it
+/// exists; a ready preload arms it in the click frame),
+/// and once the guest's sharp frame is underneath, the
+/// blurred picture crossfades out over it: blur to clear,
+/// one geometry throughout. With no thumbnail there is
+/// no reveal at all — the guest simply appears.
 pub(crate) const REVEAL_DURATION: Duration = Duration::from_millis(320);
-
-/// Opacity the blurred picture (or, with no picture, the
-/// guest) starts at over the host-colour matte: visible
-/// from the first presented frame, never a flat slab,
-/// never the full brightness step in one frame.
-pub(crate) const REVEAL_START_ALPHA: f32 = 0.4;
 
 /// Smoothstep: zero slope at both ends, so neither the
 /// emergence nor the settle has an abrupt onset. (The
@@ -110,25 +78,6 @@ impl RevealClock {
     pub(crate) fn done(&self) -> bool {
         self.progress >= 1.0
     }
-}
-
-/// Layer opacities for the landing crossfade. The pending
-/// frame composites as `matte*(1-a) + blur*a`; the stage
-/// paints guest, then matte at `m`, then blur at `b`.
-/// Solving `(1-b)*(1-m) = e` with `b = a*(1-e)` makes the
-/// composite `(1-e)*pending + e*guest` at every eased
-/// progress `e`: identical to the pending frame at
-/// handover (m = 1, b = a), pure guest at the end, and
-/// no frame where the sharp picture steps in under a
-/// translucent blur.
-fn crossfade_layers(from_alpha: f32, eased: f32) -> (f32, f32) {
-    let blur = from_alpha.clamp(0.0, 1.0) * (1.0 - eased.clamp(0.0, 1.0));
-    let matte = if blur >= 1.0 {
-        1.0
-    } else {
-        (1.0 - eased.clamp(0.0, 1.0) / (1.0 - blur)).clamp(0.0, 1.0)
-    };
-    (matte, blur)
 }
 
 /// The blurred first frame: the cached start thumbnail box-
@@ -186,27 +135,11 @@ pub(crate) fn blurred_preview(image: &egui::ColorImage) -> egui::ColorImage {
 enum Reveal {
     #[default]
     Pending,
-    /// Blurred preview crossfading out over the guest,
-    /// with the matte layer between them (see
-    /// `crossfade_layers`). `from_alpha` is the opacity
-    /// the pending wait had presented the picture at when
-    /// the guest landed — the last presented value, not a
-    /// wall-clock recomputation — or `REVEAL_START_ALPHA`
-    /// when it was never presented (a ready preload
-    /// adopted in the click frame). `matte` is the host
-    /// panel colour the picture faded in over.
+    /// Opaque blurred thumbnail crossfading out over the
+    /// guest's sharp frame: blur to clear.
     Preview {
         texture: egui::TextureHandle,
         clock: RevealClock,
-        from_alpha: f32,
-        matte: Color32,
-        slide: Option<usize>,
-    },
-    /// No preview picture: the guest fades in from the
-    /// host panel colour, never from black.
-    FadeIn {
-        clock: RevealClock,
-        matte: Color32,
         slide: Option<usize>,
     },
     Done,
@@ -215,11 +148,10 @@ enum Reveal {
 #[derive(Default)]
 pub(super) struct AudienceStage {
     pub(super) preview: Option<egui::ColorImage>,
-    /// The pending wait's last presented (opacity, matte),
-    /// when it presented the picture; `None` arms the
-    /// reveal from `REVEAL_START_ALPHA` over the host
-    /// panel colour captured at arm time.
-    pub(super) presented: Option<(f32, Color32)>,
+    /// The pending wait already presented the thumbnail
+    /// opaque on the top layer, so it is kept even if its
+    /// ratio disagrees with the merged deck.
+    pub(super) presented: bool,
     reveal: Reveal,
     /// A reveal frame has actually presented (not merely
     /// run in a discarded font-install pass).
@@ -277,8 +209,8 @@ impl AudienceStage {
         self.geometry = frame.map(|frame| (full, frame));
         // First-frame reveal (2026-12-23): arm it on the first
         // draw, then let the guest paint its true first frame
-        // underneath in this same frame — the matte and
-        // blurred preview cover the native fullscreen resize
+        // underneath in this same frame — the opaque
+        // blurred thumbnail covers the native fullscreen resize
         // and the first high-resolution upload, and crossfade
         // out over the sharp picture at identical geometry:
         // full viewport, stretch to fill, no displacement.
@@ -358,20 +290,17 @@ impl AudienceStage {
         self.draw_reveal(app, ui, full);
     }
 
-    /// Arm the reveal from the start preview when one was
-    /// handed over and either it already presented during
-    /// the pending wait (the picture is on screen; dropping
-    /// it for a ratio mismatch against the merged deck
-    /// would flash whatever replaced it) or its ratio
-    /// proves it is this slide. Otherwise arm the plain
-    /// fade-in. A guest already off the plain show surface
-    /// gets no reveal at all. The matte is captured here,
-    /// before the guest's first `ui` installs its own
-    /// visuals: the host panel colour is the colour of the
-    /// page the user was just looking at.
+    /// Arm the reveal from the start thumbnail when one was
+    /// handed over and either it already presented opaque
+    /// during the pending wait (the picture is on screen;
+    /// dropping it for a ratio mismatch against the merged
+    /// deck would flash whatever replaced it) or its ratio
+    /// proves it is this slide. No thumbnail, no reveal:
+    /// the guest simply appears (user ruling 2026-12-23,
+    /// simplified form — bottom layer untouched).
     fn arm_reveal(&mut self, app: &SlideApp, ui: &egui::Ui) {
         let preview = self.preview.take();
-        let presented = self.presented.take();
+        let presented = std::mem::take(&mut self.presented);
         let off_stage = app.show.as_ref().is_none_or(|show| {
             show.reading || show.ended || show.grid || show.blank_name().is_some()
         });
@@ -380,42 +309,32 @@ impl AudienceStage {
             return;
         }
         let slide = app.show_slide();
-        let host_matte = ui.visuals().panel_fill;
         if let Some(image) = preview {
             let ratio_ok = app.session.active().is_some_and(|active| {
                 let size = active.doc.slide_size;
                 let ratio = image.size[0] as f64 / image.size[1].max(1) as f64;
                 size.height > 0.0 && (ratio - size.width / size.height).abs() < 0.005
             });
-            if presented.is_some() || ratio_ok {
+            if presented || ratio_ok {
                 let texture = ui.ctx().load_texture(
                     "show-start",
                     blurred_preview(&image),
                     egui::TextureOptions::LINEAR,
                 );
-                let (from_alpha, matte) =
-                    presented.unwrap_or((REVEAL_START_ALPHA, host_matte));
                 self.reveal = Reveal::Preview {
                     texture,
                     clock: RevealClock::default(),
-                    from_alpha: from_alpha.clamp(0.0, 1.0),
-                    matte,
                     slide,
                 };
                 return;
             }
         }
-        self.reveal = Reveal::FadeIn {
-            clock: RevealClock::default(),
-            matte: presented.map_or(host_matte, |(_, matte)| matte),
-            slide,
-        };
+        self.reveal = Reveal::Done;
     }
 
     fn draw_reveal(&mut self, app: &SlideApp, ui: &egui::Ui, full: Rect) {
         let slide = match &self.reveal {
             Reveal::Preview { slide, .. } => *slide,
-            Reveal::FadeIn { slide, .. } => *slide,
             Reveal::Pending | Reveal::Done => return,
         };
         let off_stage = app.show.as_ref().is_none_or(|show| {
@@ -428,12 +347,11 @@ impl AudienceStage {
         // The guest's first pass installs its fonts and
         // requests a discard, painting nothing. That pass
         // must neither advance the clock nor count as
-        // presented; the overlay still paints (matte-first,
-        // so even a presented discard would read as the
-        // designed start picture, not as clear colour).
+        // presented; the opaque thumbnail still paints, so
+        // even a presented discard reads as the thumbnail.
         let discarded = ui.ctx().will_discard();
         let eased = match &mut self.reveal {
-            Reveal::Preview { clock, .. } | Reveal::FadeIn { clock, .. } => {
+            Reveal::Preview { clock, .. } => {
                 if discarded {
                     ease_smooth(clock.progress)
                 } else {
@@ -446,59 +364,25 @@ impl AudienceStage {
             self.reveal_presented = true;
         }
         let done = match &self.reveal {
-            Reveal::Preview { clock, .. } | Reveal::FadeIn { clock, .. } => {
-                clock.done()
-            }
+            Reveal::Preview { clock, .. } => clock.done(),
             Reveal::Pending | Reveal::Done => true,
         };
         if done && !discarded {
-            // Eased progress 1: the guest alone is the
-            // picture; painting zero-alpha layers over it
-            // would be the same frame with extra work.
             self.reveal = Reveal::Done;
             return;
         }
-        match &self.reveal {
-            Reveal::Preview {
-                texture,
-                from_alpha,
-                matte,
-                ..
-            } => {
-                // Matte layer, then blurred picture, at the
-                // solved opacities: the composite starts
-                // pixel-identical to the pending frame and
-                // crossfades to the sharp guest, same rect
-                // throughout — deblur with no underlayer step.
-                let (matte_alpha, blur_alpha) =
-                    crossfade_layers(*from_alpha, eased);
-                if matte_alpha > 0.0 {
-                    ui.painter().rect_filled(
-                        full,
-                        0,
-                        matte.gamma_multiply(matte_alpha),
-                    );
-                }
-                if blur_alpha > 0.0 {
-                    ui.painter().image(
-                        texture.id(),
-                        full,
-                        Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                        Color32::WHITE.gamma_multiply(blur_alpha),
-                    );
-                }
+        if let Reveal::Preview { texture, .. } = &self.reveal {
+            // Opaque at handover, crossfading out over the
+            // sharp guest at the same rect: blur to clear.
+            let blur_alpha = 1.0 - eased;
+            if blur_alpha > 0.0 {
+                ui.painter().image(
+                    texture.id(),
+                    full,
+                    Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE.gamma_multiply(blur_alpha),
+                );
             }
-            Reveal::FadeIn { matte, .. } => {
-                // The guest emerges from the host panel
-                // colour, starting part-way in like the
-                // blurred picture does — no black frame.
-                let alpha = (1.0 - REVEAL_START_ALPHA) * (1.0 - eased);
-                if alpha > 0.0 {
-                    ui.painter()
-                        .rect_filled(full, 0, matte.gamma_multiply(alpha));
-                }
-            }
-            Reveal::Pending | Reveal::Done => return,
         }
         ui.ctx().request_repaint();
     }
@@ -721,34 +605,6 @@ mod tests {
             clock.advance_dt(1.0 / 60.0);
         }
         assert!(clock.done());
-    }
-
-    #[test]
-    fn crossfade_layers_match_the_pending_frame_at_handover() {
-        for from_alpha in [REVEAL_START_ALPHA, 0.7, 1.0] {
-            // Handover: matte opaque, blur at its presented
-            // opacity — composite identical to the pending
-            // frame, guest fully covered.
-            let (matte, blur) = crossfade_layers(from_alpha, 0.0);
-            assert_eq!(matte, 1.0);
-            assert_eq!(blur, from_alpha);
-            // End: both layers gone, pure guest.
-            let (matte, blur) = crossfade_layers(from_alpha, 1.0);
-            assert_eq!(matte, 0.0);
-            assert_eq!(blur, 0.0);
-            // Throughout: composite coefficients are
-            // (1-e)*pending + e*guest exactly.
-            for step in 0..=10 {
-                let e = step as f32 / 10.0;
-                let (m, b) = crossfade_layers(from_alpha, e);
-                let guest = (1.0 - b) * (1.0 - m);
-                let blur_c = b;
-                let matte_c = (1.0 - b) * m;
-                assert!((guest - e).abs() < 1e-5, "guest coeff {guest} vs {e}");
-                assert!((blur_c - (1.0 - e) * from_alpha).abs() < 1e-5);
-                assert!((matte_c - (1.0 - e) * (1.0 - from_alpha)).abs() < 1e-5);
-            }
-        }
     }
 
     #[test]
