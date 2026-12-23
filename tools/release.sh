@@ -66,11 +66,9 @@ if [[ -n ${QIMU_SIGN_PFX_BASE64:-} ]]; then
     printf '%s' "$QIMU_SIGN_PFX_BASE64" | base64 -d > "$work/signing.pfx"
     printf '%s\n' "${QIMU_SIGN_PASSWORD:?missing signing password}" > "$work/pass"
     unset QIMU_SIGN_PFX_BASE64 QIMU_SIGN_PASSWORD GH_TOKEN
-elif [[ ${QIMU_SIGN_REQUIRED:-1} == 1 ]]; then
-    echo 'No signing certificate configured for release' >&2
-    exit 1
 else
-    echo 'Unsigned development package' >&2
+    # 用户裁定 2026-12-23：正式包不签名直接出；有证书时上方分支仍签名。
+    echo 'Unsigned package (no signing certificate configured)' >&2
 fi
 sign() {
     if [[ -f "$work/signing.pfx" ]]; then
