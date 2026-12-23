@@ -2674,6 +2674,36 @@
     }
 
     #[test]
+    fn restoring_a_version_relocks_even_after_an_unrelated_head_move() {
+        // 65ee4981 audit: the relock seat is the entry, not
+        // the converted commit pointer. An unrelated commit
+        // moving the head while the version sat in the bin
+        // is not a manual adjustment of the lock.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0", 1, 0);
+        add_language_group(&conn,"f1","zh");
+        insert_formal_version(&conn,"m","f2","2.0.0", 2, 1);
+        add_language_group(&conn,"f2","zh");
+        let index_id = create_index(&mut conn,"Idx").unwrap();
+        commit_index_entries(&mut conn, &index_id,"main","tester","c1", &[
+            ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked"}"#.into(), entry_json:r#"{"id":"entry-1"}"#.into()},
+        ]).unwrap();
+        delete_version(&mut conn,"f1").unwrap();
+        let converted = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
+        let entries = read_index_entries(&conn, &converted).unwrap();
+        assert_eq!(entries[0].policy_json,r#"{"mode":"latest"}"#);
+        // Unrelated edit: same entries, new head commit.
+        commit_index_entries(&mut conn, &index_id,"main","tester","改名", &entries).unwrap();
+        restore_version(&mut conn,"f1").unwrap();
+        let head = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
+        let entry = read_index_entries(&conn, &head).unwrap()[0].clone();
+        assert_eq!(entry.policy_json,r#"{"mode":"locked"}"#);
+        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id,"f1");
+    }
+
+    #[test]
     fn trashing_a_module_takes_all_its_versions_and_restores_only_its_batch() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();

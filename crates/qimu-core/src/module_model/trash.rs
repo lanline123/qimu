@@ -1333,20 +1333,46 @@ fn convert_release_locks(tx:&Connection,versions:&[String])->rusqlite::Result<()
 
 fn restore_locks(tx:&Connection,id:&str,relock:bool)->rusqlite::Result<()>{
     if relock {
-        let mut stmt=tx.prepare("SELECT owner_kind,owner_id,branch,converted_commit,position,previous_policy
-            FROM version_relock v WHERE version_id=?1 AND
-            ((owner_kind='branch' AND EXISTS (SELECT 1 FROM module_index_branches b WHERE b.index_id=v.owner_id
-                AND b.name=v.branch AND b.head_commit_id=v.converted_commit))
-            OR (owner_kind='release' AND EXISTS (SELECT 1 FROM module_index_release_tags t
-                WHERE t.id=v.owner_id AND t.commit_id=v.converted_commit)))")?;
+        // "未手动调整" is judged on the entry itself, not on
+        // the owner pointer standing still: an unrelated edit
+        // moving the branch head (or a repair moving the
+        // release tag) must not forfeit the lock, while an
+        // entry the user replaced, re-locked elsewhere or
+        // removed no longer reads as the converted seat and
+        // is left exactly as they left it.
+        let mut stmt=tx.prepare("SELECT owner_kind,owner_id,branch,position,previous_policy
+            FROM version_relock WHERE version_id=?1")?;
         let mut groups=std::collections::BTreeMap::new();
         let mut rows=stmt.query([id])?;
         while let Some(r)=rows.next()? {
-            let key=(r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?);
-            groups.entry(key).or_insert_with(Vec::new).push((r.get(4)?,r.get(5)?));
+            let key=(r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?);
+            groups.entry(key).or_insert_with(Vec::new).push((r.get::<_,i64>(3)?,r.get::<_,String>(4)?));
         }
-        for ((kind,owner,branch,old),changes) in groups{
-            revise_policies(tx,&kind,&owner,&branch,&old,&changes)?;
+        drop(rows);
+        drop(stmt);
+        for ((kind,owner,branch),changes) in groups{
+            let current:Option<String>=if kind=="branch" {
+                tx.query_row("SELECT head_commit_id FROM module_index_branches
+                    WHERE index_id=?1 AND name=?2",params![owner,branch],|r|r.get(0))
+                    .optional()?
+            } else {
+                tx.query_row("SELECT commit_id FROM module_index_release_tags WHERE id=?1",
+                    params![owner],|r|r.get(0)).optional()?
+            };
+            let Some(current)=current else{continue};
+            let mut verified=Vec::new();
+            for (position,policy) in changes {
+                let seat:Option<(String,String)>=tx.query_row(
+                    "SELECT version_id,policy_json FROM module_index_entries
+                     WHERE commit_id=?1 AND position=?2",
+                    params![current,position],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if seat.is_some_and(|(version,now)|version==id&&entry_policy_is_latest(&now)) {
+                    verified.push((position,policy));
+                }
+            }
+            if !verified.is_empty() {
+                revise_policies(tx,&kind,&owner,&branch,&current,&verified)?;
+            }
         }
         tx.execute("DELETE FROM product_version_fallback WHERE version_id=?1",[id])?;
     }
