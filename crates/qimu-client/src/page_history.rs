@@ -61,6 +61,7 @@
 //! toolbar/menu entries, §8.3) to [`PageRefHistory::undo`] /
 //! [`PageRefHistory::redo`] on [`PAGE_REF_HISTORY`].
 
+use crate::i18n::tr;
 use qimu_core::module_model::{
     IndexEntrySetRestore, ModuleIndexEntry, Page, PageReferenceSnapshot,
 };
@@ -303,6 +304,21 @@ pub enum RefOpRecord {
         channel: FiledChannel,
         entries: Vec<(String, String, String)>,
     },
+    /// Wall shortcuts removed (EXTERNAL): each entry is
+    /// (show, release, library folder, uni-wall seat,
+    /// all-wall seat) as it stood before removal. Undo
+    /// re-adds the shortcut and restores folder + seats;
+    /// redo removes it again, clearing the same seats —
+    /// the cleanup is symmetric in both directions.
+    ShortcutRemoved {
+        entries: Vec<(
+            String,
+            String,
+            String,
+            Option<usize>,
+            Option<usize>,
+        )>,
+    },
 }
 
 /// The channel a showroom filing record belongs to (line YS):
@@ -352,6 +368,16 @@ impl RefOpRecord {
             RefOpRecord::ShowroomFiled { entries, .. } => {
                 format!("移动 {} 份演示", entries.len())
             }
+            RefOpRecord::ShortcutRemoved { entries } => {
+                if entries.len() == 1 {
+                    tr("删除快捷方式").to_string()
+                } else {
+                    craft_i18n::fmt(
+                        tr("删除 {count} 个快捷方式"),
+                        &[("count", &entries.len().to_string())],
+                    )
+                }
+            }
         }
     }
 
@@ -365,7 +391,9 @@ impl RefOpRecord {
     pub fn is_external(&self) -> bool {
         matches!(
             self,
-            RefOpRecord::ShowroomSeats { .. } | RefOpRecord::ShowroomFiled { .. }
+            RefOpRecord::ShowroomSeats { .. }
+                | RefOpRecord::ShowroomFiled { .. }
+                | RefOpRecord::ShortcutRemoved { .. }
         )
     }
 }
@@ -619,7 +647,9 @@ fn apply_inverse(store: &mut Store, op: &RefOpRecord) -> Result<Option<RefOpReco
             }
             Ok(None)
         }
-        RefOpRecord::ShowroomSeats { .. } | RefOpRecord::ShowroomFiled { .. } => {
+        RefOpRecord::ShowroomSeats { .. }
+        | RefOpRecord::ShowroomFiled { .. }
+        | RefOpRecord::ShortcutRemoved { .. } => {
             Err("演示墙的历史记录需要在界面层应用".to_string())
         }
     }
@@ -688,7 +718,9 @@ fn apply_forward(store: &mut Store, op: &RefOpRecord) -> Result<Option<RefOpReco
             }
             Ok(None)
         }
-        RefOpRecord::ShowroomSeats { .. } | RefOpRecord::ShowroomFiled { .. } => {
+        RefOpRecord::ShowroomSeats { .. }
+        | RefOpRecord::ShowroomFiled { .. }
+        | RefOpRecord::ShortcutRemoved { .. } => {
             Err("演示墙的历史记录需要在界面层应用".to_string())
         }
     }

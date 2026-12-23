@@ -594,9 +594,16 @@ impl App {
                     )
                 }
                 SrFrame::History(history) => {
+                    let zone = match history.origin_zone.as_str() {
+                        "library" => tr("我的"),
+                        "org" => tr("组织"),
+                        "inbox" => tr("分享"),
+                        "groups" => tr("群组"),
+                        _ => tr("全部"),
+                    };
                     let path = vec![
                         tr("演示厅").to_owned(),
-                        tr("我的").to_owned(),
+                        zone.to_owned(),
                         history.title.clone(),
                         tr("历史版本").to_owned(),
                     ];

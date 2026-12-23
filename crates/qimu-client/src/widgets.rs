@@ -161,12 +161,11 @@ pub(super) fn title_rule(ui: &mut egui::Ui, title_row: egui::Rect) -> egui::Rect
 /// chip), after the note. Returns the header's full rect
 /// (name row top through the rule's bottom).
 ///
-/// The drawing pins the #30 wall's own item spacing (12,12)
-/// for its duration and hands the caller's back untouched:
-/// the walls run different ambient spacing, and the header
-/// must read identically on every one of them — on #30
-/// itself the pin is a no-op, so its rendering is unchanged
-/// byte for byte.
+/// The drawing pins horizontal spacing (12, 0) for its
+/// duration and hands the caller's back untouched, then
+/// owns the GROUP_CONTENT_GAP below its rule: the walls
+/// run different ambient spacing, and the header must
+/// read identically on every one of them.
 pub(super) fn group_header(
     ui: &mut egui::Ui,
     name: &str,

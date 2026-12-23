@@ -465,6 +465,12 @@ impl App {
                                             x.get("name")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or(""),
+                                            x.get("release_tag")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(""),
+                                            x.get("release_number")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(""),
                                         ],
                                     )
                                 })
@@ -856,7 +862,35 @@ impl App {
         ];
         if shortcut {
             nodes.push(CardMenuNode::item(40, tr("历史版本")));
-            nodes.push(CardMenuNode::item(45, tr("删除快捷方式")));
+            // The shortcut's six-ability segment: copy
+            // pastes as a new deck of this fixed version,
+            // cut moves the shortcut itself, delete
+            // removes only the shortcut (kind "shortcut").
+            nodes.extend(
+                six_ability_nodes(
+                    100,
+                    SixAbility::new(
+                        Some(true),
+                        Some(true),
+                        Some(
+                            self.showroom.zone == "library"
+                                && self.clip_paste_compatible(
+                                    crate::page_ref_state::PasteFace::ShowroomMine,
+                                ),
+                        ),
+                        Some(true),
+                    )
+                    .delete_label(tr("删除快捷方式")),
+                ),
+            );
+            if self.showroom.zone == "library" {
+                nodes.extend(seam_menu_nodes(
+                    10,
+                    self.clip_paste_compatible(
+                        crate::page_ref_state::PasteFace::ShowroomMine,
+                    ),
+                ));
+            }
         } else {
             nodes.extend(six_ability_nodes(
                 100,
@@ -895,11 +929,6 @@ impl App {
             }
         }
         match card_context_menu(&signals.response, 160.0, &nodes) {
-            Some(45) => {
-                self.showroom.selected_card = Some(lid.clone());
-                self.showroom.multi.clear();
-                self.delete_showroom_card(&lid);
-            }
             Some(40)=>self.open_release_history(&lid),
             Some(41)=>self.pick_release_cover(e),
             Some(42)=>self.upload_release_cover(&lid),

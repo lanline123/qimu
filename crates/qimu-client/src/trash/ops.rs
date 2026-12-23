@@ -39,14 +39,57 @@ impl App {
         // a not-yet-approved / private row.
         let mut published_down: Vec<String> = Vec::new();
         let mut any_ok = false;
+        // Shortcuts removed by this batch, for the undo
+        // record (show, release, folder, seats).
+        let mut removed_shortcuts: Vec<(
+            String,
+            String,
+            String,
+            Option<usize>,
+            Option<usize>,
+        )> = Vec::new();
         for t in targets {
-            // Never send a shortcut (even a stale one) to the showroom
-            // trash route: that route resolves a history id to its owner.
-            if t.kind == "showroom" && t.id.contains('@') {
+            // A shortcut deletes by KIND, never by the `@`
+            // in its id: a history row carries the same
+            // composite shape (kind "release", handled by
+            // the history face) and must never land here.
+            // The shortcut never reaches the showroom trash
+            // route, which would resolve it to its owner.
+            if t.kind == "shortcut" {
+                let folder = self.library_folder_of(&t.id);
+                let uni_seat = self.uni_seats.iter().position(|x| x == &t.id);
+                let all_seat =
+                    self.all_wall_seats.iter().position(|x| x == &t.id);
                 let result = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_owned())
                     .and_then(|local| local.store.lock().unwrap().remove_release_shortcut(&t.id));
                 match result {
-                    Ok(()) => self.set_library_item_folder(&t.id, ""),
+                    Ok(()) => {
+                        if let Some((show, release)) = t.id.split_once('@') {
+                            removed_shortcuts.push((
+                                show.to_string(),
+                                release.to_string(),
+                                folder,
+                                uni_seat,
+                                all_seat,
+                            ));
+                        }
+                        self.set_library_item_folder(&t.id, "");
+                        let seats: Vec<String> = self
+                            .uni_seats
+                            .iter()
+                            .filter(|x| *x != &t.id)
+                            .cloned()
+                            .collect();
+                        self.set_uni_seats(seats);
+                        let seats: Vec<String> = self
+                            .all_wall_seats
+                            .iter()
+                            .filter(|x| *x != &t.id)
+                            .cloned()
+                            .collect();
+                        self.set_all_wall_seats(seats);
+                        any_ok = true;
+                    }
                     Err(e) => failures.push((t.clone(), e)),
                 }
                 continue;
@@ -148,6 +191,13 @@ impl App {
         // removed locally in the same gesture, their shadow
         // ids (one entry, one Ctrl+Z, however the batch was
         // mixed — the retired system's own discipline).
+        if !removed_shortcuts.is_empty() {
+            self.hist_record_local(
+                crate::page_history::RefOpRecord::ShortcutRemoved {
+                    entries: removed_shortcuts,
+                },
+            );
+        }
         if !trash_rows.is_empty() || !removed_org.is_empty() {
             if removed_org.is_empty() {
                 self.hist_record_local(
@@ -184,7 +234,7 @@ impl App {
         {
             self.prune_wall_selection();
         }
-        if kinds.iter().any(|k| *k == "showroom") {
+        if kinds.iter().any(|k| *k == "showroom" || *k == "shortcut") {
             // The local list re-reads first and always: a
             // pure local read, and the #12 / #10 walls
             // render from it — the live fetch below only

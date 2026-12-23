@@ -27,6 +27,7 @@ impl App {
             .iter()
             .any(|e| s(e, "item_kind") == "showroom" && s(e, "item_id") == item_id);
         let from_org = self.org_online()
+            && !item_id.contains('@')
             && !item_id.is_empty()
             && !self
                 .local_showroom
@@ -243,6 +244,12 @@ impl App {
             st.view_lang.clone(),
             title_chip,
             |app, ui| {
+            if s(&release_item, "id").contains('@') {
+                ui.small(tr("历史版本 · 改名将修改原演示"))
+                    .on_hover_text(tr(
+                        "快捷方式与历史版本共用原演示的名称",
+                    ));
+            }
             if let Some(show) = app.release_button(ui, &release_item) {
                 history_click = Some(show);
             }

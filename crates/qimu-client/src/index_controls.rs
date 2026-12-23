@@ -409,18 +409,43 @@ impl App {
             };
             match item {
                 Some(item) => {
-                    let index_id = s(&item, "canon_index_id");
-                    if index_id.is_empty() {
+                    let anchor = s(&item, "canon_index_id");
+                    if anchor.is_empty() {
                         (None, tr("该演示没有新版内容可发布"))
                     } else if !self
                         .local
                         .as_ref()
-                        .map(|l| l.holds_module_index(&index_id))
+                        .map(|l| l.holds_module_index(&anchor))
                         .unwrap_or(false)
                     {
                         (None, tr("该演示不在本地库"))
                     } else {
                         let commit_id = s(&item, "canon_commit_id");
+                        // A presentation's anchor is its
+                        // RELEASE tag, not an index: publish
+                        // the source index at the release's
+                        // fixed commit, so the dialog reads
+                        // the index's own sources / title and
+                        // the lineage names a real index. A
+                        // detached release (source index gone)
+                        // keeps the release anchor — the
+                        // packager builds that fixed version
+                        // directly (local_release_title).
+                        let index_id = if anchor.starts_with("release_") {
+                            self.local
+                                .as_ref()
+                                .and_then(|l| {
+                                    l.store
+                                        .lock()
+                                        .unwrap()
+                                        .release_source_index(&anchor)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .unwrap_or(anchor)
+                        } else {
+                            anchor
+                        };
                         (
                             Some(SubmitObject::Index {
                                 index_id,
@@ -531,6 +556,8 @@ impl App {
                         s(e, "item_kind") == "showroom" && s(e, "item_id") == item_id
                     });
                     let from_org = self.org_online()
+                        && !Self::is_history_ref(item)
+                        && !item_id.contains('@')
                         && !item_id.is_empty()
                         && !self
                             .local_showroom

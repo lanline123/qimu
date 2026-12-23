@@ -287,7 +287,11 @@ pub(in crate::index) fn canonical_submission_body(
     // has no source index; the field stays absent, which
     // the server's SubmissionReq reads as no lineage.
     if let CanonicalSubmissionTarget::Index { index_id, .. } = &submission.target {
-        body["source_index_id"] = json!(index_id);
+        // A detached release anchor is not an index id and
+        // must not ride as the lineage key.
+        if !index_id.starts_with("release_") {
+            body["source_index_id"] = json!(index_id);
+        }
     }
     // No landing choice rides the body (user model
     // 2026-12-20): a module/version submission is always

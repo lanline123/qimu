@@ -715,7 +715,9 @@ impl App {
             .as_ref()
             .map(|(it, _)| it.clone())
             .filter(|it| {
-                !self.showroom_is_local(&s(it, "id")) && self.org_online()
+                !s(it, "id").contains('@')
+                    && !self.showroom_is_local(&s(it, "id"))
+                    && self.org_online()
             });
         // sdShare target (user ruling 2026-11-30): a page
         // with a current whole object shares the whole when

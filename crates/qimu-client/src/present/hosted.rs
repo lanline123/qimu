@@ -43,6 +43,13 @@ impl App {
             None => None,
         };
         let local_sourced = local_bytes.is_some();
+        // A composite history/shortcut id exists only in
+        // this library: a local miss is a stale reference
+        // and errors locally — it never falls back to a
+        // server export under a pseudo id.
+        if local_bytes.is_none() && item_id.contains('@') {
+            return Err(tr("该历史版本已不存在，请刷新后重试").to_string());
+        }
         let (bytes, page_count) = match local_bytes {
             Some(v) => v,
             None => {

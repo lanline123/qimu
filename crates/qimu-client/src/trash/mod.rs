@@ -2110,7 +2110,28 @@ impl App {
             return;
         };
         let many = rows.len() > 1;
-        let (title, body) = if purge {
+        let shortcut_count: usize = if purge {
+            self.local
+                .as_ref()
+                .map(|local| {
+                    let store = local.store.lock().unwrap();
+                    rows.iter()
+                        .filter(|row| s(row, "kind") == "showroom")
+                        .map(|row| {
+                            store
+                                .release_shortcut_count(
+                                    &s(row, "object_id"),
+                                    None,
+                                )
+                                .unwrap_or(0)
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (title, mut body) = if purge {
             (
                 tr("彻底删除").to_string(),
                 if many {
@@ -2143,6 +2164,12 @@ impl App {
                 },
             )
         };
+        if shortcut_count > 0 {
+            body.push_str(&craft_i18n::fmt(
+                tr("其中 {count} 个演示快捷方式将一并删除。"),
+                &[("count", &shortcut_count.to_string())],
+            ));
+        }
         let outcome = if purge {
             crate::modal_kit::confirm(
                 ui.ctx(),

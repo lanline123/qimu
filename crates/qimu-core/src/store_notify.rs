@@ -1891,6 +1891,8 @@ impl Store {
                     "SELECT release_id FROM showroom_releases WHERE showroom_id=?1"
                 ).map_err(db_err)?.query_map([oid], |r| r.get::<_,String>(0))
                     .map_err(db_err)?.collect::<Result<Vec<_>,_>>().map_err(db_err)?;
+                // Explicit shortcut cleanup, not FK cascade alone.
+                tx.execute("DELETE FROM showroom_release_shortcuts WHERE showroom_id=?1", [oid]).map_err(db_err)?;
                 tx.execute("DELETE FROM showroom_releases WHERE showroom_id=?1", [oid]).map_err(db_err)?;
                 for release in releases {
                     self.collect_detached_release(&release)?;

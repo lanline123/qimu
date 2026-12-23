@@ -455,6 +455,12 @@ impl Store {
         // publish died on "restore it from the recycle bin"
         // for a presentation that no longer exists anywhere.
         tx.execute(
+            "DELETE FROM showroom_release_shortcuts
+             WHERE showroom_id NOT IN (SELECT id FROM showroom)",
+            [],
+        )
+        .map_err(db)?;
+        tx.execute(
             "DELETE FROM showroom_releases
              WHERE release_id IN (SELECT id FROM module_index_release_tags
                                   WHERE index_id=?1 AND branch=?2)
@@ -600,11 +606,39 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT s.showroom_id,s.release_id,t.commit_id
              FROM showroom_release_shortcuts s
+             JOIN showroom_releases r
+               ON r.showroom_id=s.showroom_id AND r.release_id=s.release_id
              JOIN module_index_release_tags t ON t.id=s.release_id
              ORDER BY s.rowid DESC",
         ).map_err(db)?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?;
         rows.collect::<Result<_,_>>().map_err(db)
+    }
+
+    /// How many wall shortcuts point at one show (or, with
+    /// `release`, at one of its versions): the delete /
+    /// purge confirmations name the number so removing a
+    /// version never silently takes its shortcut with it.
+    pub fn release_shortcut_count(
+        &self,
+        show: &str,
+        release: Option<&str>,
+    ) -> Result<usize, String> {
+        let n: i64 = match release {
+            Some(release) => self.conn.query_row(
+                "SELECT COUNT(*) FROM showroom_release_shortcuts
+                 WHERE showroom_id=?1 AND release_id=?2",
+                params![show, release],
+                |r| r.get(0),
+            ),
+            None => self.conn.query_row(
+                "SELECT COUNT(*) FROM showroom_release_shortcuts WHERE showroom_id=?1",
+                [show],
+                |r| r.get(0),
+            ),
+        }
+        .map_err(db)?;
+        Ok(n.max(0) as usize)
     }
 
     pub fn local_release_labels(
@@ -720,6 +754,13 @@ impl Store {
         if self.showroom_release_history(show)?.len() == 1 {
             self.trash_add("showroom", show, &item.title, "演示厅", &item.submitted_by)?;
         } else {
+            // Explicit, not FK-cascade-only: the shortcut row
+            // goes with the membership it points at.
+            tx.execute(
+                "DELETE FROM showroom_release_shortcuts WHERE showroom_id=?1 AND release_id=?2",
+                params![show, id],
+            )
+            .map_err(db)?;
             tx.execute(
                 "DELETE FROM showroom_releases WHERE showroom_id=?1 AND release_id=?2",
                 params![show, id],

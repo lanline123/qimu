@@ -3,6 +3,9 @@ use super::*;
 pub(crate) struct ReleaseBrowser {
     pub(crate) show: String,
     pub(crate) title: String,
+    /// The zone the history was entered from, for the
+    /// identity path (never a hardcoded 「我的」).
+    pub(crate) origin_zone: String,
     pub(crate) rows: Vec<Value>,
     pub(crate) selected: Option<String>,
     scroll_y: f32,
@@ -85,9 +88,10 @@ impl App {
             ));
             row["canon_index_id"] = json!(t.id);
             row["canon_commit_id"] = json!(t.commit_id);
-            if let Ok((pages, _)) = store.index_wall_counts(&entries) {
-                row["page_count"] = json!(pages);
-            }
+            row["page_count"] = json!(match store.index_wall_counts(&entries) {
+                Ok((pages, _)) => pages,
+                Err(_) => 0,
+            });
             row["canon_entries"] = json!(entries);
             row["latest"] = json!(pos == 0);
             row["default"] = json!(item.canon_index_id.as_deref() == Some(t.id.as_str()));
@@ -96,6 +100,7 @@ impl App {
         Ok(ReleaseBrowser {
             show: show.into(),
             title: item.title,
+            origin_zone: self.showroom.zone.clone(),
             rows,
             selected: None,
             scroll_y: 0.0,
@@ -125,21 +130,33 @@ impl App {
         let mut action = None;
         let mut open = None;
         let mut pick = None;
+        let mut search_changed = false;
+        let mut remove_last = false;
         let scroll = egui::ScrollArea::vertical()
             .vertical_scroll_offset(page.scroll_y)
             .id_salt(("release-grid", &page.show))
             .show(ui, |ui| {
                 let wall_w = ui.available_width();
-                group_header(ui, &heading, None, 0, |ui| {
+                group_header(
+                    ui,
+                    &heading,
+                    Some(tr("版本顺序由版本号决定，不可拖拽调序")),
+                    0,
+                    |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::TextEdit::singleline(&mut page.search)
                             .hint_text(tr("搜索版本"))
                             .desired_width(ui.available_width().min(180.0))).changed() {
                             page.selected = None;
-                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                            // Back to the top by the stored
+                            // offset alone; scroll_to_cursor
+                            // fought the forced offset.
+                            page.scroll_y = 0.0;
+                            search_changed = true;
                         }
                     });
-                });
+                    },
+                );
                 let query = page.search.trim().to_lowercase();
                 let rows: std::borrow::Cow<'_, [Value]> = if query.is_empty() {
                     std::borrow::Cow::Borrowed(&page.rows)
@@ -227,6 +244,18 @@ impl App {
                             }
                         }
                         ui.separator();
+                        // Six-ability segment, history
+                        // caliber: copy/cut/paste have no
+                        // landing on a version reference and
+                        // stand grey with the reason (the
+                        // keyboard chords refuse the same
+                        // way); delete is 删除版本 below.
+                        for label in [tr("复制"), tr("剪切"), tr("粘贴")] {
+                            ui.add_enabled(false, egui::Button::new(label))
+                                .on_disabled_hover_text(tr(
+                                    "历史版本不能复制或剪切：用「发送到演示页面」创建快捷方式",
+                                ));
+                        }
                         if ui.button(tr("删除版本")).clicked() {
                             page.remove = Some(release.clone());
                             ui.close()
@@ -234,10 +263,29 @@ impl App {
                     });
                 });
             });
+        let history_rects = std::mem::take(&mut self.showroom.frame_rects);
         self.showroom.frame_rects = wall_rects;
-        page.scroll_y = scroll.state.clamped_offset().y;
+        if !search_changed {
+            page.scroll_y = scroll.state.clamped_offset().y;
+        }
         if let Some(id) = pick {
+            // Activate-card mutual exclusion, the walls'
+            // discipline: this list's card is the standing
+            // target, any seam/card elsewhere retires.
+            self.page_ref.target.activate_card(
+                crate::page_ref_state::ListId::showroom_history(&page.show),
+                id.clone(),
+            );
             page.selected = Some(id);
+        } else if blank_click_clear(ui, &history_rects) {
+            page.selected = None;
+            if matches!(
+                self.page_ref.target.current(),
+                crate::page_ref_state::ActivationTarget::Card(card)
+                    if card.list.key.starts_with("showroom-history:")
+            ) {
+                self.page_ref.target.clear();
+            }
         }
         if let Some((id, mut name)) = page.rename.take() {
             let mut close = false;
@@ -261,6 +309,18 @@ impl App {
         }
         if let Some(id) = page.remove.take() {
             let mut close = false;
+            let shortcut_count = self
+                .local
+                .as_ref()
+                .and_then(|local| {
+                    local
+                        .store
+                        .lock()
+                        .unwrap()
+                        .release_shortcut_count(&page.show, Some(&id))
+                        .ok()
+                })
+                .unwrap_or(0);
             egui::Window::new(tr("删除演示版本"))
                 .collapsible(false)
                 .resizable(false)
@@ -270,9 +330,16 @@ impl App {
                     } else {
                         tr("从演示中移除此版本，索引中的 Tag 不受影响。")
                     });
+                    if shortcut_count > 0 {
+                        ui.label(craft_i18n::fmt(
+                            tr("该版本的 {count} 个快捷方式将一并删除。"),
+                            &[("count", &shortcut_count.to_string())],
+                        ));
+                    }
                     ui.horizontal(|ui| {
                         close = ui.button(tr("取消")).clicked();
                         if ui.button(tr("删除")).clicked() {
+                            remove_last = page.rows.len() == 1;
                             action = Some(("删除", id.clone(), String::new()));
                             close = true;
                         }
@@ -283,6 +350,7 @@ impl App {
             }
         }
         if let Some((op, id, name)) = action {
+            let last_version_delete = remove_last;
             let mut shortcut_added = None;
             let result = (|| -> Result<Option<String>, String> {
                 let local = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_string())?;
@@ -330,10 +398,45 @@ impl App {
                         self.canonical_action_select_index(index);
                         return;
                     }
+                    if last_version_delete {
+                        // The show went to the recycle bin
+                        // with its last version: say so (not
+                        // the reload's error), clear the
+                        // wall's ghost selection of it and
+                        // its shortcuts, and leave the
+                        // history frame instead of pushing
+                        // it back over a trashed show.
+                        self.msg =
+                            tr("最后一个版本已删除，演示已移入回收站，可随时恢复")
+                                .into();
+                        let show = page.show.clone();
+                        if self
+                            .showroom
+                            .selected_card
+                            .as_deref()
+                            .is_some_and(|id| {
+                                id == show || id.starts_with(&format!("{show}@"))
+                            })
+                        {
+                            self.showroom.selected_card = None;
+                        }
+                        self.showroom.multi.retain(|id| {
+                            id != &show && !id.starts_with(&format!("{show}@"))
+                        });
+                        if matches!(
+                            self.showroom.stack.top(),
+                            SrFrame::Deck(st) if s(&st.item, "id").split('@').next()
+                                == Some(show.as_str())
+                        ) {
+                            self.showroom.stack.pop();
+                        }
+                        return;
+                    }
                     match self.load_releases(&page.show) {
                         Ok(fresh) => page.refresh_rows(fresh),
                         Err(e) => {
                             self.msg = e;
+                            self.showroom.stack.push(SrFrame::History(page));
                             return;
                         }
                     }
@@ -360,7 +463,10 @@ impl App {
         }
         match self.load_releases(id) {
             Ok(page) => {
-                self.showroom.stack.pop_to(0);
+                // Push above the current frame (wall or
+                // deck detail): back returns one level to
+                // exactly where the history was opened
+                // from, never destroying the detail frame.
                 self.showroom.stack.push(SrFrame::History(page));
             }
             Err(e) => self.msg = e,

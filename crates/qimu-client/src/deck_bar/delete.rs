@@ -243,11 +243,23 @@ impl App {
                         }
                     }
                     let id = s(&st.item, "id");
-                    if self.showroom.release_page().is_some() && id.contains('@') {
-                        return Vec::new();
-                    }
                     if id.is_empty() {
                         Vec::new()
+                    } else if id.contains('@') {
+                        // A deck opened from a history row
+                        // deletes nothing here (the history
+                        // face owns version removal); a deck
+                        // opened from its wall shortcut
+                        // deletes the shortcut, by kind.
+                        if st.item["release_shortcut"].as_bool() == Some(true) {
+                            vec![DelTarget {
+                                kind: "shortcut",
+                                id,
+                                label: s(&st.item, "title"),
+                            }]
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         vec![DelTarget {
                             kind: "showroom",
@@ -353,7 +365,13 @@ impl App {
                                     .find(|it| s(it, "id") == id)
                                 {
                                     out.push(DelTarget {
-                                        kind: "showroom",
+                                        kind: if it["release_shortcut"].as_bool()
+                                            == Some(true)
+                                        {
+                                            "shortcut"
+                                        } else {
+                                            "showroom"
+                                        },
                                         id: id.clone(),
                                         label: s(it, "title"),
                                     });
@@ -392,7 +410,14 @@ impl App {
                                             .find(|it| s(it, "id") == id)
                                         {
                                             out.push(DelTarget {
-                                                kind: "showroom",
+                                                kind: if it["release_shortcut"]
+                                                    .as_bool()
+                                                    == Some(true)
+                                                {
+                                                    "shortcut"
+                                                } else {
+                                                    "showroom"
+                                                },
                                                 id: id.clone(),
                                                 label: s(it, "title"),
                                             });
@@ -524,8 +549,17 @@ impl App {
                                 } else {
                                     label
                                 };
+                                let shortcut = self.local_showroom.iter().any(|it| {
+                                    s(it, "id") == id
+                                        && it["release_shortcut"].as_bool()
+                                            == Some(true)
+                                });
                                 out.push(DelTarget {
-                                    kind: "showroom",
+                                    kind: if shortcut {
+                                        "shortcut"
+                                    } else {
+                                        "showroom"
+                                    },
                                     id: id.clone(),
                                     label,
                                 });
@@ -1369,6 +1403,12 @@ impl App {
                         self.showroom.stack.pop_to(0);
                     }
                 }
+                "shortcut" => {
+                    if self.showroom.selected_card.as_deref() == Some(t.id.as_str()) {
+                        self.showroom.selected_card = None;
+                    }
+                    self.showroom.multi.retain(|id| id != &t.id);
+                }
                 _ => {}
             }
         }
@@ -1411,7 +1451,7 @@ impl App {
             .copied()
             .collect();
         let shortcuts = succeeded.iter()
-            .filter(|t| t.kind == "showroom" && t.id.contains('@')).count();
+            .filter(|t| t.kind == "shortcut").count();
         let trash_succeeded =
             succeeded.len() - org_succeeded.len() - down_succeeded.len() - shortcuts;
         let mut lines: Vec<String> = Vec::new();

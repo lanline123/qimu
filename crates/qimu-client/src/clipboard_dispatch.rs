@@ -212,6 +212,9 @@ impl App {
                 ))
             }
             PasteFace::ShowroomMine | PasteFace::ShowroomOther => {
+                if matches!(self.showroom.stack.top(), SrFrame::History(_)) {
+                    return None;
+                }
                 // 非演示分享载荷组装（尾巴线 B，item_id 语义
                 // 已核实）：showroom→演示、module_index→
                 // 索引（item_id 即索引 id）、product→产品卡
@@ -486,6 +489,21 @@ impl App {
 
     /// 选择组装的拒绝文案（见 clip_selection_payload_checked）。
     fn clip_selection_refusal(&self) -> Option<String> {
+        // #12.5 history rows are version references, not
+        // decks: copy/cut stand grey there (the version
+        // order is the number order — no drag, no seam, no
+        // clipboard payload; 发送到演示页面 makes the wall
+        // shortcut instead). Registering the composite
+        // `show@release` id pasted a phantom deck copy.
+        if self.page == Page::Showroom
+            && matches!(self.showroom.stack.top(), SrFrame::History(_))
+            && self.showroom.active_card().is_some()
+        {
+            return Some(
+                tr("历史版本不能复制或剪切：用「发送到演示页面」创建快捷方式")
+                    .to_string(),
+            );
+        }
         match self.clip_face() {
             PasteFace::ShowroomMine | PasteFace::ShowroomOther => {
                 let selection = self.clip_showroom_selection();
@@ -686,15 +704,32 @@ impl App {
                 ListId::index_wall_whole(),
                 "索引",
             ),
-            "showroom" => (
-                ClipPayload::Presentations(vec![ClipPresentation {
-                    item_id: id.to_string(),
-                    title: title.to_string(),
-                    local: self.showroom_is_local(id),
-                }]),
-                ListId::showroom_zone("library"),
-                "演示",
-            ),
+            "showroom" => {
+                // A composite history id registers only as
+                // the wall shortcut it actually is; a bare
+                // history reference has no payload.
+                if id.contains('@')
+                    && !self.local_showroom.iter().any(|x| {
+                        s(x, "id") == id
+                            && x["release_shortcut"].as_bool() == Some(true)
+                    })
+                {
+                    self.msg = tr(
+                        "历史版本不能复制或剪切：用「发送到演示页面」创建快捷方式",
+                    )
+                    .to_string();
+                    return;
+                }
+                (
+                    ClipPayload::Presentations(vec![ClipPresentation {
+                        item_id: id.to_string(),
+                        title: title.to_string(),
+                        local: self.showroom_is_local(id),
+                    }]),
+                    ListId::showroom_zone("library"),
+                    "演示",
+                )
+            }
             _ => return,
         };
         self.page_ref.clipboard.set_payload(

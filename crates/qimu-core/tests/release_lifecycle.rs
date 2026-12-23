@@ -980,7 +980,10 @@ fn release_shortcut_tracks_one_release_without_owning_it() {
     assert!(s.get_showroom(&id).unwrap().is_none());
     s.trash_restore(&bin.id).unwrap();
     assert!(s.get_showroom(&id).unwrap().is_some());
+    assert_eq!(s.release_shortcut_count(&show, None).unwrap(), 1);
+    assert_eq!(s.release_shortcut_count(&show, Some(&tag.id)).unwrap(), 1);
     s.remove_showroom_release(&show, &tag.id).unwrap();
     assert!(s.release_shortcuts().unwrap().is_empty());
+    assert_eq!(s.release_shortcut_count(&show, None).unwrap(), 0);
     assert!(s.add_release_shortcut(&show, &tag.id).is_err());
 }

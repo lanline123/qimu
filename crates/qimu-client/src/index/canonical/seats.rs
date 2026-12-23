@@ -429,6 +429,19 @@ impl App {
             .iter()
             .find(|ix| s(ix, "id") == index_id)
             .map(|x| s(x, "name"))
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                // A detached release anchor names no index
+                // row: its show's title is the dialog title,
+                // never a blank the confirm then refuses.
+                self.local.as_ref().and_then(|local| {
+                    local
+                        .lock_timed("submission_release_title")
+                        .local_release_title(index_id, commit_id.as_deref())
+                        .ok()
+                        .flatten()
+                })
+            })
             .unwrap_or_default();
         let mut sources = Vec::new();
         let mut source_errors: Vec<String> = Vec::new();

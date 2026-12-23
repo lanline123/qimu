@@ -818,6 +818,12 @@ impl App {
                     &[
                         item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
                         item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        item.get("release_tag")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        item.get("release_number")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
                     ],
                 )
             })
@@ -1843,6 +1849,64 @@ impl App {
                     }
                 }
                 self.changed(Change::ShowroomLive);
+                Ok(())
+            }
+            RefOpRecord::ShortcutRemoved { entries } => {
+                for (show, release, folder, uni_seat, all_seat) in entries {
+                    let id = format!("{show}@{release}");
+                    if undo {
+                        let local = self
+                            .local
+                            .as_ref()
+                            .ok_or_else(|| tr("本地库未打开").to_string())?;
+                        local
+                            .store
+                            .lock()
+                            .unwrap()
+                            .add_release_shortcut(show, release)?;
+                        self.set_library_item_folder(&id, folder);
+                        if let Some(at) = uni_seat {
+                            if !self.uni_seats.contains(&id) {
+                                let mut seats = self.uni_seats.clone();
+                                seats.insert((*at).min(seats.len()), id.clone());
+                                self.set_uni_seats(seats);
+                            }
+                        }
+                        if let Some(at) = all_seat {
+                            if !self.all_wall_seats.contains(&id) {
+                                let mut seats = self.all_wall_seats.clone();
+                                seats.insert((*at).min(seats.len()), id.clone());
+                                self.set_all_wall_seats(seats);
+                            }
+                        }
+                    } else {
+                        let local = self
+                            .local
+                            .as_ref()
+                            .ok_or_else(|| tr("本地库未打开").to_string())?;
+                        local
+                            .store
+                            .lock()
+                            .unwrap()
+                            .remove_release_shortcut(&id)?;
+                        self.set_library_item_folder(&id, "");
+                        let seats: Vec<String> = self
+                            .uni_seats
+                            .iter()
+                            .filter(|x| *x != &id)
+                            .cloned()
+                            .collect();
+                        self.set_uni_seats(seats);
+                        let seats: Vec<String> = self
+                            .all_wall_seats
+                            .iter()
+                            .filter(|x| *x != &id)
+                            .cloned()
+                            .collect();
+                        self.set_all_wall_seats(seats);
+                    }
+                }
+                self.refresh_local();
                 Ok(())
             }
             _ => Err("不是界面层历史记录".to_string()),

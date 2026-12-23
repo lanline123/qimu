@@ -2191,3 +2191,14 @@
 	该版本的快捷方式已存在	A shortcut to this version already exists
 	删除快捷方式	Delete shortcut
 	已删除快捷方式，历史版本已保留	Shortcut removed. The historical version is unchanged.
+	其中 {count} 个演示快捷方式将一并删除。	{count} presentation shortcut(s) will be deleted with them.
+	历史版本 · 改名将修改原演示	Historical version · renaming edits the original presentation
+	快捷方式与历史版本共用原演示的名称	Shortcuts and historical versions share the original presentation's name
+	最后一个版本已删除，演示已移入回收站，可随时恢复	Last version deleted; the presentation is in the recycle bin and can be restored
+	版本顺序由版本号决定，不可拖拽调序	Version order follows the version number and cannot be rearranged
+	该历史版本已不存在，请刷新后重试	This historical version no longer exists; refresh and try again
+	该版本的 {count} 个快捷方式将一并删除。	{count} shortcut(s) to this version will be deleted with it.
+	历史版本不能复制或剪切：用「发送到演示页面」创建快捷方式	Historical versions cannot be copied or cut; use Send to Presentations to create a shortcut
+	删除 {count} 个快捷方式	Delete {count} shortcuts
+	返回历史版本	Back to historical versions
+	返回详情	Back to details

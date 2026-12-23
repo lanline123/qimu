@@ -155,8 +155,30 @@ impl App {
                 {
                     Some("关闭当前整页视图")
                 }
-                SrFrame::Deck(_) => Some("关闭条目详情"),
-                SrFrame::History(_) => Some("返回演示厅"),
+                SrFrame::Deck(_) => Some(
+                    if matches!(
+                        self.showroom.stack.frames.get(
+                            self.showroom.stack.frames.len().saturating_sub(2)
+                        ),
+                        Some(SrFrame::History(_))
+                    ) {
+                        tr("返回历史版本")
+                    } else {
+                        "关闭条目详情"
+                    },
+                ),
+                SrFrame::History(_) => Some(
+                    if matches!(
+                        self.showroom.stack.frames.get(
+                            self.showroom.stack.frames.len().saturating_sub(2)
+                        ),
+                        Some(SrFrame::Deck(_))
+                    ) {
+                        tr("返回详情")
+                    } else {
+                        "返回演示厅"
+                    },
+                ),
                 SrFrame::Wall => {
                     // The home deep-jump's return, as on the
                     // content wall (the back convergence,

@@ -147,6 +147,12 @@ impl ListId {
         Self::new(WorkspaceKind::Other, "search")
     }
 
+    /// #12.5 历史版本页（版本引用列表：激活卡互斥高亮
+    /// 的身份；无缝、无拖拽调序、无剪贴板落点）。
+    pub(crate) fn showroom_history(show: &str) -> Self {
+        Self::new(WorkspaceKind::Other, format!("showroom-history:{show}"))
+    }
+
     /// 演示详情的页墙（个人工作序；缝/卡目标与粘贴落点
     /// 同读此身份，旧尾 T1）。
     pub(crate) fn deck(item_id: &str) -> Self {

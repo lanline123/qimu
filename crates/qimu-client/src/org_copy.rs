@@ -107,13 +107,32 @@ impl App {
     /// the client (the trash funnel's gates, the rename gate)
     /// goes through here.
     pub(super) fn showroom_is_local(&self, item_id: &str) -> bool {
-        if self.local_showroom.iter().any(|x| s(x, "id") == item_id) {
+        // A composite `show@release` id (a history row or a
+        // wall shortcut) is judged by its BASE show: the
+        // composite itself is never a showroom row, so
+        // judging it verbatim read a local history version
+        // as an organization deck and lit the landing /
+        // favorite seats on a pseudo id. The base is the
+        // locality fact; whether the named release still
+        // belongs to it is the release reads' own verdict.
+        let base = item_id.split('@').next().unwrap_or(item_id);
+        if self.local_showroom.iter().any(|x| s(x, "id") == base) {
             return true;
         }
         match &self.local {
-            Some(local) => local.has_local_showroom(item_id),
+            Some(local) => local.has_local_showroom(base),
             None => false,
         }
+    }
+
+    /// Whether an item value is a history-row reference
+    /// (`show@release` without the wall shortcut flag):
+    /// seats that act on a deck as an organization object
+    /// (land / favorite) exclude it explicitly, and the
+    /// clipboard refuses to register it at all.
+    pub(super) fn is_history_ref(item: &Value) -> bool {
+        s(item, "id").contains('@')
+            && item["release_shortcut"].as_bool() != Some(true)
     }
 
     /// Remove a server deck from this machine's lists
