@@ -286,6 +286,12 @@ impl App {
     /// the caller then keeps its standing not-ready
     /// report instead of opening a hollow light.
     pub(crate) fn open_canonical_light(&mut self, version_id: &str, slot: usize) -> bool {
+        self.open_canonical_light_for_language(version_id, slot, None)
+    }
+
+    pub(crate) fn open_canonical_light_for_language(
+        &mut self, version_id: &str, slot: usize, language: Option<&str>,
+    ) -> bool {
         let Ok(detail) = self.call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
         else {
             return false;
@@ -312,7 +318,7 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let requested = self.pref_lang();
+        let requested = language.map(str::to_owned).unwrap_or_else(|| self.pref_lang());
         let Ok(resp) = self.call_work(
             "GET",
             &format!("/v1/module-versions/{version_id}/pages?language={requested}"),

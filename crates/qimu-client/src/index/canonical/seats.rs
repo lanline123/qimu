@@ -340,9 +340,17 @@ impl App {
             };
             let (resolved_lang, _, entry_pages) =
                 crate::content_detail::canonical_pages_from(&resp);
-            let slots = qimu_core::module_model::entry_page_order(
-                &s(&resolved_entry, "entry_json"), entry_pages.len(),
-            );
+            let payload = s(&resolved_entry, "entry_json");
+            let slots = if let Some(selected) = qimu_core::module_model::entry_single_page(&payload) {
+                let Some(slot) = entry_pages.iter().position(|p| p.id == selected.page_id
+                    && p.group_id == selected.group_id && p.reference_id == selected.reference_id) else {
+                    failed_entries += 1;
+                    continue;
+                };
+                vec![slot]
+            } else {
+                qimu_core::module_model::entry_page_order(&payload, entry_pages.len())
+            };
             for slot in slots {
                 let p = &entry_pages[slot];
                 pages.push(crate::ShowroomPage {

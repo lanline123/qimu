@@ -452,7 +452,7 @@ impl LocalStore {
                         // hand; the wall reads it through the
                         // precomputed id map, never a row scan.
                         value["cover_page"] = json!(canon_entries.first()
-                            .filter(|entry| entry.entry_json.contains("page_order"))
+                            .filter(|entry| entry.entry_json.contains("page_order") || entry.entry_json.contains("single_page"))
                             .map(|entry| qimu_core::module_model::entry_cover_slot(
                                 &entry.entry_json,
                                 store.list_module_pages(&entry.version_id, &entry.language)
@@ -1260,6 +1260,7 @@ impl LocalStore {
                                 module_id: v.module_id, version_id: version_id.clone(), language,
                                 reused: v.kind == qimu_core::module_model::VersionKind::Formal,
                                 page_order: order,
+                                single_page: None,
                             });
                             cursor = end;
                         }

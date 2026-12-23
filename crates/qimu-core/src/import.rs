@@ -42,6 +42,7 @@ pub struct ModuleImportStats {
 
 #[derive(Clone, Debug, Default)]
 pub struct ImportPlacement {
+    pub single_page: Option<crate::module_model::SinglePageRef>,
     pub reused: bool,
     pub page_order: Vec<usize>,
 }
@@ -1752,7 +1753,7 @@ impl Store {
                         .unwrap_or(module.name.as_str());
                     let items: Vec<_> = landed.iter().zip(placements.iter().cloned())
                         .map(|((v, n), (lang, order, reused))| (module.clone(), v.clone(), *n, lang,
-                            ImportPlacement { reused, page_order: order })).collect();
+                            ImportPlacement { reused, page_order: order, single_page: None })).collect();
                     index = self.build_import_auto_index(
                         &items, stem, stem, "import", &module.group_id, "");
                     if let Some(warning) = &index.warning {
@@ -1827,7 +1828,7 @@ impl Store {
                     &tx, &hit.module.id, &hit.version.id, true, filename, "", &batch_id,
                 )?;
                 landed.push((hit.module, hit.version, hit.pages.len(), hit.language,
-                    ImportPlacement { reused: true, page_order: hit.order }));
+                    ImportPlacement { reused: true, page_order: hit.order, single_page: hit.single_page }));
                 continue;
             }
             let name = if block.name.trim().is_empty() {
@@ -1978,6 +1979,7 @@ impl Store {
                 crate::module_model::ImportAutoIndexBlock {
                     reused: placement.reused,
                     page_order: placement.page_order.clone(),
+                    single_page: placement.single_page.clone(),
                     module_id: module.id.clone(),
                     version_id: version.id.clone(),
                     language: language.clone(),
@@ -2310,6 +2312,7 @@ impl Store {
                     module_id: hit.module.id, version_id: hit.version.id,
                     created_module: false, reused_version: true, first_language: Some(hit.language),
                     page_order: hit.order,
+                    single_page: hit.single_page,
                 });
                 continue;
             }
@@ -2356,6 +2359,7 @@ impl Store {
                 created_module,
                 reused_version: false,
                 page_order: Vec::new(),
+                single_page: None,
                 first_language: None,
             });
             // Target positions: within this block, pages
@@ -3103,6 +3107,10 @@ impl Store {
                         .filter(|language| !language.is_empty())
                         .unwrap_or_else(|| "zh".to_string());
                     let mut page_order = block.page_order.clone();
+                    if block.single_page.is_some() && degraded_reuse.contains(&ordinal) {
+                        reuse_warnings.push(format!("单页引用 {} 的来源已变化，已跳过该页", ordinal + 1));
+                        continue;
+                    }
                     let version = if degraded_reuse.contains(&ordinal) {
                         // Build from the version's CURRENT
                         // state only when it is still the
@@ -3169,6 +3177,7 @@ impl Store {
                     // module included -- follows latest.
                     landed.push((module, version, count, language, ImportPlacement {
                         reused: block.reused_version, page_order,
+                        single_page: block.single_page.clone(),
                     }));
                 }
                 if !landed.is_empty() {

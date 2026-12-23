@@ -433,6 +433,7 @@ pub fn move_refs(
 ) -> rusqlite::Result<MoveRefsOutcome> {
     check_selection(source_ref_ids)?;
     let tx = conn.transaction()?;
+    crate::module_model::guard_single_page_sources(&tx, None, None, source_ref_ids)?;
     let sources = load_source_refs(&tx, source_ref_ids)?;
     ensure_group_exists(&tx, &anchor.group_id)?;
     let (removed, source_group_orders) = snapshot_removals(&tx, &sources)?;
@@ -483,6 +484,7 @@ pub fn delete_refs(
 ) -> rusqlite::Result<DeleteRefsOutcome> {
     check_selection(reference_ids)?;
     let tx = conn.transaction()?;
+    crate::module_model::guard_single_page_sources(&tx, None, None, reference_ids)?;
     let sources = load_source_refs(&tx, reference_ids)?;
     let (removed, group_orders) = snapshot_removals(&tx, &sources)?;
     for row in &sources {

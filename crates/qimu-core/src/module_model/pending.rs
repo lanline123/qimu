@@ -586,6 +586,8 @@ pub struct ModulePendingImportBlock {
     pub reused_version: bool,
     #[serde(default)]
     pub page_order: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_page: Option<SinglePageRef>,
     #[serde(default)]
     pub first_language: Option<String>,
 }

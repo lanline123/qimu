@@ -12,6 +12,7 @@ pub(super) struct Existing {
     pub language: String,
     pub pages: Vec<model::Page>,
     pub order: Vec<usize>,
+    pub single_page: Option<model::SinglePageRef>,
 }
 
 fn longest(
@@ -20,6 +21,7 @@ fn longest(
     facts: &[(usize, String)],
     indices: &[usize],
     target: Option<&str>,
+    allow_single: bool,
 ) -> rusqlite::Result<Option<Existing>> {
     let first = indices[0];
     let language = &facts[first].1;
@@ -41,10 +43,28 @@ fn longest(
     let rows = stmt.query_map(rusqlite::params![fp, language, target], |row|
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
     let mut best: Option<Existing> = None;
+    let mut fallback = None;
     for row in rows {
         let (vid, mid) = row?;
         let pages = model::list_pages(conn, &vid, language)?;
         let count = pages.len();
+        // Keep the newest matching occurrence in reserve. Even a one-page
+        // complete version takes precedence over a partial match.
+        if allow_single && count > 1 && fallback.is_none() && best.is_none() {
+            if let Some((slot, page)) = pages.iter().enumerate()
+                .find(|(_, p)| p.fingerprint == *fp && !p.content_hash.is_empty())
+            {
+                if let (Some(module), Some(version)) =
+                    (model::get_module(conn, &mid)?, model::get_version(conn, &vid)?)
+                {
+                    fallback = Some(Existing {
+                        module, version, language: language.clone(),
+                        single_page: Some(model::SinglePageRef::from_page(page, slot)),
+                        pages: vec![page.clone()], order: Vec::new(),
+                    });
+                }
+            }
+        }
         if count == 0 || count > indices.len()
             || best.as_ref().is_some_and(|b| b.pages.len() > count
                 || (b.pages.len() == count && b.order.is_empty()))
@@ -81,11 +101,12 @@ fn longest(
             version,
             language: language.clone(),
             order,
+            single_page: None,
             pages,
         });
         if best.as_ref().is_some_and(|b| b.pages.len() == indices.len() && b.order.is_empty()) { break; }
     }
-    Ok(best)
+    Ok(best.or(fallback))
 }
 
 pub(super) fn plan(
@@ -98,13 +119,13 @@ pub(super) fn plan(
     let mut out = Vec::new();
     // A native section is presentation metadata, not a reuse boundary.
     // Only consume adjacent positions that cover the complete version.
-    if target.is_none() && blocks.len() > 1
+    if target.is_none()
         && blocks.iter().all(|b| b.pages.len() == 1 && b.lang.is_none())
     {
         let order: Vec<_> = blocks.iter().map(|b| b.pages[0]).collect();
         let mut cursor = 0;
         while cursor < order.len() {
-            let hit = longest(conn, opened, facts, &order[cursor..], None)
+            let hit = longest(conn, opened, facts, &order[cursor..], None, true)
                 .map_err(|e| e.to_string())?;
             let end = cursor + hit.as_ref().map_or(1, |h| h.pages.len());
             let mut block = blocks[cursor].clone();
@@ -118,7 +139,7 @@ pub(super) fn plan(
         let mut start = 0;
         let mut cursor = 0;
         while cursor < block.pages.len() {
-            let hit = longest(conn, opened, facts, &block.pages[cursor..], target)
+            let hit = longest(conn, opened, facts, &block.pages[cursor..], target, false)
                 .map_err(|e| e.to_string())?;
             // Explicit destination modules and hand-edited sections are
             // indivisible. A permutation belongs only to the resulting index.
@@ -159,7 +180,10 @@ pub(super) fn check_pending(
     let language = block.first_language.as_deref().ok_or("复用版本缺少语言")?;
     let version = model::get_resolved_version(conn, &block.version_id)
         .map_err(|e| e.to_string())?.ok_or("复用版本已被删除，请重新导入")?;
-    let pages = model::list_pages(conn, &version.id, language).map_err(|e| e.to_string())?;
+    let mut pages = model::list_pages(conn, &version.id, language).map_err(|e| e.to_string())?;
+    if let Some(selected) = &block.single_page {
+        pages.retain(|p| selected.matches(p));
+    }
     let mut expected: Vec<_> = rec.pages.iter()
         .filter(|p| p.block_ordinal == ordinal as i64).collect();
     expected.sort_by_key(|p| p.target_position);

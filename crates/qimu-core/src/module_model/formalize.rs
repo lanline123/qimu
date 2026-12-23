@@ -631,6 +631,7 @@ pub fn delete_language(conn: &mut Connection, version_id: &str, language: &str) 
          WHERE l.version_id=?1 AND l.language=?2", params![version_id, normalized], |r| r.get(0)
     ).optional()?;
     let group_id = group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    guard_single_page_sources(&tx, Some(version_id), Some(&group_id), &[])?;
     // Capture the group's entities before the cascade so
     // any the removal orphans start their 30-second grace
     // at this moment (ruling 2026-12-21), stamped in the

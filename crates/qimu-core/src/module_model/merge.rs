@@ -74,6 +74,7 @@ pub fn merge_versions(
     {
         let mut bound_languages: Vec<String> = Vec::new();
         for id in &plan.consumed_version_ids {
+            guard_single_page_sources(&tx, Some(id), None, &[])?;
             super::paste_module::guard_binding_target(&tx, id, &[])?;
             for group in list_languages(&tx, id)? {
                 if !bound_languages.contains(&group.language) {

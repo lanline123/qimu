@@ -283,7 +283,9 @@ impl App {
                 page_count,
             ));
         }
-        let total_pages: usize = rows.iter().map(|row| row.4).sum();
+        let total_pages: usize = rows.iter().zip(&entries).map(|(row, entry)| {
+            if qimu_core::module_model::entry_single_page(&s(entry, "entry_json")).is_some() { 1 } else { row.4 }
+        }).sum();
         // The prototype's old-page banner: amber strip
         // naming the version and its snapshot size, the
         // action button at its right end.

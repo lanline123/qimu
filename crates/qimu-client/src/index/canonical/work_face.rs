@@ -86,7 +86,8 @@ impl App {
                 .ok()
                 .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
                 .unwrap_or_default();
-            let presentation = if lang.is_empty() {
+            let single = qimu_core::module_model::entry_single_page(&s(&resolved, "entry_json")).is_some();
+            let presentation = if single || lang.is_empty() {
                 s(&resolved, "language")
             } else {
                 lang.clone()
@@ -110,7 +111,7 @@ impl App {
             // One shared mark (ruling 2026-12-06 00:19): the
             // pages actually presented landed in another language
             // than requested, whichever fallback produced them.
-            let missing_translation = if lang.is_empty() {
+            let missing_translation = if single || lang.is_empty() {
                 false
             } else if !landed_language.is_empty() {
                 language_falls_back(&landed_language, &lang)
@@ -1057,7 +1058,14 @@ impl App {
             .as_ref()
             .map(|e| e.module_id.to_string())
             .unwrap_or_default();
-        let toggle_block = edit.as_ref().and_then(|e| e.toggle_block);
+        let selected = qimu_core::module_model::entry_single_page(entry_json);
+        let source_language = selected.as_ref().and_then(|_| {
+            let payload: Value = serde_json::from_str(entry_json).ok()?;
+            payload.get("language")?.as_str().map(str::to_owned)
+        });
+        let toggle_block = if selected.is_some() {
+            Some("单页引用已锁定来源版本，请先恢复整组引用")
+        } else { edit.as_ref().and_then(|e| e.toggle_block) };
         let strip_versions: &[(String, String)] = edit
             .as_ref()
             .map(|e| e.strip_versions)
@@ -1072,6 +1080,8 @@ impl App {
         // still paints its one placeholder tile.
         let tile_pages: Vec<usize> = if version_id.is_empty() {
             Vec::new()
+        } else if let Some(page) = &selected {
+            vec![page.slot]
         } else if page_count == 0 {
             vec![0]
         } else {
@@ -1084,7 +1094,7 @@ impl App {
         // clamped); longer lists spread to at most three
         // tile columns while the right column keeps its
         // 240 floor.
-        let cover_width = if tile_pages.len() == 1 && page_count == 1 {
+        let cover_width = if tile_pages.len() == 1 && (page_count == 1 || selected.is_some()) {
             ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0)
         } else {
             let n = tile_pages.len().max(1);
@@ -1110,7 +1120,22 @@ impl App {
                         // tiles wrap inside the cover column.
                         ui.vertical(|ui| {
                             ui.set_width(cover_width);
-                            if page_count > 1 && !tile_pages.iter().copied().eq(0..page_count) {
+                            if let Some(page) = &selected {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(format!("单页引用 · {} · 原第 {} 页", source_language.as_deref().unwrap_or_default(), page.slot + 1));
+                                    if editable {
+                                        let reset = ui.small_button("恢复整组引用");
+                                        blocked_rects.push(reset.rect);
+                                        if reset.clicked() && !entry_drag_armed {
+                                            if let Some(actions) = actions.as_deref_mut() {
+                                                actions.push(CanonicalAction::SelectPage {
+                                                    entry_id: entry_id.clone(), version_id: version_id.into(), slot: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                            } else if page_count > 1 && !tile_pages.iter().copied().eq(0..page_count) {
                                 ui.horizontal(|ui| {
                                     ui.strong(tr("自定义页序"));
                                     if editable {
@@ -1154,12 +1179,26 @@ impl App {
                                             let at = row_start * columns + col;
                                             ui.vertical(|ui| {
                                                 ui.set_width(tile_w);
-                                                let tile = self.thumb_response(ui, &vid, page, tile_w, false);
+                                                let tile = if let Some(lang) = source_language.as_deref() {
+                                                    self.thumb_response_alert(ui, &vid, page, tile_w, false, false, None, Some(lang))
+                                                } else {
+                                                    self.thumb_response(ui, &vid, page, tile_w, false)
+                                                };
                                                 blocked_rects.push(tile.rect);
                                                 if tile.double_clicked() && editable && !entry_drag_armed {
-                                                    self.open_canonical_light(&vid, page);
+                                                    self.open_canonical_light_for_language(&vid, page, source_language.as_deref());
                                                 }
-                                                if editable && page_count > 1 {
+                                                if editable && selected.is_none() && page_count > 1 {
+                                                    let pick = ui.small_button("仅引用此页")
+                                                        .on_hover_text("将当前条目改为单页引用，锁定此版本和页面集");
+                                                    blocked_rects.push(pick.rect);
+                                                    if pick.clicked() && !entry_drag_armed {
+                                                        if let Some(actions) = actions.as_deref_mut() {
+                                                            actions.push(CanonicalAction::SelectPage {
+                                                                entry_id: entry_id.clone(), version_id: vid.clone(), slot: Some(page),
+                                                            });
+                                                        }
+                                                    }
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
                                                         ui.small(craft_i18n::fmt(
@@ -1258,7 +1297,7 @@ impl App {
                                 if page_count > 0 {
                                     chip(
                                         ui,
-                                        &format!("{} 页", page_count),
+                                        &format!("{} 页", tile_pages.len()),
                                         palette_color(CHIP_GRAY_FG),
                                         CHIP_GRAY_BG,
                                     );
@@ -1381,7 +1420,7 @@ impl App {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::TogglePolicy(pos)); }
                                             }
                                             let version_resp = ui
-                                                .add_enabled(true,
+                                                .add_enabled(selected.is_none(),
                                                     egui::Button::new(
                                                         egui::RichText::new(tr("更换版本"))
                                                             .size(11.5)
@@ -1443,7 +1482,7 @@ impl App {
                             // change-version session, the
                             // same seat the 更换版本 button
                             // opens.
-                            if !strip_versions.is_empty() {
+                            if selected.is_none() && !strip_versions.is_empty() {
                                 let cur_id = version_id.to_string();
                                 let max_quick = ((ui.available_width() + 8.0) / 168.0)
                                     .floor()

@@ -1410,11 +1410,12 @@ impl Store {
                         }
                     }
                 }
+                let entry_json = self.remap_single_page_entry(manifest, &e.entry, &landed_version_id, &language)?;
                 entries.push(crate::module_model::ModuleIndexEntry {
                     version_id: landed_version_id,
                     language,
                     policy_json: e.entry.policy_json.clone(),
-                    entry_json: e.entry.entry_json.clone(),
+                    entry_json,
                 });
             }
             // Relay-model filing (user ruling 2026-12-04):

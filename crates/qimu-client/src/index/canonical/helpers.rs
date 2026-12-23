@@ -57,6 +57,9 @@ pub(in crate::index) fn canonical_entry_slot(
 
 /// The slot of a stored entry (or a commit row of one).
 pub(in crate::index) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
+    if let Some(page) = qimu_core::module_model::entry_single_page(&s(entry, "entry_json")) {
+        return (canonical_entry_module_id(entry), format!("page:{}", page.reference_id));
+    }
     canonical_entry_slot(
         &canonical_entry_module_id(entry),
         &s(entry, "version_id"),

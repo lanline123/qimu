@@ -885,13 +885,125 @@ fn page_import_reuses_complete_versions_across_sections_and_shares_partial_hits(
                 &placements, "混合稿.pptx", "混合稿", "tester", "", "",
             ).index_id.unwrap()
         };
-        let groups = index_entry_fingerprints(&root, &store, &index);
+        let head = store.get_module_index_branch_head(&index, "main").unwrap().unwrap();
+        let entries = store.read_module_index_entries(&head).unwrap();
+        assert_eq!(&entries[3].version_id, version);
+        let conn = Connection::open(root.join("qimu.db")).unwrap();
+        let groups: Vec<Vec<_>> = entries.iter().map(|entry| {
+            qimu_core::module_model::ordered_entry_pages(&conn, entry).unwrap()
+                .into_iter().map(|p| p.fingerprint).collect()
+        }).collect();
+        drop(conn);
         assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [3, 1, 1, 1]);
         assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), expected);
-        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 4);
-        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions"), 4);
+        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 3);
+        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions"), 3);
         assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_pages"), 5);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn single_page_index_survives_reorder_reopen_and_cross_library_fetch() {
+    use qimu_core::module_model::{entry_single_page, ModuleIndexEntry, SinglePageRef};
+    let root = temp_root("single-source");
+    let mut store = Store::open(&root).unwrap();
+    let seed = deck_bytes(&["甲", "乙", "丙", "丁"], None);
+    let opened = store.open_module_import(&seed, Some("zh"), "原稿").unwrap();
+    let original = store.commit_module_import_new_modules(
+        &opened, &opened.plan, &seed, "原稿", "", "",
+    ).unwrap();
+    let version = &original[0].1.id;
+    let pages = store.list_module_pages(version, "zh").unwrap();
+    let index = store.create_module_index("选页").unwrap();
+    let select = |i| ModuleIndexEntry {
+        version_id: version.clone(), language: "zh".into(),
+        policy_json: r#"{"mode":"fixed"}"#.into(),
+        entry_json: serde_json::json!({
+            "single_page": SinglePageRef::from_page(&pages[i], i),
+        }).to_string(),
+    };
+    let mut bad = select(1);
+    bad.policy_json = r#"{"mode":"latest"}"#.into();
+    assert!(store.commit_module_index_entries(&index, "main", "test", "invalid", &[bad]).is_err());
+    let mut bad = select(1);
+    bad.entry_json = bad.entry_json.replace(&pages[1].id, &pages[0].id);
+    assert!(store.commit_module_index_entries(&index, "main", "test", "invalid", &[bad]).is_err());
+    let head = store.commit_module_index_entries(
+        &index, "main", "test", "选页", &[select(3), select(1)],
+    ).unwrap();
+    store.set_module_index_pins(&index, &head).unwrap();
+    assert!(store.delete_module_page_reference(&pages[3].reference_id).is_err());
+    assert!(store.delete_module_language(version, "zh").is_err());
+    assert!(store.delete_module_version(version).is_err());
+    let reversed: Vec<_> = pages.iter().rev().map(|p| p.reference_id.clone()).collect();
+    store.reorder_module_pages(version, "zh", &reversed).unwrap();
+    drop(store);
+    let store = Store::open(&root).unwrap();
+    let entries = store.read_module_index_entries_resolved_for_language(&head, Some("en")).unwrap();
+    assert_eq!(entries[0].language, "zh");
+    assert_eq!(entry_single_page(&entries[0].entry_json).unwrap().slot, 0);
+    assert_eq!(entry_single_page(&entries[1].entry_json).unwrap().slot, 2);
+    assert_eq!(store.index_wall_counts(&entries).unwrap(), (2,1));
+    let pinned = store.read_module_index_pins_resolved_for_language(&index, Some("en")).unwrap();
+    for list in [&entries, &pinned] {
+        let (ids, _, _) = store.canon_material_with(list, |id, _| Ok(id.to_string())).unwrap();
+        assert_eq!(ids, [pages[3].id.clone(), pages[1].id.clone()]);
+        assert_eq!(store.canon_export_material(list).unwrap().0.len(), 2);
+    }
+    let (manifest, files) = store.build_canon_presentation_fetch(&index, Some(&head), Some("en")).unwrap();
+    assert_eq!(manifest.versions[0].groups[0].pages.len(), 2);
+    let dest = temp_root("single-destination");
+    let other = Store::open(&dest).unwrap();
+    let group = other.create_group("取用").unwrap();
+    let landed = other.land_canon_presentation(&manifest, &files.into_iter().collect(), &group.id, "test").unwrap();
+    let result = other.read_canon_presentation(&landed.index_id, Some(&landed.commit_id), None).unwrap();
+    let titles: Vec<_> = result.entries.iter().flat_map(|e| e.pages.iter().map(|p| p.title.as_str())).collect();
+    assert_eq!(titles, ["丁", "乙"]);
+    drop(other);
+    drop(store);
+    std::fs::remove_dir_all(dest).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn one_slide_file_reuses_only_that_page_and_removing_the_entry_releases_it() {
+    let _guard = fault_lock();
+    let root = temp_root("single-file");
+    let mut store = Store::open(&root).unwrap();
+    let original = deck_bytes(&["开篇", "正文", "附录"], None);
+    let source = store.open_module_import(&original, Some("zh"), "源稿").unwrap();
+    let rows = store.commit_module_import_new_modules(
+        &source, &source.plan, &original, "源稿", "", "",
+    ).unwrap();
+    let page = store.list_module_pages(&rows[0].1.id, "zh").unwrap()[1].clone();
+    let bytes = deck_bytes(&["正文"], None);
+    let opened = store.open_module_import(&bytes, Some("zh"), "摘录").unwrap();
+    let landed = store.commit_module_import_new_modules(
+        &opened, &opened.plan, &bytes, "摘录", "", "",
+    ).unwrap();
+    assert_eq!(landed.len(), 1);
+    assert_eq!(landed[0].0.id, rows[0].0.id);
+    assert_eq!(landed[0].1.id, rows[0].1.id);
+    assert_eq!(landed[0].2, 1);
+    assert!(landed[0].4.single_page.as_ref().unwrap().matches(&page));
+    let index = store.build_import_auto_index(
+        &landed, "摘录.pptx", "摘录", "tester", "", "",
+    ).index_id.unwrap();
+    let head = store.get_module_index_branch_head(&index, "main").unwrap().unwrap();
+    let entries = store.read_module_index_entries_resolved(&head).unwrap();
+    assert_eq!(store.index_wall_counts(&entries).unwrap(), (1,1));
+    assert_eq!(store.canon_export_material(&entries).unwrap().0.len(), 1);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 1);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions"), 1);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_references"), 3);
+    store.set_module_index_pins(&index, &head).unwrap();
+    store.commit_module_index_entries(&index, "main", "test", "移除条目", &[]).unwrap();
+    assert_eq!(store.list_module_pages(&rows[0].1.id, "zh").unwrap().len(), 3);
+    assert!(store.delete_module_page_reference(&page.reference_id).is_err());
+    store.clear_module_index_pins(&index).unwrap();
+    store.delete_module_page_reference(&page.reference_id).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }

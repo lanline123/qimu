@@ -198,6 +198,29 @@ fn entry_json_without_pin_provenance(entry_json: &str) -> String {
 }
 
 impl Store {
+    /// Cross-library landing mints all three identities again. Verify the
+    /// transported page before anchoring the recipient's index to it.
+    pub(crate) fn remap_single_page_entry(
+        &self, manifest: &CanonSubmissionManifest, entry: &ModuleIndexEntry,
+        landed_version_id: &str, language: &str,
+    ) -> Result<String, String> {
+        let mut entry_json = entry.entry_json.clone();
+        if let Some(selected) = crate::module_model::entry_single_page(&entry_json) {
+            let source = manifest.versions.iter().find(|v| v.id == entry.version_id)
+                .and_then(|v| v.groups.iter().find(|g| g.language.eq_ignore_ascii_case(language)))
+                .and_then(|g| g.pages.get(selected.slot))
+                .filter(|pg| pg.source_page_id == selected.page_id)
+                .ok_or("演示包中单页引用与来源页面不符")?;
+            let pages = self.list_module_pages(landed_version_id, language)?;
+            let page = pages.get(selected.slot).filter(|p| p.fingerprint == source.fingerprint)
+                .ok_or("演示包单页引用落地失败")?;
+            let mut payload: serde_json::Value = serde_json::from_str(&entry_json).map_err(|e| e.to_string())?;
+            payload["single_page"] = serde_json::json!(crate::module_model::SinglePageRef::from_page(page, selected.slot));
+            entry_json = payload.to_string();
+        }
+        Ok(entry_json)
+    }
+
     /// Resolve one canonical anchor (index + frozen commit)
     /// into its presentation object: the pin-board-first
     /// unified resolution read, expanded with each resolved
@@ -414,8 +437,21 @@ impl Store {
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut file_seen: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let mut group_built: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
+        // A shared presentation may use several individual pages of the
+        // same version. Transport their union, never unrelated source pages.
+        let mut groups = std::collections::HashMap::<_, std::collections::BTreeMap<usize, &CanonPresentationPage>>::new();
+        for entry in &presentation.entries {
+            let group = groups.entry((&entry.version_id, &entry.language)).or_default();
+            if let Some(selected) = crate::module_model::entry_single_page(&entry.entry_json) {
+                let page = entry.pages.first().filter(|p| p.page_id == selected.page_id)
+                    .ok_or("演示单页引用已失效")?;
+                group.insert(selected.slot, page);
+            } else {
+                let order = crate::module_model::entry_page_order(&entry.entry_json, entry.pages.len());
+                group.extend(order.into_iter().zip(&entry.pages));
+            }
+        }
+        let mut group_built = std::collections::HashSet::new();
         let snapshot = if self.get_module_index_publish_strategy(index_id)?
             == crate::module_model::PublishStrategy::Frozen {
             self.read_module_index_frozen_manifest(index_id)?
@@ -458,14 +494,18 @@ impl Store {
                     versions.len() - 1
                 }
             };
-            if group_built.insert((entry.version_id.clone(), entry.language.clone())) {
-                let mut pages = Vec::with_capacity(entry.pages.len());
-                // The manifest carries the permutation separately. Transport
-                // the version in native order so a recipient applies it once.
-                let order = crate::module_model::entry_page_order(&entry.entry_json, entry.pages.len());
-                let mut native: Vec<_> = order.into_iter().zip(&entry.pages).collect();
-                native.sort_by_key(|(slot, _)| *slot);
-                for (_, page) in native {
+            let key = (&entry.version_id, &entry.language);
+            let native = &groups[&key];
+            let mut entry_json = entry.entry_json.clone();
+            if let Some(selected) = crate::module_model::entry_single_page(&entry_json) {
+                let mut payload: serde_json::Value = serde_json::from_str(&entry_json).map_err(|e| e.to_string())?;
+                payload["single_page"]["slot"] = serde_json::json!(native.keys().position(|&slot| slot == selected.slot)
+                    .ok_or("取用时无法定位单页引用")?);
+                entry_json = payload.to_string();
+            }
+            if group_built.insert(key) {
+                let mut pages = Vec::with_capacity(native.len());
+                for page in native.values() {
                     if page.fingerprint.is_empty() {
                         return Err(format!(
                             "演示页面缺少内容指纹，不能取用：{}",
@@ -506,7 +546,7 @@ impl Store {
                     version_id: entry.version_id.clone(),
                     language: entry.language.clone(),
                     policy_json: entry.policy_json.clone(),
-                    entry_json: entry.entry_json.clone(),
+                    entry_json,
                 },
             });
         }
@@ -1153,11 +1193,12 @@ impl Store {
                         }
                     }
                 }
+                let entry_json = self.remap_single_page_entry(manifest, &e.entry, &landed_version_id, &language)?;
                 entries.push(ModuleIndexEntry {
                     version_id: landed_version_id,
                     language,
                     policy_json: e.entry.policy_json.clone(),
-                    entry_json: e.entry.entry_json.clone(),
+                    entry_json,
                 });
             }
             let index_id = crate::auth::new_id("idx");
@@ -1256,7 +1297,8 @@ impl Store {
         let mut fixed_versions: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for entry in &manifest.commit.entries {
-            if !crate::module_model::entry_policy_is_latest(&entry.entry.policy_json) {
+            if !crate::module_model::entry_policy_is_latest(&entry.entry.policy_json)
+                && crate::module_model::entry_single_page(&entry.entry.entry_json).is_none() {
                 fixed_versions.insert(entry.entry.version_id.clone());
             }
         }

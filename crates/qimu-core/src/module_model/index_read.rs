@@ -92,6 +92,8 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexCommitEntryFact {
     #[serde(default)]
+    pub selected_reference: Option<String>,
+    #[serde(default)]
     pub page_order: Vec<usize>,
     pub entry_id: String,
     pub module_id: String,
@@ -170,6 +172,7 @@ fn read_index_entry_facts(
         let policy_json: String = r.get(4)?;
         let entry_json: String = r.get(5)?;
         Ok(IndexCommitEntryFact {
+            selected_reference: entry_single_page(&entry_json).map(|p| p.reference_id),
             page_order: serde_json::from_str::<serde_json::Value>(&entry_json).ok()
                 .and_then(|v| serde_json::from_value(v["page_order"].clone()).ok())
                 .unwrap_or_default(),
@@ -276,7 +279,7 @@ pub fn diff_index_commits(
             diff.added.push(delta(fact, None, Some(fact.position)));
             continue;
         };
-        if before.page_order != fact.page_order {
+        if before.page_order != fact.page_order || before.selected_reference != fact.selected_reference {
             diff.page_order_changes.push(delta(fact, Some(before.position), Some(fact.position)));
         }
         let slot_changed = before.module_id != fact.module_id
@@ -372,6 +375,10 @@ pub fn read_index_entries_resolved_for_language(
 
     let mut resolved_entries = Vec::with_capacity(rows.len());
     for (module_id, version_id, language, policy_json, entry_json) in rows {
+        if let Some(selected) = page_order::resolve_selected_entry(conn, &version_id, &language, &policy_json, &entry_json)? {
+            resolved_entries.push(selected);
+            continue;
+        }
         let is_latest = entry_policy_is_latest(&policy_json);
         // The language this read is for (language spec \§三;
         // line L2 / audit G-07): the caller's request first, then
@@ -629,9 +636,14 @@ pub fn read_index_pins_resolved_for_language(
     base_languages: &[String],
 ) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     let Some(set) = list_index_pins(conn, index_id)? else { return Ok(Vec::new()); };
-    let orders = page_order::pin_orders(conn, &set.commit_id)?;
+    let payloads = page_order::pin_payloads(conn, &set.commit_id)?;
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
+        let source = payloads.get(pin.position as usize).and_then(Option::as_ref);
+        if let Some(entry) = page_order::resolve_selected_pin(conn, pin, &set.commit_id, source)? {
+            resolved_entries.push(entry);
+            continue;
+        }
         // The same chain as the working face's resolved read
         // (line L2 / audit G-07): the caller's request, then the
         // base-language order's head; the pin's frozen language is
@@ -673,7 +685,7 @@ pub fn read_index_pins_resolved_for_language(
             "pinned_version_id": pin.version_id,
             "pin_commit_id": set.commit_id,
         });
-        if let Some(Some(order)) = orders.get(pin.position as usize) {
+        if let Some(order) = source.and_then(|p| p.get("page_order")) {
             payload["page_order"] = order.clone();
         }
         resolved_entries.push(ModuleIndexEntry {
@@ -792,6 +804,10 @@ pub fn read_index_entries_resolved_for_surface(
     for (position, (module_id, version_id, language, policy_json, entry_json)) in
         rows.into_iter().enumerate()
     {
+        if let Some(selected) = page_order::resolve_selected_entry(conn, &version_id, &language, &policy_json, &entry_json)? {
+            resolved_entries.push(selected);
+            continue;
+        }
         let directive = strategy_directive(
             tier,
             surface,
@@ -898,9 +914,14 @@ pub fn read_index_pins_resolved_for_surface(
     let Some(set) = list_index_pins(conn, index_id)? else {
         return Ok(Vec::new());
     };
-    let orders = page_order::pin_orders(conn, &set.commit_id)?;
+    let payloads = page_order::pin_payloads(conn, &set.commit_id)?;
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
+        let source = payloads.get(pin.position as usize).and_then(Option::as_ref);
+        if let Some(entry) = page_order::resolve_selected_pin(conn, pin, &set.commit_id, source)? {
+            resolved_entries.push(entry);
+            continue;
+        }
         let effective_language = requested_language
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
@@ -999,7 +1020,7 @@ pub fn read_index_pins_resolved_for_surface(
             "pinned_version_id": pin.version_id,
             "pin_commit_id": set.commit_id,
         });
-        if let Some(Some(order)) = orders.get(pin.position as usize) {
+        if let Some(order) = source.and_then(|p| p.get("page_order")) {
             payload["page_order"] = order.clone();
         }
         resolved_entries.push(ModuleIndexEntry {

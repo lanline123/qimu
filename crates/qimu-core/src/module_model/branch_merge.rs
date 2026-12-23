@@ -520,7 +520,7 @@ fn compute_index_branch_merge(
     let mut slot_groups: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();
     for (id, view) in &merged {
-        let slot = entry_slot_key(entry_policy_is_latest(&view.policy_json), &view.version_id);
+        let slot = index_entry_slot_key(&view.policy_json, &view.version_id, &view.entry_json);
         slot_groups
             .entry((view.module_id.clone(), slot))
             .or_default()
@@ -533,7 +533,7 @@ fn compute_index_branch_merge(
         }
         let all_inherited = holders.iter().all(|id| {
             target_map.get(id).is_some_and(|tv| {
-                entry_slot_key(entry_policy_is_latest(&tv.policy_json), &tv.version_id) == *slot
+                index_entry_slot_key(&tv.policy_json, &tv.version_id, &tv.entry_json) == *slot
                     && tv.module_id == *module_id
             })
         });
@@ -896,6 +896,8 @@ pub struct ImportAutoIndexBlock {
     pub reused: bool,
     #[serde(default)]
     pub page_order: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_page: Option<SinglePageRef>,
     pub module_id: String,
     pub version_id: String,
     pub language: String,
@@ -991,12 +993,15 @@ pub fn create_import_auto_index(
             } else {
                 r#"{"mode":"latest"}"#.to_string()
             },
-            entry_json: serde_json::json!({
-                "origin": "import",
-                "filename": filename,
-                "page_order": block.page_order,
-            })
-            .to_string(),
+            entry_json: {
+                let mut payload = serde_json::json!({
+                    "origin": "import", "filename": filename, "page_order": block.page_order,
+                });
+                if let Some(selected) = &block.single_page {
+                    payload["single_page"] = serde_json::json!(selected);
+                }
+                payload.to_string()
+            },
         })
         .collect();
     let message = format!("导入自 {filename}");

@@ -127,6 +127,7 @@ pub fn delete_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlit
     let mut versions = Vec::with_capacity(version_ids.len());
     let mut module_id: Option<String >= None;
     for id in version_ids {
+        guard_single_page_sources(&tx, Some(id), None, &[])?;
         if !unique.insert(id.as_str()) {
             return Err(rusqlite::Error::InvalidParameterName("duplicate version in deletion request".into()));
         }
@@ -804,6 +805,7 @@ pub(crate) fn delete_module_in_tx(
     let version_ids = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
+    for id in &version_ids { guard_single_page_sources(tx, Some(id), None, &[])?; }
     let batch_id = crate::auth::new_id("mtb");
     let trashed_ms = crate::auth::now_ms();
     tx.execute(

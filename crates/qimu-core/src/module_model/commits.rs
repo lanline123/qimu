@@ -292,7 +292,7 @@ fn commit_index_entries_tx_impl(
             if let Some(entry_id) = entry_id {
                 parent_slots.insert(entry_id.clone(), (
                     module_id.clone(),
-                    entry_slot_key(entry_policy_is_latest(policy_json), version_id),
+                    index_entry_slot_key(policy_json, version_id, entry_json),
                 ));
                 parent_page_orders.insert(entry_id.clone(), (
                     module_id.clone(),
@@ -365,6 +365,7 @@ fn commit_index_entries_tx_impl(
             .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
         let object = payload.as_object_mut()
             .ok_or_else(|| rusqlite::Error::InvalidParameterName("entry_json must be a JSON object".into()))?;
+        page_order::validate_single_page(conn, &entry.version_id, &language, &entry.policy_json, object)?;
         if let Some(value) = object.get("page_order").cloned() {
             let order: Vec<usize> = serde_json::from_value(value.clone())
                 .map_err(|_| rusqlite::Error::InvalidParameterName("索引页序格式错误".into()))?;
@@ -441,7 +442,7 @@ fn commit_index_entries_tx_impl(
             .unwrap_or_else(|| crate::auth::new_id("ie"));
         claimed_entry_ids.insert(entry_id.clone());
         committed_slots.push((entry_id.clone(), version.module_id.clone(),
-            entry_slot_key(is_latest, &entry.version_id)));
+            index_entry_slot_key(&entry.policy_json, &entry.version_id, &entry.entry_json)));
         object.insert("entry_id".into(), serde_json::Value::String(entry_id));
         let _policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;

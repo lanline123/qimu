@@ -9,7 +9,8 @@ impl crate::store::Store {
     /// Keep duplicate references. A custom page order only permutes the source pages.
     pub fn index_wall_counts(&self, entries: &[ModuleIndexEntry]) -> Result<(i64, i64), String> {
         let keys: Vec<_> = entries.iter()
-            .map(|e| (&e.version_id, e.language.trim().to_ascii_lowercase()))
+            .map(|e| (&e.version_id, e.language.trim().to_ascii_lowercase(),
+                entry_single_page(&e.entry_json).map(|p| p.reference_id)))
             .collect();
         let keys = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
         self.conn.query_row(
@@ -19,7 +20,8 @@ impl crate::store::Store {
                ON l.version_id=json_extract(e.value,'$[0]') AND l.language=json_extract(e.value,'$[1]')
              JOIN module_page_groups g ON g.language_content_id=l.id
              JOIN module_page_references r ON r.group_id=g.id
-             JOIN module_pages p ON p.id=r.page_id",
+             JOIN module_pages p ON p.id=r.page_id
+             WHERE json_extract(e.value,'$[2]') IS NULL OR r.id=json_extract(e.value,'$[2]')",
             [keys],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(|e| e.to_string())
@@ -737,6 +739,8 @@ impl crate::store::Store {
                             ],
                         )
                         .map_err(|e| e.to_string())?;
+                        guard_single_page_sources(&tx, Some(version_id), None, std::slice::from_ref(&page.reference_id))
+                            .map_err(|e| e.to_string())?;
                         tx.execute(
                             "UPDATE module_page_references
                              SET page_id = ?2 WHERE id = ?1",
@@ -796,6 +800,8 @@ impl crate::store::Store {
         }
         for (j, page) in current.iter().enumerate() {
             if !base_used[j] {
+                guard_single_page_sources(&tx, Some(version_id), None, std::slice::from_ref(&page.reference_id))
+                    .map_err(|e| e.to_string())?;
                 tx.execute(
                     "DELETE FROM module_page_references WHERE id=?1",
                     rusqlite::params![page.reference_id],

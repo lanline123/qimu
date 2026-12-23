@@ -47,6 +47,9 @@ impl App {
                 CanonicalAction::TogglePolicy(i) => self.canonical_action_toggle_policy(i),
                 CanonicalAction::MoveEntry(i, up) => self.canonical_action_move_entry(i, up),
                 CanonicalAction::MoveEntriesTo(positions, to) => self.canonical_action_move_entries_to(positions, to),
+                CanonicalAction::SelectPage { entry_id, version_id, slot } => {
+                    self.select_index_page(&entry_id, &version_id, slot);
+                }
                 CanonicalAction::SetPageOrder { entry_id, version_id, order } => {
                     self.set_index_page_order(&entry_id, &version_id, order);
                 }
@@ -626,6 +629,52 @@ impl App {
                 stored,
                 after,
             )]);
+        }
+    }
+
+    fn select_index_page(&mut self, entry_id: &str, version_id: &str, slot: Option<usize>) {
+        let Some(index) = self.index.canonical_selected_id.clone() else { return };
+        let (stored, resolved) = self.canonical_head_entries(&index);
+        let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else { return };
+        let Some(current) = resolved.iter().find(|e| canonical_entry_id(e) == entry_id
+            && s(e, "version_id") == version_id) else {
+            self.say("来源版本已变化，请刷新后重试");
+            return;
+        };
+        let lang = s(current, "language");
+        let mut rows: Vec<_> = stored.iter().map(canonical_commit_row).collect();
+        let mut payload = canonical_entry_payload(&stored[pos]);
+        let Some(obj) = payload.as_object_mut() else { return };
+        obj.remove("page_order");
+        let label = if let Some(slot) = slot {
+            let response = match self.call_work("GET",
+                &format!("/v1/module-versions/{version_id}/pages?language={lang}"), None) {
+                Ok(value) => value,
+                Err(err) => { self.say(err); return; }
+            };
+            let (actual, _, pages) = crate::content_detail::canonical_pages_from(&response);
+            let Some(page) = pages.get(slot).filter(|_| actual == lang) else {
+                self.say("找不到来源页面，请刷新后重试");
+                return;
+            };
+            obj.insert("single_page".into(), json!({
+                "page_id": page.id, "reference_id": page.reference_id,
+                "group_id": page.group_id, "slot": slot,
+            }));
+            "仅引用此页"
+        } else {
+            obj.remove("single_page");
+            "恢复整组引用"
+        };
+        rows[pos]["version_id"] = json!(version_id);
+        rows[pos]["language"] = json!(lang);
+        rows[pos]["policy_json"] = json!(r#"{"mode":"fixed"}"#);
+        rows[pos]["entry_json"] = json!(payload.to_string());
+        if self.canonical_commit_entries(&index, rows, label) {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(&index, &branch);
+            self.canonical_record_entry_history(vec![(index, branch, stored, after)]);
+            self.say(format!("已{label}，来源模块保持不变"));
         }
     }
 

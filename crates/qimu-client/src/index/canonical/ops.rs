@@ -100,11 +100,16 @@ impl App {
         for pick in &session.picks {
             let slot = canonical_pick_slot(&pick.module_id, pick.version_id.as_deref());
             let surviving = before.iter().enumerate().find(|(i, entry)| {
-                !used[*i] && canonical_stored_entry_slot(entry) == slot
+                // Reselect lists versions. Preserve individual page entries
+                // of that version in their original occurrence order.
+                !used[*i] && (canonical_stored_entry_slot(entry) == slot
+                    || (qimu_core::module_model::entry_single_page(&s(entry, "entry_json")).is_some()
+                        && pick.version_id.as_deref() == Some(s(entry, "version_id").as_str())
+                        && canonical_entry_module_id(entry) == pick.module_id))
             });
             if let Some((i, entry)) = surviving {
                 used[i] = true;
-                slots.push(slot);
+                slots.push(canonical_stored_entry_slot(entry));
                 rows.push(canonical_commit_row(entry));
                 continue;
             }
@@ -468,7 +473,7 @@ impl App {
         // when the entry carries a custom order and only on
         // the memo-miss path this function already pays).
         let cover_page = first
-            .filter(|e| s(e, "entry_json").contains("page_order"))
+            .filter(|e| s(e, "entry_json").contains("page_order") || s(e, "entry_json").contains("single_page"))
             .map(|e| {
                 let count = head.as_ref().and_then(|v| v["first_page_count"].as_u64())
                     .map(|n| n as usize)
