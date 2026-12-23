@@ -27,11 +27,19 @@ fn fmt_bytes(bytes: i64) -> String {
     }
 }
 
+/// 首页卡片最小宽的唯一来源（用户裁定 2026-12-23：
+/// 导入 PPT / 新建索引 / 试用示例卡宽与更新效果卡
+/// 一致）：动作卡与更新效果卡共用此常量，不各写各的。
+const HOME_CARD_MIN_WIDTH: f32 = 202.0;
+
 /// Uniform card width across every row (user ruling
 /// 2026-12-21: 各个卡片的宽度要保持一致): the column
 /// count comes from the viewport, every card — last row
 /// included — takes the same width, left-aligned, never
-/// stretched to fill a short row.
+/// stretched to fill a short row. Capacity is NOT clamped
+/// to the item count: a 3-card row must take the same card
+/// width as a 5-card row at the same viewport, not stretch
+/// to fill (2026-12-23 动作卡与更新效果卡同宽).
 fn home_grid<T>(
     ui: &mut egui::Ui,
     width: f32,
@@ -43,7 +51,7 @@ fn home_grid<T>(
         return;
     }
     let gap = 12.0;
-    let capacity = (((width + gap) / (min_width + gap)).floor() as usize).clamp(1, items.len());
+    let capacity = (((width + gap) / (min_width + gap)).floor() as usize).max(1);
     let card_width = ((width + gap) / capacity as f32 - gap).max(1.0);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
@@ -120,19 +128,17 @@ impl App {
                     };
                     ui.label(egui::RichText::new(intro).size(13.0).color(palette_color(TEXT_WEAK)));
                     ui.add_space(18.0);
-                    if returning {
-                        self.home_actions_ui(ui, wall_w, true);
-                        ui.add_space(18.0);
-                        ui.scope(|ui| self.home_recent_ui(ui, recent));
-                    } else {
-                        self.home_actions_ui(ui, wall_w, false);
-                    }
+                    self.home_actions_ui(ui, wall_w, returning);
                     ui.add_space(20.0);
-                    // 更新效果恒全部展开（用户裁定
-                    // 2026-12-23）：不存在折叠选项，
-                    // 标题与最近使用同款小标题。
+                    // 更新效果在三动作卡正下方、恒全部
+                    // 展开（用户裁定 2026-12-23）：不存在
+                    // 折叠选项，标题与最近使用同款小标题。
                     ui.label(mini_title_text(tr("更新效果")));
                     self.home_update_stats_ui(ui, ui.available_width());
+                    if returning {
+                        ui.add_space(18.0);
+                        ui.scope(|ui| self.home_recent_ui(ui, recent));
+                    }
                     ui.add_space(16.0);
                     ui.weak(craft_i18n::fmt(
                         tr("PPT 内容管理与索引系统 · 版本 {version}"),
@@ -257,7 +263,7 @@ impl App {
         ];
         // Same min width as the action cards above, so
         // both grids share column count and card width.
-        home_grid(ui, width, &cards, 202.0, |ui, width, (label, value, note)| {
+        home_grid(ui, width, &cards, HOME_CARD_MIN_WIDTH, |ui, width, (label, value, note)| {
             let frame = card_frame();
             let inner_width = (width - frame.total_margin().sum().x).max(1.0);
             ui.vertical(|ui| {
@@ -438,7 +444,7 @@ impl App {
             ("sample", ChromeIcon::Showroom, tr("试用示例"), tr("体验更新一页，同步两份演示")),
         ];
         let mut action = None;
-        home_grid(ui, width, &actions, 190.0, |ui, width, (key, icon, label, detail)| {
+        home_grid(ui, width, &actions, HOME_CARD_MIN_WIDTH, |ui, width, (key, icon, label, detail)| {
             let primary = *key == "import" && !compact;
             let text_width = (width - 56.0).max(24.0);
             let title = ui.painter().layout((*label).into(), egui::FontId::proportional(15.0),
